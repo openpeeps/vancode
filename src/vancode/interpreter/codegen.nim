@@ -2077,6 +2077,14 @@ proc genGetField*(node: Node): Sym {.codegen.} =
     except CatchableError:
       fnSym = nil
     if fnSym == nil:
+      # A JSON receiver has no fields and no methods beyond the stdlib:
+      # an unknown method is a compile error here, not a dynamic get
+      # (opcGetF only handles object storage and would crash on the
+      # JSON value at runtime).
+      if valTy.tyKind == ttyJson and gen.checkTypes:
+        let mName = if calleeNode.kind == nkIdent: calleeNode.ident
+                    else: $node[1]
+        node[1].error(ErrNonExistentField % [mName, "json"])
       # JS interop fallback: treat `console.log` where console is any as dynamic property
       gen.chunk.emit(opcGetF)
       gen.chunk.emit(0'u8)
