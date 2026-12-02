@@ -106,10 +106,45 @@ const inlineLeafOps* = {opcPushI, opcPushTrue, opcPushFalse, opcPushNil,
   opcPushF, opcNegF, opcAddF, opcSubF, opcMultF, opcDivF,
   opcEqF, opcLessF, opcGreaterF,
   opcAddI, opcSubI, opcMultI, opcDivI, opcModI, opcNegI,
-  opcEqI, opcLessI, opcGreaterI, opcInvB, opcDiscard, opcNoop}
+  opcEqI, opcLessI, opcGreaterI, opcInvB, opcDiscard, opcNoop,
+  opcPushS}
   ## Ops allowed inside an inlined body: pure stack/local/global effects.
-  ## No jumps (caller label space), no calls (single-level only), no
-  ## item/field access (their pc-suffixed slow labels would collide).
+  ## No jumps (caller label space), no item/field access (their pc-suffixed
+  ## slow labels would collide). Calls are allowed only to the
+  ## allocation-free intrinsics below (checked separately, as they need
+  ## callee resolution, not just an opcode test).
+
+const intrinsicArithNames* = ["jsSub", "jssub", "jsMul", "jsmul",
+  "jsDiv", "jsdiv", "jsMod", "jsmod"]
+  ## Float-declared pure arithmetic hosts with allocation-free native
+  ## equivalents (see the method-compiler intrinsic emission for the
+  ## exactness contract; keep in sync with intrinsicBridgeFor).
+const intrinsicMathNames* = ["Math_floor", "Math_ceil",
+  "Math_trunc", "Math_abs", "Math_sqrt"]
+  ## Pure single-arg float hosts with native equivalents (same contract).
+const intrinsicCmpNames* = ["jsLt", "jslt", "jsLe", "jsle",
+  "jsGt", "jsgt", "jsGe", "jsge"]
+  ## Pure comparison hosts with native equivalents (same contract).
+
+proc intrinsicBridgeFor*(name: string): tuple[fn: pointer, resKind: SlotKind] =
+  ## Allocation-free native bridge for an intrinsic-eligible host name,
+  ## or (nil, skUnknown). Foreign arithmetic/comparison/math hosts only;
+  ## keep in sync with the three name tables above.
+  case name
+  of "jsSub", "jssub": result = (cast[pointer](jitArithSub), skFloat)
+  of "jsMul", "jsmul": result = (cast[pointer](jitArithMul), skFloat)
+  of "jsDiv", "jsdiv": result = (cast[pointer](jitArithDiv), skFloat)
+  of "jsMod", "jsmod": result = (cast[pointer](jitArithMod), skFloat)
+  of "Math_floor": result = (cast[pointer](jitMathFloor), skFloat)
+  of "Math_ceil": result = (cast[pointer](jitMathCeil), skFloat)
+  of "Math_trunc": result = (cast[pointer](jitMathTrunc), skFloat)
+  of "Math_abs": result = (cast[pointer](jitMathAbs), skFloat)
+  of "Math_sqrt": result = (cast[pointer](jitMathSqrt), skFloat)
+  of "jsLt", "jslt": result = (cast[pointer](jitCmpLt), skBool)
+  of "jsLe", "jsle": result = (cast[pointer](jitCmpLe), skBool)
+  of "jsGt", "jsgt": result = (cast[pointer](jitCmpGt), skBool)
+  of "jsGe", "jsge": result = (cast[pointer](jitCmpGe), skBool)
+  else: result = (nil, skUnknown)
 
 proc maxLocalFor*(cached: CachedOps, paramCount: int): int =
   ## Highest local slot index + 1 over the op stream (frame width).
@@ -945,11 +980,69 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
               let cCached = vm.getCachedOps(callee.tp.chunk)
               let cOps = cCached.opcodes
               let cCount = cOps.len
-              if cCount >= 2 and cCount <= maxInlineOps and
-                  (cOps[^1] == opcReturnVal or cOps[^1] == opcReturnVoid):
-                var leafOk = true
-                for cpc in 0 ..< cCount - 1:
-                  if cOps[cpc] notin inlineLeafOps:
+              if cCount >= 2 and cCount <= maxInlineOps:
+                # Inline range: stop at the first return (anything after
+                # is unreachable in branch-free code, so the dead epilogue
+                # never emits) and drop a leading dead store.
+                var cEnd = cCount
+                while cEnd > 0 and
+                    cOps[cEnd-1] in {opcDiscard, opcNoop}:
+                  dec cEnd
+                var cFirstRet = -1
+                for cpc in 0 ..< cEnd:
+                  if cOps[cpc] in {opcReturnVal, opcReturnVoid}:
+                    cFirstRet = cpc
+                    break
+                var cStart = 0
+                block inlineDeadInit:
+                  if cCount < 2 or cOps[0] notin {opcPushS, opcPushI,
+                      opcPushF, opcPushTrue, opcPushFalse, opcPushNil}:
+                    break inlineDeadInit
+                  if cOps[1] != opcPopL: break inlineDeadInit
+                  let initSlot = cCached.getArg1Int(1).int
+                  for cpc in 2 ..< (if cFirstRet < 0: cEnd else: cFirstRet):
+                    if cOps[cpc] == opcPushL and
+                        cCached.getArg1Int(cpc).int == initSlot:
+                      break inlineDeadInit
+                    if cOps[cpc] in {opcIncL, opcDecL} and
+                        cCached.getArg1Int(cpc).int == initSlot:
+                      break inlineDeadInit
+                  cStart = 2
+                # A body with no explicit return has no defined inline
+                # result (fall-off semantics differ); an empty inline
+                # range is likewise a no-inline.
+                var leafOk = cFirstRet >= 0 and cFirstRet > cStart
+                if leafOk:
+                  for cpc in cStart ..< cFirstRet:
+                    if cOps[cpc] in inlineLeafOps + {opcCallD}:
+                      if cOps[cpc] == opcCallD:
+                        # Intrinsic-eligible foreign calls inline like any
+                        # other pure op (resolved here; emitted below).
+                        # Anything else keeps the bridge: no inline.
+                        let ibTgt = cCached.arg2[cpc].int
+                        var ibCal = resolveCallTarget(vm, theProc, cCached,
+                          cpc, ibTgt)
+                        if ibCal.tp == nil or
+                            ibCal.tp.kind != pkForeign or
+                            not ibCal.hasResult or
+                            intrinsicBridgeFor(ibCal.tp.name).fn == nil:
+                          leafOk = false
+                          break
+                        if ibCal.tp.name in intrinsicArithNames or
+                            ibCal.tp.name in intrinsicCmpNames:
+                          if ibCal.nArgs != 2:
+                            leafOk = false
+                            break
+                        elif ibCal.tp.name in intrinsicMathNames:
+                          if ibCal.nArgs != 1:
+                            leafOk = false
+                            break
+                        else:
+                          # Not an intrinsic set (should not happen: the
+                          # bridge lookup above already failed it).
+                          leafOk = false
+                          break
+                      continue
                     leafOk = false
                     break
                 if leafOk:
@@ -964,12 +1057,49 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                     while localTypes.len <= base + ai:
                       localTypes.add(skUnknown)
                     localTypes[base + ai] = kindFromTypeId(callArgKinds[ai])
-                  for cpc in 0 ..< cCount - 1:
+                  for cpc in cStart ..< cFirstRet:
                     case cOps[cpc]
                     of opcPushI:
                       npushI(jit.a, cCached.getArg1Int(cpc).int)
                       inc stackDepth
                       typeStack.tpush(skInt)
+                    of opcPushS:
+                      npushS(jit.a, jitImmortalStr(cCached.getArg1Str(cpc,
+                        callee.tp.chunk)), cast[pointer](jitBridgePushStr))
+                      inc stackDepth
+                      typeStack.tpush(skRef)
+                    of opcCallD:
+                      # Intrinsic-eligible by the leaf check above; emit
+                      # the allocation-free form (same exactness contract
+                      # as the method compiler's intrinsic emission).
+                      var ibCal = resolveCallTarget(vm, theProc, cCached,
+                        cpc, cCached.arg2[cpc].int)
+                      if ibCal.tp == nil:
+                        jit.a.execBuf.destroy()
+                        return nil
+                      let ibN = ibCal.nArgs
+                      var ibKinds = newSeq[int32](ibN)
+                      for ibK in 0 ..< ibN:
+                        ibKinds[ibN - 1 - ibK] =
+                          typeStack.tpop().kindToTypeId
+                      var ibKindOk = true
+                      for ibK in ibKinds:
+                        if ibK != tyInt.int32 and ibK != tyBool.int32 and
+                            ibK != tyFloat.int32 and ibK != tyAny.int32:
+                          ibKindOk = false
+                      let ibFn = intrinsicBridgeFor(ibCal.tp.name)
+                      if not ibKindOk or ibFn.fn == nil:
+                        # Ref-typed operand or unknown callee: fall back
+                        # to the interpreter rather than miscompile.
+                        jit.a.execBuf.destroy()
+                        return nil
+                      if ibN == 2:
+                        nfloatBinop(jit.a, ibFn.fn,
+                          ibKinds[0] or (ibKinds[1] shl 8))
+                        dec stackDepth
+                      else:
+                        nfloatNeg(jit.a, ibFn.fn, ibKinds[0])
+                      typeStack.tpush(ibFn.resKind)
                     of opcPushTrue:
                       npushTrue(jit.a)
                       inc stackDepth
