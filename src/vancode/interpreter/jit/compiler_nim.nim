@@ -349,6 +349,12 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
     var stackDepth = 0
     var typeStack: seq[SlotKind] = @[]
     var localTypes: seq[SlotKind] = @[]
+    # Precise kinds for loop-carried floats that popL boxed to the
+    # tagged convention (their localTypes entry reads skUnknown so all
+    # consumers resolve exactly). Cleared on any reassign that does not
+    # re-establish a precise float; read by the arithmetic-intrinsic
+    # argument walk below.
+    var boxedKinds = initTable[int, SlotKind]()
     # Seed param slots with their declared kinds: the closure fills raw
     # bits for float params (matching native float ops) and tagged
     # indices for `any`/ref params. Without the seed, `pushL` reports
@@ -419,23 +425,60 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           let pushIdx = cached.getArg1Int(pc).int
           npushL(jit.a, pushIdx)
           inc stackDepth
-          typeStack.tpush(localTypes.localKind(pushIdx))
+          # Boxed loop-carried floats report their precise kind (the
+          # slot holds a tagged float by construction); everything else
+          # uses the first-pass local kind as before.
+          typeStack.tpush(if pushIdx in boxedKinds: boxedKinds[pushIdx]
+            else: localTypes.localKind(pushIdx))
         of opcPopL:
           let popIdx = cached.getArg1Int(pc).int
-          npopL(jit.a, popIdx)
-          dec stackDepth
-          while localTypes.len <= popIdx: localTypes.add(skUnknown)
-          localTypes[popIdx] = typeStack.tpop()
+          let popKind = typeStack.tpop()
+          if hasBackEdge and popKind == skFloat:
+            # Loop-carried floats travel tagged: raw float bits re-read
+            # with a first-pass-stale kind would be reinterpreted as
+            # ints. Box once here (tagged slots resolve exactly); later
+            # reads see unknown and consult the kind. Narrowing a
+            # float slot to int/bool below is a kind change no static
+            # baking covers — bail to the exact interpreter instead.
+            nboxSlot(jit.a, cast[pointer](jitBoxSlot),
+              skFloat.kindToTypeId)
+            npopL(jit.a, popIdx)
+            dec stackDepth
+            while localTypes.len <= popIdx: localTypes.add(skUnknown)
+            localTypes[popIdx] = skUnknown
+            boxedKinds[popIdx] = skFloat
+          else:
+            if hasBackEdge and popKind in {skInt, skBool}:
+              while localTypes.len <= popIdx: localTypes.add(skUnknown)
+              if localTypes[popIdx] == skFloat:
+                jit.a.execBuf.destroy()
+                return nil
+            boxedKinds.del(popIdx)
+            npopL(jit.a, popIdx)
+            dec stackDepth
+            while localTypes.len <= popIdx: localTypes.add(skUnknown)
+            localTypes[popIdx] = popKind
         of opcIncL:
           let incIdx = cached.getArg1Int(pc).int
+          if hasBackEdge and (boxedKinds.hasKey(incIdx) or
+              (incIdx < localTypes.len and localTypes[incIdx] == skFloat)):
+            # Raw inc on a tagged (or float) slot corrupts it; refuse.
+            jit.a.execBuf.destroy()
+            return nil
           nincL(jit.a, incIdx)
           while localTypes.len <= incIdx: localTypes.add(skUnknown)
           localTypes[incIdx] = skInt
+          boxedKinds.del(incIdx)
         of opcDecL:
           let decIdx = cached.getArg1Int(pc).int
+          if hasBackEdge and (boxedKinds.hasKey(decIdx) or
+              (decIdx < localTypes.len and localTypes[decIdx] == skFloat)):
+            jit.a.execBuf.destroy()
+            return nil
           ndecL(jit.a, decIdx)
           while localTypes.len <= decIdx: localTypes.add(skUnknown)
           localTypes[decIdx] = skInt
+          boxedKinds.del(decIdx)
         of opcPushG:
           npushG(jit.a,
             jitImmortalStr(cached.getArg1Str(pc, theProc.chunk)),
@@ -746,6 +789,9 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 localTypes[ai] = kindFromTypeId(
                   if ai < selfParamKinds.len: selfParamKinds[ai]
                   else: tyAny.int32)
+                # Tail args are converted to the declared convention, not
+                # boxed: drop any stale precise-boxed kind for the slot.
+                boxedKinds.del(ai)
               # Tail loop reuses the frame: converted arg tags stay live
               # as params, so drop (don't restore) the checkpoint.
               nringCheckpoint(jit.a, cast[pointer](jitRingDropCheckpoint))
@@ -761,19 +807,12 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 ncallFinishVoid(jit.a,
                   jitCallFrameDropBytes(selfFrame, callee.nArgs))
               # Native self-call consumes args and pushes result (if any).
-              # Loop-carried raw floats would be re-read at the loop top
-              # with an imprecise (first-pass) kind, so box them to the
-              # tagged convention while the kind is still exact.
+              # Declared kinds stay precise (loop-carried floats are
+              # boxed at their popL, as for foreign calls above).
               stackDepth -= callee.nArgs
               if callee.hasResult:
                 inc stackDepth
-                let selfResKind = theProc.procResultKind
-                if hasBackEdge and selfResKind == skFloat:
-                  nboxSlot(jit.a, cast[pointer](jitBoxSlot),
-                    skFloat.kindToTypeId)
-                  typeStack.tpush(skUnknown)
-                else:
-                  typeStack.tpush(selfResKind)
+                typeStack.tpush(theProc.procResultKind)
             else:
               selfHoles.add(ncallSelfHole(jit.a, 0))
               nringCommit(jit.a, cast[pointer](jitRingCommit))
@@ -781,23 +820,76 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 ncallFinish(jit.a, 0)
               else:
                 ncallFinishVoid(jit.a, 0)
-              # Native self-call consumes args and pushes result (if any).
-              # Same loop-carried float boxing as the args branch above.
+              # Native self-call consumes args and pushes result (if any);
+              # kinds stay precise (see above).
               stackDepth -= callee.nArgs
               if callee.hasResult:
                 inc stackDepth
-                let selfResKind0 = theProc.procResultKind
-                if hasBackEdge and selfResKind0 == skFloat:
-                  nboxSlot(jit.a, cast[pointer](jitBoxSlot),
-                    skFloat.kindToTypeId)
-                  typeStack.tpush(skUnknown)
-                else:
-                  typeStack.tpush(selfResKind0)
+                typeStack.tpush(theProc.procResultKind)
           else:
             # Non-self call: try inline expansion first for tiny
             # straight-line leaf callees (e.g. a predicate called per loop
             # iteration), bridge otherwise. Inlining removes the per-call
             # frame/bridge round trip; locals remap above the caller's.
+            #
+            # Float-declared host arithmetic (`jsSub/jsMul/jsDiv/jsMod`)
+            # over provably non-ref operands skips even the bridge: ints,
+            # bools and floats convert exactly like the host's jsToNum,
+            # and tagged loop-carried values resolve through the same
+            # unroot the bridges use (popL boxes loop-carried floats, so
+            # a raw-bits/unknown-kind mismatch cannot occur). Refs keep
+            # the generic bridge (string concatenation/coercion).
+            if callee.tp != nil and callee.tp.kind == pkForeign and
+                callee.hasResult and callee.nArgs == 2 and
+                callee.tp.name in ["jsSub", "jssub", "jsMul", "jsmul",
+                  "jsDiv", "jsdiv", "jsMod", "jsmod"]:
+              if callArgKinds[0] in {tyInt.int32, tyBool.int32,
+                  tyFloat.int32, tyAny.int32} and
+                  callArgKinds[1] in {tyInt.int32, tyBool.int32,
+                    tyFloat.int32, tyAny.int32}:
+                let arithFn: pointer = case callee.tp.name
+                  of "jsSub", "jssub": cast[pointer](jitArithSub)
+                  of "jsMul", "jsmul": cast[pointer](jitArithMul)
+                  of "jsDiv", "jsdiv": cast[pointer](jitArithDiv)
+                  else: cast[pointer](jitArithMod)
+                nfloatBinop(jit.a, arithFn,
+                  callArgKinds[0] or (callArgKinds[1] shl 8))
+                dec stackDepth
+                typeStack.tpush(skFloat)
+                continue
+            if callee.tp != nil and callee.tp.kind == pkForeign and
+                callee.hasResult and callee.nArgs == 1 and
+                callee.tp.name in ["Math_floor", "Math_ceil",
+                  "Math_trunc", "Math_abs", "Math_sqrt"] and
+                callArgKinds[0] in {tyInt.int32, tyBool.int32,
+                  tyFloat.int32, tyAny.int32}:
+              let mathFn: pointer = case callee.tp.name
+                of "Math_floor": cast[pointer](jitMathFloor)
+                of "Math_ceil": cast[pointer](jitMathCeil)
+                of "Math_trunc": cast[pointer](jitMathTrunc)
+                of "Math_abs": cast[pointer](jitMathAbs)
+                else: cast[pointer](jitMathSqrt)
+              # Unary float bridge: same pop/call/push shape as negation.
+              nfloatNeg(jit.a, mathFn, callArgKinds[0])
+              typeStack.tpush(skFloat)
+              continue
+            if callee.tp != nil and callee.tp.kind == pkForeign and
+                callee.hasResult and callee.nArgs == 2 and
+                callee.tp.name in ["jsLt", "jslt", "jsLe", "jsle",
+                  "jsGt", "jsgt", "jsGe", "jsge"]:
+              # Relational hosts go through one allocation-free bridge
+              # that mirrors cmpValues exactly (lexicographic for
+              # string pairs, ToNumber otherwise, false on error).
+              let cmpFn: pointer = case callee.tp.name
+                of "jsLt", "jslt": cast[pointer](jitCmpLt)
+                of "jsLe", "jsle": cast[pointer](jitCmpLe)
+                of "jsGt", "jsgt": cast[pointer](jitCmpGt)
+                else: cast[pointer](jitCmpGe)
+              nfloatBinop(jit.a, cmpFn,
+                callArgKinds[0] or (callArgKinds[1] shl 8))
+              dec stackDepth
+              typeStack.tpush(skBool)
+              continue
             var didInline = false
             if callee.tp != nil and callee.tp.kind == pkNative and
                 callee.tp.chunk != nil:
@@ -845,7 +937,8 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                       let ibL = cCached.getArg1Int(cpc).int + base
                       npushL(jit.a, ibL)
                       inc stackDepth
-                      typeStack.tpush(localTypes.localKind(ibL))
+                      typeStack.tpush(if ibL in boxedKinds: boxedKinds[ibL]
+                        else: localTypes.localKind(ibL))
                     of opcPopL:
                       let ibP = cCached.getArg1Int(cpc).int + base
                       npopL(jit.a, ibP)
@@ -991,30 +1084,22 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 else:
                   ncallFinishVoid(jit.a, 0)
               # Native call sequence consumes args and pushes result.
-              # Loop-carried raw floats would be re-read at the loop top
-              # with an imprecise (first-pass) kind, so box them to the
-              # tagged convention while the kind is still exact.
+              # Declared float results stay raw-bit precise (skFloat):
+              # loop-carried floats are boxed to the tagged convention
+              # at their popL, so direct consumers here are always exact
+              # and no per-call boxing is needed.
               stackDepth -= callee.nArgs
               if callee.hasResult:
                 inc stackDepth
-                if callee.tp != nil and hasBackEdge and
-                    callee.tp.procResultKind == skFloat:
-                  nboxSlot(jit.a, cast[pointer](jitBoxSlot),
-                    skFloat.kindToTypeId)
-                  typeStack.tpush(skUnknown)
-                elif callee.tp != nil:
+                if callee.tp != nil:
                   typeStack.tpush(callee.tp.procResultKind)
                 else:
                   typeStack.tpush(skUnknown)
             else:
-              # Inlined body done: its result sits on top. A loop-carried
-              # float result needs the same tagged boxing (see above).
-              if hasBackEdge and typeStack.len > 0 and
-                  typeStack[^1] == skFloat:
-                nboxSlot(jit.a, cast[pointer](jitBoxSlot),
-                  skFloat.kindToTypeId)
-                discard typeStack.tpop()
-                typeStack.tpush(skUnknown)
+              # Inlined body done: its result sits on top with its precise
+              # kind. Like call results above, loop-carried floats are
+              # boxed at their popL, so no eager boxing here.
+              discard
         else:
           discard
 
