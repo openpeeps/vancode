@@ -26,6 +26,10 @@ type
       ## Sampled local kinds at recording time (tyInt/tyBool/tyFloat/
       ## tyAny). The interpreter only enters this trace while the live
       ## locals still sample to the same kinds.
+    hoisted*: seq[string]
+      ## Loop-carried int globals mapped to hidden frame slots
+      ## [numLocals .. numLocals+hoisted.len). Synced from the live
+      ## globals table on entry (int-guarded) and written back on exit.
 
 const maxTraceWork* = 100_000
   ## Bounds total recorded-but-uncompilable operations per anchor. A loop

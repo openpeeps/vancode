@@ -1161,6 +1161,8 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                 stderr.writeLine("[jit] enter anchor=", tgt,
                   " locals=", entry.numLocals)
               let numLocals = entry.numLocals
+              let numHoisted = entry.hoisted.len
+              let frameSize = numLocals + numHoisted
               var entryKindsMatch = entry.entryKinds.len == numLocals
               if entryKindsMatch:
                 for i in 0..<numLocals:
@@ -1176,6 +1178,16 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                   if cur != entry.entryKinds[i]:
                     entryKindsMatch = false
                     break
+              if entryKindsMatch:
+                # Hoisted globals must hold ints at entry (the native
+                # frame keeps them raw for the whole run; a miss or a
+                # non-int skips the trace so the interpreter observes
+                # the exact state, including missing-key errors).
+                for h in 0..<numHoisted:
+                  let gv = vm.globals.getOrDefault(entry.hoisted[h], nil)
+                  if gv == nil or gv.typeId != tyInt:
+                    entryKindsMatch = false
+                    break
               if not entryKindsMatch:
                 # The trace was recorded with different local kinds
                 # (e.g. an int lap of a value that later became a float).
@@ -1186,8 +1198,8 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                     " entry types changed")
                 pcIdx = tgt - 1
               else:
-                if traceFlatLocals.len < numLocals:
-                  traceFlatLocals = newSeq[int64](numLocals)
+                if traceFlatLocals.len < frameSize:
+                  traceFlatLocals = newSeq[int64](max(frameSize, 1))
                 var traceOrigTypes = newSeq[TypeId](numLocals)
                 for i in 0..<numLocals:
                   let idx = stackBottom + i
@@ -1208,8 +1220,11 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                 let preSyncDepth = stack.len - stackBottom
                 type TraceFn = proc (locals: ptr int64, count: cint): int64 {.cdecl.}
                 let fnPtr = cast[TraceFn](entry.code)
-                if numLocals > 0:
-                  discard fnPtr(addr traceFlatLocals[0], numLocals.cint)
+                if frameSize > 0:
+                  for h in 0..<numHoisted:
+                    traceFlatLocals[numLocals + h] =
+                      vm.globals[entry.hoisted[h]].intVal
+                  discard fnPtr(addr traceFlatLocals[0], frameSize.cint)
                 else:
                   # Zero-local traces (globals-only loops) still execute for
                   # effects: pass a dummy frame, never nil (rbx must point
@@ -1249,6 +1264,13 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                       # A replaced slot resolves to its new Value; a raw int
                       # left behind boxes as before.
                       stack[idx] = initValue(traceFlatLocals[j])
+                # Write hoisted globals back to the live table once per
+                # trace run (not per lap): the native frame held the only
+                # copy. Slots are raw ints by construction (entry-guarded,
+                # all write sites proven int, no calls in between).
+                for h in 0..<numHoisted:
+                  vm.globals[entry.hoisted[h]] =
+                    initValue(traceFlatLocals[numLocals + h])
                 # Reconcile trailing loop-exit discards. In nojit the exit
                 # lap pushes the condition triple and these discards pop it
                 # plus the loop's now-dead temps, landing exactly on the
@@ -1309,7 +1331,8 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                 vm.traceCache.add(TraceEntry(code: code, anchorPc: tgt,
                   numLocals: traceNumLocals,
                   chunk: cast[pointer](currentChunk),
-                  entryKinds: traceBuf.initLocalKinds))
+                  entryKinds: traceBuf.initLocalKinds,
+                  hoisted: traceBuf.hoistedGlobals))
               else:
                 # Stable compile failures (unsupported opcode in the loop
                 # body, resource exhaustion): every recording of this loop

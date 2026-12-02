@@ -1158,340 +1158,420 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
             trace.failKind = tfShape
             return nil
 
-  var jit = initNimJit()
-  var selfHoles: seq[int] = @[]
-  var traceTypeStack: seq[SlotKind] = @[]
-  # Seed local types from the recording-time sample (loop-carried values
-  # keep steady-state types across laps); unobserved slots stay unknown.
-  var traceLocalTypes: seq[SlotKind] = @[]
-  for k in trace.initLocalKinds:
-    traceLocalTypes.add(kindFromTypeId(k))
-  try:
-    nprologue(jit.a)
-    ndefLabel(jit.a, 0)
+  # Loop-carried global hoisting (see TraceBuffer.hoistedGlobals): names
+  # both read and written in a call-free loop trace get hidden frame
+  # slots past numLocals. Whole-proc traces (anchorPc < 0) never hoist.
+  # Every write site must provably store an int — verified during
+  # emission below (a mismatch retries the whole compile unhoisted, so a
+  # mixed-type loop keeps its exact bridged code instead of failing).
+  var hoistNames: seq[string] = @[]
+  if trace.anchorPc >= 0:
+    let hCh = cast[Chunk](trace.chunk)
+    var sawCall = false
+    var gRead: seq[string] = @[]
+    var gWrote: seq[string] = @[]
+    for hpc in trace.pcs:
+      case cached.opcodes[hpc]
+      of opcCallD: sawCall = true
+      of opcPushG:
+        let hn = cached.getArg1Str(hpc, hCh)
+        if hn notin gRead: gRead.add(hn)
+      of opcPopG:
+        let hn = cached.getArg1Str(hpc, hCh)
+        if hn notin gWrote: gWrote.add(hn)
+      else: discard
+    if not sawCall:
+      for hn in gWrote:
+        if hn in gRead: hoistNames.add(hn)
 
-    var definedLabels: seq[int] = @[]
-    # A void CallD consumes its operands natively (like the
-    # interpreter's frame truncate) while the interpreter's trailing
-    # Discard then pops a live slot below (harmless there: locals
-    # regrow on demand). Emitting that Discard natively would pop a
-    # live machine slot (or underflow into the saved frame) once per
-    # lap, so void calls suppress the immediately following Discard.
-    var skipDiscardAt = -1
-    for pc in trace.pcs:
-      let oc = cached.opcodes[pc]
+  var hoistActive = hoistNames.len > 0
+  var hoistSlot = initTable[string, int]()
+  # Ring-churn flag: the back-edge tag refresh below is only needed
+  # when the loop body can root new ring entries mid-run (calls, string
+  # pushes, field/item gets that box, unhoisted global reads of unknown
+  # kind). Pure int/bool/float/body loops never invalidate the entry
+  # tags, so they skip the per-lap re-root (a bridge call + ARC traffic
+  # per ref local per lap).
+  var traceMayRoot = false
+  let rCh = cast[Chunk](trace.chunk)
+  for rpc in trace.pcs:
+    case cached.opcodes[rpc]
+    of opcCallD, opcPushS, opcGetF, opcSetF, opcGetI, opcSetI, opcGetJ:
+      traceMayRoot = true
+      break
+    of opcPushG:
+      if cached.getArg1Str(rpc, rCh) notin hoistNames:
+        traceMayRoot = true
+        break
+    else: discard
+  while true:
+    hoistSlot.clear()
+    if hoistActive:
+      for hi, hn in hoistNames:
+        hoistSlot[hn] = trace.numLocals + hi
+      trace.hoistedGlobals = hoistNames
+    else:
+      trace.hoistedGlobals = @[]
+    var jit = initNimJit()
+    var selfHoles: seq[int] = @[]
+    var traceTypeStack: seq[SlotKind] = @[]
+    # Seed local types from the recording-time sample (loop-carried values
+    # keep steady-state types across laps); unobserved slots stay unknown.
+    var traceLocalTypes: seq[SlotKind] = @[]
+    for k in trace.initLocalKinds:
+      traceLocalTypes.add(kindFromTypeId(k))
+    var needRetry = false
+    block emitOnce:
+      try:
+        nprologue(jit.a)
+        ndefLabel(jit.a, 0)
 
-      if pc in labelForTarget and labelForTarget[pc] notin definedLabels:
-        definedLabels.add(labelForTarget[pc])
-        ndefLabel(jit.a, labelForTarget[pc])
+        var definedLabels: seq[int] = @[]
+        # A void CallD consumes its operands natively (like the
+        # interpreter's frame truncate) while the interpreter's trailing
+        # Discard then pops a live slot below (harmless there: locals
+        # regrow on demand). Emitting that Discard natively would pop a
+        # live machine slot (or underflow into the saved frame) once per
+        # lap, so void calls suppress the immediately following Discard.
+        var skipDiscardAt = -1
+        for pc in trace.pcs:
+          let oc = cached.opcodes[pc]
 
-      extendableCase "vmJitNimTraceEmitCase":
-        case oc
-        of opcPushI:
-          npushI(jit.a, cached.getArg1Int(pc).int)
-          traceTypeStack.tpush(skInt)
-        of opcPushTrue:
-          npushTrue(jit.a)
-          traceTypeStack.tpush(skBool)
-        of opcPushFalse:
-          npushFalse(jit.a)
-          traceTypeStack.tpush(skBool)
-        of opcPushNil:
-          npushNil(jit.a)
-          traceTypeStack.tpush(skRef)
-        of opcPushL:
-          let tPushIdx = cached.getArg1Int(pc).int
-          npushL(jit.a, tPushIdx)
-          traceTypeStack.tpush(traceLocalTypes.localKind(tPushIdx))
-        of opcPopL:
-          let tPopIdx = cached.getArg1Int(pc).int
-          npopL(jit.a, tPopIdx)
-          while traceLocalTypes.len <= tPopIdx: traceLocalTypes.add(skUnknown)
-          traceLocalTypes[tPopIdx] = traceTypeStack.tpop()
-        of opcIncL:
-          let tIncIdx = cached.getArg1Int(pc).int
-          nincL(jit.a, tIncIdx)
-          while traceLocalTypes.len <= tIncIdx: traceLocalTypes.add(skUnknown)
-          traceLocalTypes[tIncIdx] = skInt
-        of opcDecL:
-          let tDecIdx = cached.getArg1Int(pc).int
-          ndecL(jit.a, tDecIdx)
-          while traceLocalTypes.len <= tDecIdx: traceLocalTypes.add(skUnknown)
-          traceLocalTypes[tDecIdx] = skInt
-        of opcAddI:
-          naddI(jit.a)
-          traceTypeStack.tpopN(2)
-          traceTypeStack.tpush(skInt)
-        of opcSubI:
-          nsubI(jit.a)
-          traceTypeStack.tpopN(2)
-          traceTypeStack.tpush(skInt)
-        of opcMultI:
-          nmulI(jit.a)
-          traceTypeStack.tpopN(2)
-          traceTypeStack.tpush(skInt)
-        of opcDivI:
-          ndivI(jit.a)
-          traceTypeStack.tpopN(2)
-          traceTypeStack.tpush(skInt)
-        of opcModI:
-          nmodI(jit.a)
-          traceTypeStack.tpopN(2)
-          traceTypeStack.tpush(skInt)
-        of opcNegI:
-          nnegI(jit.a)
-          discard traceTypeStack.tpop()
-          traceTypeStack.tpush(skInt)
-        of opcEqI:
-          neqI(jit.a)
-          traceTypeStack.tpopN(2)
-          traceTypeStack.tpush(skBool)
-        of opcLessI:
-          nlessI(jit.a)
-          traceTypeStack.tpopN(2)
-          traceTypeStack.tpush(skBool)
-        of opcGreaterI:
-          ngreaterI(jit.a)
-          traceTypeStack.tpopN(2)
-          traceTypeStack.tpush(skBool)
-        of opcInvB:
-          ninvB(jit.a)
-          discard traceTypeStack.tpop()
-          traceTypeStack.tpush(skBool)
-        of opcGetI:
-          let tGetIdxK = traceTypeStack.tpop()
-          let tGetArrK = traceTypeStack.tpop()
-          traceTypeStack.tpush(skUnknown)
-          ngetI(jit.a, jitGetItemSlow,
-            tGetArrK.kindToTypeId or (tGetIdxK.kindToTypeId shl 8), pc)
-        of opcSetI:
-          let tSetValK = traceTypeStack.tpop()
-          let tSetIdxK = traceTypeStack.tpop()
-          let tSetArrK = traceTypeStack.tpop()
-          nsetI(jit.a, jitSetItemSlow,
-            tSetArrK.kindToTypeId or (tSetIdxK.kindToTypeId shl 8) or
-            (tSetValK.kindToTypeId shl 16), pc)
-        of opcGetF:
-          let tGetFObjK = traceTypeStack.tpop()
-          traceTypeStack.tpush(skUnknown)
-          ngetF(jit.a, jitGetFieldSlow, tGetFObjK.kindToTypeId,
-            cached.getArg1Int(pc).int, pc)
-        of opcSetF:
-          let tSetFValK = traceTypeStack.tpop()
-          let tSetFObjK = traceTypeStack.tpop()
-          nsetF(jit.a, jitSetFieldSlow,
-            tSetFObjK.kindToTypeId or (tSetFValK.kindToTypeId shl 8),
-            cached.getArg1Int(pc).int, pc)
-        of opcPushF:
-          npushF(jit.a, cast[int64](cached.getArg1Float(pc)))
-          traceTypeStack.tpush(skFloat)
-        of opcNegF:
-          let tNegFK = traceTypeStack.tpop()
-          traceTypeStack.tpush(skFloat)
-          nfloatNeg(jit.a, jitFloatNeg, tNegFK.kindToTypeId)
-        of opcAddF:
-          let tAddFBK = traceTypeStack.tpop()
-          let tAddFAK = traceTypeStack.tpop()
-          traceTypeStack.tpush(skFloat)
-          nfloatBinop(jit.a, jitFloatAdd,
-            tAddFAK.kindToTypeId or (tAddFBK.kindToTypeId shl 8))
-        of opcSubF:
-          let tSubFBK = traceTypeStack.tpop()
-          let tSubFAK = traceTypeStack.tpop()
-          traceTypeStack.tpush(skFloat)
-          nfloatBinop(jit.a, jitFloatSub,
-            tSubFAK.kindToTypeId or (tSubFBK.kindToTypeId shl 8))
-        of opcMultF:
-          let tMulFBK = traceTypeStack.tpop()
-          let tMulFAK = traceTypeStack.tpop()
-          traceTypeStack.tpush(skFloat)
-          nfloatBinop(jit.a, jitFloatMul,
-            tMulFAK.kindToTypeId or (tMulFBK.kindToTypeId shl 8))
-        of opcDivF:
-          let tDivFBK = traceTypeStack.tpop()
-          let tDivFAK = traceTypeStack.tpop()
-          traceTypeStack.tpush(skFloat)
-          nfloatBinop(jit.a, jitFloatDiv,
-            tDivFAK.kindToTypeId or (tDivFBK.kindToTypeId shl 8))
-        of opcEqF:
-          let tEqFBK = traceTypeStack.tpop()
-          let tEqFAK = traceTypeStack.tpop()
-          traceTypeStack.tpush(skBool)
-          nfloatBinop(jit.a, jitFloatEq,
-            tEqFAK.kindToTypeId or (tEqFBK.kindToTypeId shl 8))
-        of opcLessF:
-          let tLessFBK = traceTypeStack.tpop()
-          let tLessFAK = traceTypeStack.tpop()
-          traceTypeStack.tpush(skBool)
-          nfloatBinop(jit.a, jitFloatLess,
-            tLessFAK.kindToTypeId or (tLessFBK.kindToTypeId shl 8))
-        of opcGreaterF:
-          let tGreaterFBK = traceTypeStack.tpop()
-          let tGreaterFAK = traceTypeStack.tpop()
-          traceTypeStack.tpush(skBool)
-          nfloatBinop(jit.a, jitFloatGreater,
-            tGreaterFAK.kindToTypeId or (tGreaterFBK.kindToTypeId shl 8))
-        of opcDiscard:
-          if pc == skipDiscardAt:
-            # Void-call trailing Discard: already accounted (see above).
-            skipDiscardAt = -1
-          elif pc in labelForTarget:
-            discard traceTypeStack.tpop()  # jump already popped natively
-          else:
-            # Scope-cleanup discards pop interpreter *local* slots (their
-            # values were already consumed into the flat frame by popL);
-            # natively only operand slots exist, so pop at most the
-            # tracked operand depth. Unconditional pops underflowed the
-            # native frame and crashed loops with per-iteration lets.
-            let n = cached.getArg1Int(pc).int
-            let m = min(n, traceTypeStack.len)
-            if m > 0:
-              ndiscard(jit.a, m)
-              traceTypeStack.tpopN(m)
-        of opcPushG, opcPopG:
-          let ch = cast[Chunk](trace.chunk)
-          if oc == opcPushG:
-            npushG(jit.a, jitImmortalStr(cached.getArg1Str(pc, ch)),
-              cast[pointer](jitBridgePushG))
-            traceTypeStack.tpush(skUnknown)
-          else:
-            let tPopGKind = traceTypeStack.tpop().kindToTypeId
-            npopG(jit.a, jitImmortalStr(cached.getArg1Str(pc, ch)),
-              cast[pointer](jitBridgePopG), tPopGKind)
-        of opcPushS:
-          let sCh = cast[Chunk](trace.chunk)
-          npushS(jit.a, jitImmortalStr(cached.getArg1Str(pc, sCh)),
-            cast[pointer](jitBridgePushStr))
-          traceTypeStack.tpush(skRef)
-        of opcJumpFwd:
-          let tgt = jtTargets[pc]
-          if tgt >= 0 and tgt in labelForTarget:
-            njumpFwd(jit.a, labelForTarget[tgt])
-          else:
-            discard
-        of opcJumpFwdF:
-          let tCondK = traceTypeStack.tpop()
-          let tgt = jtTargets[pc]
-          let tFwdLbl = if tgt >= 0 and tgt in labelForTarget:
-            labelForTarget[tgt] else: 1
-          if tCondK in {skInt, skBool}:
-            njumpFwdF(jit.a, tFwdLbl)
-          else:
-            njumpFwdF(jit.a, tFwdLbl, cast[pointer](jitJumpCond),
-              tCondK.kindToTypeId)
-          traceTypeStack.tpush(tCondK)
-        of opcJumpFwdT:
-          let tCondKT = traceTypeStack.tpop()
-          let tgtT = jtTargets[pc]
-          let tFwdTLbl = if tgtT >= 0 and tgtT in labelForTarget:
-            labelForTarget[tgtT] else: 1
-          if tCondKT in {skInt, skBool}:
-            njumpFwdT(jit.a, tFwdTLbl)
-          else:
-            njumpFwdT(jit.a, tFwdTLbl, cast[pointer](jitJumpCond),
-              tCondKT.kindToTypeId)
-          traceTypeStack.tpush(tCondKT)
-        of opcJumpBack:
-          # Refresh long-lived tagged locals before looping: every host
-          # call result consumes a ring slot, so a long trace would
-          # otherwise wrap the ring and invalidate the entry tags still
-          # held in the native frame. One extra root per ref local per
-          # lap keeps each tag alive across the next lap's churn.
-          for li in 0 ..< trace.numLocals:
-            if li < trace.entryTypes.len and
-                trace.entryTypes[li] notin {tyInt.int32, tyBool.int32,
-                  tyFloat.int32}:
-              npushL(jit.a, li)
-              nboxSlot(jit.a, cast[pointer](jitRefreshTag), tyAny.int32)
-              npopL(jit.a, li)
-          let tgt = jtTargets[pc]
-          if tgt >= 0 and tgt in labelForTarget:
-            njumpBack(jit.a, labelForTarget[tgt])
-          else:
-            njumpBack(jit.a, 0)
-        of opcCallD:
-          let targetProc = cached.arg2[pc].int
-          if targetProc == trace.selfProcId:
-            # Whole-proc (function) traces: a direct self-call reuses the
-            # operand area as the callee frame, which under-reserves
-            # `jitMaxLocal` slots and can stomp live operands when the
-            # proc has locals beyond its params. The method compiler owns
-            # these procs; reject the trace so this shape stays exact.
-            trace.failKind = tfOpcode
-            jit.a.execBuf.destroy()
-            return nil
-          else:
-            # Cross-proc call inside a hot loop: same bridge sequence the
-            # method compiler uses. The bridge resolves the callee per call
-            # and goes direct once the target itself is compiled.
-            let callee = resolveCallTargetTrace(vm, trace, cached, pc,
-              targetProc)
-            if callee.tp == nil:
+          if pc in labelForTarget and labelForTarget[pc] notin definedLabels:
+            definedLabels.add(labelForTarget[pc])
+            ndefLabel(jit.a, labelForTarget[pc])
+
+          extendableCase "vmJitNimTraceEmitCase":
+            case oc
+            of opcPushI:
+              npushI(jit.a, cached.getArg1Int(pc).int)
+              traceTypeStack.tpush(skInt)
+            of opcPushTrue:
+              npushTrue(jit.a)
+              traceTypeStack.tpush(skBool)
+            of opcPushFalse:
+              npushFalse(jit.a)
+              traceTypeStack.tpush(skBool)
+            of opcPushNil:
+              npushNil(jit.a)
+              traceTypeStack.tpush(skRef)
+            of opcPushL:
+              let tPushIdx = cached.getArg1Int(pc).int
+              npushL(jit.a, tPushIdx)
+              traceTypeStack.tpush(traceLocalTypes.localKind(tPushIdx))
+            of opcPopL:
+              let tPopIdx = cached.getArg1Int(pc).int
+              npopL(jit.a, tPopIdx)
+              while traceLocalTypes.len <= tPopIdx: traceLocalTypes.add(skUnknown)
+              traceLocalTypes[tPopIdx] = traceTypeStack.tpop()
+            of opcIncL:
+              let tIncIdx = cached.getArg1Int(pc).int
+              nincL(jit.a, tIncIdx)
+              while traceLocalTypes.len <= tIncIdx: traceLocalTypes.add(skUnknown)
+              traceLocalTypes[tIncIdx] = skInt
+            of opcDecL:
+              let tDecIdx = cached.getArg1Int(pc).int
+              ndecL(jit.a, tDecIdx)
+              while traceLocalTypes.len <= tDecIdx: traceLocalTypes.add(skUnknown)
+              traceLocalTypes[tDecIdx] = skInt
+            of opcAddI:
+              naddI(jit.a)
+              traceTypeStack.tpopN(2)
+              traceTypeStack.tpush(skInt)
+            of opcSubI:
+              nsubI(jit.a)
+              traceTypeStack.tpopN(2)
+              traceTypeStack.tpush(skInt)
+            of opcMultI:
+              nmulI(jit.a)
+              traceTypeStack.tpopN(2)
+              traceTypeStack.tpush(skInt)
+            of opcDivI:
+              ndivI(jit.a)
+              traceTypeStack.tpopN(2)
+              traceTypeStack.tpush(skInt)
+            of opcModI:
+              nmodI(jit.a)
+              traceTypeStack.tpopN(2)
+              traceTypeStack.tpush(skInt)
+            of opcNegI:
+              nnegI(jit.a)
+              discard traceTypeStack.tpop()
+              traceTypeStack.tpush(skInt)
+            of opcEqI:
+              neqI(jit.a)
+              traceTypeStack.tpopN(2)
+              traceTypeStack.tpush(skBool)
+            of opcLessI:
+              nlessI(jit.a)
+              traceTypeStack.tpopN(2)
+              traceTypeStack.tpush(skBool)
+            of opcGreaterI:
+              ngreaterI(jit.a)
+              traceTypeStack.tpopN(2)
+              traceTypeStack.tpush(skBool)
+            of opcInvB:
+              ninvB(jit.a)
+              discard traceTypeStack.tpop()
+              traceTypeStack.tpush(skBool)
+            of opcGetI:
+              let tGetIdxK = traceTypeStack.tpop()
+              let tGetArrK = traceTypeStack.tpop()
+              traceTypeStack.tpush(skUnknown)
+              ngetI(jit.a, jitGetItemSlow,
+                tGetArrK.kindToTypeId or (tGetIdxK.kindToTypeId shl 8), pc)
+            of opcSetI:
+              let tSetValK = traceTypeStack.tpop()
+              let tSetIdxK = traceTypeStack.tpop()
+              let tSetArrK = traceTypeStack.tpop()
+              nsetI(jit.a, jitSetItemSlow,
+                tSetArrK.kindToTypeId or (tSetIdxK.kindToTypeId shl 8) or
+                (tSetValK.kindToTypeId shl 16), pc)
+            of opcGetF:
+              let tGetFObjK = traceTypeStack.tpop()
+              traceTypeStack.tpush(skUnknown)
+              ngetF(jit.a, jitGetFieldSlow, tGetFObjK.kindToTypeId,
+                cached.getArg1Int(pc).int, pc)
+            of opcSetF:
+              let tSetFValK = traceTypeStack.tpop()
+              let tSetFObjK = traceTypeStack.tpop()
+              nsetF(jit.a, jitSetFieldSlow,
+                tSetFObjK.kindToTypeId or (tSetFValK.kindToTypeId shl 8),
+                cached.getArg1Int(pc).int, pc)
+            of opcPushF:
+              npushF(jit.a, cast[int64](cached.getArg1Float(pc)))
+              traceTypeStack.tpush(skFloat)
+            of opcNegF:
+              let tNegFK = traceTypeStack.tpop()
+              traceTypeStack.tpush(skFloat)
+              nfloatNeg(jit.a, jitFloatNeg, tNegFK.kindToTypeId)
+            of opcAddF:
+              let tAddFBK = traceTypeStack.tpop()
+              let tAddFAK = traceTypeStack.tpop()
+              traceTypeStack.tpush(skFloat)
+              nfloatBinop(jit.a, jitFloatAdd,
+                tAddFAK.kindToTypeId or (tAddFBK.kindToTypeId shl 8))
+            of opcSubF:
+              let tSubFBK = traceTypeStack.tpop()
+              let tSubFAK = traceTypeStack.tpop()
+              traceTypeStack.tpush(skFloat)
+              nfloatBinop(jit.a, jitFloatSub,
+                tSubFAK.kindToTypeId or (tSubFBK.kindToTypeId shl 8))
+            of opcMultF:
+              let tMulFBK = traceTypeStack.tpop()
+              let tMulFAK = traceTypeStack.tpop()
+              traceTypeStack.tpush(skFloat)
+              nfloatBinop(jit.a, jitFloatMul,
+                tMulFAK.kindToTypeId or (tMulFBK.kindToTypeId shl 8))
+            of opcDivF:
+              let tDivFBK = traceTypeStack.tpop()
+              let tDivFAK = traceTypeStack.tpop()
+              traceTypeStack.tpush(skFloat)
+              nfloatBinop(jit.a, jitFloatDiv,
+                tDivFAK.kindToTypeId or (tDivFBK.kindToTypeId shl 8))
+            of opcEqF:
+              let tEqFBK = traceTypeStack.tpop()
+              let tEqFAK = traceTypeStack.tpop()
+              traceTypeStack.tpush(skBool)
+              nfloatBinop(jit.a, jitFloatEq,
+                tEqFAK.kindToTypeId or (tEqFBK.kindToTypeId shl 8))
+            of opcLessF:
+              let tLessFBK = traceTypeStack.tpop()
+              let tLessFAK = traceTypeStack.tpop()
+              traceTypeStack.tpush(skBool)
+              nfloatBinop(jit.a, jitFloatLess,
+                tLessFAK.kindToTypeId or (tLessFBK.kindToTypeId shl 8))
+            of opcGreaterF:
+              let tGreaterFBK = traceTypeStack.tpop()
+              let tGreaterFAK = traceTypeStack.tpop()
+              traceTypeStack.tpush(skBool)
+              nfloatBinop(jit.a, jitFloatGreater,
+                tGreaterFAK.kindToTypeId or (tGreaterFBK.kindToTypeId shl 8))
+            of opcDiscard:
+              if pc == skipDiscardAt:
+                # Void-call trailing Discard: already accounted (see above).
+                skipDiscardAt = -1
+              elif pc in labelForTarget:
+                discard traceTypeStack.tpop()  # jump already popped natively
+              else:
+                # Scope-cleanup discards pop interpreter *local* slots (their
+                # values were already consumed into the flat frame by popL);
+                # natively only operand slots exist, so pop at most the
+                # tracked operand depth. Unconditional pops underflowed the
+                # native frame and crashed loops with per-iteration lets.
+                let n = cached.getArg1Int(pc).int
+                let m = min(n, traceTypeStack.len)
+                if m > 0:
+                  ndiscard(jit.a, m)
+                  traceTypeStack.tpopN(m)
+            of opcPushG, opcPopG:
+              let ch = cast[Chunk](trace.chunk)
+              let gnm = cached.getArg1Str(pc, ch)
+              if hoistSlot.hasKey(gnm):
+                if oc == opcPushG:
+                  npushL(jit.a, hoistSlot[gnm])
+                  traceTypeStack.tpush(skInt)
+                else:
+                  if traceTypeStack.tpop() != skInt:
+                    # A write of a non-int into a hoisted slot breaks the
+                    # int-frame invariant the VM relies on: drop hoisting
+                    # and recompile with plain bridged globals (retryable —
+                    # the type sample can differ per recording window).
+                    trace.failKind = tfShape
+                    jit.a.execBuf.destroy()
+                    needRetry = true
+                    break emitOnce
+                  npopL(jit.a, hoistSlot[gnm])
+              elif oc == opcPushG:
+                npushG(jit.a, jitImmortalStr(cached.getArg1Str(pc, ch)),
+                  cast[pointer](jitBridgePushG))
+                traceTypeStack.tpush(skUnknown)
+              else:
+                let tPopGKind = traceTypeStack.tpop().kindToTypeId
+                npopG(jit.a, jitImmortalStr(cached.getArg1Str(pc, ch)),
+                  cast[pointer](jitBridgePopG), tPopGKind)
+            of opcPushS:
+              let sCh = cast[Chunk](trace.chunk)
+              npushS(jit.a, jitImmortalStr(cached.getArg1Str(pc, sCh)),
+                cast[pointer](jitBridgePushStr))
+              traceTypeStack.tpush(skRef)
+            of opcJumpFwd:
+              let tgt = jtTargets[pc]
+              if tgt >= 0 and tgt in labelForTarget:
+                njumpFwd(jit.a, labelForTarget[tgt])
+              else:
+                discard
+            of opcJumpFwdF:
+              let tCondK = traceTypeStack.tpop()
+              let tgt = jtTargets[pc]
+              let tFwdLbl = if tgt >= 0 and tgt in labelForTarget:
+                labelForTarget[tgt] else: 1
+              if tCondK in {skInt, skBool}:
+                njumpFwdF(jit.a, tFwdLbl)
+              else:
+                njumpFwdF(jit.a, tFwdLbl, cast[pointer](jitJumpCond),
+                  tCondK.kindToTypeId)
+              traceTypeStack.tpush(tCondK)
+            of opcJumpFwdT:
+              let tCondKT = traceTypeStack.tpop()
+              let tgtT = jtTargets[pc]
+              let tFwdTLbl = if tgtT >= 0 and tgtT in labelForTarget:
+                labelForTarget[tgtT] else: 1
+              if tCondKT in {skInt, skBool}:
+                njumpFwdT(jit.a, tFwdTLbl)
+              else:
+                njumpFwdT(jit.a, tFwdTLbl, cast[pointer](jitJumpCond),
+                  tCondKT.kindToTypeId)
+              traceTypeStack.tpush(tCondKT)
+            of opcJumpBack:
+              # Refresh long-lived tagged locals before looping: every host
+              # call result consumes a ring slot, so a long trace with churn
+              # would wrap the ring and invalidate the entry tags still held
+              # in the native frame. Skipped when the body provably roots
+              # nothing (traceMayRoot): entry tags then stay live for the
+              # whole run and the per-lap bridge + ARC traffic disappears.
+              if traceMayRoot:
+                for li in 0 ..< trace.numLocals:
+                  if li < trace.entryTypes.len and
+                      trace.entryTypes[li] notin {tyInt.int32, tyBool.int32,
+                        tyFloat.int32}:
+                    npushL(jit.a, li)
+                    nboxSlot(jit.a, cast[pointer](jitRefreshTag), tyAny.int32)
+                    npopL(jit.a, li)
+              let tgt = jtTargets[pc]
+              if tgt >= 0 and tgt in labelForTarget:
+                njumpBack(jit.a, labelForTarget[tgt])
+              else:
+                njumpBack(jit.a, 0)
+            of opcCallD:
+              let targetProc = cached.arg2[pc].int
+              if targetProc == trace.selfProcId:
+                # Whole-proc (function) traces: a direct self-call reuses the
+                # operand area as the callee frame, which under-reserves
+                # `jitMaxLocal` slots and can stomp live operands when the
+                # proc has locals beyond its params. The method compiler owns
+                # these procs; reject the trace so this shape stays exact.
+                trace.failKind = tfOpcode
+                jit.a.execBuf.destroy()
+                return nil
+              else:
+                # Cross-proc call inside a hot loop: same bridge sequence the
+                # method compiler uses. The bridge resolves the callee per call
+                # and goes direct once the target itself is compiled.
+                let callee = resolveCallTargetTrace(vm, trace, cached, pc,
+                  targetProc)
+                if callee.tp == nil:
+                  trace.failKind = tfOpcode
+                  jit.a.execBuf.destroy()
+                  return nil
+                var tCallArgKinds = newSeq[int32](callee.nArgs)
+                for k in 0 ..< callee.nArgs:
+                  tCallArgKinds[callee.nArgs - 1 - k] =
+                    traceTypeStack.tpop().kindToTypeId
+                let tCallTypes = jitImmortalTypes(tCallArgKinds)
+                if not callee.hasResult:
+                  # Void call followed by Discard (see above): suppress the
+                  # Discard, which has no native analogue.
+                  let crossNext = trace.pcs.find(pc) + 1
+                  if crossNext < trace.pcs.len and
+                      cached.opcodes[trace.pcs[crossNext]] == opcDiscard:
+                    skipDiscardAt = trace.pcs[crossNext]
+                if callee.nArgs > 0:
+                  emitCallArgsNim(jit.a, callee.nArgs)
+                  ncallInvokeTyped(jit.a, callee.nArgs, targetProc,
+                    callee.bridgeFn, tCallTypes, callee.procRef)
+                  if callee.hasResult:
+                    ncallFinish(jit.a, jitCallDropBytes(callee.nArgs))
+                  else:
+                    ncallFinishVoid(jit.a, jitCallDropBytes(callee.nArgs))
+                else:
+                  ncallAlloc(jit.a, 0)
+                  ncallInvokeTyped(jit.a, 0, targetProc, callee.bridgeFn,
+                    tCallTypes, callee.procRef)
+                  if callee.hasResult:
+                    ncallFinish(jit.a, 0)
+                  else:
+                    ncallFinishVoid(jit.a, 0)
+                if callee.hasResult:
+                  traceTypeStack.tpush(callee.tp.procResultKind)
+            of opcReturnVal:
+              nreturnVal(jit.a)
+              discard traceTypeStack.tpop()
+            of opcReturnVoid, opcHalt:
+              nreturnVoid(jit.a)
+            of opcNoop:
+              discard
+            else:
               trace.failKind = tfOpcode
               jit.a.execBuf.destroy()
               return nil
-            var tCallArgKinds = newSeq[int32](callee.nArgs)
-            for k in 0 ..< callee.nArgs:
-              tCallArgKinds[callee.nArgs - 1 - k] =
-                traceTypeStack.tpop().kindToTypeId
-            let tCallTypes = jitImmortalTypes(tCallArgKinds)
-            if not callee.hasResult:
-              # Void call followed by Discard (see above): suppress the
-              # Discard, which has no native analogue.
-              let crossNext = trace.pcs.find(pc) + 1
-              if crossNext < trace.pcs.len and
-                  cached.opcodes[trace.pcs[crossNext]] == opcDiscard:
-                skipDiscardAt = trace.pcs[crossNext]
-            if callee.nArgs > 0:
-              emitCallArgsNim(jit.a, callee.nArgs)
-              ncallInvokeTyped(jit.a, callee.nArgs, targetProc,
-                callee.bridgeFn, tCallTypes, callee.procRef)
-              if callee.hasResult:
-                ncallFinish(jit.a, jitCallDropBytes(callee.nArgs))
-              else:
-                ncallFinishVoid(jit.a, jitCallDropBytes(callee.nArgs))
-            else:
-              ncallAlloc(jit.a, 0)
-              ncallInvokeTyped(jit.a, 0, targetProc, callee.bridgeFn,
-                tCallTypes, callee.procRef)
-              if callee.hasResult:
-                ncallFinish(jit.a, 0)
-              else:
-                ncallFinishVoid(jit.a, 0)
-            if callee.hasResult:
-              traceTypeStack.tpush(callee.tp.procResultKind)
-        of opcReturnVal:
-          nreturnVal(jit.a)
-          discard traceTypeStack.tpop()
-        of opcReturnVoid, opcHalt:
-          nreturnVoid(jit.a)
-        of opcNoop:
-          discard
-        else:
-          trace.failKind = tfOpcode
-          jit.a.execBuf.destroy()
+            discard
+
+        ndefLabel(jit.a, 1)
+        ntraceExit(jit.a)
+
+        var codeBuf = nimJitFinish(jit)
+        if codeBuf.length == 0:
+          trace.failKind = tfResource
+          codeBuf.destroy()
           return nil
-        discard
-
-    ndefLabel(jit.a, 1)
-    ntraceExit(jit.a)
-
-    var codeBuf = nimJitFinish(jit)
-    if codeBuf.length == 0:
-      trace.failKind = tfResource
-      codeBuf.destroy()
-      return nil
-    patchSelfCalls(codeBuf, selfHoles)
-    jitTrackCodeBuf(codeBuf.mem, codeBuf.length)
-    jitTrackNimBuf(codeBuf)
-    when defined(vancodeJitLog):
-      var opDump = ""
-      for p in trace.pcs: opDump.add " " & $cached.opcodes[p]
-      stderr.writeLine("[jit] trace ops:", opDump)
-    result = codeBuf.mem
-  except DynasmError as e:
-    trace.failKind = tfResource
-    when defined(vancodeJitLog):
-      stderr.writeLine "[jit-nim] trace compile failed: ", e.msg
-    jit.a.execBuf.destroy()
-    return nil
+        patchSelfCalls(codeBuf, selfHoles)
+        jitTrackCodeBuf(codeBuf.mem, codeBuf.length)
+        jitTrackNimBuf(codeBuf)
+        when defined(vancodeJitLog):
+          var opDump = ""
+          for p in trace.pcs: opDump.add " " & $cached.opcodes[p]
+          stderr.writeLine("[jit] trace ops:", opDump)
+        result = codeBuf.mem
+      except DynasmError as e:
+        trace.failKind = tfResource
+        when defined(vancodeJitLog):
+          stderr.writeLine "[jit-nim] trace compile failed: ", e.msg
+        jit.a.execBuf.destroy()
+        return nil
+    if needRetry and hoistActive:
+      # A write site did not provably store an int: recompile the same
+      # trace with plain bridged globals instead of failing the loop.
+      hoistActive = false
+      continue
+    return result

@@ -45,6 +45,11 @@ type
       ## (unlike initLocalKinds, no int/bool/float/any collapse). Used
       ## by the entry guard and to pick which locals need tag refresh.
     failKind*: TraceFailKind  # set by compileTrace on failure (tfNone = ok)
+    hoistedGlobals*: seq[string]  # loop-carried int globals kept in hidden
+      ## native-frame slots (past numLocals) instead of bridging the live
+      ## table per lap. Filled by compileTraceNim; empty unless every
+      ## write site provably stores an int and the trace has no calls.
+      ## The VM guards the int entry type and syncs in/out per trace run.
 
   TraceExitReason* = enum
     terNormal
