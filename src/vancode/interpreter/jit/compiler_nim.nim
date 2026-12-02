@@ -397,7 +397,48 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
         labelForTarget[0] = nextLabel
         inc nextLabel
 
-    for pc in 0 ..< opCount:
+    # Dead epilogue + dead result-slot init skip. Codegen appends an
+    # implicit `pushL result; returnVal` epilogue plus a `pushC; popL`
+    # result-slot initializer to every proc prologue. When every path
+    # returns explicitly the epilogue never executes, and when its slot
+    # is never otherwise read the initializer is a dead store (per hot
+    # call: a bridge, a box, and ARC traffic for nothing). Both are
+    # dropped only with proof: the trailing region must sit after a
+    # return with no jumps into it, and the init slot must have no
+    # reads (pushL/incL/decL) before the truncated end. The interpreter
+    # keeps running the full chunk, so behavior is unchanged.
+    var emitEnd = opCount
+    block trailingDead:
+      if hasSelfTail: break trailingDead
+      var i = opCount - 1
+      while i >= 0 and cached.opcodes[i] in {opcDiscard, opcNoop}: dec i
+      if i < 3 or cached.opcodes[i] notin {opcReturnVal, opcReturnVoid}:
+        break trailingDead
+      if cached.opcodes[i-1] != opcPushL: break trailingDead
+      if cached.opcodes[i-2] notin {opcReturnVal, opcReturnVoid}:
+        break trailingDead
+      for t in labelForTarget.keys:
+        if t >= i - 1: break trailingDead
+      emitEnd = i - 1
+    var emitStart = 0
+    block deadInit:
+      if hasSelfTail: break deadInit
+      if opCount < 2: break deadInit
+      if cached.opcodes[0] notin {opcPushS, opcPushI, opcPushF,
+          opcPushTrue, opcPushFalse, opcPushNil}: break deadInit
+      if cached.opcodes[1] != opcPopL: break deadInit
+      if 0 in labelForTarget or 1 in labelForTarget: break deadInit
+      let initSlot = cached.getArg1Int(1).int
+      for j in 2 ..< emitEnd:
+        case cached.opcodes[j]
+        of opcPushL:
+          if cached.getArg1Int(j).int == initSlot: break deadInit
+        of opcIncL, opcDecL:
+          if cached.getArg1Int(j).int == initSlot: break deadInit
+        else: discard
+      emitStart = 2
+
+    for pc in emitStart ..< emitEnd:
       let oc = cached.opcodes[pc]
 
       if pc in labelForTarget:
