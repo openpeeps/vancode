@@ -25,7 +25,7 @@ proc detectRecursiveAndCompile*(vm: Vm; enableJit: bool = true) =
     for p in s.procs:
       if p.kind == pkNative and p.chunk != nil and p.jitForeign == nil:
         let cached = vm.getCachedOps(p.chunk)
-        if cached != nil and hasBinaryRecursiveArith(cached):
+        if cached != nil and hasBinaryRecursiveArith(cached, p.procId):
           let code = compileRecursiveIterativeNim(cached)
           if code != nil:
             let nLocals = p.paramCount

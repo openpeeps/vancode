@@ -1041,15 +1041,40 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
     jit.a.execBuf.destroy()
     return nil
 
-proc hasBinaryRecursiveArith*(cached: CachedOps): bool =
-  ## Fib-pattern detector: exactly two self-calls plus add+sub.
+proc hasBinaryRecursiveArith*(cached: CachedOps, selfId: int): bool =
+  ## Fib-pattern detector: exactly two *self*-calls plus add+sub.
   ## Routes matching procs to the iterative native fib fast path.
+  ## `selfId` is the candidate proc's own id; loop traces pass -1 and
+  ## never match (a loop fragment is not a fib, and neither is a proc
+  ## merely calling two *other* procs with arithmetic around them).
+  if selfId < 0: return false
   if cached == nil or cached.opcodes.len < 10: return false
   let oc = cached.opcodes
-  var callCount = 0
+  # Collect self-calls; each must be a direct `(local - const)` argument
+  # computation: PushL PushI SubI CallD. Anything else (a computed
+  # argument, a call through a branch, extra arithmetic around the
+  # result) is not the fib shape — bail to exact code.
+  var selfCalls: seq[int] = @[]
   for i in 0 ..< oc.len:
-    if oc[i] == opcCallD and cached.arg2[i].int > 0: inc callCount
-  if callCount != 2: return false
+    if oc[i] == opcCallD and cached.arg2[i].int == selfId:
+      selfCalls.add(i)
+  if selfCalls.len != 2: return false
+  var consts: seq[int] = @[]
+  for ci in selfCalls:
+    if ci < 3: return false
+    if oc[ci-3] != opcPushL or oc[ci-2] != opcPushI or oc[ci-1] != opcSubI:
+      return false
+    consts.add(cached.getArg1Int(ci-2).int)
+  # The pair must be `(n-1)` and `(n-2)` in either order.
+  if not ((consts[0] == 1 and consts[1] == 2) or
+          (consts[0] == 2 and consts[1] == 1)):
+    return false
+  # ... whose sum is stored/returned directly: `callD addI (popL|returnVal)`.
+  # A trailing `+ k` / `- k` (or any other consumer) is not fib.
+  let lastCall = selfCalls[1]
+  if lastCall + 2 >= oc.len: return false
+  if oc[lastCall+1] != opcAddI: return false
+  if oc[lastCall+2] notin {opcPopL, opcReturnVal}: return false
   var hasAdd = false
   var hasSub = false
   for i in 0 ..< oc.len:
@@ -1082,7 +1107,7 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
     trace.failKind = tfShape
     return nil
 
-  if hasBinaryRecursiveArith(cached):
+  if hasBinaryRecursiveArith(cached, trace.selfProcId):
     let fibCode = compileRecursiveIterativeNim(cached)
     if fibCode != nil:
       return fibCode
