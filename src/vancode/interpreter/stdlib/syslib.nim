@@ -78,3 +78,25 @@ proc initSystemOps*(script: Script, module: Module) =
             (ttyString, ttyString), (ttyBool, ttyBool)]:
     script.addProc(module, "is", @[paramDef("a", T[0]), paramDef("b", T[1])], ttyBool, impl = isImpl)
     script.addProc(module, "isnot", @[paramDef("a", T[0]), paramDef("b", T[1])], ttyBool, impl = isnotImpl)
+
+  # Dynamic field read `sysGetField(obj, name)`: runtime name lookup for
+  # object storage (misses and non-objects yield nil instead of reading
+  # a stale slot). Emitted by codegen's gradual-mode unknown-field
+  # fallback when `-d:features.vancode.dynGetField` is set; nil routing
+  # keeps interpret/JIT behavior identical on both sides of the flag.
+  let sysGetFieldImpl = proc (args: StackView; argc: int): Value =
+    if argc < 2:
+      return nil
+    let o = args[0]
+    if o == nil or o.typeId != tyObjectStorage or o.objectVal == nil:
+      return nil
+    let k = args[1]
+    if k == nil or k.typeId != tyString or k.stringVal == nil:
+      return nil
+    for i, key in o.objectVal.keys.pairs:
+      if key == k.stringVal[] and i < o.objectVal.fields.len:
+        return o.objectVal.fields[i].toValue()
+    nil
+  script.addProc(module, "sysGetField",
+    @[paramDef("o", ttyAny), paramDef("k", ttyString)], ttyAny,
+    impl = sysGetFieldImpl)
