@@ -537,10 +537,20 @@ proc jitFloatArg*(slot: int64, kind: int32): float64 {.inline.} =
   ## everything else resolves to a `Value` that converts (int) or reads
   ## `floatVal` (union read, exactly like the interpreter — including its
   ## garbage tolerance; nil dereferences raise the same `NilAccessDefect`).
+  ## Tagged slots resolve first regardless of kind: loop-carried floats
+  ## travel tagged (boxed at popL) while reporting precise `skFloat`,
+  ## so a kind-first read would reinterpret the tag as raw bits.
   ## NOTE: an `unknown` slot holding raw float BITS (loop-carried locals
   ## before their type is established) cannot resolve — the compilers must
   ## never emit `unknown` for float-consumed slots (recording-seeded types
   ## in traces, loop bail-out in methods).
+  let (tv, tok) = jitTryUnroot(slot)
+  if tok and tv != nil:
+    case tv.typeId
+    of tyInt: return tv.intVal.float
+    of tyFloat: return tv.floatVal
+    of tyBool: return if tv.boolVal: 1.0 else: 0.0
+    else: discard
   case kind
   of tyInt: slot.float
   of tyFloat: cast[float64](slot)

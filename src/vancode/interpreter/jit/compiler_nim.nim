@@ -197,7 +197,11 @@ proc publishNimCode(theProc: Proc, codeBuf: ExecutableBuffer,
       elif tp.jitReturnFloat:
         result = initValue(cast[float64](resultI))
       else:
-        result = initValue(resultI)
+        # Int- or `any`-declared result: usually a raw int, but
+        # loop-boxed floats and other tagged values travel as ring
+        # indices — resolve those, box anything else as an int.
+        let (rv, rok) = jitTryUnroot(resultI)
+        result = if rok and rv != nil: rv else: initValue(resultI)
       return
     var flatLocals = newSeq[int64](needLocals)
     let hasDeclaredBig = pkinds.len > 0
@@ -227,7 +231,11 @@ proc publishNimCode(theProc: Proc, codeBuf: ExecutableBuffer,
     elif tp.jitReturnFloat:
       result = initValue(cast[float64](resultI))
     else:
-      result = initValue(resultI)
+      # Int- or `any`-declared result: usually a raw int, but
+      # loop-boxed floats and other tagged values travel as ring
+      # indices — resolve those, box anything else as an int.
+      let (rv2, rok2) = jitTryUnroot(resultI)
+      result = if rok2 and rv2 != nil: rv2 else: initValue(resultI)
 
 proc patchSelfCalls(codeBuf: var ExecutableBuffer, holes: seq[int]) =
   ## Back-patch self-call address holes once the final base is known.
@@ -1590,6 +1598,16 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                   tCondKT.kindToTypeId)
               traceTypeStack.tpush(tCondKT)
             of opcJumpBack:
+              # Native-stack balance: the loop must return the operand
+              # stack to zero, or laps accumulate slots (unbounded
+              # growth) and the exit teardown pops operands as saved
+              # registers (e.g. a void-typed call that still pushes a
+              # value). Reject unbalanced loops; recording windows vary,
+              # so this stays retryable.
+              if traceTypeStack.len != 0:
+                trace.failKind = tfShape
+                jit.a.execBuf.destroy()
+                return nil
               # Refresh long-lived tagged locals before looping: every host
               # call result consumes a ring slot, so a long trace with churn
               # would wrap the ring and invalidate the entry tags still held
