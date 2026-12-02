@@ -75,19 +75,21 @@ suite "jit: compileProc gating (nim path)":
     else:
       skip()
 
-  test "compileProc returns nil for unsupported opcode PushS":
+  test "compileProc supports opcode PushS (string constant)":
     when defined(vancodeJitNim):
       var main = newChunk("jit")
       let s = newScript(main)
       var pc = newChunk("jit")
       pc.file = "jit"
       pc.emit(opcPushS); pc.emit(pc.getString("hello")); pc.emit(opcReturnVal)
-      let p = Proc(name:"str", kind: pkNative, chunk: pc, paramCount:0, hasResult:true)
+      let p = Proc(name:"str", kind: pkNative, chunk: pc, paramCount:0, hasResult:true, jitReturnString:true)
       p.procId = s.procs.len
       s.procs.add(p)
       let vm = newVm()
       # need to register script in vm's importedModules for chunk file lookup? compileProc uses vm.getCachedOps only, not importedModules
-      check cnim.compileProcNim(vm, p) == nil
+      let fn = cnim.compileProcNim(vm, p)
+      check fn != nil
+      check $fn(nil, 0) == "hello"
     else:
       skip()
 
@@ -454,8 +456,8 @@ suite "jit: installJit & hot threshold integration":
   test "jit with string return (jitReturnString)":
     when defined(vancodeJitNim):
       # This tests that initCompiler proc sets jitReturnString for string returns, and that JIT closure handles it
-      # We'll create a proc returning string via codegen (if codegen supported string push) – but string not JIT-able so compile should fail
-      # So we just verify that a string proc is not JIT compiled (returns nil)
+      # String constants compile via the PushS bridge: the native slot is
+      # tagged and the closure unroots it back to the string Value.
       var ch = newChunk("str")
       let s = newScript(ch)
       s.mainChunk.file = "str"
@@ -465,7 +467,9 @@ suite "jit: installJit & hot threshold integration":
       let p = Proc(name:"s", kind: pkNative, chunk: pc, paramCount:0, hasResult:true, jitReturnString:true)
       p.procId = s.procs.len; s.procs.add(p)
       let vm = newVm()
-      check cnim.compileProcNim(vm, p) == nil
+      let fn = cnim.compileProcNim(vm, p)
+      check fn != nil
+      check $fn(nil, 0) == "hi"
     else:
       skip()
 

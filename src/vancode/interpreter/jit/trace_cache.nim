@@ -22,6 +22,10 @@ type
     anchorPc*: int
     numLocals*: int
     chunk*: pointer
+    entryKinds*: seq[int32]
+      ## Sampled local kinds at recording time (tyInt/tyBool/tyFloat/
+      ## tyAny). The interpreter only enters this trace while the live
+      ## locals still sample to the same kinds.
 
 const maxTraceWork* = 100_000
   ## Bounds total recorded-but-uncompilable operations per anchor. A loop

@@ -273,6 +273,16 @@ when defined(vancodeJitNim):
       (tyFloat.int32 or (tyFloat.int32 shl 8)).int32) == 0
     check cast[float64](jitFloatNeg(cast[int64](1.25),
       tyFloat.int32)) == -1.25
+  test "jump-condition bridge mirrors interpreter bool truthiness":
+    # Tagged bools from any-returning calls are ring indices: a raw
+    # nonzero branch test would always be true. The bridge resolves.
+    check jitJumpCond(jitRootValue(initValue(true)), tyAny.int32) == 1
+    check jitJumpCond(jitRootValue(initValue(false)), tyAny.int32) == 0
+    # Untagged raw int / float bits are non-bool Values -> false in
+    # the interpreter's condition switch.
+    check jitJumpCond(1, tyAny.int32) == 0
+    check jitJumpCond(cast[int64](1.5), tyFloat.int32) == 0
+
 else:
   test "jit items disabled":
     skip()

@@ -41,6 +41,9 @@ type
       ## from the previous lap) compile with precise kinds instead of
       ## `unknown`, which cannot resolve bit-cast slots. Stored as
       ## `TypeId`s (`tyAny` = unknown).
+    entryTypes*: seq[int32]      # actual TypeId per local at loop top
+      ## (unlike initLocalKinds, no int/bool/float/any collapse). Used
+      ## by the entry guard and to pick which locals need tag refresh.
     failKind*: TraceFailKind  # set by compileTrace on failure (tfNone = ok)
 
   TraceExitReason* = enum

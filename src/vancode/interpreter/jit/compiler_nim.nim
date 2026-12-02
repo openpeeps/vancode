@@ -27,7 +27,7 @@ proc jitNimSupported*(oc: Opcode): bool =
     case oc
     of opcPushI, opcPushTrue, opcPushFalse,
        opcPushL, opcPopL, opcIncL, opcDecL, opcPushNil,
-       opcPushG, opcPopG,
+       opcPushG, opcPopG, opcPushS,
        opcPushF, opcNegF,
        opcAddF, opcSubF, opcMultF, opcDivF,
        opcEqF, opcLessF, opcGreaterF,
@@ -159,6 +159,7 @@ proc publishNimCode(theProc: Proc, codeBuf: ExecutableBuffer,
     if localFn == nil:
       return Value(typeId: tyNil)
     let localMaxLocal = tp.jitMaxLocal
+    let pkinds = getProcParamKinds(tp)
     # Hot tiny procs (1-2 int args) must not heap-alloc per call: a stack
     # buffer covers them, larger frames fall back to a seq. This closure
     # runs once per interpreted->native call, so the alloc used to cost
@@ -167,15 +168,13 @@ proc publishNimCode(theProc: Proc, codeBuf: ExecutableBuffer,
     let needLocals = max(localMaxLocal, 1)
     if needLocals <= jitSmallFrame:
       var smallBuf: array[jitSmallFrame, int64]
+      let hasDeclared = pkinds.len > 0
       for i in 0 ..< min(argc, localMaxLocal):
-        # Native-stack convention: raw int64 for ints/bools, tagged ring
-        # index for everything else (raw pointers are GC-invisible).
-        if args[i].typeId == tyInt:
-          smallBuf[i] = args[i].intVal
-        elif args[i].typeId == tyBool:
-          smallBuf[i] = args[i].boolVal.ord.int64
-        else:
-          smallBuf[i] = jitRootValue(args[i])
+        # Native-stack convention follows the *declared* param kind
+        # (see nativeParamSlot); `any` params stay tagged so
+        # runtime-tag-resolving bridges see floats as floats.
+        let pk = if i < pkinds.len: pkinds[i] else: tyAny.int32
+        smallBuf[i] = nativeParamSlot(args[i], pk, hasDeclared)
       if localMaxLocal == 0 and argc > 0:
         smallBuf[0] = args[0].intVal
       type JitFn = proc (flatArgs: ptr int64, argc: int): int64 {.cdecl.}
@@ -201,15 +200,11 @@ proc publishNimCode(theProc: Proc, codeBuf: ExecutableBuffer,
         result = initValue(resultI)
       return
     var flatLocals = newSeq[int64](needLocals)
+    let hasDeclaredBig = pkinds.len > 0
     for i in 0 ..< min(argc, localMaxLocal):
-      # Native-stack convention: raw int64 for ints/bools, tagged ring
-      # index for everything else (raw pointers are GC-invisible).
-      if args[i].typeId == tyInt:
-        flatLocals[i] = args[i].intVal
-      elif args[i].typeId == tyBool:
-        flatLocals[i] = args[i].boolVal.ord.int64
-      else:
-        flatLocals[i] = jitRootValue(args[i])
+      # Same declared-kind convention as the small-frame branch above.
+      let pk = if i < pkinds.len: pkinds[i] else: tyAny.int32
+      flatLocals[i] = nativeParamSlot(args[i], pk, hasDeclaredBig)
     if localMaxLocal == 0 and argc > 0:
       flatLocals[0] = args[0].intVal
     type JitFn = proc (flatArgs: ptr int64, argc: int): int64 {.cdecl.}
@@ -244,9 +239,9 @@ proc patchSelfCalls(codeBuf: var ExecutableBuffer, holes: seq[int]) =
 
 proc resolveCallTarget(vm: Vm, theProc: Proc, cached: CachedOps,
     pc: int, targetProcId: int): tuple[tp: Proc, nArgs: int,
-    hasResult: bool, bridgeFn: pointer] =
+    hasResult: bool, bridgeFn: pointer, procRef: pointer] =
   ## Shared CallD callee lookup for method and trace compilers.
-  result = (nil, 0, true, cast[pointer](jitCallProcBridgeFlat))
+  result = (nil, 0, true, cast[pointer](jitCallProcBridgeFlat), nil)
   if targetProcId == theProc.procId:
     result.nArgs = theProc.paramCount
     result.hasResult = theProc.hasResult
@@ -267,14 +262,19 @@ proc resolveCallTarget(vm: Vm, theProc: Proc, cached: CachedOps,
     result.nArgs = tp.paramCount
     result.hasResult = tp.hasResult
     let fastFn = findJitForeignFast(tp.name, result.nArgs)
-    if fastFn != nil: result.bridgeFn = fastFn
+    if fastFn != nil:
+      result.bridgeFn = fastFn
+    else:
+      # Bake the resolved Proc into the site (see ncallInvokeTyped).
+      result.bridgeFn = cast[pointer](jitCallProcBridgeFlatProc)
+      result.procRef = cast[pointer](tp)
 
 proc resolveCallTargetTrace(vm: Vm, trace: TraceBuffer, cached: CachedOps,
     pc: int, targetProcId: int): tuple[tp: Proc, nArgs: int,
-    hasResult: bool, bridgeFn: pointer] =
+    hasResult: bool, bridgeFn: pointer, procRef: pointer] =
   ## Trace-flavored callee lookup: the chunk comes from the trace,
   ## not a compiling proc.
-  result = (nil, 0, true, cast[pointer](jitCallProcBridgeFlat))
+  result = (nil, 0, true, cast[pointer](jitCallProcBridgeFlat), nil)
   var tp: Proc = nil
   let ch = cast[Chunk](trace.chunk)
   let fpIdx = cached.arg1[pc].uint16
@@ -293,7 +293,11 @@ proc resolveCallTargetTrace(vm: Vm, trace: TraceBuffer, cached: CachedOps,
     result.nArgs = tp.paramCount
     result.hasResult = tp.hasResult
     let fastFn = findJitForeignFast(tp.name, result.nArgs)
-    if fastFn != nil: result.bridgeFn = fastFn
+    if fastFn != nil:
+      result.bridgeFn = fastFn
+    else:
+      result.bridgeFn = cast[pointer](jitCallProcBridgeFlatProc)
+      result.procRef = cast[pointer](tp)
 
 proc compileProcNim*(vm: Vm, theProc: Proc,
     isMain = false): ForeignProc =
@@ -301,10 +305,25 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
   let cached = vm.getCachedOps(theProc.chunk)
   let opCount = cached.opcodes.len
   if opCount == 0: return nil
+  when defined(vancodeJitLog):
+    var opDump = ""
+    for i in 0 ..< opCount:
+      opDump.add " " & $cached.opcodes[i]
+      case cached.opcodes[i]
+      of opcPushS, opcPushG, opcPushL, opcPopL, opcCallD, opcPushI, opcPopG:
+        opDump.add "(" & $cached.getArg1Int(i) & ")"
+      else: discard
+    stderr.writeLine("[jit] proc ", theProc.name, " ops:", opDump)
   let jtTargets = cached.jumpTargets
 
   for oc in cached.opcodes:
-    if not jitNimSupported(oc): return nil
+    if not jitNimSupported(oc):
+      when defined(vancodeJitLog):
+        var dump = ""
+        for o in cached.opcodes: dump.add " " & $o
+        stderr.writeLine("[jit] proc ", theProc.name,
+          " unsupported opcode ", oc, " ops:", dump)
+      return nil
 
   var jit = initNimJit()
   var selfHoles: seq[int] = @[]
@@ -330,6 +349,15 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
     var stackDepth = 0
     var typeStack: seq[SlotKind] = @[]
     var localTypes: seq[SlotKind] = @[]
+    # Seed param slots with their declared kinds: the closure fills raw
+    # bits for float params (matching native float ops) and tagged
+    # indices for `any`/ref params. Without the seed, `pushL` reports
+    # unknown and a float param gets misboxed by the callee bridge.
+    let pkinds = getProcParamKinds(theProc)
+    for i in 0 ..< theProc.paramCount:
+      localTypes.add(
+        if i < pkinds.len: kindFromTypeId(pkinds[i])
+        else: skUnknown)
     # Set to pc+1 when a self tail call consumes its trailing ReturnVal
     # (dead after the loop back-edge): the return emits nothing.
     var skipReturnAt = -1
@@ -417,6 +445,12 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           # sound — inline guards still fire on the runtime value, only
           # slow paths consult the kind.
           typeStack.tpush(skUnknown)
+        of opcPushS:
+          npushS(jit.a,
+            jitImmortalStr(cached.getArg1Str(pc, theProc.chunk)),
+            cast[pointer](jitBridgePushStr))
+          inc stackDepth
+          typeStack.tpush(skRef)
         of opcPopG:
           let popGKind = typeStack.tpop().kindToTypeId
           npopG(jit.a,
@@ -474,7 +508,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
         of opcGetI:
           let getIdxK = typeStack.tpop()
           let getArrK = typeStack.tpop()
-          typeStack.tpush(skInt)
+          typeStack.tpush(skUnknown)
           ngetI(jit.a, jitGetItemSlow,
             getArrK.kindToTypeId or (getIdxK.kindToTypeId shl 8), pc)
           dec stackDepth
@@ -488,7 +522,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           stackDepth -= 3
         of opcGetF:
           let getObjK = typeStack.tpop()
-          typeStack.tpush(skInt)
+          typeStack.tpush(skUnknown)
           ngetF(jit.a, jitGetFieldSlow, getObjK.kindToTypeId,
             cached.getArg1Int(pc).int, pc)
         of opcSetF:
@@ -607,15 +641,27 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
         of opcJumpBack:
           njumpBack(jit.a, labelForTarget.getOrDefault(jtTargets[pc], 0))
         of opcJumpFwdF:
-          njumpFwdF(jit.a, labelForTarget.getOrDefault(jtTargets[pc], 0))
-          # Fall-through keeps depth (pop then push back, Discard pops next).
-          # Jump path pops (no push back) and lands on a skipped Discard.
-          # Linear tracking follows fall-through, so no change here.
+          # Raw ints/bools branch natively; tagged refs/any (and raw
+          # floats, which the interpreter treats as non-bool) go through
+          # the truthiness bridge. Fall-through keeps the condition slot
+          # (pop then push back) for the trailing Discard; the taken path
+          # leaves it popped.
           let condK = typeStack.tpop()
+          let jfLbl = labelForTarget.getOrDefault(jtTargets[pc], 0)
+          if condK in {skInt, skBool}:
+            njumpFwdF(jit.a, jfLbl)
+          else:
+            njumpFwdF(jit.a, jfLbl, cast[pointer](jitJumpCond),
+              condK.kindToTypeId)
           typeStack.tpush(condK)
         of opcJumpFwdT:
-          njumpFwdT(jit.a, labelForTarget.getOrDefault(jtTargets[pc], 0))
           let condKT = typeStack.tpop()
+          let jtLbl = labelForTarget.getOrDefault(jtTargets[pc], 0)
+          if condKT in {skInt, skBool}:
+            njumpFwdT(jit.a, jtLbl)
+          else:
+            njumpFwdT(jit.a, jtLbl, cast[pointer](jitJumpCond),
+              condKT.kindToTypeId)
           typeStack.tpush(condKT)
         of opcReturnVal:
           if pc == skipReturnAt:
@@ -623,9 +669,22 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             # jump): emit nothing, depth/types already match loop top.
             skipReturnAt = -1
           else:
+            let retKind = typeStack.tpop()
+            if theProc.jitReturnString or theProc.jitReturnRef:
+              # Ref/string/`any` results are resolved by the caller with
+              # a trusted unroot. A raw int/bool/float returned here
+              # would be read as a ring index (garbage Value), so force
+              # the tagged convention; already-tagged slots pass through.
+              nboxSlot(jit.a, cast[pointer](jitBoxSlot),
+                retKind.kindToTypeId)
+            elif theProc.jitReturnFloat and retKind != skFloat:
+              # The closure reinterprets the result as raw float bits. A
+              # loop-boxed (tagged) or int/bool result would read as
+              # garbage bits, so normalize to raw float first.
+              ntoFloatBits(jit.a, cast[pointer](jitToFloatBits),
+                retKind.kindToTypeId)
             nreturnVal(jit.a)
             dec stackDepth
-            discard typeStack.tpop()
         of opcReturnVoid, opcHalt:
           nreturnVoid(jit.a)
         of opcNoop:
@@ -645,6 +704,28 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             # after finalize, so emit a hole and back-patch below.
             # Void callees leave nothing behind (FinishVoid), matching the
             # interpreter; anything else would leak a phantom slot.
+            let selfParamKinds = getProcParamKinds(theProc)
+            let selfFrame = max(callee.nArgs, callerMaxLocal)
+            # Self-calls bypass the proc bridge and its argument
+            # normalization, so re-encode each operand to the parameter's
+            # declared kind here (e.g. raw float bits from `n - 1`
+            # feeding an `any` parameter must become a tagged Value).
+            # Checkpoint the ring first: arg conversions root new tags
+            # and the callee subtree churns more; without scoping, deep
+            # recursion wraps the ring and invalidates ancestor tags.
+            nringCheckpoint(jit.a, cast[pointer](jitRingCheckpoint))
+            for ai in 0 ..< callee.nArgs:
+              let want =
+                if ai < selfParamKinds.len: selfParamKinds[ai]
+                else: tyAny.int32
+              let have = callArgKinds[ai]
+              if want != have:
+                when jitArm64:
+                  nconvertArgAt(jit.a, (callee.nArgs - 1 - ai) * 16,
+                    cast[pointer](jitConvertSlot), want, have)
+                else:
+                  nconvertArgAt(jit.a, (callee.nArgs - 1 - ai) * 8,
+                    cast[pointer](jitConvertSlot), want, have)
             if pc + 1 < opCount and cached.opcodes[pc + 1] == opcReturnVal and
                 pc notin labelForTarget and (pc + 1) notin labelForTarget and
                 stackDepth - callee.nArgs == 0:
@@ -662,31 +743,56 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
               stackDepth -= callee.nArgs
               for ai in 0 ..< callee.nArgs:
                 while localTypes.len <= ai: localTypes.add(skUnknown)
-                localTypes[ai] = kindFromTypeId(callArgKinds[ai])
+                localTypes[ai] = kindFromTypeId(
+                  if ai < selfParamKinds.len: selfParamKinds[ai]
+                  else: tyAny.int32)
+              # Tail loop reuses the frame: converted arg tags stay live
+              # as params, so drop (don't restore) the checkpoint.
+              nringCheckpoint(jit.a, cast[pointer](jitRingDropCheckpoint))
               njumpBack(jit.a, labelForTarget[0])
             elif callee.nArgs > 0:
-              emitCallArgsNim(jit.a, callee.nArgs)
+              emitCallArgsNim(jit.a, callee.nArgs, selfFrame)
               selfHoles.add(ncallSelfHole(jit.a, callee.nArgs))
+              nringCommit(jit.a, cast[pointer](jitRingCommit))
               if callee.hasResult:
-                ncallFinish(jit.a, jitCallDropBytes(callee.nArgs))
+                ncallFinish(jit.a,
+                  jitCallFrameDropBytes(selfFrame, callee.nArgs))
               else:
-                ncallFinishVoid(jit.a, jitCallDropBytes(callee.nArgs))
+                ncallFinishVoid(jit.a,
+                  jitCallFrameDropBytes(selfFrame, callee.nArgs))
               # Native self-call consumes args and pushes result (if any).
+              # Loop-carried raw floats would be re-read at the loop top
+              # with an imprecise (first-pass) kind, so box them to the
+              # tagged convention while the kind is still exact.
               stackDepth -= callee.nArgs
               if callee.hasResult:
                 inc stackDepth
-                typeStack.tpush(theProc.procResultKind)
+                let selfResKind = theProc.procResultKind
+                if hasBackEdge and selfResKind == skFloat:
+                  nboxSlot(jit.a, cast[pointer](jitBoxSlot),
+                    skFloat.kindToTypeId)
+                  typeStack.tpush(skUnknown)
+                else:
+                  typeStack.tpush(selfResKind)
             else:
               selfHoles.add(ncallSelfHole(jit.a, 0))
+              nringCommit(jit.a, cast[pointer](jitRingCommit))
               if callee.hasResult:
                 ncallFinish(jit.a, 0)
               else:
                 ncallFinishVoid(jit.a, 0)
               # Native self-call consumes args and pushes result (if any).
+              # Same loop-carried float boxing as the args branch above.
               stackDepth -= callee.nArgs
               if callee.hasResult:
                 inc stackDepth
-                typeStack.tpush(theProc.procResultKind)
+                let selfResKind0 = theProc.procResultKind
+                if hasBackEdge and selfResKind0 == skFloat:
+                  nboxSlot(jit.a, cast[pointer](jitBoxSlot),
+                    skFloat.kindToTypeId)
+                  typeStack.tpush(skUnknown)
+                else:
+                  typeStack.tpush(selfResKind0)
           else:
             # Non-self call: try inline expansion first for tiny
             # straight-line leaf callees (e.g. a predicate called per loop
@@ -862,10 +968,16 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                   # kind) is already on top from the body ops — nothing to
                   # emit, depth and types already account for it.
             if not didInline:
+              if callee.tp == nil:
+                # Unresolvable callee (module not imported): the bridge
+                # would call with a fabricated arity. Bail to the exact
+                # interpreter instead of miscompiling the call.
+                jit.a.execBuf.destroy()
+                return nil
               if callee.nArgs > 0:
                 emitCallArgsNim(jit.a, callee.nArgs)
                 ncallInvokeTyped(jit.a, callee.nArgs, targetProcId,
-                  callee.bridgeFn, callTypes)
+                  callee.bridgeFn, callTypes, callee.procRef)
                 if callee.hasResult:
                   ncallFinish(jit.a, jitCallDropBytes(callee.nArgs))
                 else:
@@ -873,24 +985,49 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
               else:
                 ncallAlloc(jit.a, 0)
                 ncallInvokeTyped(jit.a, 0, targetProcId, callee.bridgeFn,
-                  callTypes)
+                  callTypes, callee.procRef)
                 if callee.hasResult:
                   ncallFinish(jit.a, 0)
                 else:
                   ncallFinishVoid(jit.a, 0)
               # Native call sequence consumes args and pushes result.
+              # Loop-carried raw floats would be re-read at the loop top
+              # with an imprecise (first-pass) kind, so box them to the
+              # tagged convention while the kind is still exact.
               stackDepth -= callee.nArgs
               if callee.hasResult:
                 inc stackDepth
-                typeStack.tpush(callee.tp.procResultKind)
+                if callee.tp != nil and hasBackEdge and
+                    callee.tp.procResultKind == skFloat:
+                  nboxSlot(jit.a, cast[pointer](jitBoxSlot),
+                    skFloat.kindToTypeId)
+                  typeStack.tpush(skUnknown)
+                elif callee.tp != nil:
+                  typeStack.tpush(callee.tp.procResultKind)
+                else:
+                  typeStack.tpush(skUnknown)
+            else:
+              # Inlined body done: its result sits on top. A loop-carried
+              # float result needs the same tagged boxing (see above).
+              if hasBackEdge and typeStack.len > 0 and
+                  typeStack[^1] == skFloat:
+                nboxSlot(jit.a, cast[pointer](jitBoxSlot),
+                  skFloat.kindToTypeId)
+                discard typeStack.tpop()
+                typeStack.tpush(skUnknown)
         else:
           discard
 
     var codeBuf = nimJitFinish(jit)
     if codeBuf.length == 0:
+      when defined(vancodeJitLog):
+        stderr.writeLine("[jit] proc ", theProc.name,
+          " empty native buffer (stackDepth=", stackDepth, ")")
       codeBuf.destroy()
       return nil
     patchSelfCalls(codeBuf, selfHoles)
+    when defined(vancodeJitLog):
+      stderr.writeLine("[jit] proc compile ", theProc.name, " ok=true")
     result = publishNimCode(theProc, codeBuf, cached.opcodes, cached,
       opCount, vm, isMain)
     # Inlined bodies address remapped locals above the caller's frame:
@@ -1099,7 +1236,7 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
         of opcGetI:
           let tGetIdxK = traceTypeStack.tpop()
           let tGetArrK = traceTypeStack.tpop()
-          traceTypeStack.tpush(skInt)
+          traceTypeStack.tpush(skUnknown)
           ngetI(jit.a, jitGetItemSlow,
             tGetArrK.kindToTypeId or (tGetIdxK.kindToTypeId shl 8), pc)
         of opcSetI:
@@ -1111,7 +1248,7 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
             (tSetValK.kindToTypeId shl 16), pc)
         of opcGetF:
           let tGetFObjK = traceTypeStack.tpop()
-          traceTypeStack.tpush(skInt)
+          traceTypeStack.tpush(skUnknown)
           ngetF(jit.a, jitGetFieldSlow, tGetFObjK.kindToTypeId,
             cached.getArg1Int(pc).int, pc)
         of opcSetF:
@@ -1176,8 +1313,16 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
           elif pc in labelForTarget:
             discard traceTypeStack.tpop()  # jump already popped natively
           else:
-            ndiscard(jit.a, cached.getArg1Int(pc).int)
-            traceTypeStack.tpopN(cached.getArg1Int(pc).int)
+            # Scope-cleanup discards pop interpreter *local* slots (their
+            # values were already consumed into the flat frame by popL);
+            # natively only operand slots exist, so pop at most the
+            # tracked operand depth. Unconditional pops underflowed the
+            # native frame and crashed loops with per-iteration lets.
+            let n = cached.getArg1Int(pc).int
+            let m = min(n, traceTypeStack.len)
+            if m > 0:
+              ndiscard(jit.a, m)
+              traceTypeStack.tpopN(m)
         of opcPushG, opcPopG:
           let ch = cast[Chunk](trace.chunk)
           if oc == opcPushG:
@@ -1188,6 +1333,11 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
             let tPopGKind = traceTypeStack.tpop().kindToTypeId
             npopG(jit.a, jitImmortalStr(cached.getArg1Str(pc, ch)),
               cast[pointer](jitBridgePopG), tPopGKind)
+        of opcPushS:
+          let sCh = cast[Chunk](trace.chunk)
+          npushS(jit.a, jitImmortalStr(cached.getArg1Str(pc, sCh)),
+            cast[pointer](jitBridgePushStr))
+          traceTypeStack.tpush(skRef)
         of opcJumpFwd:
           let tgt = jtTargets[pc]
           if tgt >= 0 and tgt in labelForTarget:
@@ -1195,22 +1345,40 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
           else:
             discard
         of opcJumpFwdF:
-          let tgt = jtTargets[pc]
-          if tgt >= 0 and tgt in labelForTarget:
-            njumpFwdF(jit.a, labelForTarget[tgt])
-          else:
-            njumpFwdF(jit.a, 1)
           let tCondK = traceTypeStack.tpop()
+          let tgt = jtTargets[pc]
+          let tFwdLbl = if tgt >= 0 and tgt in labelForTarget:
+            labelForTarget[tgt] else: 1
+          if tCondK in {skInt, skBool}:
+            njumpFwdF(jit.a, tFwdLbl)
+          else:
+            njumpFwdF(jit.a, tFwdLbl, cast[pointer](jitJumpCond),
+              tCondK.kindToTypeId)
           traceTypeStack.tpush(tCondK)
         of opcJumpFwdT:
-          let tgt = jtTargets[pc]
-          if tgt >= 0 and tgt in labelForTarget:
-            njumpFwdT(jit.a, labelForTarget[tgt])
-          else:
-            njumpFwdT(jit.a, 1)
           let tCondKT = traceTypeStack.tpop()
+          let tgtT = jtTargets[pc]
+          let tFwdTLbl = if tgtT >= 0 and tgtT in labelForTarget:
+            labelForTarget[tgtT] else: 1
+          if tCondKT in {skInt, skBool}:
+            njumpFwdT(jit.a, tFwdTLbl)
+          else:
+            njumpFwdT(jit.a, tFwdTLbl, cast[pointer](jitJumpCond),
+              tCondKT.kindToTypeId)
           traceTypeStack.tpush(tCondKT)
         of opcJumpBack:
+          # Refresh long-lived tagged locals before looping: every host
+          # call result consumes a ring slot, so a long trace would
+          # otherwise wrap the ring and invalidate the entry tags still
+          # held in the native frame. One extra root per ref local per
+          # lap keeps each tag alive across the next lap's churn.
+          for li in 0 ..< trace.numLocals:
+            if li < trace.entryTypes.len and
+                trace.entryTypes[li] notin {tyInt.int32, tyBool.int32,
+                  tyFloat.int32}:
+              npushL(jit.a, li)
+              nboxSlot(jit.a, cast[pointer](jitRefreshTag), tyAny.int32)
+              npopL(jit.a, li)
           let tgt = jtTargets[pc]
           if tgt >= 0 and tgt in labelForTarget:
             njumpBack(jit.a, labelForTarget[tgt])
@@ -1219,35 +1387,14 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
         of opcCallD:
           let targetProc = cached.arg2[pc].int
           if targetProc == trace.selfProcId:
-            # Native self-call passes raw slots straight through (no
-            # bridge, no boxing): arg kinds are only stack accounting.
-            # Like the interpreter's frame truncate, the call consumes
-            # its operands; a void self-call followed by Discard would
-            # then pop a live slot once per lap, so that Discard is
-            # suppressed (see skipDiscardAt): the interpreter's pop is
-            # a harmless regrowable-local pop with no native analogue.
-            traceTypeStack.tpopN(trace.selfParamCount)
-            let selfNext = trace.pcs.find(pc) + 1
-            if not trace.selfHasResult and selfNext < trace.pcs.len and
-                cached.opcodes[trace.pcs[selfNext]] == opcDiscard:
-              skipDiscardAt = trace.pcs[selfNext]
-            if trace.selfParamCount > 0:
-              emitCallArgsNim(jit.a, trace.selfParamCount)
-              selfHoles.add(ncallSelfHole(jit.a, trace.selfParamCount))
-              if trace.selfHasResult:
-                ncallFinish(jit.a,
-                  jitCallDropBytes(trace.selfParamCount))
-              else:
-                ncallFinishVoid(jit.a,
-                  jitCallDropBytes(trace.selfParamCount))
-            else:
-              selfHoles.add(ncallSelfHole(jit.a, 0))
-              if trace.selfHasResult:
-                ncallFinish(jit.a, 0)
-              else:
-                ncallFinishVoid(jit.a, 0)
-            if trace.selfHasResult:
-              traceTypeStack.tpush(skUnknown)
+            # Whole-proc (function) traces: a direct self-call reuses the
+            # operand area as the callee frame, which under-reserves
+            # `jitMaxLocal` slots and can stomp live operands when the
+            # proc has locals beyond its params. The method compiler owns
+            # these procs; reject the trace so this shape stays exact.
+            trace.failKind = tfOpcode
+            jit.a.execBuf.destroy()
+            return nil
           else:
             # Cross-proc call inside a hot loop: same bridge sequence the
             # method compiler uses. The bridge resolves the callee per call
@@ -1273,7 +1420,7 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
             if callee.nArgs > 0:
               emitCallArgsNim(jit.a, callee.nArgs)
               ncallInvokeTyped(jit.a, callee.nArgs, targetProc,
-                callee.bridgeFn, tCallTypes)
+                callee.bridgeFn, tCallTypes, callee.procRef)
               if callee.hasResult:
                 ncallFinish(jit.a, jitCallDropBytes(callee.nArgs))
               else:
@@ -1281,7 +1428,7 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
             else:
               ncallAlloc(jit.a, 0)
               ncallInvokeTyped(jit.a, 0, targetProc, callee.bridgeFn,
-                tCallTypes)
+                tCallTypes, callee.procRef)
               if callee.hasResult:
                 ncallFinish(jit.a, 0)
               else:
@@ -1312,6 +1459,10 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
     patchSelfCalls(codeBuf, selfHoles)
     jitTrackCodeBuf(codeBuf.mem, codeBuf.length)
     jitTrackNimBuf(codeBuf)
+    when defined(vancodeJitLog):
+      var opDump = ""
+      for p in trace.pcs: opDump.add " " & $cached.opcodes[p]
+      stderr.writeLine("[jit] trace ops:", opDump)
     result = codeBuf.mem
   except DynasmError as e:
     trace.failKind = tfResource

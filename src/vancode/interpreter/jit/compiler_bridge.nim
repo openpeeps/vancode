@@ -30,6 +30,21 @@ proc jitCallAllocSize*(nArgs: int): int =
   else:
     nArgs * 8
 
+proc jitCallFrameAllocSize*(slots: int): int =
+  ## Bytes reserved for a native call frame of `slots` int64 slots.
+  when jitArm64:
+    ((slots * 8 + 15) div 16) * 16
+  else:
+    slots * 8
+
+proc jitCallFrameDropBytes*(slots, nArgs: int): int =
+  ## Bytes to drop after a direct self-call: the reserved frame plus the
+  ## stale operand slots above it.
+  when jitArm64:
+    jitCallFrameAllocSize(slots) + nArgs * 16
+  else:
+    (slots + nArgs) * 8
+
 proc jitCallDropBytes*(nArgs: int): int =
   ## Bytes `call_finish` drops after the bridge returns: array plus the
   ## stale operand slots above it (8 bytes each on x64, 16 on ARM64).
@@ -38,7 +53,7 @@ proc jitCallDropBytes*(nArgs: int): int =
   else:
     2 * nArgs * 8
 
-proc emitCallArgsNim*(a: var Assembler, nArgs: int) =
+proc emitCallArgsNim*(a: var Assembler, nArgs: int, frameSlots = -1) =
   ## Move the top `nArgs` native-stack operands down into a reserved
   ## flatArgs array in interpreter order (deepest first, matching
   ## `stack{^n}`): `call_alloc` reserves below them, then the operand at
@@ -47,19 +62,25 @@ proc emitCallArgsNim*(a: var Assembler, nArgs: int) =
   ## stale operand slots above are dropped by `call_finish` (pass
   ## `jitCallDropBytes(nArgs)`).
   ##
+  ## `frameSlots` (self-calls) reserves room for the callee's full local
+  ## frame, not just the args: the callee addresses `jitMaxLocal` slots
+  ## through its frame pointer, and an args-only reservation lets those
+  ## writes spill into the caller's live operands.
+  ##
   ## ARM64 note: the native operand stack uses 16-byte slots
   ## (`str x9,[sp,#-16]!`) while the flatArgs array stays 8-byte packed
   ## for the bridge ABI, and `call_alloc` rounds its reservation up to 16
   ## (Apple Silicon SIGBUS on misaligned sp at blr). Source offsets must
   ## therefore use the 16-byte stride: src = allocSize + (n-1-i)*16.
-  ncallAlloc(a, nArgs)
+  let slots = if frameSlots >= nArgs: frameSlots else: nArgs
+  ncallAlloc(a, slots)
   when jitArm64:
-    let alloc = jitCallAllocSize(nArgs)
+    let alloc = jitCallFrameAllocSize(slots)
     for i in 0 ..< nArgs:
       ncallMoveOne(a, alloc + (nArgs - 1 - i) * 16, i * 8)
   else:
     for i in 0 ..< nArgs:
-      ncallMoveOne(a, 2 * nArgs * 8 - (i + 1) * 8, i * 8)
+      ncallMoveOne(a, (slots + nArgs - 1 - i) * 8, i * 8)
 
 var jitFnTable*: array[65536, pointer]
 var jitProcTable*: array[65536, pointer]
@@ -111,11 +132,20 @@ proc jitFillTmpBuf*(arr: ptr UncheckedArray[int64], argc: int32,
   else:
     let types = cast[ptr UncheckedArray[int32]](argTypes)
     for i in 0..<argc:
-      case types[i]
-      of tyInt: jitBridgeTmpBuf[i] = initValue(arr[i])
-      of tyBool: jitBridgeTmpBuf[i] = Value(typeId: tyBool, boolVal: arr[i] != 0)
-      of tyFloat: jitBridgeTmpBuf[i] = initValue(cast[float64](arr[i]))
-      else: jitBridgeTmpBuf[i] = jitUnpackArg(arr[i])
+      # Resolve-first: a live tagged index always wins over the baked
+      # kind. Bridge-produced floats (and any mistyped slot) travel
+      # tagged; blind kind boxing reinterprets the tag bits as the
+      # baked type (denormal garbage for floats). Untagged slots box
+      # by kind exactly as before.
+      let (rv, rok) = jitTryUnroot(arr[i])
+      if rok:
+        jitBridgeTmpBuf[i] = rv
+      else:
+        case types[i]
+        of tyInt: jitBridgeTmpBuf[i] = initValue(arr[i])
+        of tyBool: jitBridgeTmpBuf[i] = Value(typeId: tyBool, boolVal: arr[i] != 0)
+        of tyFloat: jitBridgeTmpBuf[i] = initValue(cast[float64](arr[i]))
+        else: jitBridgeTmpBuf[i] = jitUnpackArg(arr[i])
 
 var jitHostBridges = initTable[string, pointer]()
 
@@ -211,6 +241,31 @@ proc setJitVm*(vm: Vm) =
   ## Set the global VM instance used by JIT bridge functions
   jitGlobalVm = vm
 
+var jitGlobalNames {.global.}: Table[pointer, string]
+
+proc jitGlobalName(namePtr: pointer): string {.inline.} =
+  ## Cache the immortalized global name behind its C pointer. The JIT
+  ## passes the same interned pointer at every site, so this turns a
+  ## per-lap `$cstring` allocation + string hash into a pointer lookup.
+  if namePtr in jitGlobalNames:
+    return jitGlobalNames[namePtr]
+  result = $cast[cstring](namePtr)
+  jitGlobalNames[namePtr] = result
+
+var jitStrValueCache {.global.}: Table[pointer, string]
+
+proc jitBridgePushStr*(strPtr: pointer): int64 {.cdecl, exportc.} =
+  ## JIT bridge: push a string constant (`opcPushS`). The immortal C
+  ## pointer is resolved to its interned Nim string once, then each push
+  ## boxes a fresh Value and roots it for native transit.
+  var s: string
+  if strPtr in jitStrValueCache:
+    s = jitStrValueCache[strPtr]
+  else:
+    s = $cast[cstring](strPtr)
+    jitStrValueCache[strPtr] = s
+  result = jitRootValue(initValue(s))
+
 proc jitBridgePushG*(namePtr: pointer): int64 {.cdecl, exportc.} =
   ## JIT bridge: push a global variable value by name. Reads the LIVE
   ## `vm.globals` table on every call (never the snapshot cache, which
@@ -219,8 +274,7 @@ proc jitBridgePushG*(namePtr: pointer): int64 {.cdecl, exportc.} =
   ## every other native-stack producer. Missing keys raise exactly like
   ## the interpreter's `opcPushG` (`Table.[]`).
   if jitGlobalVm == nil: return 0
-  let name = $cast[cstring](namePtr)
-  let v = jitGlobalVm.globals[name]
+  let v = jitGlobalVm.globals[jitGlobalName(namePtr)]
   if v == nil:
     return jitRootValue(nil)
   case v.typeId
@@ -233,7 +287,7 @@ proc jitBridgePopG*(namePtr: pointer, val: int64, typeId: int32) {.cdecl, export
   ## so the interpreter observes it. `typeId` is the compiler-baked slot
   ## kind; live tagged slots resolve first, raw slots box by kind.
   if jitGlobalVm == nil: return
-  let name = $cast[cstring](namePtr)
+  let name = jitGlobalName(namePtr)
   let (rv, rok) = jitTryUnroot(val)
   if rok:
     jitGlobalVm.globals[name] = rv
@@ -298,13 +352,6 @@ proc jitTrackNimBuf*(buf: ExecutableBuffer) =
     if b.mem == buf.mem: return
   jitLiveNimBufs.add(buf)
 
-proc jitDebugCounts*(meta, strs, floats, live: var int) =
-  ## TEMP DEBUG (remove before commit): census of per-generation tables.
-  meta = jitHostMetaTable.len
-  strs = jitStrConsts.len
-  floats = jitFloatConsts.len
-  live = jitLiveCodeBufs.len
-
 proc resetJitState*() =
   ## Generation boundary for long-lived hosts (watch mode, embedders,
   ## test suites): call before compiling a fresh script, never while
@@ -330,6 +377,7 @@ proc resetJitState*() =
     deallocShared(p)
   jitStrConsts.clear()
   jitClearRing()
+  jitClearRingSaves()
   jitCallbackResult = nil
   # Plain assignment, never `zeroMem`: the scratch buffer holds traced
   # `Value` refs and zeroing would orphan them without destructors (same
@@ -412,7 +460,7 @@ proc jitGetItemSlow*(arrSlot, idxSlot: int64, kinds: int32): int64 {.cdecl, expo
   let idxV =
     if iok: iv
     else: jitSlotToValue(idxSlot, (kinds shr 8) and 0xFF)
-  result = jitPackResult(arr.objectVal.fields[idxV.intVal].toValue)
+  result = jitPackSlotValue(arr.objectVal.fields[idxV.intVal].toValue)
 
 proc jitSetItemSlow*(arrSlot, idxSlot, valSlot: int64,
     kinds: int32): int64 {.cdecl, exportc.} =
@@ -454,7 +502,9 @@ proc jitGetFieldSlow*(objSlot: int64, fieldId: int32,
   let obj =
     if ook: ov
     else: jitSlotToValue(objSlot, objKind)
-  result = jitPackResult(obj.objectVal.fields[fieldId].toValue)
+  # Container reads hand back raw ints/bools and tagged everything else;
+  # a tagged float is resolvable by consumers whose kind is unknown.
+  result = jitPackSlotValue(obj.objectVal.fields[fieldId].toValue)
 
 proc jitSetFieldSlow*(objSlot, valSlot: int64, fieldId: int32,
     kinds: int32): int64 {.cdecl, exportc.} =
@@ -599,7 +649,8 @@ proc jitBridgeCallI*(procRefVal: int64, flatArgs: ptr int64, argc: int32, argTyp
       nil
   for i in 0..<argc:
     jitBridgeTmpBuf[i] = nil
-  result = jitPackResult(callResult)
+  result = jitPackResult(callResult,
+    theProc.jitReturnString or theProc.jitReturnRef)
 
 proc callJitNative(fnPtr: pointer, theProc: Proc, flatArgs: ptr int64,
     argc: int32): int64 =
@@ -609,7 +660,11 @@ proc callJitNative(fnPtr: pointer, theProc: Proc, flatArgs: ptr int64,
   ## caller array would stomp the caller's native frame (saved regs and
   ## spill area live just above the array). Re-home into scratch when the
   ## callee frame is wider than the argument list.
+  ## Ring scoping: a nested native call churns temporaries that would
+  ## otherwise wrap the ring and invalidate the caller's live tags, so
+  ## save the watermark and re-root only the result.
   type JitFn = proc (flatArgs: ptr int64, argc: int): int64 {.cdecl.}
+  let entryPos = jitRingSavePos()
   let needFrame = if theProc != nil: theProc.jitMaxLocal else: argc.int
   if needFrame > argc.int:
     const jitBridgeSmall = 8
@@ -618,12 +673,105 @@ proc callJitNative(fnPtr: pointer, theProc: Proc, flatArgs: ptr int64,
       var smallFrame: array[jitBridgeSmall, int64]
       for i in 0..<min(argc.int, needFrame):
         smallFrame[i] = src[i]
-      return cast[JitFn](fnPtr)(addr smallFrame[0], argc)
+      return jitRingRestoreTo(entryPos,
+        cast[JitFn](fnPtr)(addr smallFrame[0], argc))
     var bigFrame = newSeq[int64](needFrame)
     for i in 0..<min(argc.int, needFrame):
       bigFrame[i] = src[i]
-    return cast[JitFn](fnPtr)(addr bigFrame[0], argc)
-  return cast[JitFn](fnPtr)(flatArgs, argc)
+    return jitRingRestoreTo(entryPos,
+      cast[JitFn](fnPtr)(addr bigFrame[0], argc))
+  result = jitRingRestoreTo(entryPos, cast[JitFn](fnPtr)(flatArgs, argc))
+
+proc normalizeProcArgs(theProc: Proc, src: ptr UncheckedArray[int64],
+    argc: int32, argTypes: ptr int32,
+    dst: ptr UncheckedArray[int64]): bool =
+  ## Re-encode caller slots to the callee's declared entry convention
+  ## (raw int/bool/float, tagged `any`/ref). Returns false when the
+  ## caller's slots already match and can pass straight through.
+  let pk = getProcParamKinds(theProc)
+  if argc <= 0 or argTypes == nil or pk.len == 0: return false
+  let types = cast[ptr UncheckedArray[int32]](argTypes)
+  for i in 0 ..< argc.int:
+    let want = if i < pk.len: pk[i] else: tyAny.int32
+    let have = types[i]
+    var slot = src[i]
+    if want == tyFloat.int32:
+      if have != tyFloat.int32:
+        let v = jitSlotToValue(slot, have)
+        let f = if v != nil and v.typeId == tyInt: v.intVal.float
+                elif v != nil: v.floatVal
+                else: 0.0
+        slot = cast[int64](f)
+        result = true
+    elif want == tyInt.int32:
+      if have != tyInt.int32:
+        let v = jitSlotToValue(slot, have)
+        slot = if v != nil: v.intVal else: 0
+        result = true
+    elif want == tyBool.int32:
+      if have != tyBool.int32:
+        let v = jitSlotToValue(slot, have)
+        slot = if v != nil: v.boolVal.ord.int64 else: 0
+        result = true
+    else:
+      # `any`/ref/string params resolve non-primitives by tag, so a raw
+      # float coming from a trace or compiled caller must be tagged.
+      if have == tyFloat.int32:
+        let (rv, rok) = jitTryUnroot(slot)
+        if not rok:
+          slot = jitRootValue(initValue(cast[float64](slot)))
+        result = true
+    dst[i] = slot
+
+proc jitCallProcBridgeFlatProc*(theProcPtr: pointer, flatArgs: ptr int64, argc: int32, argTypes: ptr int32): int64 {.cdecl, exportc.} =
+  ## Proc-identity bridge: `theProcPtr` is the callee resolved when the
+  ## call site was compiled. Per-script `procId`s are not unique across
+  ## modules or VM generations, so the id-keyed global tables can alias
+  ## another script's compiled code; a baked Proc pointer cannot.
+  let theProc = cast[Proc](theProcPtr)
+  if theProc == nil: return 0
+  let fnPtr = atomicLoadN(addr theProc.jitCodePtr, AtomicAcquire)
+  if fnPtr != nil:
+    if not theProc.jitRecompiled:
+      theProc.jitCallCount += 1
+      if theProc.jitCallCount >= hotRecompileThreshold:
+        if jitRecompileHook != nil: jitRecompileHook(theProc)
+    var norm: array[256, int64]
+    let useNorm = normalizeProcArgs(theProc,
+      cast[ptr UncheckedArray[int64]](flatArgs), argc, argTypes,
+      cast[ptr UncheckedArray[int64]](addr norm[0]))
+    return callJitNative(fnPtr, theProc,
+      (if useNorm: cast[ptr int64](addr norm[0]) else: flatArgs), argc)
+  if argc > 256: return 0
+  let arr = cast[ptr UncheckedArray[int64]](flatArgs)
+  jitFillTmpBuf(arr, argc, argTypes)
+  let callResult =
+    if theProc.jitForeign != nil:
+      theProc.jitForeign(cast[StackView](addr jitBridgeTmpBuf[0]), argc)
+    elif theProc.kind == pkForeign and theProc.foreign != nil:
+      theProc.foreign(cast[StackView](addr jitBridgeTmpBuf[0]), argc)
+    elif theProc.kind == pkNative and theProc.chunk != nil and
+        jitGlobalVm != nil:
+      # Not compiled (unsupported shape or below threshold): run the
+      # bytecode so the call never silently yields nil/0.
+      var owner: Script = nil
+      for _, s in jitGlobalVm.importedModules:
+        for q in s.procs:
+          if q == theProc:
+            owner = s
+            break
+        if owner != nil: break
+      if owner != nil:
+        interpret(jitGlobalVm, owner, theProc.chunk,
+          jitBridgeTmpBuf[0..<argc])
+      else:
+        nil
+    else:
+      nil
+  for i in 0..<argc:
+    jitBridgeTmpBuf[i] = nil
+  return jitPackResult(callResult,
+    theProc.jitReturnString or theProc.jitReturnRef)
 
 proc jitCallProcBridgeFlat*(procId: int32, flatArgs: ptr int64, argc: int32, argTypes: ptr int32): int64 {.cdecl, exportc.} =
   ## JIT bridge: call a proc by procId with flat int64 args (used by opcCallD JIT codegen)
@@ -668,7 +816,8 @@ proc jitCallProcBridgeFlat*(procId: int32, flatArgs: ptr int64, argc: int32, arg
       nil
   for i in 0..<argc:
     jitBridgeTmpBuf[i] = nil
-  return jitPackResult(callResult)
+  return jitPackResult(callResult,
+    theProc.jitReturnString or theProc.jitReturnRef)
 
 proc jitCallProcBridge*(procId: int32, stackIPtr: ptr int64, sp: int32, deltaPtr: ptr int32, resultIntPtr: ptr int64) {.cdecl, exportc.} =
   ## JIT bridge: call a proc by procId with stack-relative args (used by legacy JIT codegen)

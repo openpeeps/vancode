@@ -411,8 +411,48 @@ proc njumpBack*(a: var Assembler, target: int) =
       arch aarch64
       b bwd(lbl)
 
-proc njumpFwdF*(a: var Assembler, target: int) =
+proc njumpFwdF*(a: var Assembler, target: int,
+    condFn: pointer = nil, kind: int32 = 0) =
   let lbl = "L" & $target
+  if condFn != nil:
+    # Kind-aware condition: preserve the slot in callee-saved scratch,
+    # ask the bridge whether the interpreter would branch, then push the
+    # slot back only on fall-through (taken paths leave it consumed).
+    let fnAddr = cast[int64](condFn)
+    when defined(amd64):
+      dynasm a:
+        arch x64
+        pop rdi
+        mov r12, rdi
+        mov esi, kind
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        test rax, rax
+        jz fwd(lbl)
+        push r12
+    else:
+      let fn0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+      let fn1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+      let fn2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+      let fn3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+      dynasm a:
+        arch aarch64
+        ldr x0, [sp], 16
+        mov x20, x0
+        mov x1, kind
+        movz x16, fn0
+        movk x16, fn1, lsl, 16
+        movk x16, fn2, lsl, 32
+        movk x16, fn3, lsl, 48
+        blr x16
+        cbz x0, fwd(lbl)
+        str x20, [sp, -16], pre
+    return
   when defined(amd64):
     dynasm a:
       arch x64
@@ -430,8 +470,45 @@ proc njumpFwdF*(a: var Assembler, target: int) =
       b.eq fwd(lbl)
       str x9, [sp, -16], pre
 
-proc njumpFwdT*(a: var Assembler, target: int) =
+proc njumpFwdT*(a: var Assembler, target: int,
+    condFn: pointer = nil, kind: int32 = 0) =
   let lbl = "L" & $target
+  if condFn != nil:
+    let fnAddr = cast[int64](condFn)
+    when defined(amd64):
+      dynasm a:
+        arch x64
+        pop rdi
+        mov r12, rdi
+        mov esi, kind
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        test rax, rax
+        jnz fwd(lbl)
+        push r12
+    else:
+      let fn0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+      let fn1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+      let fn2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+      let fn3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+      dynasm a:
+        arch aarch64
+        ldr x0, [sp], 16
+        mov x20, x0
+        mov x1, kind
+        movz x16, fn0
+        movk x16, fn1, lsl, 16
+        movk x16, fn2, lsl, 32
+        movk x16, fn3, lsl, 48
+        blr x16
+        cbnz x0, fwd(lbl)
+        str x20, [sp, -16], pre
+    return
   when defined(amd64):
     dynasm a:
       arch x64
@@ -447,6 +524,167 @@ proc njumpFwdT*(a: var Assembler, target: int) =
       cmp x9, 0
       b.ne fwd(lbl)
       str x9, [sp, -16], pre
+
+proc nconvertArgAt*(a: var Assembler, depthBytes: int, fn: pointer,
+    want: int32, have: int32) =
+  ## Rewrite the operand at `[rsp + depthBytes]` through `jitConvertSlot`.
+  ## The trampoline restores rsp, so the slot address stays valid.
+  let fnAddr = cast[int64](fn)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov rdi, [rsp + depthBytes]
+      mov esi, want
+      mov edx, have
+      push rbx
+      mov rbx, rsp
+      `and` rsp, -16
+      movabs rax, fnAddr
+      call rax
+      mov rsp, rbx
+      pop rbx
+      mov [rsp + depthBytes], rax
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      ldr x0, [sp, depthBytes]
+      mov x1, want
+      mov x2, have
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+      str x0, [sp, depthBytes]
+
+proc nringCheckpoint*(a: var Assembler, fn: pointer) =
+  ## Push the ring watermark for a native-to-native call
+  ## (`jitRingCheckpoint`). No stack effect; rax is clobbered (no live
+  ## value at the call-prep point).
+  let fnAddr = cast[int64](fn)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      push rbx
+      mov rbx, rsp
+      `and` rsp, -16
+      movabs rax, fnAddr
+      call rax
+      mov rsp, rbx
+      pop rbx
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+
+proc nringCommit*(a: var Assembler, fn: pointer) =
+  ## Re-root the self-call result in rax (`jitRingCommit`): discards the
+  ## callee's ring temporaries, keeps ancestor tags alive. No stack
+  ## effect (result stays in rax for `ncallFinish`).
+  let fnAddr = cast[int64](fn)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov rdi, rax
+      push rbx
+      mov rbx, rsp
+      `and` rsp, -16
+      movabs rax, fnAddr
+      call rax
+      mov rsp, rbx
+      pop rbx
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+
+proc ntoFloatBits*(a: var Assembler, fn: pointer, kind: int32) =
+  ## Resolve the top operand to raw float bits (`jitToFloatBits`, used
+  ## for float-declared proc returns whose static kind is imprecise).
+  ## Net stack effect 0.
+  let fnAddr = cast[int64](fn)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      pop rdi
+      mov esi, kind
+      push rbx
+      mov rbx, rsp
+      `and` rsp, -16
+      movabs rax, fnAddr
+      call rax
+      mov rsp, rbx
+      pop rbx
+      push rax
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      ldr x0, [sp], 16
+      mov x1, kind
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+      str x0, [sp, -16], pre
+
+proc nboxSlot*(a: var Assembler, fn: pointer, kind: int32) =
+  ## Replace the top operand with its tagged-convention encoding
+  ## (`jitBoxSlot`, used for string/ref/any returns). Net stack effect 0.
+  let fnAddr = cast[int64](fn)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      pop rdi
+      mov esi, kind
+      push rbx
+      mov rbx, rsp
+      `and` rsp, -16
+      movabs rax, fnAddr
+      call rax
+      mov rsp, rbx
+      pop rbx
+      push rax
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      # Same pair through x0/x1: slot, then kind
+      ldr x0, [sp], 16
+      mov x1, kind
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+      str x0, [sp, -16], pre
 
 proc nreturnVal*(a: var Assembler) =
   when defined(amd64):
@@ -605,6 +843,46 @@ proc npushG*(a: var Assembler, namePtr: pointer, bridgeFn: pointer) =
       arch aarch64
       # Same call through x0/x16; 64-bit addresses need four movz/movk
       # halfwords each because arm64 has no movabs
+      movz x0, p0
+      movk x0, p1, lsl, 16
+      movk x0, p2, lsl, 32
+      movk x0, p3, lsl, 48
+      movz x16, r0
+      movk x16, r1, lsl, 16
+      movk x16, r2, lsl, 32
+      movk x16, r3, lsl, 48
+      blr x16
+      str x0, [sp, -16], pre
+
+proc npushS*(a: var Assembler, strPtr: pointer, bridgeFn: pointer) =
+  ## Push a string constant: the bridge interns the immortal C string
+  ## once, boxes a fresh Value, and returns a rooted tag. Same shape as
+  ## `npushG` (net +1).
+  let strAddr = cast[int64](strPtr)
+  let bridgeAddr = cast[int64](bridgeFn)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      push rbx
+      mov rbx, rsp
+      `and` rsp, -16
+      movabs rdi, strAddr
+      movabs rax, bridgeAddr
+      call rax
+      mov rsp, rbx
+      pop rbx
+      push rax
+  else:
+    let p0 = int(cast[uint64](strPtr) and 0xFFFF'u64)
+    let p1 = int((cast[uint64](strPtr) shr 16) and 0xFFFF'u64)
+    let p2 = int((cast[uint64](strPtr) shr 32) and 0xFFFF'u64)
+    let p3 = int((cast[uint64](strPtr) shr 48) and 0xFFFF'u64)
+    let r0 = int(cast[uint64](bridgeFn) and 0xFFFF'u64)
+    let r1 = int((cast[uint64](bridgeFn) shr 16) and 0xFFFF'u64)
+    let r2 = int((cast[uint64](bridgeFn) shr 32) and 0xFFFF'u64)
+    let r3 = int((cast[uint64](bridgeFn) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
       movz x0, p0
       movk x0, p1, lsl, 16
       movk x0, p2, lsl, 32
@@ -1727,12 +2005,19 @@ proc nsetF*(a: var Assembler, slowFn: pointer, kinds: int32,
         blr x16
 
 proc ncallInvokeTyped*(a: var Assembler, nArgs: int, procId: int,
-    bridgeFn: pointer, typesPtr: pointer) =
+    bridgeFn: pointer, typesPtr: pointer, procRef: pointer = nil) =
   ## Like `ncallInvoke` but passes a baked arg-kind array (`jitImmortalTypes`)
   ## so the bridge boxes raw slots with exact types (int/bool/float) instead
   ## of defaulting everything to `tyInt`. Nil `typesPtr` == `ncallInvoke`.
+  ##
+  ## `procRef`, when non-nil, is the resolved callee `Proc` pointer and is
+  ## passed in place of the per-script `procId`. The compiler resolves the
+  ## callee once; baking its identity into the call site keeps the bridge
+  ## from aliasing another module's proc that happens to share the id.
   let bridgeAddr = cast[int64](bridgeFn)
   let typesAddr = cast[int64](typesPtr)
+  let procRefAddr = cast[int64](procRef)
+  let procArg = if procRef != nil: procRefAddr else: procId.int64
   when defined(amd64):
     dynasm a:
       arch x64
@@ -1744,7 +2029,7 @@ proc ncallInvokeTyped*(a: var Assembler, nArgs: int, procId: int,
       lea rsi, [rbx + 8]
       mov edx, nArgs
       movabs rcx, typesAddr
-      mov edi, procId
+      movabs rdi, procArg
       movabs rax, bridgeAddr
       call rax
       mov rsp, rbx
@@ -1758,6 +2043,10 @@ proc ncallInvokeTyped*(a: var Assembler, nArgs: int, procId: int,
     let t1 = int((cast[uint64](typesAddr) shr 16) and 0xFFFF'u64)
     let t2 = int((cast[uint64](typesAddr) shr 32) and 0xFFFF'u64)
     let t3 = int((cast[uint64](typesAddr) shr 48) and 0xFFFF'u64)
+    let p0 = int(cast[uint64](procArg) and 0xFFFF'u64)
+    let p1 = int((cast[uint64](procArg) shr 16) and 0xFFFF'u64)
+    let p2 = int((cast[uint64](procArg) shr 32) and 0xFFFF'u64)
+    let p3 = int((cast[uint64](procArg) shr 48) and 0xFFFF'u64)
     dynasm a:
       arch aarch64
       # Same triple as ncallInvoke, but x3 carries the kinds array
@@ -1767,7 +2056,10 @@ proc ncallInvokeTyped*(a: var Assembler, nArgs: int, procId: int,
       movk x3, t1, lsl, 16
       movk x3, t2, lsl, 32
       movk x3, t3, lsl, 48
-      mov x0, procId
+      movz x0, p0
+      movk x0, p1, lsl, 16
+      movk x0, p2, lsl, 32
+      movk x0, p3, lsl, 48
       mov x1, x20
       movz x16, r0
       movk x16, r1, lsl, 16

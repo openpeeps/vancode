@@ -476,6 +476,22 @@ proc newProc*(script: Script, name, impl: Node,
           {ttyVoid, ttyBool, ttyString, ttyInt, ttyFloat}
       )
     sym = newSym(skProc, identName, impl)
+  # Assign the final procId here (callers repeat the same value when they
+  # append): the JIT param-kind table registered below keys on it, so it
+  # must be set before registration, not after.
+  theProc.procId = id.int
+  var paramKinds = newSeq[int32](params.len)
+  for i, p in params:
+    paramKinds[i] =
+      if p.ty != nil and p.ty.kind == skType:
+        case p.ty.tyKind
+        of ttyInt: tyInt.int32
+        of ttyBool: tyBool.int32
+        of ttyFloat: tyFloat.int32
+        else: tyAny.int32
+      else:
+        tyAny.int32
+  setProcParamKinds(theProc, paramKinds)
   sym.procId = id
   sym.src = some(script.mainChunk.file)
   sym.procParams = params
