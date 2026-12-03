@@ -1712,7 +1712,11 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                         flatLocals[i] = 0
                     let fn = cast[JitFn](jitCode)
                     let resultI = fn(addr flatLocals[0], argc.cint)
-                    result = initValue(resultI)
+                    # Resolve-first like the method-native wrappers: a
+                    # tagged float/nil result is the real Value, only a
+                    # raw slot boxes as int.
+                    let (frv, frok) = jitTryUnroot(resultI)
+                    result = if frok: frv else: initValue(resultI)
               traceState = tsIdle
               traceCurrentProc = -1
           stack.push(rv)

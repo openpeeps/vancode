@@ -114,16 +114,35 @@ proc npushFalse*(a: var Assembler) =
       arch aarch64
       str xzr, [sp, -16], pre
 
-proc npushNil*(a: var Assembler) =
+proc npushNil*(a: var Assembler, fn: pointer) =
+  ## Nil pushes a freshly rooted tag (never raw 0: a zero slot re-boxes
+  ## as int 0 through `unknown`-kind consumers, miscompiling nil — e.g.
+  ## `nil === undefined` read as `0 === undefined`). Net +1.
+  let fnAddr = cast[int64](fn)
   when defined(amd64):
     dynasm a:
       arch x64
-      # Nil is also a zero slot; bridges re-box it on the way out
-      push 0
+      push rbx
+      mov rbx, rsp
+      `and` rsp, -16
+      movabs rax, fnAddr
+      call rax
+      mov rsp, rbx
+      pop rbx
+      push rax
   else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
     dynasm a:
       arch aarch64
-      str xzr, [sp, -16], pre
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+      str x0, [sp, -16], pre
 
 proc npushL*(a: var Assembler, slot: int) =
   let disp = slot * 8

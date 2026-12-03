@@ -63,7 +63,23 @@ when defined(vancodeJitNim):
       return initValue(0'i64)
     initValue(args[0].intVal + args[1].intVal)
 
-proc runMain(nodes: seq[Node], withPlus1 = false): Value =
+when defined(vancodeJitNim):
+  proc nilHost(args: StackView, argc: int): Value {.nimcall.} =
+    ## Test-only nil source (mirrors hosts like `optIdx` on a miss):
+    ## always returns nil so packing round-trips can be checked.
+    nil
+
+when defined(vancodeJitNim):
+  proc isNilHost(args: StackView, argc: int): Value {.nimcall.} =
+    ## Test-only nil detector: true iff the arg is nil (Nim nil or
+    ## `tyNil`), false for every other value including int 0.
+    if argc < 1:
+      return initValue(false)
+    let v = args[0]
+    initValue(v == nil or (v != nil and v.typeId == tyNil))
+
+proc runMain(nodes: seq[Node], withPlus1 = false,
+    withNilHost = false): Value =
   ## Compile main-chunk nodes (REPL-style completion on) and interpret
   ## with the JIT enabled, exactly like an embedder hot loop.
   let e = newEnv("repro")
@@ -76,6 +92,11 @@ proc runMain(nodes: seq[Node], withPlus1 = false): Value =
         @[paramDef("a", ttyInt), paramDef("b", ttyInt)], ttyInt,
         plus1ihost)
   e.gen.allowExprResult = true
+  when defined(vancodeJitNim):
+    if withNilHost:
+      e.script.addProc(e.module, "nilHost", @[], ttyAny, nilHost)
+      e.script.addProc(e.module, "isNil",
+        @[paramDef("v", ttyAny)], ttyBool, isNilHost)
   let ast = Ast(sourcePath: "repro", nodes: nodes)
   e.gen.genScript(ast, none(string))
   let prefs = VMPreferences(enableHotCodeDetection: true)
@@ -299,3 +320,57 @@ suite "jit trace miscompiles (carne repros)":
     else:
       skip()
 
+  test "nil host result in hot loop compares as nil (not int 0)":
+    # Bridge packing round-trip: a nil CallD result must travel tagged
+    # so `unknown`-kind consumers resolve nil, not int 0. Raw 0 here
+    # made `isNil(nil)` read as `isNil(0)` (false) under the JIT.
+    # Straight-line loop body (no branches), mirroring the float-field
+    # test: one-sided conditionals never record a compilable window.
+    when defined(vancodeJitNim):
+      let objLit = newTree(nkObjectStorage,
+        newTree(nkColon, newIdent("tmp"), newBoolLit(false)))
+      let loop = newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(60)),
+        newTree(nkBlock,
+          newTree(nkInfix, newIdent("="),
+            newTree(nkDot, newIdent("p"), newIdent("tmp")),
+            newTree(nkCall, newIdent("isNil"),
+              newTree(nkCall, newIdent("nilHost")))),
+          newTree(nkInfix, newIdent("="), newIdent("i"),
+            newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1)))))
+      let res = runMain(@[
+        mkVar("p", "", objLit),
+        mkVar("i", "int", newIntLit(0)),
+        loop,
+        newTree(nkDot, newIdent("p"), newIdent("tmp"))],
+        withNilHost = true)
+      check res.typeId == tyBool
+      check res.boolVal == true
+    else:
+      skip()
+
+  test "nil literal in hot loop compares as nil (not int 0)":
+    # Same contract for `pushNil`: the native slot must arrive tagged,
+    # so the bridge re-boxes nil instead of int 0. `false` would mean
+    # the zero slot leaked through as an integer.
+    when defined(vancodeJitNim):
+      let objLit = newTree(nkObjectStorage,
+        newTree(nkColon, newIdent("tmp"), newBoolLit(false)))
+      let loop = newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(60)),
+        newTree(nkBlock,
+          newTree(nkInfix, newIdent("="),
+            newTree(nkDot, newIdent("p"), newIdent("tmp")),
+            newTree(nkCall, newIdent("isNil"), newNil())),
+          newTree(nkInfix, newIdent("="), newIdent("i"),
+            newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1)))))
+      let res = runMain(@[
+        mkVar("p", "", objLit),
+        mkVar("i", "int", newIntLit(0)),
+        loop,
+        newTree(nkDot, newIdent("p"), newIdent("tmp"))],
+        withNilHost = true)
+      check res.typeId == tyBool
+      check res.boolVal == true
+    else:
+      skip()

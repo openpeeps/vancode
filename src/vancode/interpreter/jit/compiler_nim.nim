@@ -256,10 +256,10 @@ proc publishNimCode(theProc: Proc, codeBuf: ExecutableBuffer,
         result = initValue(cast[float64](resultI))
       else:
         # Int- or `any`-declared result: usually a raw int, but
-        # loop-boxed floats and other tagged values travel as ring
-        # indices — resolve those, box anything else as an int.
+        # loop-boxed floats, nils, and other tagged values travel as
+        # ring indices — resolve those, box anything else as an int.
         let (rv, rok) = jitTryUnroot(resultI)
-        result = if rok and rv != nil: rv else: initValue(resultI)
+        result = if rok: rv else: initValue(resultI)
       return
     var flatLocals = newSeq[int64](needLocals)
     let hasDeclaredBig = pkinds.len > 0
@@ -290,10 +290,10 @@ proc publishNimCode(theProc: Proc, codeBuf: ExecutableBuffer,
       result = initValue(cast[float64](resultI))
     else:
       # Int- or `any`-declared result: usually a raw int, but
-      # loop-boxed floats and other tagged values travel as ring
-      # indices — resolve those, box anything else as an int.
+      # loop-boxed floats, nils, and other tagged values travel as
+      # ring indices — resolve those, box anything else as an int.
       let (rv2, rok2) = jitTryUnroot(resultI)
-      result = if rok2 and rv2 != nil: rv2 else: initValue(resultI)
+      result = if rok2: rv2 else: initValue(resultI)
 
 proc patchSelfCalls(codeBuf: var ExecutableBuffer, holes: seq[int]) =
   ## Back-patch self-call address holes once the final base is known.
@@ -525,7 +525,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           inc stackDepth
           typeStack.tpush(skBool)
         of opcPushNil:
-          npushNil(jit.a)
+          npushNil(jit.a, cast[pointer](jitNilTag))
           inc stackDepth
           typeStack.tpush(skRef)
         of opcPushL:
@@ -1132,7 +1132,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                       inc stackDepth
                       typeStack.tpush(skBool)
                     of opcPushNil:
-                      npushNil(jit.a)
+                      npushNil(jit.a, cast[pointer](jitNilTag))
                       inc stackDepth
                       typeStack.tpush(skRef)
                     of opcPushL:
@@ -1540,7 +1540,7 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
               npushFalse(jit.a)
               traceTypeStack.tpush(skBool)
             of opcPushNil:
-              npushNil(jit.a)
+              npushNil(jit.a, cast[pointer](jitNilTag))
               traceTypeStack.tpush(skRef)
             of opcPushL:
               let tPushIdx = cached.getArg1Int(pc).int

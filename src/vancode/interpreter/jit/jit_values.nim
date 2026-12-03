@@ -34,6 +34,7 @@ var jitEpoch: uint32 = 0
 proc jitRootValue*(v: Value): int64 {.cdecl, exportc.} =
   ## Root a `Value` for native-stack transit and return its tagged index.
   ## Epoch 0 is never issued (it means "untagged raw int").
+  ## `nil` roots as a tagged nil (never raw 0, which reads as int 0).
   inc jitEpoch
   if jitEpoch == 0: inc jitEpoch
   result = ((jitEpoch.uint64 shl 32) or jitValueRingPos.uint64).int64
@@ -44,6 +45,12 @@ proc jitRootValue*(v: Value): int64 {.cdecl, exportc.} =
 proc jitUnrootValue*(idx: int64): Value {.cdecl, exportc.} =
   ## Trusted resolve (the producer guaranteed a tagged index).
   result = jitValueRing[(idx.uint64 and jitRingMask).int]
+
+proc jitNilTag*(): int64 {.cdecl, exportc.} =
+  ## Nilary fresh-tagged-nil source for native `pushNil` (the emitter
+  ## calls it with no live slot to convert, so the root helper's Value
+  ## argument cannot be passed through).
+  result = jitRootValue(nil)
 
 proc jitTryUnroot*(slot: int64): tuple[v: Value, ok: bool] =
   ## Validated resolve: ok is true iff `slot` is a live tagged index.
@@ -148,10 +155,11 @@ proc jitUnpackArg*(slot: int64): Value =
 
 proc jitPackSlotValue*(v: Value): int64 =
   ## Container-read convention (GetI/GetF/global pushes): ints and bools
-  ## stay raw; everything else (floats included) travels as a tagged
-  ## ring index, so a consumer with an `unknown` stack kind resolves it
-  ## by tag. Raw float bits here would be indistinguishable from an int.
-  if v == nil: return 0
+  ## stay raw; nil travels as a tagged nil (raw 0 would read as int 0);
+  ## everything else (floats included) travels as a tagged ring index,
+  ## so a consumer with an `unknown` stack kind resolves it by tag.
+  ## Raw float bits here would be indistinguishable from an int.
+  if v == nil: return jitRootValue(nil)
   case v.typeId
   of tyInt: result = v.intVal
   of tyBool: result = v.boolVal.ord.int64
@@ -164,7 +172,11 @@ proc jitPackResult*(callResult: Value, tagAll = false): int64 =
   ## those callers resolve the result with the *trusted* unroot, so even
   ## an int result must arrive tagged (otherwise the int itself would be
   ## read as a ring index).
-  if callResult == nil: return 0
+  ## Nil (JS null/undefined) travels as a tagged nil, never raw 0: raw 0
+  ## is indistinguishable from int 0 to `unknown`-kind consumers, which
+  ## miscompiles nil (e.g. `nil < 1` read as `0 < 1`). A tagged nil
+  ## resolves back to nil through both validated and trusted unroots.
+  if callResult == nil: return jitRootValue(nil)
   if tagAll: return jitRootValue(callResult)
   case callResult.typeId
   of tyInt: result = callResult.intVal
