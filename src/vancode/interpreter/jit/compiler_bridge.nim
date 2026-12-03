@@ -699,6 +699,128 @@ proc jitCmpGe*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
   ## Intrinsic `>=` (see jitCmpImpl).
   result = jitCmpImpl(3, a, b, kinds)
 
+proc jitEqImpl*(op: int32, a, b: int64, kinds: int32): int64 =
+  ## Shared strict-equality core mirroring the `jsEq/jsNe` hosts exactly:
+  ## nil (Nim-nil or tyNil) equals nil, int<->float compare numerically,
+  ## all other mismatched types are false; same-type bools/ints/floats
+  ## compare by value, strings by contents, nil by true, everything else
+  ## false. Anything raised becomes false (Eq) — Ne flips afterwards.
+  ## `op`: 0==, 1!=. No allocation: raw slots compare directly, tagged
+  ## slots resolve without boxing, strings compare without boxing.
+  ## Arg resolution matches the generic bridge bit-for-bit (resolve-first;
+  ## untagged slots box by kind with `any` as int).
+  try:
+    let ka = kinds and 0xFF
+    let kb = (kinds shr 8) and 0xFF
+    let (va, oka) = jitTryUnroot(a)
+    let (vb, okb) = jitTryUnroot(b)
+    # Nil flags: tagged nil (Nim-nil or tyNil) is nilish; raw slots never
+    # are (nil travels tagged, never raw 0).
+    let aNil = oka and (va == nil or (va != nil and va.typeId == tyNil))
+    let bNil = okb and (vb == nil or (vb != nil and vb.typeId == tyNil))
+    var eq = false
+    if aNil and bNil:
+      eq = true
+    elif aNil or bNil:
+      eq = false
+    else:
+      # Effective types: tagged slots use their Value type, raw slots use
+      # the baked kind (bool/float exact, everything else int — same as
+      # jitFillTmpBuf/jitUnpackArg).
+      let ta: int32 =
+        if oka:
+          if va == nil: tyNil.int32 else: va.typeId.int32
+        else:
+          if ka == tyBool.int32: tyBool.int32
+          elif ka == tyFloat.int32: tyFloat.int32
+          else: tyInt.int32
+      let tb: int32 =
+        if okb:
+          if vb == nil: tyNil.int32 else: vb.typeId.int32
+        else:
+          if kb == tyBool.int32: tyBool.int32
+          elif kb == tyFloat.int32: tyFloat.int32
+          else: tyInt.int32
+      if ta != tb:
+        if ta == tyInt.int32 and tb == tyFloat.int32:
+          let ai: int64 =
+            if oka:
+              if va == nil: 0 else: va.intVal
+            else: a
+          let bf: float64 =
+            if okb:
+              if vb == nil: 0.0 else: vb.floatVal
+            else: cast[float64](b)
+          eq = float(ai) == bf
+        elif ta == tyFloat.int32 and tb == tyInt.int32:
+          let af: float64 =
+            if oka:
+              if va == nil: 0.0 else: va.floatVal
+            else: cast[float64](a)
+          let bi: int64 =
+            if okb:
+              if vb == nil: 0 else: vb.intVal
+            else: b
+          eq = af == float(bi)
+        else:
+          eq = false
+      else:
+        case ta
+        of tyBool.int32:
+          let ab: bool =
+            if oka:
+              if va == nil: false else: va.boolVal
+            else: a != 0
+          let bb: bool =
+            if okb:
+              if vb == nil: false else: vb.boolVal
+            else: b != 0
+          eq = ab == bb
+        of tyInt.int32:
+          let ai: int64 =
+            if oka:
+              if va == nil: 0 else: va.intVal
+            else: a
+          let bi: int64 =
+            if okb:
+              if vb == nil: 0 else: vb.intVal
+            else: b
+          eq = ai == bi
+        of tyFloat.int32:
+          let af: float64 =
+            if oka:
+              if va == nil: 0.0 else: va.floatVal
+            else: cast[float64](a)
+          let bf: float64 =
+            if okb:
+              if vb == nil: 0.0 else: vb.floatVal
+            else: cast[float64](b)
+          eq = af == bf
+        of tyString.int32:
+          if oka and okb and va != nil and vb != nil and
+              va.stringVal != nil and vb.stringVal != nil:
+            eq = va.stringVal[] == vb.stringVal[]
+          else:
+            eq = false
+        of tyNil.int32:
+          eq = true
+        else:
+          eq = false
+    if op == 0:
+      result = if eq: 1 else: 0
+    else:
+      result = if eq: 0 else: 1
+  except CatchableError:
+    result = if op == 0: 0 else: 1
+
+proc jitCmpEq*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
+  ## Intrinsic `==` / `jsEq` (see jitEqImpl).
+  result = jitEqImpl(0, a, b, kinds)
+
+proc jitCmpNe*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
+  ## Intrinsic `!=` / `jsNe` (see jitEqImpl).
+  result = jitEqImpl(1, a, b, kinds)
+
 proc jitFloatEq*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
   result = if jitFloatArg(a, kinds and 0xFF) ==
       jitFloatArg(b, (kinds shr 8) and 0xFF): 1 else: 0

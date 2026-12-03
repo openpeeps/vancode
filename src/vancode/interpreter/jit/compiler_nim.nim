@@ -123,7 +123,8 @@ const intrinsicMathNames* = ["Math_floor", "Math_ceil",
   "Math_trunc", "Math_abs", "Math_sqrt"]
   ## Pure single-arg float hosts with native equivalents (same contract).
 const intrinsicCmpNames* = ["jsLt", "jslt", "jsLe", "jsle",
-  "jsGt", "jsgt", "jsGe", "jsge"]
+  "jsGt", "jsgt", "jsGe", "jsge",
+  "jsEq", "jseq", "jsNe", "jsne", "==", "!="]
   ## Pure comparison hosts with native equivalents (same contract).
 
 proc intrinsicBridgeFor*(name: string): tuple[fn: pointer, resKind: SlotKind] =
@@ -144,6 +145,8 @@ proc intrinsicBridgeFor*(name: string): tuple[fn: pointer, resKind: SlotKind] =
   of "jsLe", "jsle": result = (cast[pointer](jitCmpLe), skBool)
   of "jsGt", "jsgt": result = (cast[pointer](jitCmpGt), skBool)
   of "jsGe", "jsge": result = (cast[pointer](jitCmpGe), skBool)
+  of "jsEq", "jseq", "==": result = (cast[pointer](jitCmpEq), skBool)
+  of "jsNe", "jsne", "!=": result = (cast[pointer](jitCmpNe), skBool)
   else: result = (nil, skUnknown)
 
 proc intrinsicForCall*(name: string, nArgs: int,

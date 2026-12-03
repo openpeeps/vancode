@@ -1918,11 +1918,87 @@ proc nsetF*(a: var Assembler, slowFn: pointer, kinds: int32,
         pop rbx
       a.localLabel(doneLbl)
     else:
+      # JSC PutByIdReplace analog for unknown/ref values: same object
+      # guard chain as the int fast path, then an int-only value guard
+      # (raw slots store as int like the bridge; tagged ints resolve and
+      # store; everything else — nil, bool, float, refs — takes the exact
+      # slow bridge). Net stack effect -2.
+      let rawLbl = "sfR" & $pc
       dynasm a:
         arch x64
-        # Non-int/bool values always go through the bridge (needs rooting)
         pop r11
         pop rsi
+        mov rax, rsi
+        `shr` rax, 32
+        test eax, eax
+        jz fwd(slowLbl)
+        mov ecx, esi
+        `and` ecx, jitRingMask
+        `shl` rcx, 3
+        movabs r8, ringBase
+        add r8, rcx
+        mov r9, [r8]
+        `shr` rcx, 1
+        movabs r8, epochBase
+        add r8, rcx
+        cmp [r8], eax
+        jne fwd(slowLbl)
+        mov rax, [r9]
+        cmp rax, tyObjectStorage
+        jne fwd(slowLbl)
+        mov r8, [r9 + offValObj]
+        test r8, r8
+        jz fwd(slowLbl)
+        cmp byte [r8], 0
+        jne fwd(slowLbl)
+        mov r10, [r8 + offObjFields]
+        cmp r10, fieldId
+        jle fwd(slowLbl)
+        mov r8, [r8 + offObjFieldsPtr]
+        test r8, r8
+        jz fwd(slowLbl)
+        mov r10, fieldId
+        `shl` r10, 4
+        add r10, r8
+        add r10, blockDataOff
+        # Value guard: raw slots are ints (bridge boxes them as int);
+        # tagged slots must resolve to tyInt, else slow.
+        mov rax, r11
+        `shr` rax, 32
+        test eax, eax
+        jz fwd(rawLbl)
+        mov rcx, r11
+        `and` ecx, jitRingMask
+        `shl` rcx, 3
+        movabs rdx, ringBase
+        add rdx, rcx
+        mov rdx, [rdx]
+        `shr` rcx, 1
+        movabs r8, epochBase
+        add r8, rcx
+        cmp [r8], eax
+        jne fwd(slowLbl)
+        test rdx, rdx
+        jz fwd(slowLbl)
+        mov rax, [rdx]
+        cmp rax, tyInt
+        jne fwd(slowLbl)
+        mov rdx, [rdx + offValObj]
+        mov rax, tyInt
+        mov [r10], rax
+        mov [r10 + offVsInt], rdx
+        jmp fwd(doneLbl)
+      a.localLabel(rawLbl)
+      dynasm a:
+        arch x64
+        mov rax, tyInt
+        mov [r10], rax
+        mov [r10 + offVsInt], r11
+        jmp fwd(doneLbl)
+      a.localLabel(slowLbl)
+      dynasm a:
+        arch x64
+        # Slow path: container, value, field id plus packed kinds
         mov rdi, rsi
         mov rsi, r11
         mov edx, fieldId
@@ -1934,6 +2010,7 @@ proc nsetF*(a: var Assembler, slowFn: pointer, kinds: int32,
         call rax
         mov rsp, rbx
         pop rbx
+      a.localLabel(doneLbl)
   else:
     let rb0 = int(cast[uint64](ringBase) and 0xFFFF'u64)
     let rb1 = int((cast[uint64](ringBase) shr 16) and 0xFFFF'u64)
