@@ -659,6 +659,37 @@ proc jitCmpImpl(op: int32, a, b: int64, kinds: int32): int64 =
     let kb = (kinds shr 8) and 0xFF
     let (va, oka) = jitTryUnroot(a)
     let (vb, okb) = jitTryUnroot(b)
+    # Int-pair fast path (JSC Baseline int32-compare analog): when both
+    # sides resolve to ints — live tagged tyInt, or raw slots with
+    # int-compatible kinds (a stale tag reads as its raw slot bits,
+    # boxed by kind exactly like the bridge) — compare as the doubles
+    # the host compares. Large ints compare as doubles, identical.
+    # Anything else falls through to the exact logic below, which
+    # reuses these resolves (no work is repeated on the slow path).
+    var xa, xb: int64
+    var na, nb: bool
+    if oka:
+      if va != nil and va.typeId == tyInt:
+        xa = va.intVal
+        na = true
+    elif ka == tyInt.int32 or ka == tyAny.int32:
+      xa = a
+      na = true
+    if okb:
+      if vb != nil and vb.typeId == tyInt:
+        xb = vb.intVal
+        nb = true
+    elif kb == tyInt.int32 or kb == tyAny.int32:
+      xb = b
+      nb = true
+    if na and nb:
+      let fx = float(xa)
+      let fy = float(xb)
+      case op
+      of 0: return if fx < fy: 1 else: 0
+      of 1: return if fx <= fy: 1 else: 0
+      of 2: return if fx > fy: 1 else: 0
+      else: return if fx >= fy: 1 else: 0
     if oka and okb and va != nil and vb != nil and
         va.typeId == tyString and vb.typeId == tyString and
         va.stringVal != nil and vb.stringVal != nil:
@@ -714,6 +745,31 @@ proc jitEqImpl*(op: int32, a, b: int64, kinds: int32): int64 =
     let kb = (kinds shr 8) and 0xFF
     let (va, oka) = jitTryUnroot(a)
     let (vb, okb) = jitTryUnroot(b)
+    # Int-pair fast path: exact int64 compare, like the host's tyInt
+    # case (no float conversion involved). Derived from these same
+    # resolves, so the slow path below repeats nothing.
+    var xa, xb: int64
+    var na, nb: bool
+    if oka:
+      if va != nil and va.typeId == tyInt:
+        xa = va.intVal
+        na = true
+    elif ka == tyInt.int32 or ka == tyAny.int32:
+      xa = a
+      na = true
+    if okb:
+      if vb != nil and vb.typeId == tyInt:
+        xb = vb.intVal
+        nb = true
+    elif kb == tyInt.int32 or kb == tyAny.int32:
+      xb = b
+      nb = true
+    if na and nb:
+      let eqFast = xa == xb
+      if op == 0:
+        return if eqFast: 1 else: 0
+      else:
+        return if eqFast: 0 else: 1
     # Nil flags: tagged nil (Nim-nil or tyNil) is nilish; raw slots never
     # are (nil travels tagged, never raw 0).
     let aNil = oka and (va == nil or (va != nil and va.typeId == tyNil))
