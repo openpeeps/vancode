@@ -746,7 +746,8 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                              opcGetI, opcSetI,
                              opcGetF, opcSetF,
                              opcJumpFwd, opcJumpFwdF, opcJumpFwdT,
-                             opcReturnVal, opcReturnVoid, opcHalt, opcNoop}:
+                             opcCallD, opcReturnVal, opcReturnVoid, opcHalt,
+                             opcNoop}:
           traceState = tsIdle
           break
 
@@ -1175,7 +1176,12 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                       of tyFloat: tyFloat.int32
                       else: tyAny.int32
                     else: tyInt.int32
-                  if cur != entry.entryKinds[i]:
+                  # A recorded `any` (unknown at record time, e.g. a slot
+                  # not yet materialized at loop top) matches anything:
+                  # the compiler treats unknown kinds generically, so the
+                  # native code is exact regardless of the live type.
+                  if cur != entry.entryKinds[i] and
+                      entry.entryKinds[i] != tyAny.int32:
                     entryKindsMatch = false
                     break
               if entryKindsMatch:

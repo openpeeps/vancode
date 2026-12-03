@@ -146,6 +146,29 @@ proc intrinsicBridgeFor*(name: string): tuple[fn: pointer, resKind: SlotKind] =
   of "jsGe", "jsge": result = (cast[pointer](jitCmpGe), skBool)
   else: result = (nil, skUnknown)
 
+proc intrinsicForCall*(name: string, nArgs: int,
+    kinds: openArray[int32]): tuple[ok: bool, fn: pointer, resKind: SlotKind] =
+  ## Shared intrinsic gate for the method and trace compilers: a pure
+  ## foreign host with the right arity and non-ref operand kinds inlines
+  ## as one allocation-free native op with the host's exact semantics
+  ## (jsToNum-mirrored arithmetic, lexicographic-or-ToNumber compares).
+  ## Refs keep the generic bridge (string concatenation/coercion).
+  result = (false, nil, skUnknown)
+  let ib =
+    if name in intrinsicArithNames or name in intrinsicCmpNames:
+      if nArgs != 2: return
+      intrinsicBridgeFor(name)
+    elif name in intrinsicMathNames:
+      if nArgs != 1: return
+      intrinsicBridgeFor(name)
+    else:
+      return
+  if ib.fn == nil: return
+  for k in kinds:
+    if k notin {tyInt.int32, tyBool.int32, tyFloat.int32, tyAny.int32}:
+      return
+  result = (true, ib.fn, ib.resKind)
+
 proc maxLocalFor*(cached: CachedOps, paramCount: int): int =
   ## Highest local slot index + 1 over the op stream (frame width).
   result = paramCount
@@ -1783,6 +1806,20 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                   tCallArgKinds[callee.nArgs - 1 - k] =
                     traceTypeStack.tpop().kindToTypeId
                 let tCallTypes = jitImmortalTypes(tCallArgKinds)
+                # Same allocation-free intrinsics as the method compiler
+                # (see intrinsicForCall): a bridged host call per lap
+                # costs ~10x an inline float op.
+                if callee.tp.kind == pkForeign and callee.hasResult:
+                  let tIntr = intrinsicForCall(callee.tp.name,
+                    callee.nArgs, tCallArgKinds)
+                  if tIntr.ok:
+                    if callee.nArgs == 2:
+                      nfloatBinop(jit.a, tIntr.fn,
+                        tCallArgKinds[0] or (tCallArgKinds[1] shl 8))
+                    else:
+                      nfloatNeg(jit.a, tIntr.fn, tCallArgKinds[0])
+                    traceTypeStack.tpush(tIntr.resKind)
+                    continue
                 if not callee.hasResult:
                   # Void call followed by Discard (see above): suppress the
                   # Discard, which has no native analogue.
