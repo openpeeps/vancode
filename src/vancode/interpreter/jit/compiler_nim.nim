@@ -1502,6 +1502,14 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
       trace.hoistedGlobals = hoistNames
     else:
       trace.hoistedGlobals = @[]
+    # Inline-leaf scratch region: shared by all inlined call sites in
+    # this trace (each site rewrites params before reading, values never
+    # carry across sites), sized to the max frame need found below.
+    # The base sits past the hoisted region of THIS attempt, so a hoist
+    # retry just shifts it down with everything else.
+    let inlineBase = trace.numLocals +
+      (if hoistActive: hoistNames.len else: 0)
+    var inlineMax = 0
     var jit = initNimJit()
     var selfHoles: seq[int] = @[]
     var traceTypeStack: seq[SlotKind] = @[]
@@ -1823,6 +1831,296 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                       nfloatNeg(jit.a, tIntr.fn, tCallArgKinds[0])
                     traceTypeStack.tpush(tIntr.resKind)
                     continue
+                # Inlined leaf user proc (monomorphic inline-cache analog
+                # for the single-shape case): a small branch-free native
+                # body with no calls of its own emits here instead of
+                # bridging per lap — no FillTmpBuf, no foreign dispatch,
+                # no Pack. Anything else falls through to the generic
+                # bridge below (fail-open: the loop keeps compiling, only
+                # this call stays slow). Intrinsic-eligible inner calls
+                # inline the same allocation-free way; a ref-typed one
+                # falls back to its own bridge inline (never fails the
+                # trace). Leaf bodies contain no user calls, so inlining
+                # cannot nest or recurse.
+                var inlDidInline = false
+                if callee.tp != nil and callee.tp.kind == pkNative and
+                    callee.tp.chunk != nil and callee.hasResult:
+                  let cCached = vm.getCachedOps(callee.tp.chunk)
+                  let cOps = cCached.opcodes
+                  let cCount = cOps.len
+                  if cCount >= 2 and cCount <= maxInlineOps:
+                    var cEnd = cCount
+                    while cEnd > 0 and
+                        cOps[cEnd-1] in {opcDiscard, opcNoop}:
+                      dec cEnd
+                    var cFirstRet = -1
+                    for cpc in 0 ..< cEnd:
+                      if cOps[cpc] in {opcReturnVal, opcReturnVoid}:
+                        cFirstRet = cpc
+                        break
+                    # The body must return a value (its top sits on the
+                    # operand stack for the caller); void bodies keep the
+                    # generic bridge and its Discard handling.
+                    if cFirstRet >= 0 and
+                        cOps[cFirstRet] == opcReturnVal:
+                      var cStart = 0
+                      block inlDeadInit:
+                        if cCount < 2 or cOps[0] notin {opcPushS, opcPushI,
+                            opcPushF, opcPushTrue, opcPushFalse, opcPushNil}:
+                          break inlDeadInit
+                        if cOps[1] != opcPopL: break inlDeadInit
+                        let initSlot = cCached.getArg1Int(1).int
+                        for cpc in 2 ..< cFirstRet:
+                          if cOps[cpc] == opcPushL and
+                              cCached.getArg1Int(cpc).int == initSlot:
+                            break inlDeadInit
+                          if cOps[cpc] in {opcIncL, opcDecL} and
+                              cCached.getArg1Int(cpc).int == initSlot:
+                            break inlDeadInit
+                        cStart = 2
+                      var inlLeafOk = cFirstRet > cStart
+                      if inlLeafOk:
+                        for cpc in cStart ..< cFirstRet:
+                          if cOps[cpc] in inlineLeafOps + {opcCallD}:
+                            if cOps[cpc] == opcCallD:
+                              let ibTgt = resolveCallTarget(vm, callee.tp,
+                                cCached, cpc, cCached.arg2[cpc].int)
+                              if ibTgt.tp == nil or not ibTgt.hasResult:
+                                inlLeafOk = false
+                                break
+                              # Intrinsic-eligible (pure inline op) or
+                              # fast-bridge-eligible (allocation-light
+                              # bridge, same as the generic path would
+                              # emit). Anything else keeps the bridge.
+                              let ibIntr =
+                                if ibTgt.tp.kind != pkForeign:
+                                  (nil, skUnknown)
+                                else:
+                                  intrinsicBridgeFor(ibTgt.tp.name)
+                              let ibFast = findJitForeignFast(
+                                ibTgt.tp.name, ibTgt.nArgs)
+                              if ibIntr[0] == nil and ibFast == nil:
+                                inlLeafOk = false
+                                break
+                              if ibIntr[0] != nil:
+                                if ibTgt.tp.name in intrinsicArithNames or
+                                    ibTgt.tp.name in intrinsicCmpNames:
+                                  if ibTgt.nArgs != 2:
+                                    inlLeafOk = false
+                                    break
+                                elif ibTgt.tp.name in intrinsicMathNames:
+                                  if ibTgt.nArgs != 1:
+                                    inlLeafOk = false
+                                    break
+                                else:
+                                  inlLeafOk = false
+                                  break
+                            continue
+                          inlLeafOk = false
+                          break
+                      if inlLeafOk:
+                        # Pop args into the shared inline frame (scratch
+                        # past the hoisted region; kinds tracked exactly).
+                        for ai in countdown(callee.nArgs - 1, 0):
+                          npopL(jit.a, inlineBase + ai)
+                        for ai in 0 ..< callee.nArgs:
+                          while traceLocalTypes.len <= inlineBase + ai:
+                            traceLocalTypes.add(skUnknown)
+                          traceLocalTypes[inlineBase + ai] =
+                            kindFromTypeId(tCallArgKinds[ai])
+                        for cpc in cStart ..< cFirstRet:
+                          case cOps[cpc]
+                          of opcPushI:
+                            npushI(jit.a, cCached.getArg1Int(cpc))
+                            traceTypeStack.tpush(skInt)
+                          of opcPushTrue:
+                            npushTrue(jit.a)
+                            traceTypeStack.tpush(skBool)
+                          of opcPushFalse:
+                            npushFalse(jit.a)
+                            traceTypeStack.tpush(skBool)
+                          of opcPushNil:
+                            npushNil(jit.a, cast[pointer](jitNilTag))
+                            traceTypeStack.tpush(skRef)
+                          of opcPushS:
+                            npushS(jit.a, jitImmortalStr(
+                              cCached.getArg1Str(cpc, callee.tp.chunk)),
+                              cast[pointer](jitBridgePushStr))
+                            traceTypeStack.tpush(skRef)
+                          of opcPushL:
+                            let ibL = cCached.getArg1Int(cpc).int + inlineBase
+                            npushL(jit.a, ibL)
+                            traceTypeStack.tpush(
+                              traceLocalTypes.localKind(ibL))
+                          of opcPopL:
+                            let ibP = cCached.getArg1Int(cpc).int + inlineBase
+                            npopL(jit.a, ibP)
+                            while traceLocalTypes.len <= ibP:
+                              traceLocalTypes.add(skUnknown)
+                            traceLocalTypes[ibP] = traceTypeStack.tpop()
+                          of opcIncL:
+                            let ibI = cCached.getArg1Int(cpc).int + inlineBase
+                            nincL(jit.a, ibI)
+                            while traceLocalTypes.len <= ibI:
+                              traceLocalTypes.add(skUnknown)
+                            traceLocalTypes[ibI] = skInt
+                          of opcDecL:
+                            let ibD = cCached.getArg1Int(cpc).int + inlineBase
+                            ndecL(jit.a, ibD)
+                            while traceLocalTypes.len <= ibD:
+                              traceLocalTypes.add(skUnknown)
+                            traceLocalTypes[ibD] = skInt
+                          of opcPushG:
+                            npushG(jit.a, jitImmortalStr(
+                              cCached.getArg1Str(cpc, callee.tp.chunk)),
+                              cast[pointer](jitBridgePushG))
+                            traceTypeStack.tpush(skUnknown)
+                          of opcPopG:
+                            let ibGKind = traceTypeStack.tpop().kindToTypeId
+                            npopG(jit.a, jitImmortalStr(
+                              cCached.getArg1Str(cpc, callee.tp.chunk)),
+                              cast[pointer](jitBridgePopG), ibGKind)
+                          of opcAddI:
+                            naddI(jit.a)
+                            traceTypeStack.tpopN(2)
+                            traceTypeStack.tpush(skInt)
+                          of opcSubI:
+                            nsubI(jit.a)
+                            traceTypeStack.tpopN(2)
+                            traceTypeStack.tpush(skInt)
+                          of opcMultI:
+                            nmulI(jit.a)
+                            traceTypeStack.tpopN(2)
+                            traceTypeStack.tpush(skInt)
+                          of opcDivI:
+                            ndivI(jit.a)
+                            traceTypeStack.tpopN(2)
+                            traceTypeStack.tpush(skInt)
+                          of opcModI:
+                            nmodI(jit.a)
+                            traceTypeStack.tpopN(2)
+                            traceTypeStack.tpush(skInt)
+                          of opcNegI:
+                            nnegI(jit.a)
+                            discard traceTypeStack.tpop()
+                            traceTypeStack.tpush(skInt)
+                          of opcEqI:
+                            neqI(jit.a)
+                            traceTypeStack.tpopN(2)
+                            traceTypeStack.tpush(skBool)
+                          of opcLessI:
+                            nlessI(jit.a)
+                            traceTypeStack.tpopN(2)
+                            traceTypeStack.tpush(skBool)
+                          of opcGreaterI:
+                            ngreaterI(jit.a)
+                            traceTypeStack.tpopN(2)
+                            traceTypeStack.tpush(skBool)
+                          of opcInvB:
+                            ninvB(jit.a)
+                            discard traceTypeStack.tpop()
+                            traceTypeStack.tpush(skBool)
+                          of opcDiscard:
+                            let ibN = cCached.getArg1Int(cpc).int
+                            let ibM = min(ibN, traceTypeStack.len)
+                            if ibM > 0:
+                              ndiscard(jit.a, ibM)
+                              traceTypeStack.tpopN(ibM)
+                          of opcPushF:
+                            npushF(jit.a,
+                              cast[int64](cCached.getArg1Float(cpc)))
+                            traceTypeStack.tpush(skFloat)
+                          of opcNegF:
+                            let ibFNK = traceTypeStack.tpop()
+                            traceTypeStack.tpush(skFloat)
+                            nfloatNeg(jit.a, jitFloatNeg,
+                              ibFNK.kindToTypeId)
+                          of opcAddF, opcSubF, opcMultF, opcDivF,
+                              opcEqF, opcLessF, opcGreaterF:
+                            let ibFBFn = case cOps[cpc]
+                              of opcAddF: jitFloatAdd
+                              of opcSubF: jitFloatSub
+                              of opcMultF: jitFloatMul
+                              of opcDivF: jitFloatDiv
+                              of opcEqF: jitFloatEq
+                              of opcLessF: jitFloatLess
+                              else: jitFloatGreater
+                            let ibFBK = traceTypeStack.tpop()
+                            let ibFAK = traceTypeStack.tpop()
+                            if cOps[cpc] in {opcEqF, opcLessF, opcGreaterF}:
+                              traceTypeStack.tpush(skBool)
+                            else:
+                              traceTypeStack.tpush(skFloat)
+                            nfloatBinop(jit.a, ibFBFn,
+                              ibFAK.kindToTypeId or (ibFBK.kindToTypeId shl 8))
+                          of opcNoop:
+                            discard
+                          of opcCallD:
+                            var ibCal = resolveCallTarget(vm, callee.tp,
+                              cCached, cpc, cCached.arg2[cpc].int)
+                            if ibCal.tp == nil:
+                              jit.a.execBuf.destroy()
+                              return nil
+                            let ibN = ibCal.nArgs
+                            var ibKinds = newSeq[int32](ibN)
+                            for ibK in 0 ..< ibN:
+                              ibKinds[ibN - 1 - ibK] =
+                                traceTypeStack.tpop().kindToTypeId
+                            var ibKindOk = true
+                            for ibK in ibKinds:
+                              if ibK != tyInt.int32 and
+                                  ibK != tyBool.int32 and
+                                  ibK != tyFloat.int32 and
+                                  ibK != tyAny.int32:
+                                ibKindOk = false
+                            let ibFn = intrinsicBridgeFor(ibCal.tp.name)
+                            if ibKindOk and ibFn.fn != nil:
+                              if ibN == 2:
+                                nfloatBinop(jit.a, ibFn.fn,
+                                  ibKinds[0] or (ibKinds[1] shl 8))
+                              else:
+                                nfloatNeg(jit.a, ibFn.fn, ibKinds[0])
+                              traceTypeStack.tpush(ibFn.resKind)
+                            else:
+                              # Ref-typed operand: exact generic bridge
+                              # inline — the trace keeps compiling, only
+                              # this inner call stays slow.
+                              let ibTypes = jitImmortalTypes(ibKinds)
+                              if ibN > 0:
+                                emitCallArgsNim(jit.a, ibN)
+                                ncallInvokeTyped(jit.a, ibN,
+                                  cCached.arg2[cpc].int,
+                                  ibCal.bridgeFn, ibTypes, ibCal.procRef)
+                                ncallFinish(jit.a, jitCallDropBytes(ibN))
+                              else:
+                                ncallAlloc(jit.a, 0)
+                                ncallInvokeTyped(jit.a, 0,
+                                  cCached.arg2[cpc].int,
+                                  ibCal.bridgeFn, ibTypes, ibCal.procRef)
+                                ncallFinish(jit.a, 0)
+                              if ibCal.tp != nil:
+                                traceTypeStack.tpush(
+                                  ibCal.tp.procResultKind)
+                              else:
+                                traceTypeStack.tpush(skUnknown)
+                          else:
+                            # Unreachable when validation is right (every
+                            # emitted op passed the leaf gate); fail the
+                            # trace instead of dropping an op silently.
+                            trace.failKind = tfOpcode
+                            jit.a.execBuf.destroy()
+                            return nil
+                        # Terminal ReturnVal's value and kind sit on top
+                        # from the body ops — nothing to emit, and the
+                        # frame need is the max over inlined sites.
+                        inlineMax = max(inlineMax,
+                          maxLocalFor(cCached, callee.tp.paramCount))
+                        when defined(vancodeJitLog):
+                          stderr.writeLine("[jit] trace inline ",
+                            callee.tp.name, " ops=", cFirstRet - cStart)
+                        inlDidInline = true
+                if inlDidInline:
+                  continue
                 if not callee.hasResult:
                   # Void call followed by Discard (see above): suppress the
                   # Discard, which has no native analogue.
@@ -1872,6 +2170,7 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
         patchSelfCalls(codeBuf, selfHoles)
         jitTrackCodeBuf(codeBuf.mem, codeBuf.length)
         jitTrackNimBuf(codeBuf)
+        trace.inlineFrameMax = inlineMax
         when defined(vancodeJitLog):
           var opDump = ""
           for p in trace.pcs: opDump.add " " & $cached.opcodes[p]

@@ -50,6 +50,11 @@ type
       ## table per lap. Filled by compileTraceNim; empty unless every
       ## write site provably stores an int and the trace has no calls.
       ## The VM guards the int entry type and syncs in/out per trace run.
+    inlineFrameMax*: int  # scratch native-frame slots past the hoisted
+      ## region for inlined leaf calls, shared by all inline sites in the
+      ## trace (each site reuses [base .. base+inlineFrameMax) sequentially;
+      ## values never carry across sites). Filled by compileTraceNim as the
+      ## max frame need over inlined sites (0 when nothing inlined).
 
   TraceExitReason* = enum
     terNormal

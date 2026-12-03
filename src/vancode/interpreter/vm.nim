@@ -1163,7 +1163,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                   " locals=", entry.numLocals)
               let numLocals = entry.numLocals
               let numHoisted = entry.hoisted.len
-              let frameSize = numLocals + numHoisted
+              let frameSize = numLocals + numHoisted + entry.inlineSlots
               var entryKindsMatch = entry.entryKinds.len == numLocals
               if entryKindsMatch:
                 for i in 0..<numLocals:
@@ -1206,6 +1206,11 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
               else:
                 if traceFlatLocals.len < frameSize:
                   traceFlatLocals = newSeq[int64](max(frameSize, 1))
+                # Inlined-leaf scratch slots carry nothing across laps or
+                # runs (each inline writes params before reading): zero
+                # them for determinism, like a fresh method frame.
+                for i in numLocals + numHoisted ..< frameSize:
+                  traceFlatLocals[i] = 0
                 var traceOrigTypes = newSeq[TypeId](numLocals)
                 for i in 0..<numLocals:
                   let idx = stackBottom + i
@@ -1338,7 +1343,8 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                   numLocals: traceNumLocals,
                   chunk: cast[pointer](currentChunk),
                   entryKinds: traceBuf.initLocalKinds,
-                  hoisted: traceBuf.hoistedGlobals))
+                  hoisted: traceBuf.hoistedGlobals,
+                  inlineSlots: traceBuf.inlineFrameMax))
               else:
                 # Stable compile failures (unsupported opcode in the loop
                 # body, resource exhaustion): every recording of this loop
