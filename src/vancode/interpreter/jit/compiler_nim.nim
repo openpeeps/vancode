@@ -950,6 +950,52 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             # iteration), bridge otherwise. Inlining removes the per-call
             # frame/bridge round trip; locals remap above the caller's.
             #
+            # Guarded raw lanes (x64): int pairs for `+`/`==`/`!=` and
+            # float pairs for `-`/`*`/`/`/`<`/`>` skip even the intrinsic
+            # call (see the emitters for the exactness contracts). Placed
+            # before the intrinsics so covered sites never emit the call;
+            # everything else falls through unchanged. Both lanes carry
+            # x64 and ARM64 backends (selected inside the emitters).
+            if callee.tp != nil and callee.tp.kind == pkForeign and
+                callee.hasResult and callee.nArgs == 2:
+              if callee.tp.name in ["jsAdd", "jsadd",
+                  "jsEq", "jseq", "==", "jsNe", "jsne", "!="] and
+                  dynIntLaneKindOk(callArgKinds[0]) and
+                  dynIntLaneKindOk(callArgKinds[1]):
+                let dlCmp = callee.tp.name in ["jsEq", "jseq", "==",
+                  "jsNe", "jsne", "!="]
+                let dlNe = callee.tp.name in ["jsNe", "jsne", "!="]
+                emitDynIntLane(jit.a, dlCmp, dlNe, targetProcId.int32,
+                  callee.bridgeFn, callTypes, callee.procRef,
+                  callArgKinds[0], callArgKinds[1], pc)
+                dec stackDepth
+                typeStack.tpush(callee.tp.procResultKind)
+                continue
+              if callee.tp.name in ["jsSub", "jssub", "jsMul", "jsmul",
+                  "jsDiv", "jsdiv", "jsLt", "jslt", "jsGt", "jsgt"] and
+                  dynFloatLaneKindOk(callArgKinds[0]) and
+                  dynFloatLaneKindOk(callArgKinds[1]):
+                let dlOp: int32 = case callee.tp.name
+                  of "jsSub", "jssub": 0
+                  of "jsMul", "jsmul": 1
+                  of "jsDiv", "jsdiv": 2
+                  of "jsLt", "jslt": 3
+                  else: 4
+                let dlFn = case callee.tp.name
+                  of "jsSub", "jssub": cast[pointer](jitArithSub)
+                  of "jsMul", "jsmul": cast[pointer](jitArithMul)
+                  of "jsDiv", "jsdiv": cast[pointer](jitArithDiv)
+                  of "jsLt", "jslt": cast[pointer](jitCmpLt)
+                  else: cast[pointer](jitCmpGt)
+                emitDynFloatLane(jit.a, dlOp, dlFn,
+                  callArgKinds[0] or (callArgKinds[1] shl 8), pc)
+                dec stackDepth
+                if callee.tp.name in ["jsLt", "jslt", "jsGt", "jsgt"]:
+                  typeStack.tpush(skBool)
+                else:
+                  typeStack.tpush(skFloat)
+                continue
+            #
             # Float-declared host arithmetic (`jsSub/jsMul/jsDiv/jsMod`)
             # over provably non-ref operands skips even the bridge: ints,
             # bools and floats convert exactly like the host's jsToNum,
@@ -1280,28 +1326,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 # interpreter instead of miscompiling the call.
                 jit.a.execBuf.destroy()
                 return nil
-              # Guarded int lane for dynamic `+`/`==`/`!=` (x64): int pairs
-              # skip the bridge call entirely; everything else runs the
-              # exact bridge (see emitDynIntLane). Covers the hot integer
-              # arithmetic/compares (churn, counters) with no behavior
-              # change: overflow/strings/floats/bools/nil all fall back.
-              var dynLane = false
-              when defined(amd64):
-                if callee.tp.kind == pkForeign and callee.hasResult and
-                    callee.nArgs == 2 and
-                    callee.tp.name in ["jsAdd", "jsadd",
-                      "jsEq", "jseq", "==", "jsNe", "jsne", "!="] and
-                    dynIntLaneKindOk(callArgKinds[0]) and
-                    dynIntLaneKindOk(callArgKinds[1]):
-                  dynLane = true
-              if dynLane:
-                let dlCmp = callee.tp.name in ["jsEq", "jseq", "==",
-                  "jsNe", "jsne", "!="]
-                let dlNe = callee.tp.name in ["jsNe", "jsne", "!="]
-                emitDynIntLane(jit.a, dlCmp, dlNe, targetProcId.int32,
-                  callee.bridgeFn, callTypes, callee.procRef,
-                  callArgKinds[0], callArgKinds[1], pc)
-              elif callee.nArgs > 0:
+              if callee.nArgs > 0:
                 emitCallArgsNim(jit.a, callee.nArgs)
                 ncallInvokeTyped(jit.a, callee.nArgs, targetProcId,
                   callee.bridgeFn, callTypes, callee.procRef)
@@ -2023,6 +2048,48 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                   tCallArgKinds[callee.nArgs - 1 - k] =
                     traceTypeStack.tpop().kindToTypeId
                 let tCallTypes = jitImmortalTypes(tCallArgKinds)
+                # Guarded raw lanes: same contract as the method
+                # compiler above — int pairs for `+`/`==`/`!=`, float pairs
+                # for `-`/`*`/`/`/`<`/`>`. Placed before the intrinsics so
+                # covered sites never emit the per-lap call. Both lanes
+                # carry x64 and ARM64 backends (selected in the emitters).
+                if callee.tp.kind == pkForeign and callee.hasResult and
+                    callee.nArgs == 2:
+                  if callee.tp.name in ["jsAdd", "jsadd",
+                      "jsEq", "jseq", "==", "jsNe", "jsne", "!="] and
+                      dynIntLaneKindOk(tCallArgKinds[0]) and
+                      dynIntLaneKindOk(tCallArgKinds[1]):
+                    let dlCmp = callee.tp.name in ["jsEq", "jseq", "==",
+                      "jsNe", "jsne", "!="]
+                    let dlNe = callee.tp.name in ["jsNe", "jsne", "!="]
+                    emitDynIntLane(jit.a, dlCmp, dlNe, targetProc.int32,
+                      callee.bridgeFn, tCallTypes, callee.procRef,
+                      tCallArgKinds[0], tCallArgKinds[1], pc)
+                    traceTypeStack.tpush(callee.tp.procResultKind)
+                    continue
+                  if callee.tp.name in ["jsSub", "jssub", "jsMul", "jsmul",
+                      "jsDiv", "jsdiv", "jsLt", "jslt", "jsGt", "jsgt"] and
+                      dynFloatLaneKindOk(tCallArgKinds[0]) and
+                      dynFloatLaneKindOk(tCallArgKinds[1]):
+                    let dlOp: int32 = case callee.tp.name
+                      of "jsSub", "jssub": 0
+                      of "jsMul", "jsmul": 1
+                      of "jsDiv", "jsdiv": 2
+                      of "jsLt", "jslt": 3
+                      else: 4
+                    let dlFn = case callee.tp.name
+                      of "jsSub", "jssub": cast[pointer](jitArithSub)
+                      of "jsMul", "jsmul": cast[pointer](jitArithMul)
+                      of "jsDiv", "jsdiv": cast[pointer](jitArithDiv)
+                      of "jsLt", "jslt": cast[pointer](jitCmpLt)
+                      else: cast[pointer](jitCmpGt)
+                    emitDynFloatLane(jit.a, dlOp, dlFn,
+                      tCallArgKinds[0] or (tCallArgKinds[1] shl 8), pc)
+                    if callee.tp.name in ["jsLt", "jslt", "jsGt", "jsgt"]:
+                      traceTypeStack.tpush(skBool)
+                    else:
+                      traceTypeStack.tpush(skFloat)
+                    continue
                 # Same allocation-free intrinsics as the method compiler
                 # (see intrinsicForCall): a bridged host call per lap
                 # costs ~10x an inline float op.
@@ -2334,27 +2401,11 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                   if crossNext < trace.pcs.len and
                       cached.opcodes[trace.pcs[crossNext]] == opcDiscard:
                     skipDiscardAt = trace.pcs[crossNext]
-                # Guarded int lane for dynamic `+`/`==`/`!=` (same contract
-                # as the method compiler above): int pairs skip the per-lap
-                # bridge call; everything else runs the exact bridge.
-                var tDynLane = false
-                when defined(amd64):
-                  if callee.tp != nil and
-                      callee.tp.kind == pkForeign and callee.hasResult and
-                      callee.nArgs == 2 and
-                      callee.tp.name in ["jsAdd", "jsadd",
-                        "jsEq", "jseq", "==", "jsNe", "jsne", "!="] and
-                      dynIntLaneKindOk(tCallArgKinds[0]) and
-                      dynIntLaneKindOk(tCallArgKinds[1]):
-                    tDynLane = true
-                if tDynLane:
-                  let dlCmp = callee.tp.name in ["jsEq", "jseq", "==",
-                    "jsNe", "jsne", "!="]
-                  let dlNe = callee.tp.name in ["jsNe", "jsne", "!="]
-                  emitDynIntLane(jit.a, dlCmp, dlNe, targetProc.int32,
-                    callee.bridgeFn, tCallTypes, callee.procRef,
-                    tCallArgKinds[0], tCallArgKinds[1], pc)
-                elif callee.nArgs > 0:
+                # Guarded dynamic lanes live before the intrinsic block above
+                # (int lanes for `+`/`==`/`!=`, float lanes for `-`/`*`/`/`
+                # /`<`/`>`); reaching here means the guards declined, so
+                # emit the exact bridge.
+                if callee.nArgs > 0:
                   emitCallArgsNim(jit.a, callee.nArgs)
                   ncallInvokeTyped(jit.a, callee.nArgs, targetProc,
                     callee.bridgeFn, tCallTypes, callee.procRef)
