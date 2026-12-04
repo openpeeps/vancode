@@ -15,6 +15,7 @@ import std/[tables, sysatomics, critbits, hashes, math, strutils]
 import dynasm
 import ./emit_nim
 import ./jit_values
+import ./jit_layout
 export jit_values
 import ../[vm, value, chunk]
 
@@ -119,6 +120,134 @@ proc findJitForeignFast*(name: string, argc: int): pointer =
   if (name, -1) in jitForeignFastTable:
     return jitForeignFastTable[(name, -1)].bridgeFn
   nil
+
+proc emitDynIntLane*(a: var Assembler, isCmp, isNe: bool, procId: int32,
+    bridgeFn, typesPtr, procRef: pointer, k0, k1: int32, pc: int) =
+  ## Guarded int lane for dynamic `jsAdd`/`jsEq`/`jsNe` (x64): both
+  ## operands resolve to ints exactly like the bridges (tagged `tyInt`,
+  ## or raw with int/any static kinds — see `dynIntLaneKindOk`), then a
+  ## raw add (with overflow fallback) or compare, pushing a raw int/bool.
+  ## Anything else (strings, floats, bools, nil, exotic) falls back to
+  ## the exact bridge below, so behavior never diverges. Net stack
+  ## effect -1 (pops 2, pushes 1). Labels are pc-suffixed.
+  ## ARM64 keeps the exact bridge (no lane): correct, merely slower.
+  let slowLbl = "dlS" & $pc
+  let doneLbl = "dlD" & $pc
+  when defined(amd64):
+    let bRawL = "dlbR" & $pc
+    let bOkL = "dlbO" & $pc
+    let aRawL = "dlaR" & $pc
+    let aOkL = "dlaO" & $pc
+    let ringBase = jitRingBase()
+    let epochBase = jitRingEpochBase()
+    dynasm a:
+      arch x64
+      # Resolve b (top) to r12: tagged must be tyInt, raw is trusted
+      # int by the static gate (see dynIntLaneKindOk).
+      mov r12, [rsp]
+      mov rax, r12
+      `shr` rax, 32
+      test eax, eax
+      jz fwd(bRawL)
+      mov ecx, r12d
+      `and` ecx, jitRingMask
+      `shl` rcx, 3
+      movabs r8, ringBase
+      add r8, rcx
+      mov r9, [r8]
+      `shr` rcx, 1
+      movabs r8, epochBase
+      add r8, rcx
+      cmp [r8], eax
+      jne fwd(slowLbl)
+      test r9, r9
+      jz fwd(slowLbl)
+      mov rax, [r9]
+      cmp rax, tyInt
+      jne fwd(slowLbl)
+      mov r12, [r9 + offValObj]
+      jmp fwd(bOkL)
+    a.localLabel(bRawL)
+    dynasm a:
+      arch x64
+      # b stays raw (r12); fall through to resolve a.
+    a.localLabel(bOkL)
+    dynasm a:
+      arch x64
+      # Resolve a ([rsp+8]) to r11 the same way.
+      mov r11, [rsp + 8]
+      mov rax, r11
+      `shr` rax, 32
+      test eax, eax
+      jz fwd(aRawL)
+      mov ecx, r11d
+      `and` ecx, jitRingMask
+      `shl` rcx, 3
+      movabs r8, ringBase
+      add r8, rcx
+      mov r9, [r8]
+      `shr` rcx, 1
+      movabs r8, epochBase
+      add r8, rcx
+      cmp [r8], eax
+      jne fwd(slowLbl)
+      test r9, r9
+      jz fwd(slowLbl)
+      mov rax, [r9]
+      cmp rax, tyInt
+      jne fwd(slowLbl)
+      mov r11, [r9 + offValObj]
+      jmp fwd(aOkL)
+    a.localLabel(aRawL)
+    dynasm a:
+      arch x64
+      # a stays raw (r11); fall through to the ALU.
+    a.localLabel(aOkL)
+    if isCmp:
+      if isNe:
+        dynasm a:
+          arch x64
+          # int64 compare, flipped (exact for ints).
+          cmp r11, r12
+          setne al
+          movzx eax, al
+          add rsp, 16
+          push rax
+          jmp fwd(doneLbl)
+      else:
+        dynasm a:
+          arch x64
+          # int64 compare (exact for ints, like the host's tyInt case).
+          cmp r11, r12
+          sete al
+          movzx eax, al
+          add rsp, 16
+          push rax
+          jmp fwd(doneLbl)
+    else:
+      dynasm a:
+        arch x64
+        # int64 add with overflow fallback (overflow computes the float
+        # fallback in the bridge, exactly like fastAdd).
+        mov rax, r11
+        add rax, r12
+        jo fwd(slowLbl)
+        add rsp, 16
+        push rax
+        jmp fwd(doneLbl)
+    a.localLabel(slowLbl)
+    # Exact fallback: the callee's own bridge (fastAdd for jsAdd, the
+    # generic bridge for Eq/Ne) with identical arg resolution, so every
+    # exotic shape (strings, floats, bools, nil, overflow) behaves
+    # exactly as before — the lane only skips the call on int pairs.
+    emitCallArgsNim(a, 2)
+    ncallInvokeTyped(a, 2, procId, bridgeFn, typesPtr, procRef)
+    ncallFinish(a, jitCallDropBytes(2))
+    a.localLabel(doneLbl)
+  else:
+    emitCallArgsNim(a, 2)
+    ncallInvokeTyped(a, 2, procId, bridgeFn, typesPtr, procRef)
+    ncallFinish(a, jitCallDropBytes(2))
 
 proc jitFillTmpBuf*(arr: ptr UncheckedArray[int64], argc: int32,
     argTypes: ptr int32) =

@@ -14,8 +14,16 @@ import pkg/voodoo/extensibles
 import dynasm
 
 import ./compiler_bridge, ./emit_nim, ./host_emit
-import ./trace_types, ./trace_cache
+import ./trace_types, ./trace_cache, ./jit_layout
 import ../[vm, value, chunk]
+
+proc dynIntLaneKindOk*(k: int32): bool {.inline.} =
+  ## Static-kind gate for the dynamic-int lanes (mirrors the bridge
+  ## bit-for-bit): raw slots count as int only with int/any kinds (a raw
+  ## bool/float/ref with its own kind goes slow); tagged slots are
+  ## validated at runtime (must be `tyInt`), so any static kind is fine
+  ## for them — the gate only licenses the raw case.
+  k == tyInt.int32 or k == tyAny.int32
 
 proc jitNimSupported*(oc: Opcode): bool =
   ## Allowlist for the pure-Nim proc compiler: the same opcode set the
@@ -1272,7 +1280,28 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 # interpreter instead of miscompiling the call.
                 jit.a.execBuf.destroy()
                 return nil
-              if callee.nArgs > 0:
+              # Guarded int lane for dynamic `+`/`==`/`!=` (x64): int pairs
+              # skip the bridge call entirely; everything else runs the
+              # exact bridge (see emitDynIntLane). Covers the hot integer
+              # arithmetic/compares (churn, counters) with no behavior
+              # change: overflow/strings/floats/bools/nil all fall back.
+              var dynLane = false
+              when defined(amd64):
+                if callee.tp.kind == pkForeign and callee.hasResult and
+                    callee.nArgs == 2 and
+                    callee.tp.name in ["jsAdd", "jsadd",
+                      "jsEq", "jseq", "==", "jsNe", "jsne", "!="] and
+                    dynIntLaneKindOk(callArgKinds[0]) and
+                    dynIntLaneKindOk(callArgKinds[1]):
+                  dynLane = true
+              if dynLane:
+                let dlCmp = callee.tp.name in ["jsEq", "jseq", "==",
+                  "jsNe", "jsne", "!="]
+                let dlNe = callee.tp.name in ["jsNe", "jsne", "!="]
+                emitDynIntLane(jit.a, dlCmp, dlNe, targetProcId.int32,
+                  callee.bridgeFn, callTypes, callee.procRef,
+                  callArgKinds[0], callArgKinds[1], pc)
+              elif callee.nArgs > 0:
                 emitCallArgsNim(jit.a, callee.nArgs)
                 ncallInvokeTyped(jit.a, callee.nArgs, targetProcId,
                   callee.bridgeFn, callTypes, callee.procRef)
@@ -2305,7 +2334,27 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                   if crossNext < trace.pcs.len and
                       cached.opcodes[trace.pcs[crossNext]] == opcDiscard:
                     skipDiscardAt = trace.pcs[crossNext]
-                if callee.nArgs > 0:
+                # Guarded int lane for dynamic `+`/`==`/`!=` (same contract
+                # as the method compiler above): int pairs skip the per-lap
+                # bridge call; everything else runs the exact bridge.
+                var tDynLane = false
+                when defined(amd64):
+                  if callee.tp != nil and
+                      callee.tp.kind == pkForeign and callee.hasResult and
+                      callee.nArgs == 2 and
+                      callee.tp.name in ["jsAdd", "jsadd",
+                        "jsEq", "jseq", "==", "jsNe", "jsne", "!="] and
+                      dynIntLaneKindOk(tCallArgKinds[0]) and
+                      dynIntLaneKindOk(tCallArgKinds[1]):
+                    tDynLane = true
+                if tDynLane:
+                  let dlCmp = callee.tp.name in ["jsEq", "jseq", "==",
+                    "jsNe", "jsne", "!="]
+                  let dlNe = callee.tp.name in ["jsNe", "jsne", "!="]
+                  emitDynIntLane(jit.a, dlCmp, dlNe, targetProc.int32,
+                    callee.bridgeFn, tCallTypes, callee.procRef,
+                    tCallArgKinds[0], tCallArgKinds[1], pc)
+                elif callee.nArgs > 0:
                   emitCallArgsNim(jit.a, callee.nArgs)
                   ncallInvokeTyped(jit.a, callee.nArgs, targetProc,
                     callee.bridgeFn, tCallTypes, callee.procRef)
