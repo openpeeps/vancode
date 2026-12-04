@@ -1723,9 +1723,16 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
   # fall-through ops from the missing target to the rejoin already in
   # the trace, so the window compiles exactly as if the recorder had
   # captured the other arm (same linear type-walk posture, same labels;
-  # inserted ops address the same frame). Expression diamonds (arms with
-  # net stack effects) still fail at the balance check, nested branches
-  # and exits give up here — only a straight-line rejoin completes.
+  # inserted ops address the same frame).
+  # Phi-merge validation (see the emission loop): each completion is a
+  # (branch, armB start, rejoin) index triple. The emitter snapshots the
+  # branch-point state and requires both arms to leave it unchanged
+  # modulo the taken-path condition pop — i.e. the join observes the
+  # same depth, kinds and locals on both runtime paths. Statement
+  # diamonds satisfy this; anything else (expression arms, divergent
+  # local writes, nested control flow in the tail) fails safe (tfShape).
+  var completeTriples: seq[(int, int, int)] = @[]
+  var insFlags = newSeq[bool](trace.pcs.len)
   block completeDiamonds:
     var rounds = 0
     var progressed = true
@@ -1749,8 +1756,15 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
         for _ in 0 ..< 32:
           if w < 0 or w >= cached.opcodes.len: break
           var inPcs = false
-          for tp in trace.pcs:
-            if tp == w: inPcs = true; break
+          var wInserted = false
+          for ti, tp in trace.pcs:
+            if tp == w:
+              # Rejoining inside another completion's inserted arm would
+              # nest diamonds — leave those windows to the recorder.
+              if ti < insFlags.len and insFlags[ti]: wInserted = true
+              else: inPcs = true
+              break
+          if wInserted: break
           for wp in walk:
             if wp == w: inPcs = true; break
           if inPcs:
@@ -1766,15 +1780,24 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
         if not ok or walk.len == 0: continue
         # Insert in execution order: right before the rejoin point, which
         # must follow the branch (a backward rejoin is a loop, not a
-        # diamond — leave it to the recorder).
+        # diamond — leave it to the recorder). The rejoin itself must
+        # not sit inside a previous insertion either.
         var atPos = -1
         for j, tp in trace.pcs:
           if tp == w: atPos = j; break
         if atPos < 0 or atPos <= i: continue
+        if atPos < insFlags.len and insFlags[atPos]: continue
         var k = 0
         for wp in walk:
           trace.pcs.insert(wp, atPos + k)
+          insFlags.insert(true, atPos + k)
           inc k
+        # Shift previously recorded triples past the insertion.
+        for t in completeTriples.mitems:
+          if t[0] >= atPos: t[0] += k
+          if t[1] >= atPos: t[1] += k
+          if t[2] >= atPos: t[2] += k
+        completeTriples.add((i, atPos, atPos + k))
         progressed = true
         break
 
@@ -1911,6 +1934,31 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
     for k in trace.initLocalKinds:
       traceLocalTypes.add(kindFromTypeId(k))
     var needRetry = false
+    # Phi-merge snapshots for statically completed diamonds, taken at
+    # each completion's branch (see completeDiamonds above). Both arms
+    # must leave the branch-point state unchanged modulo the taken-path
+    # condition pop — i.e. the join observes the same depth, kinds and
+    # locals on both runtime paths. Any divergence fails the trace.
+    type MergeSnap = tuple[branch: int, depth: int, kinds: seq[SlotKind],
+      locals: seq[SlotKind], rejoin: int]
+    var mergeSnaps: seq[MergeSnap] = @[]
+    template mergeMatches(sn: MergeSnap): bool =
+      ## Join state equals branch state minus the taken-path condition
+      ## (same depth, kinds, and locals modulo unknown padding).
+      var okM = traceTypeStack.len == sn.depth - 1 and
+        traceTypeStack.len == sn.kinds.len - 1 and
+        sn.kinds.len == sn.depth
+      if okM:
+        for i in 0 ..< traceTypeStack.len:
+          if traceTypeStack[i] != sn.kinds[i]: okM = false; break
+      if okM:
+        let nL = max(sn.locals.len, traceLocalTypes.len)
+        for i in 0 ..< nL:
+          let ka = if i < sn.locals.len: sn.locals[i] else: skUnknown
+          let kb = if i < traceLocalTypes.len: traceLocalTypes[i]
+            else: skUnknown
+          if ka != kb: okM = false; break
+      okM
     block emitOnce:
       try:
         nprologue(jit.a)
@@ -1924,8 +1972,35 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
         # live machine slot (or underflow into the saved frame) once per
         # lap, so void calls suppress the immediately following Discard.
         var skipDiscardAt = -1
-        for pc in trace.pcs:
+        for emitIdx, pc in trace.pcs:
           let oc = cached.opcodes[pc]
+
+          # Phi-merge validation for statically completed diamonds.
+          # Snapshot at the branch; both the inserted arm's start and
+          # the rejoin must show the branch state minus the taken-path
+          # condition. Rejoins validate (and pop) before branches push,
+          # so adjacent and nested diamonds stack correctly; any
+          # disorder or mismatch fails the trace.
+          for (bbi, bnd, rjn) in completeTriples:
+            if rjn == emitIdx:
+              if mergeSnaps.len == 0 or mergeSnaps[^1].branch != bbi or
+                  mergeSnaps[^1].rejoin != rjn or
+                  not mergeMatches(mergeSnaps[^1]):
+                trace.failKind = tfShape
+                jit.a.execBuf.destroy()
+                return nil
+              discard mergeSnaps.pop()
+          for (bbi, bnd, rjn) in completeTriples:
+            if bbi == emitIdx:
+              mergeSnaps.add((bbi, traceTypeStack.len,
+                traceTypeStack[0..^1], traceLocalTypes[0..^1], rjn))
+          for (bbi, bnd, rjn) in completeTriples:
+            if bnd == emitIdx:
+              if mergeSnaps.len == 0 or mergeSnaps[^1].branch != bbi or
+                  not mergeMatches(mergeSnaps[^1]):
+                trace.failKind = tfShape
+                jit.a.execBuf.destroy()
+                return nil
 
           if pc in labelForTarget and labelForTarget[pc] notin definedLabels:
             definedLabels.add(labelForTarget[pc])
