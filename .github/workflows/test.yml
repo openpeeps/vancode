@@ -5,13 +5,11 @@ on:
       - LICENSE
       - README.*
       - examples
-      - .github/workflows
   pull_request:
     paths-ignore:
       - LICENSE
       - README.*
       - examples
-      - .github/workflows
 jobs:
   test:
     uses: nimbase/setup-nim-action/.github/workflows/test_clue.yml@main
