@@ -40,6 +40,30 @@ proc detectRecursiveAndCompile*(vm: Vm; enableJit: bool = true) =
               let fn = cast[JitFn](code)
               let resultI = fn(addr flatLocals[0], argc.cint)
               result = initValue(resultI)
+        elif cached != nil and isDynamicFibShape(vm, p, cached):
+          # Dynamic fib (jsSub/jsAdd/lt shape): same iterative code, but
+          # guarded — only single int args below the overflow boundary
+          # take it (exact: the host's int path computes the same sums).
+          # Anything else (floats, strings, huge ints, wrong arity) runs
+          # the exact generic compile, so behavior never diverges.
+          let genericFn = compileProc(vm, p)
+          if genericFn == nil:
+            continue
+          let code = compileRecursiveIterativeNim(cached)
+          if code == nil:
+            continue
+          let nLocals = p.paramCount
+          type JitFn = proc (locals: ptr int64, count: cint): int64 {.cdecl.}
+          p.jitForeign = proc (args: StackView, argc: int): Value {.closure.} =
+            if argc == nLocals and nLocals == 1 and args[0] != nil and
+                args[0].typeId == tyInt and args[0].intVal < 93:
+              var flatLocals = newSeq[int64](max(nLocals, 1))
+              flatLocals[0] = args[0].intVal
+              let fn = cast[JitFn](code)
+              let resultI = fn(addr flatLocals[0], argc.cint)
+              result = initValue(resultI)
+            else:
+              result = genericFn(args, argc)
 
 proc installJit*(vm: Vm) =
   globalBackend = cast[pointer](1)

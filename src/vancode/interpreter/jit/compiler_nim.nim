@@ -1372,6 +1372,183 @@ proc hasBinaryRecursiveArith*(cached: CachedOps, selfId: int): bool =
     if oc[i] == opcSubI: hasSub = true
   result = hasAdd and hasSub
 
+proc isDynamicFibShape*(vm: Vm, theProc: Proc,
+    cached: CachedOps): bool =
+  ## Strict syntactic fib detector for *dynamically-typed* bodies (static
+  ## `AddI`/`SubI` shapes are owned by `hasBinaryRecursiveArith`): exactly
+  ## `return n < 2 ? n : fib(n-1) + fib(n-2)` lowered with dynamic host
+  ## calls — base compare (`jsLt 2` or `jsLe 1`), two self-calls with
+  ## `jsSub 1` / `jsSub 2` args in either order, and one `jsAdd` combining
+  ## them, with the false/true branches landing in the else cleanup and
+  ## at the return. Anything else fails open (no fast path). Sound
+  ## together with the runtime int+range guard at the call site.
+  if theProc == nil or cached == nil: return false
+  if theProc.paramCount != 1: return false
+  let oc = cached.opcodes
+  if oc.len < 15: return false
+  when defined(vancodeJitLog):
+    var dbg = ""
+    for i, o in oc:
+      dbg.add " " & $o
+      if o == opcCallD:
+        let tt = resolveCallTarget(vm, theProc, cached, i,
+          cached.arg2[i].int)
+        dbg.add "(" & (if tt.tp == nil: "nil" else: tt.tp.name) & ")"
+      if o in {opcJumpFwd, opcJumpFwdF, opcJumpFwdT, opcJumpBack}:
+        dbg.add "->" & $cached.jumpTargets[i]
+    stderr.writeLine("[jit] fibshape cand ", theProc.name, ":", dbg)
+  # Optional dead-init prologue (pushX; popL s with s never touched
+  # again), mirroring the method JIT's inline check. The scan is bounded
+  # by the first return (like the method JIT): the dead epilogue past
+  # it may reference anything.
+  var cEnd = oc.len
+  while cEnd > 0 and oc[cEnd-1] in {opcDiscard, opcNoop}:
+    dec cEnd
+  var cFirstRet = -1
+  for cpc in 0 ..< cEnd:
+    if oc[cpc] in {opcReturnVal, opcReturnVoid}:
+      cFirstRet = cpc
+      break
+  var cStart = 0
+  block deadInit:
+    if oc.len < 2 or oc[0] notin {opcPushS, opcPushI, opcPushF,
+        opcPushTrue, opcPushFalse, opcPushNil}:
+      break deadInit
+    if oc[1] != opcPopL: break deadInit
+    let initSlot = cached.getArg1Int(1).int
+    for cpc in 2 ..< (if cFirstRet < 0: cEnd else: cFirstRet):
+      if oc[cpc] == opcPushL and
+          cached.getArg1Int(cpc).int == initSlot:
+        break deadInit
+      if oc[cpc] in {opcIncL, opcDecL} and
+          cached.getArg1Int(cpc).int == initSlot:
+        break deadInit
+    cStart = 2
+  # Cursor over the body; Noops are codegen padding and skipped inline
+  # at each step. PushL slots must all be the single param (0).
+  var pos = cStart
+  # Base: `n < 2` (jsLt 2) or `n <= 1` (jsLe 1); the constant selects
+  # the comparator.
+  var isLe = false
+  block basePush:
+    while pos < oc.len and oc[pos] == opcNoop: inc pos
+    if pos >= oc.len or oc[pos] != opcPushL or
+        cached.getArg1Int(pos).int != 0:
+      return false
+    inc pos
+  block baseConst:
+    while pos < oc.len and oc[pos] == opcNoop: inc pos
+    if pos >= oc.len or oc[pos] != opcPushI: return false
+    let bc = cached.getArg1Int(pos).int
+    if bc != 2 and bc != 1: return false
+    isLe = bc == 1
+    inc pos
+  block baseCmp:
+    while pos < oc.len and oc[pos] == opcNoop: inc pos
+    if pos >= oc.len or oc[pos] != opcCallD: return false
+    let t = resolveCallTarget(vm, theProc, cached, pos,
+      cached.arg2[pos].int)
+    if t.tp == nil or t.tp.kind != pkForeign or not t.hasResult or
+        t.tp.paramCount != 2:
+      return false
+    if isLe:
+      if t.tp.name != "jsLe" and t.tp.name != "jsle": return false
+    else:
+      if t.tp.name != "jsLt" and t.tp.name != "jslt": return false
+    inc pos
+  # Conditional jump over the true branch, with cleanup discards on
+  # both paths. The false branch must land in the else cleanup (the
+  # Discard or the recursive PushL right after it); the true branch
+  # must land at (or pad to) the return, skipping the whole step.
+  block jumpFwdF:
+    while pos < oc.len and oc[pos] == opcNoop: inc pos
+    if pos >= oc.len or oc[pos] != opcJumpFwdF: return false
+  let jFalseTgt = cached.jumpTargets[pos]
+  inc pos
+  block trueDiscard:
+    while pos < oc.len and oc[pos] == opcNoop: inc pos
+    if pos >= oc.len or oc[pos] != opcDiscard: return false
+    inc pos
+  block truePush:
+    while pos < oc.len and oc[pos] == opcNoop: inc pos
+    if pos >= oc.len or oc[pos] != opcPushL or
+        cached.getArg1Int(pos).int != 0:
+      return false
+    inc pos
+  block jumpFwd:
+    while pos < oc.len and oc[pos] == opcNoop: inc pos
+    if pos >= oc.len or oc[pos] != opcJumpFwd: return false
+  let jEndTgt = cached.jumpTargets[pos]
+  inc pos
+  block elseDiscard:
+    while pos < oc.len and oc[pos] == opcNoop: inc pos
+    if pos >= oc.len or oc[pos] != opcDiscard: return false
+    inc pos
+  let elseBranchIdx = pos
+  # The false branch lands in the else cleanup (that Discard or the
+  # recursive PushL right after it).
+  if jFalseTgt != elseBranchIdx - 1 and jFalseTgt != elseBranchIdx:
+    return false
+  # Recursive step: `fib(n-1) + fib(n-2)` in either order.
+  var consts: seq[int] = @[]
+  for _ in 0 ..< 2:
+    block recPush:
+      while pos < oc.len and oc[pos] == opcNoop: inc pos
+      if pos >= oc.len or oc[pos] != opcPushL or
+          cached.getArg1Int(pos).int != 0:
+        return false
+      inc pos
+    block recConst:
+      while pos < oc.len and oc[pos] == opcNoop: inc pos
+      if pos >= oc.len or oc[pos] != opcPushI: return false
+      let cv = cached.getArg1Int(pos).int
+      if cv != 1 and cv != 2: return false
+      consts.add(cv)
+      inc pos
+    block recSub:
+      while pos < oc.len and oc[pos] == opcNoop: inc pos
+      if pos >= oc.len or oc[pos] != opcCallD: return false
+      let t = resolveCallTarget(vm, theProc, cached, pos,
+        cached.arg2[pos].int)
+      if t.tp == nil or t.tp.kind != pkForeign or not t.hasResult or
+          t.tp.paramCount != 2 or
+          (t.tp.name != "jsSub" and t.tp.name != "jssub"):
+        return false
+      inc pos
+    block recSelf:
+      # Self-call: resolveCallTarget deliberately blanks these, so
+      # compare the target proc id directly.
+      while pos < oc.len and oc[pos] == opcNoop: inc pos
+      if pos >= oc.len or oc[pos] != opcCallD or
+          cached.arg2[pos].int != theProc.procId:
+        return false
+      inc pos
+  if not ((consts[0] == 1 and consts[1] == 2) or
+      (consts[0] == 2 and consts[1] == 1)):
+    return false
+  block addCall:
+    while pos < oc.len and oc[pos] == opcNoop: inc pos
+    if pos >= oc.len or oc[pos] != opcCallD: return false
+    let t = resolveCallTarget(vm, theProc, cached, pos,
+      cached.arg2[pos].int)
+    if t.tp == nil or t.tp.kind != pkForeign or not t.hasResult or
+        t.tp.paramCount != 2 or
+        (t.tp.name != "jsAdd" and t.tp.name != "jsadd"):
+      return false
+    inc pos
+  # The true-branch jump lands at (or pads to) the return; the return
+  # must be the first one in the body.
+  block retVal:
+    while pos < oc.len and oc[pos] == opcNoop: inc pos
+    if pos >= oc.len or oc[pos] != opcReturnVal: return false
+  if jEndTgt != pos and not (jEndTgt == pos - 1 and oc[pos - 1] == opcNoop):
+    return false
+  # No other returns may precede it (the template above consumed the
+  # whole body, so anything else would already have failed matching).
+  when defined(vancodeJitLog):
+    stderr.writeLine("[jit] fibshape MATCH ", theProc.name)
+  result = true
+
 proc compileRecursiveIterativeNim*(cached: CachedOps): pointer =
   var jit = initNimJit()
   try:
