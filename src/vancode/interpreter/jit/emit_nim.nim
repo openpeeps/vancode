@@ -1739,9 +1739,11 @@ proc ngetF*(a: var Assembler, slowFn: pointer, objKind: int32,
   ## while the bridge reproduces `opcGetF` exactly (arrays included).
   let slowLbl = "gfS" & $pc
   let doneLbl = "gfD" & $pc
+  let tagCheckLbl = "gfT" & $pc
   let slowAddr = cast[int64](slowFn)
   let ringBase = jitRingBase()
   let epochBase = jitRingEpochBase()
+  let intOnlyK = arrIntOnly.int
   when defined(amd64):
     dynasm a:
       arch x64
@@ -1780,8 +1782,26 @@ proc ngetF*(a: var Assembler, slowFn: pointer, objKind: int32,
       mov r10, [r8 + offObjFields]
       cmp r10, fieldId
       jle fwd(slowLbl)
-      # Stage 5: static element offset (fieldId * 16 + data); fast path
-      # only serves int fields
+      # Stage 4b: IntOnly kind lane — homogeneous int objects skip the
+      # per-field tag check (same contract as the array lane).
+      movzx eax, byte [r8 + offObjArrKind]
+      cmp al, intOnlyK
+      jne fwd(tagCheckLbl)
+      mov r8, [r8 + offObjFieldsPtr]
+      test r8, r8
+      jz fwd(slowLbl)
+      mov r10, fieldId
+      `shl` r10, 4
+      add r10, r8
+      add r10, blockDataOff
+      mov rax, [r10 + offVsInt]
+      push rax
+      jmp fwd(doneLbl)
+    a.localLabel(tagCheckLbl)
+    dynasm a:
+      arch x64
+      # Stage 5: static element offset (fieldId * 16 + data); generic lane
+      # serves int fields via tag check, rest to the bridge
       mov r8, [r8 + offObjFieldsPtr]
       test r8, r8
       jz fwd(slowLbl)
@@ -1860,6 +1880,19 @@ proc ngetF*(a: var Assembler, slowFn: pointer, objKind: int32,
       ldr x14, [x13, offObjFields]
       cmp x14, fieldId
       b.le fwd(slowLbl)
+      # IntOnly kind lane: homogeneous int objects skip the tag check.
+      ldrb w11, [x13, offObjArrKind]
+      cmp w11, intOnlyK
+      b.ne fwd(tagCheckLbl)
+      ldr x15, [x13, offObjFieldsPtr]
+      cbz x15, fwd(slowLbl)
+      add x14, x15, elemOff
+      ldr x11, [x14, offVsInt]
+      str x11, [sp, -16], pre
+      b fwd(doneLbl)
+    a.localLabel(tagCheckLbl)
+    dynasm a:
+      arch aarch64
       ldr x15, [x13, offObjFieldsPtr]
       cbz x15, fwd(slowLbl)
       # Static offset (fieldId * 16 + data) fits an add immediate
@@ -1888,20 +1921,26 @@ proc ngetF*(a: var Assembler, slowFn: pointer, objKind: int32,
 proc nsetF*(a: var Assembler, slowFn: pointer, kinds: int32,
     fieldId: int, pc: int) =
   ## Field store `o.f = v`: inline fast path when the compiler proves the
-  ## stored value is int/bool, slow bridge otherwise. Net stack effect -2
-  ## (pops val+obj). `kinds` packs obj/val slot kinds (bits 0-7/8-15).
+  ## stored value is int or bool, slow bridge otherwise. Ints preserve any
+  ## object kind (no update needed); bools only stay fast on `Generic`
+  ## objects (a bool widens `IntOnly`/`Numeric`, so those go through the
+  ## bridge, which maintains the kind). Float/nil/ref widen via the
+  ## bridge. Net stack effect -2 (pops val+obj).
+  ## `kinds` packs obj/val slot kinds (bits 0-7/8-15).
   let slowLbl = "sfS" & $pc
   let doneLbl = "sfD" & $pc
   let slowAddr = cast[int64](slowFn)
   let valKind = ((kinds shr 8) and 0xFF).int32
   let ringBase = jitRingBase()
   let epochBase = jitRingEpochBase()
+  let genericK = arrGeneric.int
   when defined(amd64):
-    if valKind == tyInt.int32 or valKind == tyBool.int32:
+    if valKind == tyInt.int32:
       dynasm a:
         arch x64
         # Pop value (r11) and container (rsi); same resolve + bounds
-        # chain as ngetF, then store tag + payload inline, no boxing
+        # chain as ngetF, then store tag + payload inline, no boxing.
+        # Ints preserve any object kind, so no kind update is needed.
         pop r11
         pop rsi
         mov rax, rsi
@@ -1930,6 +1969,70 @@ proc nsetF*(a: var Assembler, slowFn: pointer, kinds: int32,
         mov r10, [r8 + offObjFields]
         cmp r10, fieldId
         jle fwd(slowLbl)
+        mov r8, [r8 + offObjFieldsPtr]
+        test r8, r8
+        jz fwd(slowLbl)
+        mov r10, fieldId
+        `shl` r10, 4
+        add r10, r8
+        add r10, blockDataOff
+        mov rax, valKind
+        mov [r10], rax
+        mov [r10 + offVsInt], r11
+        jmp fwd(doneLbl)
+      a.localLabel(slowLbl)
+      dynasm a:
+        arch x64
+        # Slow path: container, value, field id plus packed kinds
+        mov rdi, rsi
+        mov rsi, r11
+        mov edx, fieldId
+        mov ecx, kinds
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, slowAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+      a.localLabel(doneLbl)
+    elif valKind == tyBool.int32:
+      dynasm a:
+        arch x64
+        # Bool store: same chain, plus a kind guard — a bool widens
+        # `IntOnly`/`Numeric` objects, so only `Generic` stays inline
+        # (no update needed there); the rest take the maintaining bridge.
+        pop r11
+        pop rsi
+        mov rax, rsi
+        `shr` rax, 32
+        test eax, eax
+        jz fwd(slowLbl)
+        mov ecx, esi
+        `and` ecx, jitRingMask
+        `shl` rcx, 3
+        movabs r8, ringBase
+        add r8, rcx
+        mov r9, [r8]
+        `shr` rcx, 1
+        movabs r8, epochBase
+        add r8, rcx
+        cmp [r8], eax
+        jne fwd(slowLbl)
+        mov rax, [r9]
+        cmp rax, tyObjectStorage
+        jne fwd(slowLbl)
+        mov r8, [r9 + offValObj]
+        test r8, r8
+        jz fwd(slowLbl)
+        cmp byte [r8], 0
+        jne fwd(slowLbl)
+        mov r10, [r8 + offObjFields]
+        cmp r10, fieldId
+        jle fwd(slowLbl)
+        movzx eax, byte [r8 + offObjArrKind]
+        cmp al, genericK
+        jne fwd(slowLbl)
         mov r8, [r8 + offObjFieldsPtr]
         test r8, r8
         jz fwd(slowLbl)
@@ -2066,7 +2169,7 @@ proc nsetF*(a: var Assembler, slowFn: pointer, kinds: int32,
     let sb3 = int((cast[uint64](slowAddr) shr 48) and 0xFFFF'u64)
     let kk0 = int(kinds and 0xFFFF)
     let elemOffS = blockDataOff + fieldId * sizeVs
-    if valKind == tyInt.int32 or valKind == tyBool.int32:
+    if valKind == tyInt.int32:
       dynasm a:
         arch aarch64
         # Pops: value x9, container x11; resolve + bounds, inline store

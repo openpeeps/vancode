@@ -301,6 +301,37 @@ when defined(vancodeJitNim):
     check n.objectVal.arrKind == arrNumeric
     var g = initArray(1)
     check g.objectVal.arrKind == arrGeneric
+  test "object kinds track field stores":
+    var o = initObject(tyObjectStorage, 2)
+    o.objectVal.keys.add("x")
+    o.objectVal.keys.add("y")
+    o.objectVal.fields[0] = ValueStorage(typeId: tyInt, intVal: 1)
+    o.objectVal.fields[1] = ValueStorage(typeId: tyInt, intVal: 2)
+    arrKindRecompute(o.objectVal)
+    check o.objectVal.arrKind == arrIntOnly
+    # A bool store widens to Generic (the JIT trusts IntOnly).
+    o.objectVal.fields[1] = ValueStorage(typeId: tyBool, boolVal: true)
+    arrNoteStore(o.objectVal, tyBool)
+    check o.objectVal.arrKind == arrGeneric
+  test "ngetF IntOnly lane loads without tag check":
+    var o = initObject(tyObjectStorage, 2)
+    o.objectVal.keys.add("x")
+    o.objectVal.keys.add("y")
+    o.objectVal.fields[0] = ValueStorage(typeId: tyInt, intVal: 111)
+    o.objectVal.fields[1] = ValueStorage(typeId: tyInt, intVal: 222)
+    arrKindRecompute(o.objectVal)
+    check o.objectVal.arrKind == arrIntOnly
+    let tag = jitRootValue(o)
+    var s = initNimJit()
+    nprologue(s.a)
+    npushL(s.a, 0)
+    ngetF(s.a, jitGetFieldSlow, tyAny.int32, 1, 7013)
+    nreturnVal(s.a)
+    var buf = nimJitFinish(s)
+    let f = cast[JitFn](buf.ptrAt(AssemblyOffset(0)))
+    var locals = @[tag]
+    check f(addr locals[0], 1) == 222
+    buf.destroy()
   test "ngetI IntOnly lane loads without tag check":
     let arr = initArray(0)
     # Build an IntOnly array through the tracked path (push-equivalent).

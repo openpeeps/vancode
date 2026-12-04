@@ -916,6 +916,8 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
             if i < keys.len:
               obj.objectVal.keys.add(currentChunk.strings[keys[i]])
             obj.objectVal.fields[i] = vals[i].toStorage
+          # Exact kind for literals (`{x:0,y:0}` stays `IntOnly`).
+          arrKindRecompute(obj.objectVal)
           stack.setLen(stack.len - count)
         stack.push(obj)
       
@@ -936,18 +938,23 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         of tyInt:
           sSetF[nSetF - 2].objectVal.fields[fld] =
             ValueStorage(typeId: tyInt, intVal: sSetF[nSetF - 1].intVal)
+          arrNoteStore(sSetF[nSetF - 2].objectVal, tyInt)
         of tyBool:
           sSetF[nSetF - 2].objectVal.fields[fld] =
             ValueStorage(typeId: tyBool, boolVal: sSetF[nSetF - 1].boolVal)
+          arrNoteStore(sSetF[nSetF - 2].objectVal, tyBool)
         of tyFloat:
           sSetF[nSetF - 2].objectVal.fields[fld] =
             ValueStorage(typeId: tyFloat, floatVal: sSetF[nSetF - 1].floatVal)
+          arrNoteStore(sSetF[nSetF - 2].objectVal, tyFloat)
         of tyNil:
           sSetF[nSetF - 2].objectVal.fields[fld] = ValueStorage(typeId: tyNil)
+          arrNoteStore(sSetF[nSetF - 2].objectVal, tyNil)
         else:
           let vvSetF = sSetF[nSetF - 1]
           sSetF[nSetF - 2].objectVal.fields[fld] =
             ValueStorage(typeId: vvSetF.typeId, refVal: vvSetF)
+          arrNoteStore(sSetF[nSetF - 2].objectVal, vvSetF.typeId)
         stack.setLen(nSetF - 2)
       
       #

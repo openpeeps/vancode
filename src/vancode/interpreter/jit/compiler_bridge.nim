@@ -529,14 +529,19 @@ proc jitSetFieldSlow*(objSlot, valSlot: int64, fieldId: int32,
   case vv.typeId
   of tyInt:
     obj.objectVal.fields[fieldId] = ValueStorage(typeId: tyInt, intVal: vv.intVal)
+    arrNoteStore(obj.objectVal, tyInt)
   of tyBool:
     obj.objectVal.fields[fieldId] = ValueStorage(typeId: tyBool, boolVal: vv.boolVal)
+    arrNoteStore(obj.objectVal, tyBool)
   of tyFloat:
     obj.objectVal.fields[fieldId] = ValueStorage(typeId: tyFloat, floatVal: vv.floatVal)
+    arrNoteStore(obj.objectVal, tyFloat)
   of tyNil:
     obj.objectVal.fields[fieldId] = ValueStorage(typeId: tyNil)
+    arrNoteStore(obj.objectVal, tyNil)
   else:
     obj.objectVal.fields[fieldId] = ValueStorage(typeId: vv.typeId, refVal: vv)
+    arrNoteStore(obj.objectVal, vv.typeId)
   result = 0
 
 proc jitFloatArg*(slot: int64, kind: int32): float64 {.inline.} =
