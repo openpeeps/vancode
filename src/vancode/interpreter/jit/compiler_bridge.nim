@@ -392,7 +392,9 @@ proc resetJitState*() =
 
 proc jitBridgeFastAdd*(listPtr: int64, itemVal: int64): int64 {.cdecl, exportc.} =
   ## JIT bridge: fast path for array.add(int), appends int64 item
-  cast[Value](listPtr).objectVal.fields.add(ValueStorage(typeId: tyInt, intVal: itemVal))
+  let lp = cast[Value](listPtr)
+  lp.objectVal.fields.add(ValueStorage(typeId: tyInt, intVal: itemVal))
+  arrNoteStore(lp.objectVal, tyInt)
   0
 
 proc jitBridgeConcatStr*(a: int64, b: int64): int64 {.cdecl, exportc.} =
@@ -443,6 +445,7 @@ proc jitBridgeSetItem*(arrVal: int64, index: int64, valPtr: int64) {.cdecl, expo
   let vs = cast[Value](valPtr)
   if vs != nil:
     arr.objectVal.fields[index.int] = vs.toStorage
+    arrNoteStore(arr.objectVal, vs.typeId)
 
 proc jitGetItemSlow*(arrSlot, idxSlot: int64, kinds: int32): int64 {.cdecl, exportc.} =
   ## Slow path for JIT `GetI`: byte-for-byte interpreter semantics
@@ -482,14 +485,19 @@ proc jitSetItemSlow*(arrSlot, idxSlot, valSlot: int64,
   case vv.typeId
   of tyInt:
     arr.objectVal.fields[idx] = ValueStorage(typeId: tyInt, intVal: vv.intVal)
+    arrNoteStore(arr.objectVal, tyInt)
   of tyBool:
     arr.objectVal.fields[idx] = ValueStorage(typeId: tyBool, boolVal: vv.boolVal)
+    arrNoteStore(arr.objectVal, tyBool)
   of tyFloat:
     arr.objectVal.fields[idx] = ValueStorage(typeId: tyFloat, floatVal: vv.floatVal)
+    arrNoteStore(arr.objectVal, tyFloat)
   of tyNil:
     arr.objectVal.fields[idx] = ValueStorage(typeId: tyNil)
+    arrNoteStore(arr.objectVal, tyNil)
   else:
     arr.objectVal.fields[idx] = ValueStorage(typeId: vv.typeId, refVal: vv)
+    arrNoteStore(arr.objectVal, vv.typeId)
   result = 0
 
 proc jitGetFieldSlow*(objSlot: int64, fieldId: int32,
@@ -922,11 +930,13 @@ proc jitBridgeConstrObj*(count: int32, flatArgs: ptr int64): int64 {.cdecl, expo
       let valPtr = cast[Value](arr[i])
       if valPtr != nil:
         fields[i] = valPtr.toStorage
-    result = cast[int64](Value(typeId: tyArrayObject, objectVal:
-      Object(isForeign: false, fields: fields)))
+    var ob = Object(isForeign: false, fields: fields)
+    # Exact kind from contents (literals stay `IntOnly` for the fast lane).
+    arrKindRecompute(ob)
+    result = cast[int64](Value(typeId: tyArrayObject, objectVal: ob))
   else:
     result = cast[int64](Value(typeId: tyArrayObject, objectVal:
-      Object(isForeign: false)))
+      Object(isForeign: false, arrKind: arrEmpty)))
 
 proc jitBridgePushProc*(scriptPath: cstring, procId: int32): int64 {.cdecl, exportc.} =
   ## JIT bridge: create a tyProc Value from scriptPath and procId

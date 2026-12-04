@@ -859,6 +859,9 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           let vals = stack{^count}
           for i in 0..<count:
             arr.objectVal.fields[i] = vals[i].toStorage
+          # Bulk literal: exact kind from contents (int literals stay
+          # `IntOnly` for the tag-free JIT lane; mixed stays truthful).
+          arrKindRecompute(arr.objectVal)
           stack.setLen(stack.len - count)
         stack.push(arr)
       of opcGetI:
@@ -877,22 +880,28 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         let idxSetI = sSetI[nSetI - 2].intVal
         # Inline toStorage with raw reads: no temp retains. Value fields
         # are value-copied; only a stored ref takes exactly one retain.
+        # Every lane maintains the array kind (the JIT trusts `IntOnly`).
         case sSetI[nSetI - 1].typeId
         of tyInt:
           sSetI[nSetI - 3].objectVal.fields[idxSetI] =
             ValueStorage(typeId: tyInt, intVal: sSetI[nSetI - 1].intVal)
+          arrNoteStore(sSetI[nSetI - 3].objectVal, tyInt)
         of tyBool:
           sSetI[nSetI - 3].objectVal.fields[idxSetI] =
             ValueStorage(typeId: tyBool, boolVal: sSetI[nSetI - 1].boolVal)
+          arrNoteStore(sSetI[nSetI - 3].objectVal, tyBool)
         of tyFloat:
           sSetI[nSetI - 3].objectVal.fields[idxSetI] =
             ValueStorage(typeId: tyFloat, floatVal: sSetI[nSetI - 1].floatVal)
+          arrNoteStore(sSetI[nSetI - 3].objectVal, tyFloat)
         of tyNil:
           sSetI[nSetI - 3].objectVal.fields[idxSetI] = ValueStorage(typeId: tyNil)
+          arrNoteStore(sSetI[nSetI - 3].objectVal, tyNil)
         else:
           let vvSetI = sSetI[nSetI - 1]
           sSetI[nSetI - 3].objectVal.fields[idxSetI] =
             ValueStorage(typeId: vvSetI.typeId, refVal: vvSetI)
+          arrNoteStore(sSetI[nSetI - 3].objectVal, vvSetI.typeId)
         stack.setLen(nSetI - 3)
       of opcConstrObj:
         let count = co.getArg1Int(pcIdx)

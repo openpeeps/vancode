@@ -1350,9 +1350,11 @@ proc ngetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
   ## the slow bridge, which reproduces `opcGetI` semantics exactly.
   let slowLbl = "giS" & $pc
   let doneLbl = "giD" & $pc
+  let tagCheckLbl = "giT" & $pc
   let slowAddr = cast[int64](slowFn)
   let ringBase = jitRingBase()
   let epochBase = jitRingEpochBase()
+  let intOnlyK = arrIntOnly.int
   when defined(amd64):
     dynasm a:
       arch x64
@@ -1391,8 +1393,28 @@ proc ngetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
       jl fwd(slowLbl)
       cmp r12, r10
       jge fwd(slowLbl)
+      # Stage 4b: IntOnly kind lane (JSC IndexingType-style): homogeneous
+      # int arrays skip the per-element tag check entirely. The kind byte
+      # is maintained by every array store (see arrNoteStore); anything
+      # else falls through to the tag-checked lane below, never wrong.
+      movzx eax, byte [r8 + offObjArrKind]
+      cmp al, intOnlyK
+      jne fwd(tagCheckLbl)
+      mov r8, [r8 + offObjFieldsPtr]
+      test r8, r8
+      jz fwd(slowLbl)
+      mov r10, r12
+      `shl` r10, 4
+      add r10, r8
+      add r10, blockDataOff
+      mov rax, [r10 + offVsInt]
+      push rax
+      jmp fwd(doneLbl)
+    a.localLabel(tagCheckLbl)
+    dynasm a:
+      arch x64
       # Stage 5: element address = block + idx * 16 + data offset;
-      # fast path only serves int elements, rest goes to the bridge
+      # generic lane serves int elements via tag check, rest to the bridge
       mov r8, [r8 + offObjFieldsPtr]
       test r8, r8
       jz fwd(slowLbl)
@@ -1474,6 +1496,21 @@ proc ngetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
       b.lt fwd(slowLbl)
       cmp x9, x14
       b.ge fwd(slowLbl)
+      # IntOnly kind lane: homogeneous int arrays skip the tag check.
+      ldrb w11, [x13, offObjArrKind]
+      cmp w11, intOnlyK
+      b.ne fwd(tagCheckLbl)
+      ldr x15, [x13, offObjFieldsPtr]
+      cbz x15, fwd(slowLbl)
+      lsl x14, x9, 4
+      add x14, x14, x15
+      add x14, x14, blockDataOff
+      ldr x11, [x14, offVsInt]
+      str x11, [sp, -16], pre
+      b fwd(doneLbl)
+    a.localLabel(tagCheckLbl)
+    dynasm a:
+      arch aarch64
       ldr x15, [x13, offObjFieldsPtr]
       cbz x15, fwd(slowLbl)
       lsl x14, x9, 4
@@ -1502,9 +1539,12 @@ proc ngetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
 
 proc nsetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
   ## Indexed store `a[i] = v`: inline fast path when the compiler proves
-  ## the stored value is int/bool (raw slot stored with the matching tag),
-  ## slow bridge otherwise. Net stack effect -3 (pops val+idx+arr).
-  ## Guard chain (container resolve, bounds) is identical to `ngetI`.
+  ## the stored value is int (raw slot stored with the int tag), slow
+  ## bridge otherwise. Int-only so the array kind needs no update: an int
+  ## store preserves `Empty`/`IntOnly`/`Numeric`/`Generic` alike (`Empty`
+  ## never reaches here — bounds fail first — and bool/float/nil/ref
+  ## stores widen the kind via the bridge). Net stack effect -3
+  ## (pops val+idx+arr). Guard chain is identical to `ngetI`.
   let slowLbl = "siS" & $pc
   let doneLbl = "siD" & $pc
   let slowAddr = cast[int64](slowFn)
@@ -1512,7 +1552,7 @@ proc nsetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
   let ringBase = jitRingBase()
   let epochBase = jitRingEpochBase()
   when defined(amd64):
-    if valKind == tyInt.int32 or valKind == tyBool.int32:
+    if valKind == tyInt.int32:
       dynasm a:
         arch x64
         # Pop value (r11), index (r12), container (rsi); same resolve +
@@ -1609,7 +1649,7 @@ proc nsetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
     let sb3 = int((cast[uint64](slowAddr) shr 48) and 0xFFFF'u64)
     let kk0 = int(kinds and 0xFFFF)
     let kk1 = int((kinds shr 16) and 0xFFFF)
-    if valKind == tyInt.int32 or valKind == tyBool.int32:
+    if valKind == tyInt.int32:
       dynasm a:
         arch aarch64
         # Pops: value x9, index x10, container x11; then the ngetI-style

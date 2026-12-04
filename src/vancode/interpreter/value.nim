@@ -88,6 +88,16 @@ type
       fields*: seq[ValueStorage]
         ## the fields of this object, stored
         ## in the same order as `keys`
+      arrKind*: uint8
+        ## Array indexing kind (JSC `IndexingType`-lite) for `tyArrayObject`
+        ## only; ignored for plain objects. Monotonic lattice:
+        ## `Empty -> IntOnly -> Numeric -> Generic`, widened on every store
+        ## (`arrNoteStore`) and reset to `Generic` by exotic bulk writes.
+        ## The JIT trusts `IntOnly`/`Numeric` to skip per-element tag checks,
+        ## so every array store path must maintain it (see `arrNoteStore`;
+        ## unmaintained paths stay `Generic` and are merely slower, never
+        ## wrong). `0` (default) is `Generic`, so hand-built objects without
+        ## an explicit kind are safe by construction.
 
   Value* {.acyclic.} = ref object
     case typeId*: TypeId  ## the type ID, used for dynamic dispatch
@@ -313,6 +323,55 @@ proc foreign*(value: Value, T: typedesc): T =
 
 const nilObject* = -1 ## The field count used for initializing a nil object.
 
+const
+  arrGeneric* = 0'u8
+    ## Mixed/exotic array: per-element tags decide (slow paths).
+  arrEmpty* = 1'u8
+    ## No elements yet (fresh `initArray(0)`); reads fail bounds, writes grow.
+  arrIntOnly* = 2'u8
+    ## Every element is `tyInt`: the JIT loads payloads with no tag check.
+  arrNumeric* = 3'u8
+    ## Every element is int/float/nil: the numeric bridges stay allocation-light.
+
+proc arrKindTransition*(cur: uint8, t: TypeId): uint8 {.inline.} =
+  ## Monotonic widening for one stored element type. Never narrows (a
+  ## `Generic` array that later holds only ints stays `Generic`: safe, just
+  ## slower). `Bool`/string/ref and anything exotic widen to `Generic`.
+  case cur
+  of arrEmpty:
+    case t
+    of tyInt: arrIntOnly
+    of tyFloat, tyNil: arrNumeric
+    else: arrGeneric
+  of arrIntOnly:
+    case t
+    of tyInt: arrIntOnly
+    of tyFloat, tyNil: arrNumeric
+    else: arrGeneric
+  of arrNumeric:
+    case t
+    of tyInt, tyFloat, tyNil: arrNumeric
+    else: arrGeneric
+  else: arrGeneric
+
+proc arrNoteStore*(obj: Object, t: TypeId) {.inline.} =
+  ## Record one array element store. Call after every `tyArrayObject`
+  ## `fields[n] = ...` / `fields.add(...)`; harmless for plain objects
+  ## (their kind is never read). Nil-object and foreign guards included
+  ## so bulk helpers can call it unconditionally.
+  if obj == nil or obj.isForeign: return
+  obj.arrKind = arrKindTransition(obj.arrKind, t)
+
+proc arrKindRecompute*(obj: Object) {.inline.} =
+  ## Exact kind from current contents (bulk construction: literals, slice,
+  ## map). O(n) once at build time; hot incremental paths use `arrNoteStore`.
+  if obj == nil or obj.isForeign: return
+  var k = arrEmpty
+  for f in obj.fields:
+    k = arrKindTransition(k, f.typeId)
+    if k == arrGeneric: break
+  obj.arrKind = k
+
 proc initObject*(id: TypeId, fieldCount: int): Value =
   ## Initializes a native object value, with ``fieldCount`` fields.
   result = Value(typeId: id)
@@ -326,7 +385,16 @@ proc initArray*(length: int): Value =
   ## Initializes an array value.
   result = initObject(tyArrayObject, 0)
   result.objectVal =
-    Object(isForeign: false, fields: newSeq[ValueStorage](length))
+    Object(isForeign: false, fields: newSeq[ValueStorage](length),
+      arrKind: arrEmpty)
+  # Non-zero lengths arrive nil-filled but are bulk-filled by the caller
+  # without per-element notes (slice, keys, argv, ...); default those to
+  # `Generic` (safe, merely slow) and let hot incremental paths (`push`,
+  # `SetI`, `optSet`) and exact builders (`opcConstrArray` + recompute)
+  # narrow from `Empty`. Only `Empty` (len 0, no readable elements) is
+  # safe to claim without scanning.
+  if length > 0:
+    result.objectVal.arrKind = arrGeneric
 
 type
   JitHooks* = object
