@@ -2,10 +2,13 @@
 ##
 ## Assembly routines for the method, trace and fib compilers below,
 ## written against the dynasm-nim DSL. Semantics: same registers, same
-## stack discipline, same calling convention on both architectures
-## (rdi=flatArgs, rsi=argc, rax=result, rbx=args-ptr, r12=scratch on
-## x64; x0=flatArgs, x1=argc, x0=result, x19=args, x20=scratch on
-## arm64 with 16-byte operand slots).
+## stack discipline on both architectures, but the host-call ABI follows
+## the platform (System V on Linux/macOS, Microsoft x64 on Windows):
+## x64 entry is rdi=flatArgs, rsi=argc on SysV and rcx=flatArgs,
+## rdx=argc on Windows (rax=result, rbx=args-ptr, r12=scratch both);
+## arm64 is x0=flatArgs, x1=argc, x0=result, x19=args, x20=scratch on
+## both (16-byte operand slots). Every host-bridge trampoline allocates
+## the 32-byte Windows shadow space when defined(windows).
 ##
 ## Sessions: one NimJit per compiled function. `nFib` needs a fresh
 ## session (it is a standalone entry point, like vancode_fib).
@@ -39,15 +42,33 @@ proc ndefLabel*(a: var Assembler, n: int) =
 
 proc nprologue*(a: var Assembler) =
   when defined(amd64):
-    dynasm a:
-      arch x64
-      # Frame setup: save rbp/rbx/r12, point rbx at the flatArgs base
-      push rbp
-      mov rbp, rsp
-      push rbx
-      push r12
-      mov rbx, rdi
+    when defined(windows):
+      dynasm a:
+        arch x64
+        # Frame setup: save rbp/rbx/r12, point rbx at the flatArgs base
+        # Windows x64 entry: rcx=flatArgs (rdx=argc)
+        push rbp
+        mov rbp, rsp
+        push rbx
+        push r12
+        mov rbx, rcx
+    else:
+      dynasm a:
+        arch x64
+        # Frame setup: save rbp/rbx/r12, point rbx at the flatArgs base
+        # SysV entry: rdi=flatArgs (rsi=argc)
+        push rbp
+        mov rbp, rsp
+        push rbx
+        push r12
+        mov rbx, rdi
   else:
+    # ARM64 entry is x0=flatArgs, x1=argc on BOTH SysV and Windows
+    # (Windows ARM64 uses X0-X7 like AAPCS64, no shadow space), so no
+    # `when defined(windows)` split is needed here or in the x0-x3
+    # bridge trampolines below. Both Windows runners in CI execute the
+    # x64 emitter above (even windows-11-arm builds amd64 binaries that
+    # run emulated), which is why the Windows x64 fix covers both.
     dynasm a:
       arch aarch64
       # Frame setup: save fp/lr plus x19/x20, point x19 at flatArgs
@@ -120,16 +141,29 @@ proc npushNil*(a: var Assembler, fn: pointer) =
   ## `nil === undefined` read as `0 === undefined`). Net +1.
   let fnAddr = cast[int64](fn)
   when defined(amd64):
-    dynasm a:
-      arch x64
-      push rbx
-      mov rbx, rsp
-      `and` rsp, -16
-      movabs rax, fnAddr
-      call rax
-      mov rsp, rbx
-      pop rbx
-      push rax
+    when defined(windows):
+      dynasm a:
+        arch x64
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
+    else:
+      dynasm a:
+        arch x64
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
   else:
     let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
     let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
@@ -439,21 +473,39 @@ proc njumpFwdF*(a: var Assembler, target: int,
     # slot back only on fall-through (taken paths leave it consumed).
     let fnAddr = cast[int64](condFn)
     when defined(amd64):
-      dynasm a:
-        arch x64
-        pop rdi
-        mov r12, rdi
-        mov esi, kind
-        push rbx
-        mov rbx, rsp
-        `and` rsp, -16
-        movabs rax, fnAddr
-        call rax
-        mov rsp, rbx
-        pop rbx
-        test rax, rax
-        jz fwd(lbl)
-        push r12
+      when defined(windows):
+        dynasm a:
+          arch x64
+          pop rcx
+          mov r12, rcx
+          mov edx, kind
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          sub rsp, 32
+          movabs rax, fnAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+          test rax, rax
+          jz fwd(lbl)
+          push r12
+      else:
+        dynasm a:
+          arch x64
+          pop rdi
+          mov r12, rdi
+          mov esi, kind
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          movabs rax, fnAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+          test rax, rax
+          jz fwd(lbl)
+          push r12
     else:
       let fn0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
       let fn1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
@@ -495,21 +547,39 @@ proc njumpFwdT*(a: var Assembler, target: int,
   if condFn != nil:
     let fnAddr = cast[int64](condFn)
     when defined(amd64):
-      dynasm a:
-        arch x64
-        pop rdi
-        mov r12, rdi
-        mov esi, kind
-        push rbx
-        mov rbx, rsp
-        `and` rsp, -16
-        movabs rax, fnAddr
-        call rax
-        mov rsp, rbx
-        pop rbx
-        test rax, rax
-        jnz fwd(lbl)
-        push r12
+      when defined(windows):
+        dynasm a:
+          arch x64
+          pop rcx
+          mov r12, rcx
+          mov edx, kind
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          sub rsp, 32
+          movabs rax, fnAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+          test rax, rax
+          jnz fwd(lbl)
+          push r12
+      else:
+        dynasm a:
+          arch x64
+          pop rdi
+          mov r12, rdi
+          mov esi, kind
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          movabs rax, fnAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+          test rax, rax
+          jnz fwd(lbl)
+          push r12
     else:
       let fn0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
       let fn1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
@@ -550,19 +620,35 @@ proc nconvertArgAt*(a: var Assembler, depthBytes: int, fn: pointer,
   ## The trampoline restores rsp, so the slot address stays valid.
   let fnAddr = cast[int64](fn)
   when defined(amd64):
-    dynasm a:
-      arch x64
-      mov rdi, [rsp + depthBytes]
-      mov esi, want
-      mov edx, have
-      push rbx
-      mov rbx, rsp
-      `and` rsp, -16
-      movabs rax, fnAddr
-      call rax
-      mov rsp, rbx
-      pop rbx
-      mov [rsp + depthBytes], rax
+    when defined(windows):
+      dynasm a:
+        arch x64
+        mov rcx, [rsp + depthBytes]
+        mov edx, want
+        mov r8d, have
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        mov [rsp + depthBytes], rax
+    else:
+      dynasm a:
+        arch x64
+        mov rdi, [rsp + depthBytes]
+        mov esi, want
+        mov edx, have
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        mov [rsp + depthBytes], rax
   else:
     let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
     let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
@@ -586,15 +672,27 @@ proc nringCheckpoint*(a: var Assembler, fn: pointer) =
   ## value at the call-prep point).
   let fnAddr = cast[int64](fn)
   when defined(amd64):
-    dynasm a:
-      arch x64
-      push rbx
-      mov rbx, rsp
-      `and` rsp, -16
-      movabs rax, fnAddr
-      call rax
-      mov rsp, rbx
-      pop rbx
+    when defined(windows):
+      dynasm a:
+        arch x64
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+    else:
+      dynasm a:
+        arch x64
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
   else:
     let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
     let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
@@ -614,16 +712,29 @@ proc nringCommit*(a: var Assembler, fn: pointer) =
   ## effect (result stays in rax for `ncallFinish`).
   let fnAddr = cast[int64](fn)
   when defined(amd64):
-    dynasm a:
-      arch x64
-      mov rdi, rax
-      push rbx
-      mov rbx, rsp
-      `and` rsp, -16
-      movabs rax, fnAddr
-      call rax
-      mov rsp, rbx
-      pop rbx
+    when defined(windows):
+      dynasm a:
+        arch x64
+        mov rcx, rax
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+    else:
+      dynasm a:
+        arch x64
+        mov rdi, rax
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
   else:
     let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
     let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
@@ -643,18 +754,33 @@ proc ntoFloatBits*(a: var Assembler, fn: pointer, kind: int32) =
   ## Net stack effect 0.
   let fnAddr = cast[int64](fn)
   when defined(amd64):
-    dynasm a:
-      arch x64
-      pop rdi
-      mov esi, kind
-      push rbx
-      mov rbx, rsp
-      `and` rsp, -16
-      movabs rax, fnAddr
-      call rax
-      mov rsp, rbx
-      pop rbx
-      push rax
+    when defined(windows):
+      dynasm a:
+        arch x64
+        pop rcx
+        mov edx, kind
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
+    else:
+      dynasm a:
+        arch x64
+        pop rdi
+        mov esi, kind
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
   else:
     let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
     let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
@@ -676,18 +802,33 @@ proc nboxSlot*(a: var Assembler, fn: pointer, kind: int32) =
   ## (`jitBoxSlot`, used for string/ref/any returns). Net stack effect 0.
   let fnAddr = cast[int64](fn)
   when defined(amd64):
-    dynasm a:
-      arch x64
-      pop rdi
-      mov esi, kind
-      push rbx
-      mov rbx, rsp
-      `and` rsp, -16
-      movabs rax, fnAddr
-      call rax
-      mov rsp, rbx
-      pop rbx
-      push rax
+    when defined(windows):
+      dynasm a:
+        arch x64
+        pop rcx
+        mov edx, kind
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
+    else:
+      dynasm a:
+        arch x64
+        pop rdi
+        mov esi, kind
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
   else:
     let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
     let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
@@ -765,29 +906,55 @@ proc nfib*(a: var Assembler) =
   ## Iterative fib(n) with n = [flatLocals], result in rax/x0.
   ## Needs a fresh session (standalone entry point).
   when defined(amd64):
-    dynasm a:
-      arch x64
-      # Fast path for n <= 1: fib(0) = 0, fib(1) = 1, return as-is
-      mov rax, [rdi]
-      test rax, rax
-      jz fwd("fib_done")
-      cmp rax, 1
-      jle fwd("fib_done")
-      # Iterative walk: r8 = prev, r9 = current, rcx = steps left
-      `xor` r8d, r8d
-      mov r9d, 1
-      mov rcx, rax
-      dec rcx
-      label fib_loop
-      mov r10, r9
-      add r9, r8
-      mov r8, r10
-      dec rcx
-      jnz bwd("fib_loop")
-      mov rax, r9
-      ret()
-      label fib_done
-      ret()
+    when defined(windows):
+      dynasm a:
+        arch x64
+        # Fast path for n <= 1: fib(0) = 0, fib(1) = 1, return as-is
+        # Windows x64 entry: rcx=flatArgs
+        mov rax, [rcx]
+        test rax, rax
+        jz fwd("fib_done")
+        cmp rax, 1
+        jle fwd("fib_done")
+        # Iterative walk: r8 = prev, r9 = current, rcx = steps left
+        `xor` r8d, r8d
+        mov r9d, 1
+        mov rcx, rax
+        dec rcx
+        label fib_loop
+        mov r10, r9
+        add r9, r8
+        mov r8, r10
+        dec rcx
+        jnz bwd("fib_loop")
+        mov rax, r9
+        ret()
+        label fib_done
+        ret()
+    else:
+      dynasm a:
+        arch x64
+        # Fast path for n <= 1: fib(0) = 0, fib(1) = 1, return as-is
+        mov rax, [rdi]
+        test rax, rax
+        jz fwd("fib_done")
+        cmp rax, 1
+        jle fwd("fib_done")
+        # Iterative walk: r8 = prev, r9 = current, rcx = steps left
+        `xor` r8d, r8d
+        mov r9d, 1
+        mov rcx, rax
+        dec rcx
+        label fib_loop
+        mov r10, r9
+        add r9, r8
+        mov r8, r10
+        dec rcx
+        jnz bwd("fib_loop")
+        mov rax, r9
+        ret()
+        label fib_done
+        ret()
   else:
     dynasm a:
       arch aarch64
@@ -835,20 +1002,36 @@ proc npushG*(a: var Assembler, namePtr: pointer, bridgeFn: pointer) =
   let nameAddr = cast[int64](namePtr)
   let bridgeAddr = cast[int64](bridgeFn)
   when defined(amd64):
-    dynasm a:
-      arch x64
-      # Call the host bridge with the immortalized global name in rdi;
-      # rbx is parked so the 16-byte stack alignment survives the call.
-      # The bridge result (raw int or tagged ring index) is pushed.
-      push rbx
-      mov rbx, rsp
-      `and` rsp, -16
-      movabs rdi, nameAddr
-      movabs rax, bridgeAddr
-      call rax
-      mov rsp, rbx
-      pop rbx
-      push rax
+    when defined(windows):
+      dynasm a:
+        arch x64
+        # Windows x64: first arg in rcx, plus 32-byte shadow space.
+        # The bridge result (raw int or tagged ring index) is pushed.
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rcx, nameAddr
+        movabs rax, bridgeAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
+    else:
+      dynasm a:
+        arch x64
+        # Call the host bridge with the immortalized global name in rdi;
+        # rbx is parked so the 16-byte stack alignment survives the call.
+        # The bridge result (raw int or tagged ring index) is pushed.
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rdi, nameAddr
+        movabs rax, bridgeAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
   else:
     let p0 = int(cast[uint64](namePtr) and 0xFFFF'u64)
     let p1 = int((cast[uint64](namePtr) shr 16) and 0xFFFF'u64)
@@ -880,17 +1063,31 @@ proc npushS*(a: var Assembler, strPtr: pointer, bridgeFn: pointer) =
   let strAddr = cast[int64](strPtr)
   let bridgeAddr = cast[int64](bridgeFn)
   when defined(amd64):
-    dynasm a:
-      arch x64
-      push rbx
-      mov rbx, rsp
-      `and` rsp, -16
-      movabs rdi, strAddr
-      movabs rax, bridgeAddr
-      call rax
-      mov rsp, rbx
-      pop rbx
-      push rax
+    when defined(windows):
+      dynasm a:
+        arch x64
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rcx, strAddr
+        movabs rax, bridgeAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
+    else:
+      dynasm a:
+        arch x64
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rdi, strAddr
+        movabs rax, bridgeAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
   else:
     let p0 = int(cast[uint64](strPtr) and 0xFFFF'u64)
     let p1 = int((cast[uint64](strPtr) shr 16) and 0xFFFF'u64)
@@ -918,24 +1115,40 @@ proc npopG*(a: var Assembler, namePtr: pointer, bridgeFn: pointer,
   let nameAddr = cast[int64](namePtr)
   let bridgeAddr = cast[int64](bridgeFn)
   when defined(amd64):
-    dynasm a:
-      arch x64
-      # Pop the value into rsi, pass name + baked slot kind so the bridge
-      # boxes raw slots exactly; nothing is pushed back (net -1).
-      # The bridge call needs the same rbx-parked 16-byte alignment as
-      # every other bridge trampoline: the pop above flips rsp parity,
-      # so calling bare faults inside the bridge (movaps) depending on
-      # the loop's stack depth at this site.
-      pop rsi
-      push rbx
-      mov rbx, rsp
-      `and` rsp, -16
-      movabs rdi, nameAddr
-      mov edx, kind
-      movabs rax, bridgeAddr
-      call rax
-      mov rsp, rbx
-      pop rbx
+    when defined(windows):
+      dynasm a:
+        arch x64
+        # Windows x64: name in rcx, value in rdx, kind in r8, plus shadow.
+        pop rdx
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rcx, nameAddr
+        mov r8d, kind
+        movabs rax, bridgeAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+    else:
+      dynasm a:
+        arch x64
+        # Pop the value into rsi, pass name + baked slot kind so the bridge
+        # boxes raw slots exactly; nothing is pushed back (net -1).
+        # The bridge call needs the same rbx-parked 16-byte alignment as
+        # every other bridge trampoline: the pop above flips rsp parity,
+        # so calling bare faults inside the bridge (movaps) depending on
+        # the loop's stack depth at this site.
+        pop rsi
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rdi, nameAddr
+        mov edx, kind
+        movabs rax, bridgeAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
   else:
     let p0 = int(cast[uint64](namePtr) and 0xFFFF'u64)
     let p1 = int((cast[uint64](namePtr) shr 16) and 0xFFFF'u64)
@@ -964,19 +1177,34 @@ proc npopHost*(a: var Assembler, namePtr: pointer, bridgeFn: pointer) =
   let nameAddr = cast[int64](namePtr)
   let bridgeAddr = cast[int64](bridgeFn)
   when defined(amd64):
-    dynasm a:
-      arch x64
-      # Pop-and-store variant of npushG: value in rsi, name in rdi,
-      # no result is pushed back
-      pop rsi
-      push rbx
-      mov rbx, rsp
-      `and` rsp, -16
-      movabs rdi, nameAddr
-      movabs rax, bridgeAddr
-      call rax
-      mov rsp, rbx
-      pop rbx
+    when defined(windows):
+      dynasm a:
+        arch x64
+        # Windows x64: value in rdx, name in rcx, plus shadow.
+        pop rdx
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rcx, nameAddr
+        movabs rax, bridgeAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+    else:
+      dynasm a:
+        arch x64
+        # Pop-and-store variant of npushG: value in rsi, name in rdi,
+        # no result is pushed back
+        pop rsi
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rdi, nameAddr
+        movabs rax, bridgeAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
   else:
     let p0 = int(cast[uint64](namePtr) and 0xFFFF'u64)
     let p1 = int((cast[uint64](namePtr) shr 16) and 0xFFFF'u64)
@@ -1002,19 +1230,35 @@ proc npopHost*(a: var Assembler, namePtr: pointer, bridgeFn: pointer) =
 proc nbridge2*(a: var Assembler, fn: pointer) =
   let fnAddr = cast[int64](fn)
   when defined(amd64):
-    dynasm a:
-      arch x64
-      # Two stack slots become rdi/rsi for a host call; result is pushed
-      pop rsi
-      pop rdi
-      push rbx
-      mov rbx, rsp
-      `and` rsp, -16
-      movabs rax, fnAddr
-      call rax
-      mov rsp, rbx
-      pop rbx
-      push rax
+    when defined(windows):
+      dynasm a:
+        arch x64
+        # Windows x64: a in rcx, b in rdx, plus shadow; result pushed.
+        pop rdx
+        pop rcx
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
+    else:
+      dynasm a:
+        arch x64
+        # Two stack slots become rdi/rsi for a host call; result is pushed
+        pop rsi
+        pop rdi
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
   else:
     let p0 = int(cast[uint64](fn) and 0xFFFF'u64)
     let p1 = int((cast[uint64](fn) shr 16) and 0xFFFF'u64)
@@ -1034,19 +1278,35 @@ proc nbridge2*(a: var Assembler, fn: pointer) =
 proc nbridge3Void*(a: var Assembler, fn: pointer) =
   let fnAddr = cast[int64](fn)
   when defined(amd64):
-    dynasm a:
-      arch x64
-      # Three slots into rdi/rsi/rcx, result discarded (void host call)
-      pop rcx
-      pop rsi
-      pop rdi
-      push rbx
-      mov rbx, rsp
-      `and` rsp, -16
-      movabs rax, fnAddr
-      call rax
-      mov rsp, rbx
-      pop rbx
+    when defined(windows):
+      dynasm a:
+        arch x64
+        # Windows x64: a in rcx, b in rdx, c in r8, plus shadow.
+        pop r8
+        pop rdx
+        pop rcx
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+    else:
+      dynasm a:
+        arch x64
+        # Three slots into rdi/rsi/rdx, result discarded (void host call)
+        pop rdx
+        pop rsi
+        pop rdi
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
   else:
     let p0 = int(cast[uint64](fn) and 0xFFFF'u64)
     let p1 = int((cast[uint64](fn) shr 16) and 0xFFFF'u64)
@@ -1066,20 +1326,37 @@ proc nbridge3Void*(a: var Assembler, fn: pointer) =
 proc nbridge3*(a: var Assembler, fn: pointer) =
   let fnAddr = cast[int64](fn)
   when defined(amd64):
-    dynasm a:
-      arch x64
-      # Three slots into rdi/rsi/rcx, result pushed back
-      pop rcx
-      pop rsi
-      pop rdi
-      push rbx
-      mov rbx, rsp
-      `and` rsp, -16
-      movabs rax, fnAddr
-      call rax
-      mov rsp, rbx
-      pop rbx
-      push rax
+    when defined(windows):
+      dynasm a:
+        arch x64
+        # Windows x64: a in rcx, b in rdx, c in r8, plus shadow.
+        pop r8
+        pop rdx
+        pop rcx
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
+    else:
+      dynasm a:
+        arch x64
+        # Three slots into rdi/rsi/rdx, result pushed back
+        pop rdx
+        pop rsi
+        pop rdi
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
   else:
     let p0 = int(cast[uint64](fn) and 0xFFFF'u64)
     let p1 = int((cast[uint64](fn) shr 16) and 0xFFFF'u64)
@@ -1100,21 +1377,39 @@ proc nbridge3*(a: var Assembler, fn: pointer) =
 proc nbridge4*(a: var Assembler, fn: pointer) =
   let fnAddr = cast[int64](fn)
   when defined(amd64):
-    dynasm a:
-      arch x64
-      # Four slots into rdi/rsi/rdx/rcx, result pushed back
-      pop rcx
-      pop rdx
-      pop rsi
-      pop rdi
-      push rbx
-      mov rbx, rsp
-      `and` rsp, -16
-      movabs rax, fnAddr
-      call rax
-      mov rsp, rbx
-      pop rbx
-      push rax
+    when defined(windows):
+      dynasm a:
+        arch x64
+        # Windows x64: a in rcx, b in rdx, c in r8, d in r9, plus shadow.
+        pop r9
+        pop r8
+        pop rdx
+        pop rcx
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
+    else:
+      dynasm a:
+        arch x64
+        # Four slots into rdi/rsi/rdx/rcx, result pushed back
+        pop rcx
+        pop rdx
+        pop rsi
+        pop rdi
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
   else:
     let p0 = int(cast[uint64](fn) and 0xFFFF'u64)
     let p1 = int((cast[uint64](fn) shr 16) and 0xFFFF'u64)
@@ -1186,21 +1481,39 @@ proc ncallInvoke*(a: var Assembler, nArgs: int, procId: int,
     bridgeFn: pointer) =
   let bridgeAddr = cast[int64](bridgeFn)
   when defined(amd64):
-    dynasm a:
-      arch x64
-      # Bridge ABI: procId in edi, flatArgs base in rsi, argc in edx,
-      # arg-types nil (untyped call: everything boxes as int or unpacks)
-      push rbx
-      mov rbx, rsp
-      `and` rsp, -16
-      lea rsi, [rbx + 8]
-      mov edx, nArgs
-      `xor` ecx, ecx
-      mov edi, procId
-      movabs rax, bridgeAddr
-      call rax
-      mov rsp, rbx
-      pop rbx
+    when defined(windows):
+      dynasm a:
+        arch x64
+        # Windows x64: procId in ecx, flatArgs in rdx, argc in r8,
+        # arg-types nil in r9, plus 32-byte shadow.
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        lea rdx, [rbx + 8]
+        mov r8d, nArgs
+        `xor` r9d, r9d
+        mov ecx, procId
+        movabs rax, bridgeAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+    else:
+      dynasm a:
+        arch x64
+        # Bridge ABI: procId in edi, flatArgs base in rsi, argc in edx,
+        # arg-types nil (untyped call: everything boxes as int or unpacks)
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        lea rsi, [rbx + 8]
+        mov edx, nArgs
+        `xor` ecx, ecx
+        mov edi, procId
+        movabs rax, bridgeAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
   else:
     let r0 = int(cast[uint64](bridgeFn) and 0xFFFF'u64)
     let r1 = int((cast[uint64](bridgeFn) shr 16) and 0xFFFF'u64)
@@ -1264,14 +1577,26 @@ proc ncallSelf*(a: var Assembler, nArgs: int, selfAddr: int64) =
   ## selfAddr is the final JIT buffer address. When it is not known
   ## yet, pass 0 and patch the movabs afterwards (see Phase 3).
   when defined(amd64):
-    dynasm a:
-      arch x64
-      # Direct self-call: rsp-relative frame plus arg count, no bridge.
-      # Reuses the caller's operand area as the callee frame.
-      mov rdi, rsp
-      mov esi, nArgs
-      movabs rax, selfAddr
-      call rax
+    when defined(windows):
+      dynasm a:
+        arch x64
+        # Direct self-call: rsp-relative frame plus arg count, no bridge.
+        # Reuses the caller's operand area as the callee frame.
+        # Windows x64 JIT-to-JIT: rcx=flatArgs, edx=argc (no shadow:
+        # callee is our own code, not a Windows ABI function).
+        mov rcx, rsp
+        mov edx, nArgs
+        movabs rax, selfAddr
+        call rax
+    else:
+      dynasm a:
+        arch x64
+        # Direct self-call: rsp-relative frame plus arg count, no bridge.
+        # Reuses the caller's operand area as the callee frame.
+        mov rdi, rsp
+        mov esi, nArgs
+        movabs rax, selfAddr
+        call rax
   else:
     let p0 = int(cast[uint64](selfAddr) and 0xFFFF'u64)
     let p1 = int((cast[uint64](selfAddr) shr 16) and 0xFFFF'u64)
@@ -1429,20 +1754,38 @@ proc ngetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
       push rax
       jmp fwd(doneLbl)
     a.localLabel(slowLbl)
-    dynasm a:
-      arch x64
-      # Slow path: full opcGetI semantics (incl. raised defects) via bridge
-      mov rdi, rsi
-      mov rsi, r12
-      mov edx, kinds
-      push rbx
-      mov rbx, rsp
-      `and` rsp, -16
-      movabs rax, slowAddr
-      call rax
-      mov rsp, rbx
-      pop rbx
-      push rax
+    when defined(windows):
+      dynasm a:
+        arch x64
+        # Slow path: full opcGetI semantics (incl. raised defects) via bridge
+        # Windows x64: container in rcx, index in rdx, kinds in r8.
+        mov rcx, rsi
+        mov rdx, r12
+        mov r8d, kinds
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, slowAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
+    else:
+      dynasm a:
+        arch x64
+        # Slow path: full opcGetI semantics (incl. raised defects) via bridge
+        mov rdi, rsi
+        mov rsi, r12
+        mov edx, kinds
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, slowAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
     a.localLabel(doneLbl)
   else:
     let rb0 = int(cast[uint64](ringBase) and 0xFFFF'u64)
@@ -1601,39 +1944,78 @@ proc nsetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
         mov [r10 + offVsInt], r11
         jmp fwd(doneLbl)
       a.localLabel(slowLbl)
-      dynasm a:
-        arch x64
-        # Slow path: container, index, value plus packed kinds to bridge
-        mov rdi, rsi
-        mov rsi, r12
-        mov rdx, r11
-        mov ecx, kinds
-        push rbx
-        mov rbx, rsp
-        `and` rsp, -16
-        movabs rax, slowAddr
-        call rax
-        mov rsp, rbx
-        pop rbx
+      when defined(windows):
+        dynasm a:
+          arch x64
+          # Slow path: container, index, value plus packed kinds to bridge
+          # Windows x64: rcx, rdx, r8, r9 plus shadow.
+          mov rcx, rsi
+          mov rdx, r12
+          mov r8, r11
+          mov r9d, kinds
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          sub rsp, 32
+          movabs rax, slowAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+      else:
+        dynasm a:
+          arch x64
+          # Slow path: container, index, value plus packed kinds to bridge
+          mov rdi, rsi
+          mov rsi, r12
+          mov rdx, r11
+          mov ecx, kinds
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          movabs rax, slowAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
       a.localLabel(doneLbl)
     else:
-      dynasm a:
-        arch x64
-        # Non-int/bool values always go through the bridge (needs rooting)
-        pop r11
-        pop r12
-        pop rsi
-        mov rdi, rsi
-        mov rsi, r12
-        mov rdx, r11
-        mov ecx, kinds
-        push rbx
-        mov rbx, rsp
-        `and` rsp, -16
-        movabs rax, slowAddr
-        call rax
-        mov rsp, rbx
-        pop rbx
+      when defined(windows):
+        dynasm a:
+          arch x64
+          # Non-int/bool values always go through the bridge (needs rooting)
+          # Windows x64: rcx, rdx, r8, r9 plus shadow.
+          pop r11
+          pop r12
+          pop rsi
+          mov rcx, rsi
+          mov rdx, r12
+          mov r8, r11
+          mov r9d, kinds
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          sub rsp, 32
+          movabs rax, slowAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+      else:
+        dynasm a:
+          arch x64
+          # Non-int/bool values always go through the bridge (needs rooting)
+          pop r11
+          pop r12
+          pop rsi
+          mov rdi, rsi
+          mov rsi, r12
+          mov rdx, r11
+          mov ecx, kinds
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          movabs rax, slowAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
   else:
     let rb0 = int(cast[uint64](ringBase) and 0xFFFF'u64)
     let rb1 = int((cast[uint64](ringBase) shr 16) and 0xFFFF'u64)
@@ -1816,20 +2198,38 @@ proc ngetF*(a: var Assembler, slowFn: pointer, objKind: int32,
       push rax
       jmp fwd(doneLbl)
     a.localLabel(slowLbl)
-    dynasm a:
-      arch x64
-      # Slow path: container, field id, and baked obj kind to the bridge
-      mov rdi, rsi
-      mov esi, fieldId
-      mov edx, objKind
-      push rbx
-      mov rbx, rsp
-      `and` rsp, -16
-      movabs rax, slowAddr
-      call rax
-      mov rsp, rbx
-      pop rbx
-      push rax
+    when defined(windows):
+      dynasm a:
+        arch x64
+        # Slow path: container, field id, and baked obj kind to the bridge
+        # Windows x64: rcx, rdx, r8 plus shadow.
+        mov rcx, rsi
+        mov edx, fieldId
+        mov r8d, objKind
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, slowAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
+    else:
+      dynasm a:
+        arch x64
+        # Slow path: container, field id, and baked obj kind to the bridge
+        mov rdi, rsi
+        mov esi, fieldId
+        mov edx, objKind
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, slowAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
     a.localLabel(doneLbl)
   else:
     let rb0 = int(cast[uint64](ringBase) and 0xFFFF'u64)
@@ -1981,20 +2381,38 @@ proc nsetF*(a: var Assembler, slowFn: pointer, kinds: int32,
         mov [r10 + offVsInt], r11
         jmp fwd(doneLbl)
       a.localLabel(slowLbl)
-      dynasm a:
-        arch x64
-        # Slow path: container, value, field id plus packed kinds
-        mov rdi, rsi
-        mov rsi, r11
-        mov edx, fieldId
-        mov ecx, kinds
-        push rbx
-        mov rbx, rsp
-        `and` rsp, -16
-        movabs rax, slowAddr
-        call rax
-        mov rsp, rbx
-        pop rbx
+      when defined(windows):
+        dynasm a:
+          arch x64
+          # Slow path: container, value, field id plus packed kinds
+          # Windows x64: rcx, rdx, r8, r9 plus shadow.
+          mov rcx, rsi
+          mov rdx, r11
+          mov r8d, fieldId
+          mov r9d, kinds
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          sub rsp, 32
+          movabs rax, slowAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+      else:
+        dynasm a:
+          arch x64
+          # Slow path: container, value, field id plus packed kinds
+          mov rdi, rsi
+          mov rsi, r11
+          mov edx, fieldId
+          mov ecx, kinds
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          movabs rax, slowAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
       a.localLabel(doneLbl)
     elif valKind == tyBool.int32:
       dynasm a:
@@ -2045,20 +2463,38 @@ proc nsetF*(a: var Assembler, slowFn: pointer, kinds: int32,
         mov [r10 + offVsInt], r11
         jmp fwd(doneLbl)
       a.localLabel(slowLbl)
-      dynasm a:
-        arch x64
-        # Slow path: container, value, field id plus packed kinds
-        mov rdi, rsi
-        mov rsi, r11
-        mov edx, fieldId
-        mov ecx, kinds
-        push rbx
-        mov rbx, rsp
-        `and` rsp, -16
-        movabs rax, slowAddr
-        call rax
-        mov rsp, rbx
-        pop rbx
+      when defined(windows):
+        dynasm a:
+          arch x64
+          # Slow path: container, value, field id plus packed kinds
+          # Windows x64: rcx, rdx, r8, r9 plus shadow.
+          mov rcx, rsi
+          mov rdx, r11
+          mov r8d, fieldId
+          mov r9d, kinds
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          sub rsp, 32
+          movabs rax, slowAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+      else:
+        dynasm a:
+          arch x64
+          # Slow path: container, value, field id plus packed kinds
+          mov rdi, rsi
+          mov rsi, r11
+          mov edx, fieldId
+          mov ecx, kinds
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          movabs rax, slowAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
       a.localLabel(doneLbl)
     else:
       # JSC PutByIdReplace analog for unknown/ref values: same object
@@ -2139,20 +2575,38 @@ proc nsetF*(a: var Assembler, slowFn: pointer, kinds: int32,
         mov [r10 + offVsInt], r11
         jmp fwd(doneLbl)
       a.localLabel(slowLbl)
-      dynasm a:
-        arch x64
-        # Slow path: container, value, field id plus packed kinds
-        mov rdi, rsi
-        mov rsi, r11
-        mov edx, fieldId
-        mov ecx, kinds
-        push rbx
-        mov rbx, rsp
-        `and` rsp, -16
-        movabs rax, slowAddr
-        call rax
-        mov rsp, rbx
-        pop rbx
+      when defined(windows):
+        dynasm a:
+          arch x64
+          # Slow path: container, value, field id plus packed kinds
+          # Windows x64: rcx, rdx, r8, r9 plus shadow.
+          mov rcx, rsi
+          mov rdx, r11
+          mov r8d, fieldId
+          mov r9d, kinds
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          sub rsp, 32
+          movabs rax, slowAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+      else:
+        dynasm a:
+          arch x64
+          # Slow path: container, value, field id plus packed kinds
+          mov rdi, rsi
+          mov rsi, r11
+          mov edx, fieldId
+          mov ecx, kinds
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          movabs rax, slowAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
       a.localLabel(doneLbl)
   else:
     let rb0 = int(cast[uint64](ringBase) and 0xFFFF'u64)
@@ -2258,21 +2712,39 @@ proc ncallInvokeTyped*(a: var Assembler, nArgs: int, procId: int,
   let procRefAddr = cast[int64](procRef)
   let procArg = if procRef != nil: procRefAddr else: procId.int64
   when defined(amd64):
-    dynasm a:
-      arch x64
-      # Same shape as ncallInvoke, but rcx carries the kinds array
-      # instead of nil so the bridge can box each slot exactly
-      push rbx
-      mov rbx, rsp
-      `and` rsp, -16
-      lea rsi, [rbx + 8]
-      mov edx, nArgs
-      movabs rcx, typesAddr
-      movabs rdi, procArg
-      movabs rax, bridgeAddr
-      call rax
-      mov rsp, rbx
-      pop rbx
+    when defined(windows):
+      dynasm a:
+        arch x64
+        # Windows x64: proc in rcx, flatArgs in rdx, argc in r8,
+        # kinds array in r9, plus 32-byte shadow.
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        lea rdx, [rbx + 8]
+        mov r8d, nArgs
+        movabs r9, typesAddr
+        movabs rcx, procArg
+        movabs rax, bridgeAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+    else:
+      dynasm a:
+        arch x64
+        # Same shape as ncallInvoke, but rcx carries the kinds array
+        # instead of nil so the bridge can box each slot exactly
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        lea rsi, [rbx + 8]
+        mov edx, nArgs
+        movabs rcx, typesAddr
+        movabs rdi, procArg
+        movabs rax, bridgeAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
   else:
     let r0 = int(cast[uint64](bridgeFn) and 0xFFFF'u64)
     let r1 = int((cast[uint64](bridgeFn) shr 16) and 0xFFFF'u64)
@@ -2341,21 +2813,38 @@ proc nfloatBinop*(a: var Assembler, fn: pointer, kinds: int32) =
   ## mixed int/float operands convert exactly like the interpreter.
   let fnAddr = cast[int64](fn)
   when defined(amd64):
-    dynasm a:
-      arch x64
-      # Pop b (rsi) then a (rdi) for the (a, b, kinds) bridge; the bit-cast
-      # result comes back in rax and is pushed
-      pop rsi
-      pop rdi
-      mov edx, kinds
-      push rbx
-      mov rbx, rsp
-      `and` rsp, -16
-      movabs rax, fnAddr
-      call rax
-      mov rsp, rbx
-      pop rbx
-      push rax
+    when defined(windows):
+      dynasm a:
+        arch x64
+        # Windows x64: a in rcx, b in rdx, kinds in r8, plus shadow.
+        pop rdx
+        pop rcx
+        mov r8d, kinds
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
+    else:
+      dynasm a:
+        arch x64
+        # Pop b (rsi) then a (rdi) for the (a, b, kinds) bridge; the bit-cast
+        # result comes back in rax and is pushed
+        pop rsi
+        pop rdi
+        mov edx, kinds
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
   else:
     let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
     let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
@@ -2380,19 +2869,35 @@ proc nfloatNeg*(a: var Assembler, fn: pointer, kind: int32) =
   ## pushes the bit-cast result. Net stack effect 0.
   let fnAddr = cast[int64](fn)
   when defined(amd64):
-    dynasm a:
-      arch x64
-      # Unary variant: popped slot in rdi, baked kind in esi
-      pop rdi
-      mov esi, kind
-      push rbx
-      mov rbx, rsp
-      `and` rsp, -16
-      movabs rax, fnAddr
-      call rax
-      mov rsp, rbx
-      pop rbx
-      push rax
+    when defined(windows):
+      dynasm a:
+        arch x64
+        # Windows x64: slot in rcx, kind in edx, plus shadow.
+        pop rcx
+        mov edx, kind
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
+    else:
+      dynasm a:
+        arch x64
+        # Unary variant: popped slot in rdi, baked kind in esi
+        pop rdi
+        mov esi, kind
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
   else:
     let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
     let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
