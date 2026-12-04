@@ -1,0 +1,376 @@
+import unittest
+import std/[options, tables]
+import ../src/vancode/interpreter/[ast, codegen, chunk, value, vm, sym]
+import ../src/vancode/interpreter/stdlib/syslib
+import ../src/vancode/interpreter/stdlib/utils
+when defined(vancodeJitNim):
+  import ../src/vancode/interpreter/jit/jit as jitmod
+
+# helpers (mirroring test_jit_comprehensive) -----------------------------
+proc newEnv(file="jit"): tuple[script: Script, module: Module, chunk: Chunk, gen: CodeGen] =
+  let c = newChunk(file)
+  let s = newScript(c)
+  let m = newModule(file, some(file))
+  m.initSystemTypes()
+  s.initSystemOps(m)
+  let g = initCompiler(s, m, c, nil, nil)
+  (s, m, c, g)
+
+proc mkVar(name, typ: string, val: Node): Node =
+  let ty = if typ.len == 0: newEmpty() else: newIdent(typ)
+  newTree(nkVar, newTree(nkBlock, newIdentDefs([newIdent(name)], ty, val)))
+
+proc mkLet(name: string, val: Node): Node =
+  newTree(nkLet, newTree(nkBlock,
+    newTree(nkIdentDefs, newIdent(name), newEmpty(), val)))
+
+proc mkFormal(ret: string, params: openArray[tuple[name, typ: string]]): Node =
+  let r = if ret.len == 0: newEmpty() else: newIdent(ret)
+  result = newTree(nkFormalParams, r)
+  for (n, t) in params: result.add(newIdentDefs([newIdent(n)], newIdent(t), newEmpty()))
+
+proc mkProcNode(name, ret: string, formal: Node, body: Node): Node =
+  newTree(nkProc, newIdent(name), newEmpty(), formal, body)
+
+when defined(vancodeJitNim):
+  proc plus1host(args: StackView, argc: int): Value {.nimcall.} =
+    ## Test-only dynamic `+` (mirrors the jsAdd host carne desugars to):
+    ## int+int stays int, anything else goes float.
+    if argc < 2:
+      return initValue(0.0)
+    let a = args[0]
+    let b = args[1]
+    if a != nil and b != nil and a.typeId == tyInt and b.typeId == tyInt:
+      return initValue(a.intVal + b.intVal)
+    var fa = 0.0
+    var fb = 0.0
+    if a != nil:
+      case a.typeId
+      of tyInt: fa = float(a.intVal)
+      of tyFloat: fa = a.floatVal
+      else: discard
+    if b != nil:
+      case b.typeId
+      of tyInt: fb = float(b.intVal)
+      of tyFloat: fb = b.floatVal
+      else: discard
+    initValue(fa + fb)
+
+when defined(vancodeJitNim):
+  proc plus1ihost(args: StackView, argc: int): Value {.nimcall.} =
+    ## Test-only int `+` (strict int pair).
+    if argc < 2 or args[0] == nil or args[1] == nil:
+      return initValue(0'i64)
+    initValue(args[0].intVal + args[1].intVal)
+
+when defined(vancodeJitNim):
+  proc nilHost(args: StackView, argc: int): Value {.nimcall.} =
+    ## Test-only nil source (mirrors hosts like `optIdx` on a miss):
+    ## always returns nil so packing round-trips can be checked.
+    nil
+
+when defined(vancodeJitNim):
+  proc isNilHost(args: StackView, argc: int): Value {.nimcall.} =
+    ## Test-only nil detector: true iff the arg is nil (Nim nil or
+    ## `tyNil`), false for every other value including int 0.
+    if argc < 1:
+      return initValue(false)
+    let v = args[0]
+    initValue(v == nil or (v != nil and v.typeId == tyNil))
+
+proc runMain(nodes: seq[Node], withPlus1 = false,
+    withNilHost = false): Value =
+  ## Compile main-chunk nodes (REPL-style completion on) and interpret
+  ## with the JIT enabled, exactly like an embedder hot loop.
+  let e = newEnv("repro")
+  when defined(vancodeJitNim):
+    if withPlus1:
+      e.script.addProc(e.module, "plus1",
+        @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyFloat,
+        plus1host)
+      e.script.addProc(e.module, "plus1i",
+        @[paramDef("a", ttyInt), paramDef("b", ttyInt)], ttyInt,
+        plus1ihost)
+  e.gen.allowExprResult = true
+  when defined(vancodeJitNim):
+    if withNilHost:
+      e.script.addProc(e.module, "nilHost", @[], ttyAny, nilHost)
+      e.script.addProc(e.module, "isNil",
+        @[paramDef("v", ttyAny)], ttyBool, isNilHost)
+  let ast = Ast(sourcePath: "repro", nodes: nodes)
+  e.gen.genScript(ast, none(string))
+  let prefs = VMPreferences(enableHotCodeDetection: true)
+  let vm = newVirtualMachine(prefs)
+  when defined(vancodeJitNim):
+    vm.installJit()
+  vm.prewarmScriptOps(e.script)
+  vm.interpret(e.script, e.chunk)
+
+suite "jit trace miscompiles (carne repros)":
+  test "native call with used return in hot loop keeps value":
+    when defined(vancodeJitNim):
+      let bumpBody = newTree(nkBlock,
+        newTree(nkReturn,
+          newTree(nkInfix, newIdent("+"), newIdent("x"), newIntLit(1))))
+      let bump = mkProcNode("bump", "int",
+        mkFormal("int", [("x", "int")]), bumpBody)
+      let loop = newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(60)),
+        newTree(nkBlock,
+          newTree(nkInfix, newIdent("="), newIdent("t"),
+            newTree(nkCall, newIdent("bump"), newIdent("t"))),
+          newTree(nkInfix, newIdent("="), newIdent("i"),
+            newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1)))))
+      let res = runMain(@[bump,
+        mkVar("t", "int", newIntLit(0)),
+        mkVar("i", "int", newIntLit(0)),
+        loop, newIdent("t")])
+      check res.intVal == 60
+    else:
+      skip()
+
+  test "nested int host call inside hot-called proc keeps value":
+    # int-only variant (strict-clean): CallD-to-native containing
+    # CallD-to-foreign, used return, hot loop.
+    when defined(vancodeJitNim):
+      let bumpBody = newTree(nkBlock,
+        newTree(nkReturn,
+          newTree(nkCall, newIdent("plus1i"),
+            newIdent("x"), newIntLit(1))))
+      let bump = mkProcNode("bump", "int",
+        mkFormal("int", [("x", "int")]), bumpBody)
+      let loop = newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(60)),
+        newTree(nkBlock,
+          newTree(nkInfix, newIdent("="), newIdent("t"),
+            newTree(nkCall, newIdent("bump"), newIdent("t"))),
+          newTree(nkInfix, newIdent("="), newIdent("i"),
+            newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1)))))
+      let res = runMain(@[bump,
+        mkVar("t", "int", newIntLit(0)),
+        mkVar("i", "int", newIntLit(0)),
+        loop, newIdent("t")], withPlus1 = true)
+      check res.intVal == 60
+    else:
+      skip()
+
+  test "nested float host call inside hot-called proc keeps value":
+    # float-only variant (strict-clean): every value stays float, so a
+    # failure here implicates the call bridge, not int/float flipping.
+    when defined(vancodeJitNim):
+      let bumpBody = newTree(nkBlock,
+        newTree(nkReturn,
+          newTree(nkCall, newIdent("plus1"),
+            newIdent("x"), newFloatLit(1.0))))
+      let bump = mkProcNode("bump", "float",
+        mkFormal("float", [("x", "float")]), bumpBody)
+      let loop = newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(60)),
+        newTree(nkBlock,
+          newTree(nkInfix, newIdent("="), newIdent("t"),
+            newTree(nkCall, newIdent("bump"), newIdent("t"))),
+          newTree(nkInfix, newIdent("="), newIdent("i"),
+            newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1)))))
+      let res = runMain(@[bump,
+        mkVar("t", "float", newFloatLit(0.0)),
+        mkVar("i", "int", newIntLit(0)),
+        loop, newIdent("t")], withPlus1 = true)
+      check $res == "60.0"
+    else:
+      skip()
+
+  test "sequential float host-nested calls stay exact (no loop)":
+    # same call shape with no hot loop: isolates method-compiler
+    # codegen from trace compilation.
+    when defined(vancodeJitNim):
+      let bumpBody = newTree(nkBlock,
+        newTree(nkReturn,
+          newTree(nkCall, newIdent("plus1"),
+            newIdent("x"), newFloatLit(1.0))))
+      let bump = mkProcNode("bump", "float",
+        mkFormal("float", [("x", "float")]), bumpBody)
+      var nodes = @[bump, mkVar("t", "float", newFloatLit(0.0))]
+      for k in 0 ..< 20:
+        nodes.add(newTree(nkInfix, newIdent("="), newIdent("t"),
+          newTree(nkCall, newIdent("bump"), newIdent("t"))))
+      nodes.add(newIdent("t"))
+      let res = runMain(nodes, withPlus1 = true)
+      check $res == "20.0"
+    else:
+      skip()
+
+  test "float object field update in hot loop stays exact":
+    when defined(vancodeJitNim):
+      let objLit = newTree(nkObjectStorage,
+        newTree(nkColon, newIdent("x"), newFloatLit(0.5)))
+      let loop = newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(100)),
+        newTree(nkBlock,
+          newTree(nkInfix, newIdent("="),
+            newTree(nkDot, newIdent("p"), newIdent("x")),
+            newTree(nkCall, newIdent("plus1"),
+              newTree(nkDot, newIdent("p"), newIdent("x")),
+              newIntLit(1))),
+          newTree(nkInfix, newIdent("="), newIdent("i"),
+            newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1)))))
+      let res = runMain(@[
+        mkVar("p", "", objLit),
+        mkVar("i", "int", newIntLit(0)),
+        loop,
+        newTree(nkDot, newIdent("p"), newIdent("x"))], withPlus1 = true)
+      check $res == "100.5"
+    else:
+      skip()
+
+  test "per-iteration let in hot loop does not crash":
+    when defined(vancodeJitNim):
+      let loop = newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("q"), newIntLit(100)),
+        newTree(nkBlock,
+          mkLet("t", newIdent("q")),
+          newTree(nkInfix, newIdent("="), newIdent("s"),
+            newTree(nkInfix, newIdent("+"), newIdent("s"), newIdent("t"))),
+          newTree(nkInfix, newIdent("="), newIdent("q"),
+            newTree(nkInfix, newIdent("+"), newIdent("q"), newIntLit(1)))))
+      let res = runMain(@[
+        mkVar("s", "int", newIntLit(0)),
+        mkVar("q", "int", newIntLit(0)),
+        loop, newIdent("s")])
+      check res.intVal == 4950
+    else:
+      skip()
+
+  test "object field update in hot loop stays exact":
+    when defined(vancodeJitNim):
+      let objLit = newTree(nkObjectStorage,
+        newTree(nkColon, newIdent("x"), newIntLit(0)))
+      let loop = newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(1000)),
+        newTree(nkBlock,
+          newTree(nkInfix, newIdent("="),
+            newTree(nkDot, newIdent("p"), newIdent("x")),
+            newTree(nkInfix, newIdent("+"),
+              newTree(nkDot, newIdent("p"), newIdent("x")),
+              newIntLit(1))),
+          newTree(nkInfix, newIdent("="), newIdent("i"),
+            newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1)))))
+      let res = runMain(@[
+        mkVar("p", "", objLit),
+        mkVar("i", "int", newIntLit(0)),
+        loop,
+        newTree(nkDot, newIdent("p"), newIdent("x"))])
+      check res.intVal == 1000
+    else:
+      skip()
+
+  test "any-return proc boxes raw float and int results (no loop)":
+    # Method-compiled procs with a declared `any` return travel tagged:
+    # callers unroot results with a trusted resolve, so a raw literal
+    # would be read as a ring index.
+    when defined(vancodeJitNim):
+      let fBody = newTree(nkBlock, newTree(nkReturn, newFloatLit(1.5)))
+      let f = mkProcNode("f", "any", mkFormal("any", []), fBody)
+      var nodes = @[f]
+      for k in 0 ..< 12:
+        nodes.add(newTree(nkCall, newIdent("f")))
+      nodes.add(newTree(nkCall, newIdent("f")))
+      let res = runMain(nodes)
+      check res.typeId == tyFloat
+      check res.floatVal == 1.5
+    else:
+      skip()
+
+  test "any-return proc boxes raw int result (no loop)":
+    when defined(vancodeJitNim):
+      let gBody = newTree(nkBlock, newTree(nkReturn, newIntLit(7)))
+      let g = mkProcNode("g", "any", mkFormal("any", []), gBody)
+      var nodes = @[g]
+      for k in 0 ..< 12:
+        nodes.add(newTree(nkCall, newIdent("g")))
+      nodes.add(newTree(nkCall, newIdent("g")))
+      let res = runMain(nodes)
+      check res.typeId == tyInt
+      check res.intVal == 7
+    else:
+      skip()
+
+  test "hot-loop raw float arg into any-param compiled callee":
+    # Trace slots for `t` are raw-float (skFloat); bump declares an
+    # `any` parameter, so the proc bridge must re-tag the argument
+    # before entering compiled bump (resolve-first then sees a float).
+    when defined(vancodeJitNim):
+      let bumpBody = newTree(nkBlock,
+        newTree(nkReturn,
+          newTree(nkCall, newIdent("plus1"),
+            newIdent("x"), newFloatLit(1.0))))
+      let bump = mkProcNode("bump", "float",
+        mkFormal("float", [("x", "any")]), bumpBody)
+      let loop = newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(60)),
+        newTree(nkBlock,
+          newTree(nkInfix, newIdent("="), newIdent("t"),
+            newTree(nkCall, newIdent("bump"), newIdent("t"))),
+          newTree(nkInfix, newIdent("="), newIdent("i"),
+            newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1)))))
+      let res = runMain(@[bump,
+        mkVar("t", "float", newFloatLit(0.0)),
+        mkVar("i", "int", newIntLit(0)),
+        loop, newIdent("t")], withPlus1 = true)
+      check $res == "60.0"
+    else:
+      skip()
+
+  test "nil host result in hot loop compares as nil (not int 0)":
+    # Bridge packing round-trip: a nil CallD result must travel tagged
+    # so `unknown`-kind consumers resolve nil, not int 0. Raw 0 here
+    # made `isNil(nil)` read as `isNil(0)` (false) under the JIT.
+    # Straight-line loop body (no branches), mirroring the float-field
+    # test: one-sided conditionals never record a compilable window.
+    when defined(vancodeJitNim):
+      let objLit = newTree(nkObjectStorage,
+        newTree(nkColon, newIdent("tmp"), newBoolLit(false)))
+      let loop = newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(60)),
+        newTree(nkBlock,
+          newTree(nkInfix, newIdent("="),
+            newTree(nkDot, newIdent("p"), newIdent("tmp")),
+            newTree(nkCall, newIdent("isNil"),
+              newTree(nkCall, newIdent("nilHost")))),
+          newTree(nkInfix, newIdent("="), newIdent("i"),
+            newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1)))))
+      let res = runMain(@[
+        mkVar("p", "", objLit),
+        mkVar("i", "int", newIntLit(0)),
+        loop,
+        newTree(nkDot, newIdent("p"), newIdent("tmp"))],
+        withNilHost = true)
+      check res.typeId == tyBool
+      check res.boolVal == true
+    else:
+      skip()
+
+  test "nil literal in hot loop compares as nil (not int 0)":
+    # Same contract for `pushNil`: the native slot must arrive tagged,
+    # so the bridge re-boxes nil instead of int 0. `false` would mean
+    # the zero slot leaked through as an integer.
+    when defined(vancodeJitNim):
+      let objLit = newTree(nkObjectStorage,
+        newTree(nkColon, newIdent("tmp"), newBoolLit(false)))
+      let loop = newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(60)),
+        newTree(nkBlock,
+          newTree(nkInfix, newIdent("="),
+            newTree(nkDot, newIdent("p"), newIdent("tmp")),
+            newTree(nkCall, newIdent("isNil"), newNil())),
+          newTree(nkInfix, newIdent("="), newIdent("i"),
+            newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1)))))
+      let res = runMain(@[
+        mkVar("p", "", objLit),
+        mkVar("i", "int", newIntLit(0)),
+        loop,
+        newTree(nkDot, newIdent("p"), newIdent("tmp"))],
+        withNilHost = true)
+      check res.typeId == tyBool
+      check res.boolVal == true
+    else:
+      skip()

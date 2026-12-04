@@ -273,6 +273,86 @@ when defined(vancodeJitNim):
       (tyFloat.int32 or (tyFloat.int32 shl 8)).int32) == 0
     check cast[float64](jitFloatNeg(cast[int64](1.25),
       tyFloat.int32)) == -1.25
+  test "jump-condition bridge mirrors interpreter bool truthiness":
+    # Tagged bools from any-returning calls are ring indices: a raw
+    # nonzero branch test would always be true. The bridge resolves.
+    check jitJumpCond(jitRootValue(initValue(true)), tyAny.int32) == 1
+    check jitJumpCond(jitRootValue(initValue(false)), tyAny.int32) == 0
+    # Untagged raw int / float bits are non-bool Values -> false in
+    # the interpreter's condition switch.
+    check jitJumpCond(1, tyAny.int32) == 0
+    check jitJumpCond(cast[int64](1.5), tyFloat.int32) == 0
+  test "array kinds track stores monotonically":
+    var e = initArray(0)
+    check e.objectVal.arrKind == arrEmpty
+    arrNoteStore(e.objectVal, tyInt)
+    check e.objectVal.arrKind == arrIntOnly
+    arrNoteStore(e.objectVal, tyFloat)
+    check e.objectVal.arrKind == arrNumeric
+    arrNoteStore(e.objectVal, tyString)
+    check e.objectVal.arrKind == arrGeneric
+    # Generic never narrows (safe, merely slow).
+    arrNoteStore(e.objectVal, tyInt)
+    check e.objectVal.arrKind == arrGeneric
+    var n = initArray(2)
+    n.objectVal.fields[0] = ValueStorage(typeId: tyInt, intVal: 1)
+    n.objectVal.fields[1] = ValueStorage(typeId: tyFloat, floatVal: 2.5)
+    arrKindRecompute(n.objectVal)
+    check n.objectVal.arrKind == arrNumeric
+    var g = initArray(1)
+    check g.objectVal.arrKind == arrGeneric
+  test "object kinds track field stores":
+    var o = initObject(tyObjectStorage, 2)
+    o.objectVal.keys.add("x")
+    o.objectVal.keys.add("y")
+    o.objectVal.fields[0] = ValueStorage(typeId: tyInt, intVal: 1)
+    o.objectVal.fields[1] = ValueStorage(typeId: tyInt, intVal: 2)
+    arrKindRecompute(o.objectVal)
+    check o.objectVal.arrKind == arrIntOnly
+    # A bool store widens to Generic (the JIT trusts IntOnly).
+    o.objectVal.fields[1] = ValueStorage(typeId: tyBool, boolVal: true)
+    arrNoteStore(o.objectVal, tyBool)
+    check o.objectVal.arrKind == arrGeneric
+  test "ngetF IntOnly lane loads without tag check":
+    var o = initObject(tyObjectStorage, 2)
+    o.objectVal.keys.add("x")
+    o.objectVal.keys.add("y")
+    o.objectVal.fields[0] = ValueStorage(typeId: tyInt, intVal: 111)
+    o.objectVal.fields[1] = ValueStorage(typeId: tyInt, intVal: 222)
+    arrKindRecompute(o.objectVal)
+    check o.objectVal.arrKind == arrIntOnly
+    let tag = jitRootValue(o)
+    var s = initNimJit()
+    nprologue(s.a)
+    npushL(s.a, 0)
+    ngetF(s.a, jitGetFieldSlow, tyAny.int32, 1, 7013)
+    nreturnVal(s.a)
+    var buf = nimJitFinish(s)
+    let f = cast[JitFn](buf.ptrAt(AssemblyOffset(0)))
+    var locals = @[tag]
+    check f(addr locals[0], 1) == 222
+    buf.destroy()
+  test "ngetI IntOnly lane loads without tag check":
+    let arr = initArray(0)
+    # Build an IntOnly array through the tracked path (push-equivalent).
+    arr.objectVal.fields.add(ValueStorage(typeId: tyInt, intVal: 111))
+    arrNoteStore(arr.objectVal, tyInt)
+    arr.objectVal.fields.add(ValueStorage(typeId: tyInt, intVal: 222))
+    arrNoteStore(arr.objectVal, tyInt)
+    check arr.objectVal.arrKind == arrIntOnly
+    let tag = jitRootValue(arr)
+    var s = initNimJit()
+    nprologue(s.a)
+    npushL(s.a, 0)
+    npushI(s.a, 1)
+    ngetI(s.a, jitGetItemSlow, (tyAny.int32 or (tyInt.int32 shl 8)).int32, 7010)
+    nreturnVal(s.a)
+    var buf = nimJitFinish(s)
+    let f = cast[JitFn](buf.ptrAt(AssemblyOffset(0)))
+    var locals = @[tag]
+    check f(addr locals[0], 1) == 222
+    buf.destroy()
+
 else:
   test "jit items disabled":
     skip()

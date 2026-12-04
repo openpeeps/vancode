@@ -19,8 +19,11 @@
 ## without import cycles.
 import ../value
 
-const jitValueRingSize* = 4096
-const jitRingMask* = 0xFFF
+const jitValueRingSize* = 16384
+  ## Rooting ring for tagged values in native transit. Sized for a full
+  ## trace lap of host-call results: traces refresh their tagged locals
+  ## at every back-edge, so a tag only has to survive one lap of churn.
+const jitRingMask* = 0x3FFF
   ## Low bits selecting the ring slot inside a tagged index. Emitters bake
   ## this into `and` guards; it must match `jitRootValue`/`jitUnrootValue`.
 var jitValueRing: array[jitValueRingSize, Value]
@@ -31,6 +34,7 @@ var jitEpoch: uint32 = 0
 proc jitRootValue*(v: Value): int64 {.cdecl, exportc.} =
   ## Root a `Value` for native-stack transit and return its tagged index.
   ## Epoch 0 is never issued (it means "untagged raw int").
+  ## `nil` roots as a tagged nil (never raw 0, which reads as int 0).
   inc jitEpoch
   if jitEpoch == 0: inc jitEpoch
   result = ((jitEpoch.uint64 shl 32) or jitValueRingPos.uint64).int64
@@ -40,23 +44,24 @@ proc jitRootValue*(v: Value): int64 {.cdecl, exportc.} =
 
 proc jitUnrootValue*(idx: int64): Value {.cdecl, exportc.} =
   ## Trusted resolve (the producer guaranteed a tagged index).
-  result = jitValueRing[(idx.uint64 and 0xFFF).int]
+  result = jitValueRing[(idx.uint64 and jitRingMask).int]
+
+proc jitNilTag*(): int64 {.cdecl, exportc.} =
+  ## Nilary fresh-tagged-nil source for native `pushNil` (the emitter
+  ## calls it with no live slot to convert, so the root helper's Value
+  ## argument cannot be passed through).
+  result = jitRootValue(nil)
 
 proc jitTryUnroot*(slot: int64): tuple[v: Value, ok: bool] =
   ## Validated resolve: ok is true iff `slot` is a live tagged index.
   ## Untagged raw ints/bools (and stale slots) report ok == false, in
   ## which case the caller must treat the slot as a raw int64.
   let epoch = (slot.uint64 shr 32).uint32
-  let pos = (slot.uint64 and 0xFFF).int
+  let pos = (slot.uint64 and jitRingMask).int
   if epoch != 0 and epoch == jitRingEpoch[pos]:
     result = (jitValueRing[pos], true)
   else:
     result = (nil, false)
-
-proc jitRingOccupancy*(): int =
-  ## TEMP DEBUG (remove before commit): count of non-nil ring slots.
-  for i in 0 ..< jitValueRingSize:
-    if jitValueRing[i] != nil: inc result
 
 proc jitClearRing*() =
   ## Release every rooted Value. Call at generation boundaries, when no
@@ -73,6 +78,49 @@ proc jitClearRing*() =
 proc jitRingBase*(): int64 =
   ## Base address of the root ring (baked into JIT guards as an immediate).
   result = cast[int64](addr jitValueRing[0])
+
+var jitRingSaveStack {.global.}: seq[uint32]
+  ## Checkpoints for native-to-native calls (see `jitRingCheckpoint`).
+  ## Each compiled-native call pushes the ring watermark on entry; on
+  ## return the callee's temporaries are discarded and only the result is
+  ## re-rooted. Without this, a deep call tree (e.g. fib) wraps the ring
+  ## and invalidates tags still held by ancestor frames (stale tags read
+  ## as raw ints, recursing forever into a stack overflow).
+
+proc jitRingSavePos*(): uint32 {.inline.} =
+  jitValueRingPos.uint32
+
+proc jitRingRestoreTo*(entryPos: uint32, slot: int64): int64 =
+  ## Discard ring temporaries rooted after `entryPos` and re-root `slot`
+  ## if it is a live tag. Parent tags below the watermark are untouched.
+  let (v, ok) = jitTryUnroot(slot)
+  jitValueRingPos = (entryPos mod jitValueRingSize.uint32).int
+  if ok:
+    result = jitRootValue(v)
+  else:
+    result = slot
+
+proc jitRingCheckpoint*(): uint32 {.cdecl, exportc.} =
+  ## Push the current ring watermark for a native-to-native call.
+  result = jitValueRingPos.uint32
+  jitRingSaveStack.add(result)
+
+proc jitRingCommit*(slot: int64): int64 {.cdecl, exportc.} =
+  ## Pop the watermark pushed by `jitRingCheckpoint`, discard the
+  ## callee's temporaries, and re-root a tagged result.
+  let entryPos =
+    if jitRingSaveStack.len > 0: jitRingSaveStack.pop()
+    else: jitValueRingPos.uint32
+  result = jitRingRestoreTo(entryPos, slot)
+
+proc jitRingDropCheckpoint*() {.cdecl, exportc.} =
+  ## Pop a checkpoint without restoring (tail-call loops: the converted
+  ## arg tags stay live as the next lap's params, so there is nothing
+  ## to discard — just balance the save stack).
+  if jitRingSaveStack.len > 0: discard jitRingSaveStack.pop()
+
+proc jitClearRingSaves*() =
+  jitRingSaveStack.setLen(0)
 
 proc jitRingEpochBase*(): int64 =
   ## Base address of the ring epoch table (baked into JIT guards).
@@ -105,11 +153,130 @@ proc jitUnpackArg*(slot: int64): Value =
   if ok: result = v
   else: result = initValue(slot)
 
-proc jitPackResult*(callResult: Value): int64 =
-  ## Native-stack result convention: raw int64 for ints/bools, tagged
-  ## ring index for everything else. Never a raw pointer, never 0-loss.
-  if callResult == nil: return 0
+proc jitPackSlotValue*(v: Value): int64 =
+  ## Container-read convention (GetI/GetF/global pushes): ints and bools
+  ## stay raw; nil travels as a tagged nil (raw 0 would read as int 0);
+  ## everything else (floats included) travels as a tagged ring index,
+  ## so a consumer with an `unknown` stack kind resolves it by tag.
+  ## Raw float bits here would be indistinguishable from an int.
+  if v == nil: return jitRootValue(nil)
+  case v.typeId
+  of tyInt: result = v.intVal
+  of tyBool: result = v.boolVal.ord.int64
+  else: result = jitRootValue(v)
+
+proc jitPackResult*(callResult: Value, tagAll = false): int64 =
+  ## Native-stack result convention: raw int64 for ints/bools, raw
+  ## float bits for explicit float returns, tagged ring index for
+  ## everything else. `tagAll` is set for `string`/`ref`/`any` returns:
+  ## those callers resolve the result with the *trusted* unroot, so even
+  ## an int result must arrive tagged (otherwise the int itself would be
+  ## read as a ring index).
+  ## Nil (JS null/undefined) travels as a tagged nil, never raw 0: raw 0
+  ## is indistinguishable from int 0 to `unknown`-kind consumers, which
+  ## miscompiles nil (e.g. `nil < 1` read as `0 < 1`). A tagged nil
+  ## resolves back to nil through both validated and trusted unroots.
+  if callResult == nil: return jitRootValue(nil)
+  if tagAll: return jitRootValue(callResult)
   case callResult.typeId
   of tyInt: result = callResult.intVal
   of tyBool: result = callResult.boolVal.ord.int64
+  of tyFloat: result = cast[int64](callResult.floatVal)
   else: result = jitRootValue(callResult)
+
+proc jitConvertSlot*(slot: int64, want: int32, have: int32): int64 {.cdecl, exportc.} =
+  ## Re-encode one operand from the caller's convention (`have`) to the
+  ## callee parameter's declared convention (`want`). Direct self-calls
+  ## bypass the proc bridge and its argument normalization, so they use
+  ## this instead (e.g. raw float bits from `n - 1` feeding an `any`
+  ## parameter must become a tagged Value).
+  if want == have: return slot
+  let (rv, rok) = jitTryUnroot(slot)
+  let v = if rok: rv else: jitSlotToValue(slot, have)
+  case want
+  of tyFloat.int32:
+    let f = if v == nil: 0.0
+            elif v.typeId == tyInt: v.intVal.float
+            elif v.typeId == tyFloat: v.floatVal
+            else: 0.0
+    result = cast[int64](f)
+  of tyInt.int32:
+    result = if v == nil: 0
+             elif v.typeId == tyFloat: v.floatVal.int64
+             else: v.intVal
+  of tyBool.int32:
+    result = if v == nil: 0 else: v.boolVal.ord.int64
+  else:
+    if v == nil: result = jitRootValue(nil)
+    else:
+      case v.typeId
+      of tyInt: result = v.intVal
+      of tyBool: result = v.boolVal.ord.int64
+      else: result = jitRootValue(v)
+
+proc nativeParamSlot*(v: Value, pk: int32, hasDeclared: bool): int64 =
+  ## Encode one call argument for the native frame. With registered
+  ## (codegen-built) param kinds: raw int64 for ints/bools, raw float
+  ## bits for float params (int args convert), tagged ring index for
+  ## everything else. Without registration (hand-built test procs):
+  ## legacy runtime-type convention (ints/bools raw, rest tagged).
+  if hasDeclared:
+    if v == nil: return jitRootValue(nil)
+    if v.typeId == tyInt: return v.intVal
+    if v.typeId == tyBool: return v.boolVal.ord.int64
+    if pk == tyFloat.int32:
+      if v.typeId == tyFloat: return cast[int64](v.floatVal)
+      if v.typeId == tyInt: return cast[int64](float(v.intVal))
+      return jitRootValue(v)
+    return jitRootValue(v)
+  else:
+    if v == nil: return jitRootValue(nil)
+    case v.typeId
+    of tyInt: result = v.intVal
+    of tyBool: result = v.boolVal.ord.int64
+    else: result = jitRootValue(v)
+
+proc jitToFloatBits*(slot: int64, kind: int32): int64 {.cdecl, exportc.} =
+  ## Resolve one operand to raw float bits for a float-declared proc
+  ## return. Integer/bool slots convert (matching the interpreter's
+  ## numeric tolerance); tagged slots resolve; anything else is 0.0.
+  let (v, ok) = jitTryUnroot(slot)
+  let vv = if ok: v else: jitSlotToValue(slot, kind)
+  if vv == nil: return cast[int64](0.0)
+  case vv.typeId
+  of tyFloat: result = cast[int64](vv.floatVal)
+  of tyInt: result = cast[int64](vv.intVal.float)
+  of tyBool: result = cast[int64]((if vv.boolVal: 1.0 else: 0.0))
+  else: result = cast[int64](0.0)
+
+proc jitJumpCond*(slot: int64, kind: int32): int64 {.cdecl, exportc.} =
+  ## Interpreter-exact jump truthiness for a slot whose static kind is
+  ## not a raw int/bool. Tagged bools from `any`-returning calls are
+  ## ring indices, so a raw nonzero test would always take the branch;
+  ## resolve the Value and mirror `opcJumpFwdF/T` (only tyBool is true).
+  let (v, ok) = jitTryUnroot(slot)
+  let bv = if ok: v else: jitSlotToValue(slot, kind)
+  if bv == nil: return 0
+  if bv.typeId == tyBool: result = (if bv.boolVal: 1 else: 0)
+  else: result = 0
+
+proc jitRefreshTag*(slot: int64): int64 {.cdecl, exportc.} =
+  ## Re-root a live tagged slot so its ring entry survives another lap
+  ## of host-call churn. Stale slots pass through unchanged.
+  let (v, ok) = jitTryUnroot(slot)
+  if ok: result = jitRootValue(v)
+  else: result = slot
+
+proc jitBoxSlot*(slot: int64, kind: int32): int64 {.cdecl, exportc.} =
+  ## Force a slot to the tagged convention. Used by compiled procs whose
+  ## declared return is `string`/`ref`/`any`: the interpreted caller and
+  ## the call bridges resolve those results with a trusted unroot, so a
+  ## raw int/bool/float left on the native stack would be read as a ring
+  ## index. Already-tagged slots pass through unchanged.
+  let (rv, rok) = jitTryUnroot(slot)
+  if rok: return slot
+  case kind
+  of tyInt: result = jitRootValue(initValue(slot))
+  of tyBool: result = jitRootValue(Value(typeId: tyBool, boolVal: slot != 0))
+  of tyFloat: result = jitRootValue(initValue(cast[float64](slot)))
+  else: result = jitRootValue(initValue(slot))

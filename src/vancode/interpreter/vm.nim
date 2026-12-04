@@ -746,7 +746,8 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                              opcGetI, opcSetI,
                              opcGetF, opcSetF,
                              opcJumpFwd, opcJumpFwdF, opcJumpFwdT,
-                             opcReturnVal, opcReturnVoid, opcHalt, opcNoop}:
+                             opcCallD, opcReturnVal, opcReturnVoid, opcHalt,
+                             opcNoop}:
           traceState = tsIdle
           break
 
@@ -858,6 +859,9 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           let vals = stack{^count}
           for i in 0..<count:
             arr.objectVal.fields[i] = vals[i].toStorage
+          # Bulk literal: exact kind from contents (int literals stay
+          # `IntOnly` for the tag-free JIT lane; mixed stays truthful).
+          arrKindRecompute(arr.objectVal)
           stack.setLen(stack.len - count)
         stack.push(arr)
       of opcGetI:
@@ -876,22 +880,28 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         let idxSetI = sSetI[nSetI - 2].intVal
         # Inline toStorage with raw reads: no temp retains. Value fields
         # are value-copied; only a stored ref takes exactly one retain.
+        # Every lane maintains the array kind (the JIT trusts `IntOnly`).
         case sSetI[nSetI - 1].typeId
         of tyInt:
           sSetI[nSetI - 3].objectVal.fields[idxSetI] =
             ValueStorage(typeId: tyInt, intVal: sSetI[nSetI - 1].intVal)
+          arrNoteStore(sSetI[nSetI - 3].objectVal, tyInt)
         of tyBool:
           sSetI[nSetI - 3].objectVal.fields[idxSetI] =
             ValueStorage(typeId: tyBool, boolVal: sSetI[nSetI - 1].boolVal)
+          arrNoteStore(sSetI[nSetI - 3].objectVal, tyBool)
         of tyFloat:
           sSetI[nSetI - 3].objectVal.fields[idxSetI] =
             ValueStorage(typeId: tyFloat, floatVal: sSetI[nSetI - 1].floatVal)
+          arrNoteStore(sSetI[nSetI - 3].objectVal, tyFloat)
         of tyNil:
           sSetI[nSetI - 3].objectVal.fields[idxSetI] = ValueStorage(typeId: tyNil)
+          arrNoteStore(sSetI[nSetI - 3].objectVal, tyNil)
         else:
           let vvSetI = sSetI[nSetI - 1]
           sSetI[nSetI - 3].objectVal.fields[idxSetI] =
             ValueStorage(typeId: vvSetI.typeId, refVal: vvSetI)
+          arrNoteStore(sSetI[nSetI - 3].objectVal, vvSetI.typeId)
         stack.setLen(nSetI - 3)
       of opcConstrObj:
         let count = co.getArg1Int(pcIdx)
@@ -906,6 +916,8 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
             if i < keys.len:
               obj.objectVal.keys.add(currentChunk.strings[keys[i]])
             obj.objectVal.fields[i] = vals[i].toStorage
+          # Exact kind for literals (`{x:0,y:0}` stays `IntOnly`).
+          arrKindRecompute(obj.objectVal)
           stack.setLen(stack.len - count)
         stack.push(obj)
       
@@ -926,18 +938,23 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         of tyInt:
           sSetF[nSetF - 2].objectVal.fields[fld] =
             ValueStorage(typeId: tyInt, intVal: sSetF[nSetF - 1].intVal)
+          arrNoteStore(sSetF[nSetF - 2].objectVal, tyInt)
         of tyBool:
           sSetF[nSetF - 2].objectVal.fields[fld] =
             ValueStorage(typeId: tyBool, boolVal: sSetF[nSetF - 1].boolVal)
+          arrNoteStore(sSetF[nSetF - 2].objectVal, tyBool)
         of tyFloat:
           sSetF[nSetF - 2].objectVal.fields[fld] =
             ValueStorage(typeId: tyFloat, floatVal: sSetF[nSetF - 1].floatVal)
+          arrNoteStore(sSetF[nSetF - 2].objectVal, tyFloat)
         of tyNil:
           sSetF[nSetF - 2].objectVal.fields[fld] = ValueStorage(typeId: tyNil)
+          arrNoteStore(sSetF[nSetF - 2].objectVal, tyNil)
         else:
           let vvSetF = sSetF[nSetF - 1]
           sSetF[nSetF - 2].objectVal.fields[fld] =
             ValueStorage(typeId: vvSetF.typeId, refVal: vvSetF)
+          arrNoteStore(sSetF[nSetF - 2].objectVal, vvSetF.typeId)
         stack.setLen(nSetF - 2)
       
       #
@@ -1157,84 +1174,152 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           when defined(vancodeJitNim):
             if traceState == tsIdle and vm.preferences.enableHotCodeDetection and vm.traceCache != nil and vm.traceCache.probe(tgt, cast[pointer](currentChunk)) == 1:
               let entry = vm.traceCache.get(tgt, cast[pointer](currentChunk))
+              when defined(vancodeJitLog):
+                stderr.writeLine("[jit] enter anchor=", tgt,
+                  " locals=", entry.numLocals)
               let numLocals = entry.numLocals
-              if traceFlatLocals.len < numLocals:
-                traceFlatLocals = newSeq[int64](numLocals)
-              var traceOrigTypes = newSeq[TypeId](numLocals)
-              for i in 0..<numLocals:
-                let idx = stackBottom + i
-                traceOrigTypes[i] =
-                  if idx < stack.len: stack[idx].typeId
-                  else: tyInt
-                traceFlatLocals[i] =
-                  if idx < stack.len:
-                    case stack[idx].typeId
-                    of tyInt: stack[idx].intVal
-                    of tyBool: stack[idx].boolVal.ord.int64
-                    of tyFloat: cast[int64](stack[idx].floatVal)
-                    else: jitRootValue(stack[idx])
-                  else: 999 # mirror ensureLocal's placeholder int
-              # Depth snapshot before the native run: the resume logic
-              # below needs the pre-existing interpreter depth to
-              # reconcile trailing loop-exit discards (see below).
-              let preSyncDepth = stack.len - stackBottom
-              type TraceFn = proc (locals: ptr int64, count: cint): int64 {.cdecl.}
-              let fnPtr = cast[TraceFn](entry.code)
-              if numLocals > 0:
-                discard fnPtr(addr traceFlatLocals[0], numLocals.cint)
+              let numHoisted = entry.hoisted.len
+              let frameSize = numLocals + numHoisted + entry.inlineSlots
+              var entryKindsMatch = entry.entryKinds.len == numLocals
+              if entryKindsMatch:
+                for i in 0..<numLocals:
+                  let idx = stackBottom + i
+                  let cur =
+                    if idx < stack.len:
+                      case stack[idx].typeId
+                      of tyInt: tyInt.int32
+                      of tyBool: tyBool.int32
+                      of tyFloat: tyFloat.int32
+                      else: tyAny.int32
+                    else: tyInt.int32
+                  # A recorded `any` (unknown at record time, e.g. a slot
+                  # not yet materialized at loop top) matches anything:
+                  # the compiler treats unknown kinds generically, so the
+                  # native code is exact regardless of the live type.
+                  if cur != entry.entryKinds[i] and
+                      entry.entryKinds[i] != tyAny.int32:
+                    entryKindsMatch = false
+                    break
+              if entryKindsMatch:
+                # Hoisted globals must hold ints at entry (the native
+                # frame keeps them raw for the whole run; a miss or a
+                # non-int skips the trace so the interpreter observes
+                # the exact state, including missing-key errors).
+                for h in 0..<numHoisted:
+                  let gv = vm.globals.getOrDefault(entry.hoisted[h], nil)
+                  if gv == nil or gv.typeId != tyInt:
+                    entryKindsMatch = false
+                    break
+              if not entryKindsMatch:
+                # The trace was recorded with different local kinds
+                # (e.g. an int lap of a value that later became a float).
+                # Its native frame would misinterpret them: keep
+                # interpreting this lap and try again on the next one.
+                when defined(vancodeJitLog):
+                  stderr.writeLine("[jit] skip anchor=", tgt,
+                    " entry types changed")
+                pcIdx = tgt - 1
               else:
-                # Zero-local traces (globals-only loops) still execute for
-                # effects: pass a dummy frame, never nil (rbx must point
-                # somewhere valid even if no slot is addressed).
-                var traceNoLocals: int64 = 0
-                discard fnPtr(addr traceNoLocals, 0)
-              for j in 0..<numLocals:
-                let idx = stackBottom + j
-                # Materialize missing slots exactly like the interpreter
-                # does on first touch (ensureLocal): a traced loop that
-                # popped a local below the stack top (ordinary Discard /
-                # frame-truncate churn) would otherwise leave it stale or
-                # missing here, while nojit regrows it. The native frame
-                # holds the true value, so grow first, then write it
-                # back unconditionally.
-                while stack.len <= idx:
-                  stack.push(initValue(999))
-                case traceOrigTypes[j]
-                of tyInt: stack[idx] = initValue(traceFlatLocals[j])
-                of tyBool: stack[idx] = initValue(traceFlatLocals[j] != 0)
-                of tyFloat:
-                  stack[idx] = initValue(cast[float64](traceFlatLocals[j]))
+                if traceFlatLocals.len < frameSize:
+                  traceFlatLocals = newSeq[int64](max(frameSize, 1))
+                # Inlined-leaf scratch slots carry nothing across laps or
+                # runs (each inline writes params before reading): zero
+                # them for determinism, like a fresh method frame.
+                for i in numLocals + numHoisted ..< frameSize:
+                  traceFlatLocals[i] = 0
+                var traceOrigTypes = newSeq[TypeId](numLocals)
+                for i in 0..<numLocals:
+                  let idx = stackBottom + i
+                  traceOrigTypes[i] =
+                    if idx < stack.len: stack[idx].typeId
+                    else: tyInt
+                  traceFlatLocals[i] =
+                    if idx < stack.len:
+                      case stack[idx].typeId
+                      of tyInt: stack[idx].intVal
+                      of tyBool: stack[idx].boolVal.ord.int64
+                      of tyFloat: cast[int64](stack[idx].floatVal)
+                      else: jitRootValue(stack[idx])
+                    else: 999 # mirror ensureLocal's placeholder int
+                # Depth snapshot before the native run: the resume logic
+                # below needs the pre-existing interpreter depth to
+                # reconcile trailing loop-exit discards (see below).
+                let preSyncDepth = stack.len - stackBottom
+                type TraceFn = proc (locals: ptr int64, count: cint): int64 {.cdecl.}
+                let fnPtr = cast[TraceFn](entry.code)
+                if frameSize > 0:
+                  for h in 0..<numHoisted:
+                    traceFlatLocals[numLocals + h] =
+                      vm.globals[entry.hoisted[h]].intVal
+                  discard fnPtr(addr traceFlatLocals[0], frameSize.cint)
                 else:
-                  # Ref locals (arrays, objects): the native code mutates
-                  # them in place and never reassigns the slot, so the
-                  # tagged entry index still resolves to the same Value.
-                  # A replaced slot resolves to its new Value; a raw int
-                  # left behind boxes as before.
-                  let (rv, rok) = jitTryUnroot(traceFlatLocals[j])
-                  if rok: stack[idx] = rv
-                  else: stack[idx] = initValue(traceFlatLocals[j])
-              # Reconcile trailing loop-exit discards. In nojit the exit
-              # lap pushes the condition triple and these discards pop it
-              # plus the loop's now-dead temps, landing exactly on the
-              # live base. The native run evaluated the exit on its own
-              # stack, so the interpreter triple was never pushed — but
-              # the dead temps below ARE still here and must go, or every
-              # later base-relative slot read resolves off-by-debris.
-              # Pop count = (missing slots regrown above) + K - 1 (the
-              # condition the guard consumed): m==0,K==1 (plain while)
-              # pops 0, m==1,K==3 (for/range with a scratch) pops all 3.
-              var scanPc = pcIdx + 1
-              while scanPc < co.opcodes.len and co.opcodes[scanPc] == opcDiscard:
-                inc scanPc
-              let trailK = scanPc - (pcIdx + 1)
-              let missingM = max(0, numLocals - preSyncDepth)
-              var popN = 0
-              if trailK > 0:
-                popN = max(0, missingM + trailK - 1)
-              if popN > 0 and stack.len >= popN:
-                stack.setLen(stack.len - popN)
-              if scanPc > pcIdx + 1:
-                pcIdx = scanPc - 1  # will be inc'd by inc(pcIdx)
+                  # Zero-local traces (globals-only loops) still execute for
+                  # effects: pass a dummy frame, never nil (rbx must point
+                  # somewhere valid even if no slot is addressed).
+                  var traceNoLocals: int64 = 0
+                  discard fnPtr(addr traceNoLocals, 0)
+                for j in 0..<numLocals:
+                  let idx = stackBottom + j
+                  # Materialize missing slots exactly like the interpreter
+                  # does on first touch (ensureLocal): a traced loop that
+                  # popped a local below the stack top (ordinary Discard /
+                  # frame-truncate churn) would otherwise leave it stale or
+                  # missing here, while nojit regrows it. The native frame
+                  # holds the true value, so grow first, then write it
+                  # back unconditionally.
+                  while stack.len <= idx:
+                    stack.push(initValue(999))
+                  # Resolve-first: bridge-produced values (floats from
+                  # CallD/GetF slow paths, refs) travel as tagged ring
+                  # indices; unconditionally casting the slot bits by the
+                  # entry type reinterprets tags as raw values (denormal
+                  # garbage for floats). Untagged slots keep the exact
+                  # previous behavior.
+                  let (wv, wok) = jitTryUnroot(traceFlatLocals[j])
+                  if wok:
+                    stack[idx] = wv
+                  else:
+                    case traceOrigTypes[j]
+                    of tyInt: stack[idx] = initValue(traceFlatLocals[j])
+                    of tyBool: stack[idx] = initValue(traceFlatLocals[j] != 0)
+                    of tyFloat:
+                      stack[idx] = initValue(cast[float64](traceFlatLocals[j]))
+                    else:
+                      # Ref locals (arrays, objects): the native code mutates
+                      # them in place and never reassigns the slot, so the
+                      # tagged entry index still resolves to the same Value.
+                      # A replaced slot resolves to its new Value; a raw int
+                      # left behind boxes as before.
+                      stack[idx] = initValue(traceFlatLocals[j])
+                # Write hoisted globals back to the live table once per
+                # trace run (not per lap): the native frame held the only
+                # copy. Slots are raw ints by construction (entry-guarded,
+                # all write sites proven int, no calls in between).
+                for h in 0..<numHoisted:
+                  vm.globals[entry.hoisted[h]] =
+                    initValue(traceFlatLocals[numLocals + h])
+                # Reconcile trailing loop-exit discards. In nojit the exit
+                # lap pushes the condition triple and these discards pop it
+                # plus the loop's now-dead temps, landing exactly on the
+                # live base. The native run evaluated the exit on its own
+                # stack, so the interpreter triple was never pushed — but
+                # the dead temps below ARE still here and must go, or every
+                # later base-relative slot read resolves off-by-debris.
+                # Pop count = (missing slots regrown above) + K - 1 (the
+                # condition the guard consumed): m==0,K==1 (plain while)
+                # pops 0, m==1,K==3 (for/range with a scratch) pops all 3.
+                var scanPc = pcIdx + 1
+                while scanPc < co.opcodes.len and co.opcodes[scanPc] == opcDiscard:
+                  inc scanPc
+                let trailK = scanPc - (pcIdx + 1)
+                let missingM = max(0, numLocals - preSyncDepth)
+                var popN = 0
+                if trailK > 0:
+                  popN = max(0, missingM + trailK - 1)
+                if popN > 0 and stack.len >= popN:
+                  stack.setLen(stack.len - popN)
+                if scanPc > pcIdx + 1:
+                  pcIdx = scanPc - 1  # will be inc'd by inc(pcIdx)
             elif traceState == tsRecording and tgt == traceStartPc:
               traceBuf.anchorPc = tgt
               traceBuf.numLocals = traceNumLocals
@@ -1243,6 +1328,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
               # observed types across laps; ints/bools/floats seed
               # precise kinds, everything else stays unknown).
               traceBuf.initLocalKinds = newSeq[int32](traceNumLocals)
+              traceBuf.entryTypes = newSeq[int32](traceNumLocals)
               for li in 0 ..< traceNumLocals:
                 let lidx = stackBottom + li
                 traceBuf.initLocalKinds[li] =
@@ -1253,16 +1339,28 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                     of tyFloat: tyFloat.int32
                     else: tyAny.int32
                   else: tyAny.int32
+                traceBuf.entryTypes[li] =
+                  if lidx < stack.len: stack[lidx].typeId.int32
+                  else: tyInt.int32
               let code =
                 if vm.jit.compileTrace != nil:
                   vm.jit.compileTrace(cast[pointer](traceBuf))
                 else:
                   nil
               discard
+              when defined(vancodeJitLog):
+                stderr.writeLine("[jit] compile anchor=", tgt, " code=",
+                  code != nil, " fail=", traceBuf.failKind,
+                  " pcs=", traceBuf.pcs.len)
               if code != nil:
                 if vm.traceCache == nil:
                   vm.traceCache = newTraceCache()
-                vm.traceCache.add(TraceEntry(code: code, anchorPc: tgt, numLocals: traceNumLocals, chunk: cast[pointer](currentChunk)))
+                vm.traceCache.add(TraceEntry(code: code, anchorPc: tgt,
+                  numLocals: traceNumLocals,
+                  chunk: cast[pointer](currentChunk),
+                  entryKinds: traceBuf.initLocalKinds,
+                  hoisted: traceBuf.hoistedGlobals,
+                  inlineSlots: traceBuf.inlineFrameMax))
               else:
                 # Stable compile failures (unsupported opcode in the loop
                 # body, resource exhaustion): every recording of this loop
@@ -1290,6 +1388,9 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
               let hotThreshold = 50
               if loopHotCount >= hotThreshold and
                  (vm.traceCache == nil or vm.traceCache.probe(tgt, cast[pointer](currentChunk)) == 0):
+                when defined(vancodeJitLog):
+                  stderr.writeLine("[jit] record anchor=", tgt,
+                    " chunk=", currentChunk.file)
                 traceState = tsRecording
                 traceStartPc = tgt
                 traceBuf = TraceBuffer(pcs: @[], anchorPc: tgt, cached: cast[pointer](co), chunk: cast[pointer](currentChunk), selfProcId: -1)
@@ -1357,7 +1458,19 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
               traceState = tsPaused
             elif traceState == tsIdle and vm.preferences.enableHotCodeDetection:
               if p.jitCallCount >= 50:
-                if p.chunk == currentChunk:
+                # Whole-proc trace recording compiles an int-only closure
+                # (raw int args, `initValue(resultI)`): only admit procs
+                # that are int in and int out. Anything else is covered
+                # by the method compiler or stays interpreted.
+                let pk = getProcParamKinds(p)
+                var intOnly = not (p.jitReturnBool or p.jitReturnFloat or
+                  p.jitReturnString or p.jitReturnRef)
+                if intOnly:
+                  for k in pk:
+                    if k != tyInt.int32:
+                      intOnly = false
+                      break
+                if intOnly and p.chunk == currentChunk:
                   traceState = tsPending
             elif traceState == tsPending and p.chunk != currentChunk:
               traceState = tsRecording
@@ -1435,15 +1548,14 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           # old newSeq allocated on every invocation.
           const jitSmallFrame = 8
           let needArgs = max(max(p.jitMaxLocal, p.paramCount), 1)
+          let pkinds = getProcParamKinds(p)
+          let hasDeclaredVm = pkinds.len > 0
           template fillFlat(buf: untyped) =
             for i in 0..<p.paramCount:
               let a = stack[stack.len - p.paramCount + i]
-              if a.typeId == tyInt:
-                buf[i] = a.intVal
-              elif a.typeId == tyBool:
-                buf[i] = a.boolVal.ord.int64
-              else:
-                buf[i] = jitRootValue(a)
+              # Declared-kind convention (mirrors the JIT closure).
+              let pk = if i < pkinds.len: pkinds[i] else: tyAny.int32
+              buf[i] = nativeParamSlot(a, pk, hasDeclaredVm)
           var resultI: int64
           if needArgs <= jitSmallFrame:
             var smallBuf: array[jitSmallFrame, int64]
@@ -1622,7 +1734,11 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                         flatLocals[i] = 0
                     let fn = cast[JitFn](jitCode)
                     let resultI = fn(addr flatLocals[0], argc.cint)
-                    result = initValue(resultI)
+                    # Resolve-first like the method-native wrappers: a
+                    # tagged float/nil result is the real Value, only a
+                    # raw slot boxes as int.
+                    let (frv, frok) = jitTryUnroot(resultI)
+                    result = if frok: frv else: initValue(resultI)
               traceState = tsIdle
               traceCurrentProc = -1
           stack.push(rv)

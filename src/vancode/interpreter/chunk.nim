@@ -199,6 +199,30 @@ type
 
 var nextChunkId {.global.}: int = 0
 
+var procParamKinds {.global.}: Table[pointer, tuple[id: int, name: string, count: int, kinds: seq[int32]]]
+  ## JIT entry convention per proc: static `TypeId`s of its params.
+  ## Deliberately a side table instead of `Proc` fields: `Proc`'s layout
+  ## is part of the stdlib-dylib ABI (hosts like dfkup construct Procs
+  ## inside prebuilt shards), so growing it silently corrupts foreign
+  ## dispatch. Native procs are always created in the compiling image,
+  ## which is also the image that reads this table.
+  ## Keys are raw pointers, so entries for freed procs can linger; a
+  ## later proc allocated at the same address must never inherit them.
+  ## Lookups therefore validate (procId, name, paramCount) and treat a
+  ## mismatch as unregistered.
+
+proc setProcParamKinds*(p: Proc, kinds: seq[int32]) =
+  if p == nil: return
+  procParamKinds[cast[pointer](p)] = (p.procId, p.name, p.paramCount, kinds)
+
+proc getProcParamKinds*(p: Proc): seq[int32] =
+  if p == nil: return @[]
+  let e = procParamKinds.getOrDefault(cast[pointer](p))
+  if e.kinds.len == p.paramCount and e.id == p.procId and e.name == p.name:
+    result = e.kinds
+  else:
+    result = @[]
+
 proc addLineInfo*(chunk: var Chunk, n: int) =
   ## Add ``n`` line info entries to the chunk.
   if chunk.lineInfo.len > 0:

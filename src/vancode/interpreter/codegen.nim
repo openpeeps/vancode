@@ -476,6 +476,22 @@ proc newProc*(script: Script, name, impl: Node,
           {ttyVoid, ttyBool, ttyString, ttyInt, ttyFloat}
       )
     sym = newSym(skProc, identName, impl)
+  # Assign the final procId here (callers repeat the same value when they
+  # append): the JIT param-kind table registered below keys on it, so it
+  # must be set before registration, not after.
+  theProc.procId = id.int
+  var paramKinds = newSeq[int32](params.len)
+  for i, p in params:
+    paramKinds[i] =
+      if p.ty != nil and p.ty.kind == skType:
+        case p.ty.tyKind
+        of ttyInt: tyInt.int32
+        of ttyBool: tyBool.int32
+        of ttyFloat: tyFloat.int32
+        else: tyAny.int32
+      else:
+        tyAny.int32
+  setProcParamKinds(theProc, paramKinds)
   sym.procId = id
   sym.src = some(script.mainChunk.file)
   sym.procParams = params
@@ -1931,9 +1947,18 @@ proc call*(node: Node): Sym {.codegen.} =
       result = gen.procCall(node, sym)
   of nkDot:
     # the call is an indirect call or a method call
-    let
-      lhs = node[0]
-      callee = gen.lookup(lhs[1], quiet = true)
+    let lhs = node[0]
+    var callee: Sym = nil
+    when not defined(features.vancode.disableUFCS):
+      # UFCS: `a.b(...)` resolves `b` as a proc taking the receiver
+      # first. JS has no UFCS, so JS-like frontends can disable this
+      # with `-d:features.vancode.disableUFCS`; unknown methods then
+      # take the generic dynamic path below instead of binding to an
+      # unrelated same-named proc.
+      try:
+        callee = gen.lookup(lhs[1], quiet = true)
+      except CatchableError:
+        discard
     if callee == nil:
       if not gen.checkTypes:
         # gradual mode: indirect call on an unknown method (e.g. an
@@ -1981,6 +2006,31 @@ proc call*(node: Node): Sym {.codegen.} =
       return gen.module.sym"any"
     assert false, "indirect calls are not implemented yet: " & node.render
 
+proc genDynGetField(fieldName: string, recvTy: Sym, node: Node): Sym {.codegen.} =
+  ## Gradual-mode unknown-field read. With
+  ## `-d:features.vancode.dynGetField`, resolve the field by name at
+  ## runtime through the `sysGetField` builtin (the receiver is already
+  ## on the stack; the key is pushed here). Without the flag — or when
+  ## the builtin is unavailable — keep the legacy positional GetF 0.
+  ## Returns the `any` type either way.
+  when defined(features.vancode.dynGetField):
+    var dynSym: Sym = nil
+    try:
+      dynSym = gen.lookup(newIdent("sysGetField"), quiet = true)
+    except CatchableError:
+      discard
+    if dynSym != nil and dynSym.kind in {skProc, skChoice}:
+      # `recvTy` may be a non-type (e.g. `any` value or proc value);
+      # `callProc` needs type syms, so normalize to `any` there.
+      let rt = if recvTy != nil and recvTy.kind == skType: recvTy
+               else: gen.module.sym"any"
+      gen.chunk.emit(opcPushS)
+      gen.chunk.emit(gen.chunk.getString(fieldName))
+      return gen.callProc(dynSym, @[rt, gen.module.sym"string"], node)
+  gen.chunk.emit(opcGetF)
+  gen.chunk.emit(0'u8)
+  result = gen.module.sym"any"
+
 proc genGetField*(node: Node): Sym {.codegen.} =
   extendableCase "codegenGetField":
     case node.kind
@@ -2008,13 +2058,19 @@ proc genGetField*(node: Node): Sym {.codegen.} =
         argTypes.add(gen.genExpr(arg))
     else:
       node[1].error(ErrInvalidField % $node[1])
-    var fnSym: Sym
-    try:
-      fnSym = gen.lookup(calleeNode, quiet = true)
-    except CatchableError:
-      fnSym = nil
+    var fnSym: Sym = nil
+    when not defined(features.vancode.disableUFCS):
+      # UFCS: `a.b` / `a.b(x)` on a non-type receiver resolves `b` as a
+      # proc taking the receiver first. Disabled for JS-like frontends.
+      try:
+        fnSym = gen.lookup(calleeNode, quiet = true)
+      except CatchableError:
+        fnSym = nil
     if fnSym == nil:
-      # JS-global fallback: allow `console.log(x)` etc. without strict type. Emit generic get and return any.
+      # JS-global fallback: allow `console.log(x)` etc. without strict type.
+      # Gradual field reads resolve by name when the flag is on.
+      if node[1].kind == nkIdent and not gen.checkTypes:
+        return gen.genDynGetField(node[1].ident, gen.module.sym"any", node)
       gen.chunk.emit(opcGetF)
       gen.chunk.emit(0'u8)
       return gen.module.sym"any"
@@ -2047,10 +2103,8 @@ proc genGetField*(node: Node): Sym {.codegen.} =
   # still go through UFCS.
   if valTy.tyKind == ttyJson and node[1].kind notin {nkBracket, nkCall}:
     if not gen.checkTypes:
-      # gradual mode: dynamic get instead of the guidance error.
-      gen.chunk.emit(opcGetF)
-      gen.chunk.emit(0'u8)
-      return gen.module.sym"any"
+      # Gradual mode: dynamic get instead of the guidance error.
+      return gen.genDynGetField(node[1].ident, valTy, node)
     node[1].error("Use bracket notation to access JSON fields or items")
 
   if valTy.tyKind notin {ttyObject, ttyClass, ttyInterface}:
@@ -2071,13 +2125,28 @@ proc genGetField*(node: Node): Sym {.codegen.} =
     else:
       node[1].error(ErrInvalidField % $node[1])
 
-    var fnSym: Sym
-    try:
-      fnSym = gen.lookup(calleeNode, quiet = true)
-    except CatchableError:
-      fnSym = nil
+    var fnSym: Sym = nil
+    when not defined(features.vancode.disableUFCS):
+      # UFCS: `a.b` / `a.b(x)` on a non-object receiver (e.g. `any`)
+      # resolves `b` as a proc taking the receiver first. Disabled for
+      # JS-like frontends; unknown fields then take the dynamic path.
+      try:
+        fnSym = gen.lookup(calleeNode, quiet = true)
+      except CatchableError:
+        discard
     if fnSym == nil:
-      # JS interop fallback: treat `console.log` where console is any as dynamic property
+      # A JSON receiver has no fields and no methods beyond the stdlib:
+      # an unknown method is a compile error here, not a dynamic get
+      # (opcGetF only handles object storage and would crash on the
+      # JSON value at runtime).
+      if valTy.tyKind == ttyJson and gen.checkTypes:
+        let mName = if calleeNode.kind == nkIdent: calleeNode.ident
+                    else: $node[1]
+        node[1].error(ErrNonExistentField % [mName, "json"])
+      # JS interop fallback: treat `console.log` where console is any as dynamic property.
+      # Plain field reads resolve by name when the flag is on.
+      if calleeNode.kind == nkIdent and not gen.checkTypes:
+        return gen.genDynGetField(calleeNode.ident, valTy, node)
       gen.chunk.emit(opcGetF)
       gen.chunk.emit(0'u8)
       return gen.module.sym"any"
@@ -2107,11 +2176,15 @@ proc genGetField*(node: Node): Sym {.codegen.} =
           gen.chunk.emit(0'u8)
           return gen.module.sym"any"
         node[1].error(ErrNonExistentField % [mNameStrict, $valTy])
-    var fnSym: Sym
-    try:
-      fnSym = gen.lookup(callee, quiet = true)
-    except CatchableError:
-      fnSym = nil
+    var fnSym: Sym = nil
+    when not defined(features.vancode.disableUFCS):
+      # UFCS: `a.b(x)` resolves `b` as a proc taking the receiver first.
+      # Disabled for JS-like frontends; unknown methods then take the
+      # generic dynamic path below.
+      try:
+        fnSym = gen.lookup(callee, quiet = true)
+      except CatchableError:
+        discard
     if fnSym != nil:
       var argTypes: seq[Sym] = @[valTy]  # receiver first; it's already on stack
       for arg in node[1].children[1..^1]:
@@ -2151,22 +2224,26 @@ proc genGetField*(node: Node): Sym {.codegen.} =
       else: result = gen.module.sym"any"
     else:
       if not gen.checkTypes:
-        # gradual mode: unknown member degrades to a dynamic get.
-        gen.chunk.emit(opcGetF)
-        gen.chunk.emit(0'u8)
-        result = gen.module.sym"any"
+        # Gradual mode: unknown member degrades to a dynamic get.
+        return gen.genDynGetField(fieldName, valTy, node)
       else:
         node[1].error(ErrNonExistentField % [fieldName, $valTy])
   else:
-    let getter = gen.lookup(node[1], quiet = true)
+    var getter: Sym = nil
+    when not defined(features.vancode.disableUFCS):
+      # UFCS: a bare `a.b` resolves `b` as a proc taking the receiver
+      # first (mirrors the method-call rule above). Disabled alongside
+      # it for JS-like frontends; see `call` above.
+      try:
+        getter = gen.lookup(node[1], quiet = true)
+      except CatchableError:
+        discard
     if getter != nil:
       result = gen.callProc(getter, argTypes = @[valTy], errorNode = node)
     else:
       if not gen.checkTypes:
-        # gradual mode: unknown field degrades to a dynamic get.
-        gen.chunk.emit(opcGetF)
-        gen.chunk.emit(0'u8)
-        result = gen.module.sym"any"
+        # Gradual mode: unknown field degrades to a dynamic get.
+        return gen.genDynGetField(fieldName, valTy, node)
       elif valTy.tyKind == ttyJson:
         node[1].error("Use bracket notation to access JSON fields or items")
       else:
@@ -2203,10 +2280,8 @@ proc genArrayAccess*(node: Node): Sym {.codegen.} =
         gen.chunk.emit(field.id.uint8)
         return field.ty
       elif not gen.checkTypes:
-        # gradual mode: unknown key degrades to a dynamic get.
-        gen.chunk.emit(opcGetF)
-        gen.chunk.emit(0'u8)
-        return gen.module.sym"any"
+        # Gradual mode: unknown key degrades to a dynamic get.
+        return gen.genDynGetField(key, valTy, node)
       else:
         node[1].error(ErrNonExistentField % [key, $valTy])
     # dynamic string keys not supported at codegen time yet

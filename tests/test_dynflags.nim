@@ -1,0 +1,105 @@
+import unittest
+import std/[options, tables]
+import ../src/vancode/interpreter/[ast, codegen, chunk, value, vm, sym]
+import ../src/vancode/interpreter/stdlib/syslib
+import ../src/vancode/interpreter/stdlib/utils
+when defined(vancodeJitNim):
+  import ../src/vancode/interpreter/jit/jit as jitmod
+
+# Regression tests for the compile-time feature flags
+# `features.vancode.dynGetField` and `features.vancode.disableUFCS`.
+# `clue test` cannot pass `--features`, so these assert both sides:
+# legacy behavior by default, flag behavior when compiled with
+# `-d:features.vancode.<flag>` (plus `-d:vancodeGradualTypes`) via
+# direct `nim c`. Keep both sides green when touching codegen fallbacks.
+
+proc newEnv(file="dynflags"): tuple[script: Script, module: Module, chunk: Chunk, gen: CodeGen] =
+  let c = newChunk(file)
+  let s = newScript(c)
+  let m = newModule(file, some(file))
+  m.initSystemTypes()
+  s.initSystemOps(m)
+  let g = initCompiler(s, m, c, nil, nil)
+  when compiles(g.withStrictTypes(false)):
+    discard g.withStrictTypes(false)
+  (s, m, c, g)
+
+proc mkVar(name, typ: string, val: Node): Node =
+  let ty = if typ.len == 0: newEmpty() else: newIdent(typ)
+  newTree(nkVar, newTree(nkBlock, newIdentDefs([newIdent(name)], ty, val)))
+
+proc mkFormal(ret: string, params: openArray[tuple[name, typ: string]]): Node =
+  let r = if ret.len == 0: newEmpty() else: newIdent(ret)
+  result = newTree(nkFormalParams, r)
+  for (n, t) in params: result.add(newIdentDefs([newIdent(n)], newIdent(t), newEmpty()))
+
+proc mkProcNode(name, ret: string, formal: Node, body: Node): Node =
+  newTree(nkProc, newIdent(name), newEmpty(), formal, body)
+
+proc runMain(nodes: seq[Node]): Value =
+  let e = newEnv("dynflags")
+  e.gen.allowExprResult = true
+  let ast = Ast(sourcePath: "dynflags", nodes: nodes)
+  e.gen.genScript(ast, none(string))
+  let prefs = VMPreferences(enableHotCodeDetection: true)
+  let vm = newVirtualMachine(prefs)
+  when defined(vancodeJitNim):
+    vm.installJit()
+  vm.prewarmScriptOps(e.script)
+  vm.interpret(e.script, e.chunk)
+
+suite "compile-time feature flags (dynGetField / disableUFCS)":
+  test "unknown field resolves by name with dynGetField, slot 0 without":
+    when not defined(vancodeGradualTypes):
+      skip()
+    else:
+      let obj = newTree(nkObjectStorage, newTree(nkColon, newIdent("a"), newIntLit(1)))
+      # Statically-typed object receiver with an unknown key.
+      let resObj = runMain(@[
+        mkVar("o", "", obj),
+        newTree(nkDot, newIdent("o"), newIdent("b"))])
+      # `any`-typed receiver with an unknown key (the JS-shape path).
+      let resAny = runMain(@[
+        mkVar("o", "any", obj),
+        newTree(nkDot, newIdent("o"), newIdent("b"))])
+      when defined(features.vancode.dynGetField):
+        check resObj == nil
+        check resAny == nil
+      else:
+        check resObj.typeId == tyInt
+        check resObj.intVal == 1
+        check resAny.typeId == tyInt
+        check resAny.intVal == 1
+
+  test "UFCS binds same-named proc unless disableUFCS":
+    when not defined(vancodeGradualTypes):
+      skip()
+    else:
+      let formal = mkFormal("string", [("o", "any")])
+      let body = newTree(nkBlock, newTree(nkReturn, newStringLit("hi")))
+      let procDef = mkProcNode("getName", "string", formal, body)
+      let obj = newTree(nkObjectStorage, newTree(nkColon, newIdent("a"), newIntLit(1)))
+      # Bare field: UFCS calls `getName(o)`; flagged builds read the field.
+      let resBare = runMain(@[
+        procDef,
+        mkVar("o", "any", obj),
+        newTree(nkDot, newIdent("o"), newIdent("getName"))])
+      # Method call: UFCS calls `getName(o)`; flagged builds take the
+      # generic dynamic-method path (slot 0, like other unknown methods).
+      let resCall = runMain(@[
+        procDef,
+        mkVar("o", "any", obj),
+        newTree(nkDot, newIdent("o"), newTree(nkCall, newIdent("getName")))])
+      when defined(features.vancode.disableUFCS):
+        when defined(features.vancode.dynGetField):
+          check resBare == nil
+        else:
+          check resBare.typeId == tyInt
+          check resBare.intVal == 1
+        check resCall.typeId == tyInt
+        check resCall.intVal == 1
+      else:
+        check resBare.typeId == tyString
+        check resBare.stringVal[] == "hi"
+        check resCall.typeId == tyString
+        check resCall.stringVal[] == "hi"
