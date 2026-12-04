@@ -45,12 +45,17 @@ proc nprologue*(a: var Assembler) =
     when defined(windows):
       dynasm a:
         arch x64
-        # Frame setup: save rbp/rbx/r12, point rbx at the flatArgs base
-        # Windows x64 entry: rcx=flatArgs (rdx=argc)
+        # Frame setup: save rbp/rbx/r12/rsi/rdi, point rbx at flatArgs.
+        # Windows x64 entry: rcx=flatArgs (rdx=argc). rsi/rdi are
+        # callee-saved on Windows (caller-saved on SysV) and the guards
+        # use rsi as scratch, so both must be preserved; saving both
+        # keeps the 5-push frame 16-byte aligned.
         push rbp
         mov rbp, rsp
         push rbx
         push r12
+        push rsi
+        push rdi
         mov rbx, rcx
     else:
       dynasm a:
@@ -848,14 +853,26 @@ proc nboxSlot*(a: var Assembler, fn: pointer, kind: int32) =
 
 proc nreturnVal*(a: var Assembler) =
   when defined(amd64):
-    dynasm a:
-      arch x64
-      # Return the top operand in rax, then tear down the frame
-      pop rax
-      pop r12
-      pop rbx
-      pop rbp
-      ret()
+    when defined(windows):
+      dynasm a:
+        arch x64
+        # Return the top operand in rax, then tear down the 5-push frame
+        pop rax
+        pop rdi
+        pop rsi
+        pop r12
+        pop rbx
+        pop rbp
+        ret()
+    else:
+      dynasm a:
+        arch x64
+        # Return the top operand in rax, then tear down the frame
+        pop rax
+        pop r12
+        pop rbx
+        pop rbp
+        ret()
   else:
     dynasm a:
       arch aarch64
@@ -867,14 +884,26 @@ proc nreturnVal*(a: var Assembler) =
 
 proc nreturnVoid*(a: var Assembler) =
   when defined(amd64):
-    dynasm a:
-      arch x64
-      # Void return reports 0; frame teardown identical to nreturnVal
-      `xor` eax, eax
-      pop r12
-      pop rbx
-      pop rbp
-      ret()
+    when defined(windows):
+      dynasm a:
+        arch x64
+        # Void return reports 0; 5-push frame teardown like nreturnVal
+        `xor` eax, eax
+        pop rdi
+        pop rsi
+        pop r12
+        pop rbx
+        pop rbp
+        ret()
+    else:
+      dynasm a:
+        arch x64
+        # Void return reports 0; frame teardown identical to nreturnVal
+        `xor` eax, eax
+        pop r12
+        pop rbx
+        pop rbp
+        ret()
   else:
     dynasm a:
       arch aarch64
@@ -885,15 +914,27 @@ proc nreturnVoid*(a: var Assembler) =
 
 proc ntraceExit*(a: var Assembler) =
   when defined(amd64):
-    dynasm a:
-      arch x64
-      # Trace side-exit: same teardown as a void return; the VM resumes
-      # the interpreter past the loop instead of returning a value
-      pop r12
-      pop rbx
-      pop rbp
-      `xor` eax, eax
-      ret()
+    when defined(windows):
+      dynasm a:
+        arch x64
+        # Trace side-exit: 5-push teardown; VM resumes the interpreter
+        pop rdi
+        pop rsi
+        pop r12
+        pop rbx
+        pop rbp
+        `xor` eax, eax
+        ret()
+    else:
+      dynasm a:
+        arch x64
+        # Trace side-exit: same teardown as a void return; the VM resumes
+        # the interpreter past the loop instead of returning a value
+        pop r12
+        pop rbx
+        pop rbp
+        `xor` eax, eax
+        ret()
   else:
     dynasm a:
       arch aarch64
@@ -982,14 +1023,26 @@ proc nfib*(a: var Assembler) =
 
 proc nhalt*(a: var Assembler) =
   when defined(amd64):
-    dynasm a:
-      arch x64
-      # Halt the chunk: report 0 and tear down like a void return
-      `xor` eax, eax
-      pop r12
-      pop rbx
-      pop rbp
-      ret()
+    when defined(windows):
+      dynasm a:
+        arch x64
+        # Halt the chunk: report 0 and tear down the 5-push frame
+        `xor` eax, eax
+        pop rdi
+        pop rsi
+        pop r12
+        pop rbx
+        pop rbp
+        ret()
+    else:
+      dynasm a:
+        arch x64
+        # Halt the chunk: report 0 and tear down like a void return
+        `xor` eax, eax
+        pop r12
+        pop rbx
+        pop rbp
+        ret()
   else:
     dynasm a:
       arch aarch64
