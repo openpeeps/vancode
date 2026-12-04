@@ -1716,6 +1716,68 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
   var nextLabel = 2
   let jtTargets = cached.jumpTargets
 
+  # Static diamond completion: a window that took one arm of a statement
+  # diamond is missing only the skipped join tail (the recorder appends
+  # skipped paths solely for taken branches, so a one-sided window fails
+  # the target check below even though both arms compile). Walk straight
+  # fall-through ops from the missing target to the rejoin already in
+  # the trace, so the window compiles exactly as if the recorder had
+  # captured the other arm (same linear type-walk posture, same labels;
+  # inserted ops address the same frame). Expression diamonds (arms with
+  # net stack effects) still fail at the balance check, nested branches
+  # and exits give up here — only a straight-line rejoin completes.
+  block completeDiamonds:
+    var rounds = 0
+    var progressed = true
+    while progressed and rounds < 4:
+      progressed = false
+      inc rounds
+      if trace.pcs.len == 0: break
+      let lo = trace.pcs[0]
+      let hi = trace.pcs[^1]
+      for i, pc in trace.pcs:
+        if cached.opcodes[pc] notin {opcJumpFwdF, opcJumpFwdT}: continue
+        let tgt = jtTargets[pc]
+        if tgt < lo or tgt > hi: continue # loop exit, stays an exit
+        var hasTgt = false
+        for tp in trace.pcs:
+          if tp == tgt: hasTgt = true; break
+        if hasTgt: continue
+        var walk: seq[int] = @[]
+        var w = tgt
+        var ok = false
+        for _ in 0 ..< 32:
+          if w < 0 or w >= cached.opcodes.len: break
+          var inPcs = false
+          for tp in trace.pcs:
+            if tp == w: inPcs = true; break
+          for wp in walk:
+            if wp == w: inPcs = true; break
+          if inPcs:
+            ok = true
+            break
+          # Straight fall-through only: any control flow inside the
+          # skipped tail needs its own window (nested branch, loop
+          # edge, or an exit past the range).
+          if cached.opcodes[w] in {opcJumpFwd, opcJumpFwdF, opcJumpFwdT,
+              opcJumpBack, opcReturnVal, opcReturnVoid, opcHalt}: break
+          walk.add(w)
+          inc w
+        if not ok or walk.len == 0: continue
+        # Insert in execution order: right before the rejoin point, which
+        # must follow the branch (a backward rejoin is a loop, not a
+        # diamond — leave it to the recorder).
+        var atPos = -1
+        for j, tp in trace.pcs:
+          if tp == w: atPos = j; break
+        if atPos < 0 or atPos <= i: continue
+        var k = 0
+        for wp in walk:
+          trace.pcs.insert(wp, atPos + k)
+          inc k
+        progressed = true
+        break
+
   for pc in trace.pcs:
     let oc = cached.opcodes[pc]
     if oc in {opcJumpFwd, opcJumpFwdF, opcJumpFwdT}:
