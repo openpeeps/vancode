@@ -712,8 +712,11 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             jit.a.execBuf.destroy()
             return nil
           typeStack.tpush(skFloat)
-          nfloatBinop(jit.a, jitFloatAdd,
-            addFAK.kindToTypeId or (addFBK.kindToTypeId shl 8))
+          # Raw add (resolve-first, same-intrinsic fallback): static float
+          # operands skip the bridge call. Tagged bools take the slow
+          # path; raw bools convert 0/1 exactly like `jitFloatArg`.
+          emitDynFloatLane(jit.a, 5, cast[pointer](jitFloatAdd),
+            addFAK.kindToTypeId or (addFBK.kindToTypeId shl 8), pc)
           dec stackDepth
         of opcSubF:
           let subFBK = typeStack.tpop()
@@ -723,8 +726,8 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             jit.a.execBuf.destroy()
             return nil
           typeStack.tpush(skFloat)
-          nfloatBinop(jit.a, jitFloatSub,
-            subFAK.kindToTypeId or (subFBK.kindToTypeId shl 8))
+          emitDynFloatLane(jit.a, 0, cast[pointer](jitFloatSub),
+            subFAK.kindToTypeId or (subFBK.kindToTypeId shl 8), pc)
           dec stackDepth
         of opcMultF:
           let mulFBK = typeStack.tpop()
@@ -734,8 +737,8 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             jit.a.execBuf.destroy()
             return nil
           typeStack.tpush(skFloat)
-          nfloatBinop(jit.a, jitFloatMul,
-            mulFAK.kindToTypeId or (mulFBK.kindToTypeId shl 8))
+          emitDynFloatLane(jit.a, 1, cast[pointer](jitFloatMul),
+            mulFAK.kindToTypeId or (mulFBK.kindToTypeId shl 8), pc)
           dec stackDepth
         of opcDivF:
           let divFBK = typeStack.tpop()
@@ -745,8 +748,8 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             jit.a.execBuf.destroy()
             return nil
           typeStack.tpush(skFloat)
-          nfloatBinop(jit.a, jitFloatDiv,
-            divFAK.kindToTypeId or (divFBK.kindToTypeId shl 8))
+          emitDynFloatLane(jit.a, 2, cast[pointer](jitFloatDiv),
+            divFAK.kindToTypeId or (divFBK.kindToTypeId shl 8), pc)
           dec stackDepth
         of opcEqF:
           let eqFBK = typeStack.tpop()
@@ -756,8 +759,9 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             jit.a.execBuf.destroy()
             return nil
           typeStack.tpush(skBool)
-          nfloatBinop(jit.a, jitFloatEq,
-            eqFAK.kindToTypeId or (eqFBK.kindToTypeId shl 8))
+          # Raw strict `==` (NaN pushes false directly, no call).
+          emitDynFloatLane(jit.a, 6, cast[pointer](jitFloatEq),
+            eqFAK.kindToTypeId or (eqFBK.kindToTypeId shl 8), pc)
           dec stackDepth
         of opcLessF:
           let lessFBK = typeStack.tpop()
@@ -767,8 +771,8 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             jit.a.execBuf.destroy()
             return nil
           typeStack.tpush(skBool)
-          nfloatBinop(jit.a, jitFloatLess,
-            lessFAK.kindToTypeId or (lessFBK.kindToTypeId shl 8))
+          emitDynFloatLane(jit.a, 3, cast[pointer](jitFloatLess),
+            lessFAK.kindToTypeId or (lessFBK.kindToTypeId shl 8), pc)
           dec stackDepth
         of opcGreaterF:
           let greaterFBK = typeStack.tpop()
@@ -778,8 +782,8 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             jit.a.execBuf.destroy()
             return nil
           typeStack.tpush(skBool)
-          nfloatBinop(jit.a, jitFloatGreater,
-            greaterFAK.kindToTypeId or (greaterFBK.kindToTypeId shl 8))
+          emitDynFloatLane(jit.a, 4, cast[pointer](jitFloatGreater),
+            greaterFAK.kindToTypeId or (greaterFBK.kindToTypeId shl 8), pc)
           dec stackDepth
         of opcDiscard:
           let n = cached.getArg1Int(pc).int
@@ -950,14 +954,30 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             # iteration), bridge otherwise. Inlining removes the per-call
             # frame/bridge round trip; locals remap above the caller's.
             #
-            # Guarded raw lanes (x64): int pairs for `+`/`==`/`!=` and
-            # float pairs for `-`/`*`/`/`/`<`/`>` skip even the intrinsic
-            # call (see the emitters for the exactness contracts). Placed
-            # before the intrinsics so covered sites never emit the call;
-            # everything else falls through unchanged. Both lanes carry
+            # Guarded raw lanes: int pairs for `+`/`==`/`!=`, float pairs
+            # for `+`/`-`/`*`/`/`/`<`/`>` and `Math.floor` skip even the
+            # intrinsic call (see the emitters for the exactness contracts).
+            # Placed before the intrinsics so covered sites never emit the
+            # call; everything else falls through unchanged. All lanes carry
             # x64 and ARM64 backends (selected inside the emitters).
+            # `jsAdd` routes float-first (int+int must stay int per
+            # `jsPlusImpl`, so float-involved sites take the float lane and
+            # int-only sites the int lane); the float lane records `skFloat`
+            # (raw float bits never travel under `any` — see the invariant
+            # on `jitFloatArg`).
             if callee.tp != nil and callee.tp.kind == pkForeign and
                 callee.hasResult and callee.nArgs == 2:
+              if callee.tp.name in ["jsAdd", "jsadd"] and
+                  dynFloatLaneKindOk(callArgKinds[0]) and
+                  dynFloatLaneKindOk(callArgKinds[1]) and
+                  (callArgKinds[0] == tyFloat.int32 or
+                    callArgKinds[1] == tyFloat.int32):
+                emitDynAddFloatLane(jit.a, callee.bridgeFn, callTypes,
+                  callee.procRef, targetProcId.int32,
+                  callArgKinds[0] or (callArgKinds[1] shl 8), pc)
+                dec stackDepth
+                typeStack.tpush(skFloat)
+                continue
               if callee.tp.name in ["jsAdd", "jsadd",
                   "jsEq", "jseq", "==", "jsNe", "jsne", "!="] and
                   dynIntLaneKindOk(callArgKinds[0]) and
@@ -968,6 +988,25 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 emitDynIntLane(jit.a, dlCmp, dlNe, targetProcId.int32,
                   callee.bridgeFn, callTypes, callee.procRef,
                   callArgKinds[0], callArgKinds[1], pc)
+                dec stackDepth
+                typeStack.tpush(callee.tp.procResultKind)
+                continue
+              if callee.tp.name in ["jsEq", "jseq", "==",
+                  "jsNe", "jsne", "!="] and
+                  dynFloatLaneKindOk(callArgKinds[0]) and
+                  dynFloatLaneKindOk(callArgKinds[1]) and
+                  (callArgKinds[0] == tyFloat.int32 or
+                    callArgKinds[1] == tyFloat.int32):
+                # Float-involved strict equality skips even the intrinsic:
+                # NaN pushes false/true directly, still exact.
+                let dlOp: int32 = if callee.tp.name in ["jsNe", "jsne",
+                    "!="]: 7 else: 6
+                let dlFn = if callee.tp.name in ["jsNe", "jsne", "!="]:
+                  cast[pointer](jitCmpNe)
+                else:
+                  cast[pointer](jitCmpEq)
+                emitDynFloatLane(jit.a, dlOp, dlFn,
+                  callArgKinds[0] or (callArgKinds[1] shl 8), pc)
                 dec stackDepth
                 typeStack.tpush(callee.tp.procResultKind)
                 continue
@@ -1021,6 +1060,17 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 dec stackDepth
                 typeStack.tpush(skFloat)
                 continue
+            if callee.tp != nil and callee.tp.kind == pkForeign and
+                callee.hasResult and callee.nArgs == 1 and
+                callee.tp.name == "Math_floor" and
+                callArgKinds[0] in {tyInt.int32, tyFloat.int32,
+                  tyAny.int32}:
+              # Raw floor lane (`roundsd`/`frintm`, NaN/Inf/-0 exact in
+              # hardware); exotics fall back to the intrinsic below.
+              emitDynFloorLane(jit.a, cast[pointer](jitMathFloor),
+                callArgKinds[0], pc)
+              typeStack.tpush(skFloat)
+              continue
             if callee.tp != nil and callee.tp.kind == pkForeign and
                 callee.hasResult and callee.nArgs == 1 and
                 callee.tp.name in ["Math_floor", "Math_ceil",
@@ -1173,10 +1223,30 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                         # to the interpreter rather than miscompile.
                         jit.a.execBuf.destroy()
                         return nil
-                      if ibN == 2:
+                      if ibN == 2 and ibCal.tp.name in ["jsSub", "jssub",
+                          "jsMul", "jsmul", "jsDiv", "jsdiv",
+                          "jsLt", "jslt", "jsGt", "jsgt"] and
+                          dynFloatLaneKindOk(ibKinds[0]) and
+                          dynFloatLaneKindOk(ibKinds[1]):
+                        # Raw lane inside the inline (same contract as the
+                        # CallD lanes; label tagged with the inner index).
+                        let ibOp: int32 = case ibCal.tp.name
+                          of "jsSub", "jssub": 0
+                          of "jsMul", "jsmul": 1
+                          of "jsDiv", "jsdiv": 2
+                          of "jsLt", "jslt": 3
+                          else: 4
+                        emitDynFloatLane(jit.a, ibOp, ibFn.fn,
+                          ibKinds[0] or (ibKinds[1] shl 8), pc, "i" & $cpc)
+                        dec stackDepth
+                      elif ibN == 2:
                         nfloatBinop(jit.a, ibFn.fn,
                           ibKinds[0] or (ibKinds[1] shl 8))
                         dec stackDepth
+                      elif ibCal.tp.name == "Math_floor" and ibKinds[0] in
+                          {tyInt.int32, tyFloat.int32, tyAny.int32}:
+                        emitDynFloorLane(jit.a, ibFn.fn, ibKinds[0], pc,
+                          "i" & $cpc)
                       else:
                         nfloatNeg(jit.a, ibFn.fn, ibKinds[0])
                       typeStack.tpush(ibFn.resKind)
@@ -1295,6 +1365,14 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                       nfloatNeg(jit.a, jitFloatNeg, ibFNK.kindToTypeId)
                     of opcAddF, opcSubF, opcMultF, opcDivF,
                         opcEqF, opcLessF, opcGreaterF:
+                      let ibFOp: int32 = case cOps[cpc]
+                        of opcAddF: 5
+                        of opcSubF: 0
+                        of opcMultF: 1
+                        of opcDivF: 2
+                        of opcEqF: 6
+                        of opcLessF: 3
+                        else: 4
                       let ibFBFn = case cOps[cpc]
                         of opcAddF: jitFloatAdd
                         of opcSubF: jitFloatSub
@@ -1309,8 +1387,9 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                         typeStack.tpush(skBool)
                       else:
                         typeStack.tpush(skFloat)
-                      nfloatBinop(jit.a, ibFBFn,
-                        ibFAT.kindToTypeId or (ibFBT.kindToTypeId shl 8))
+                      emitDynFloatLane(jit.a, ibFOp, ibFBFn,
+                        ibFAT.kindToTypeId or (ibFBT.kindToTypeId shl 8),
+                        pc, "i" & $cpc)
                       dec stackDepth
                     of opcNoop:
                       discard
@@ -1717,7 +1796,27 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
   let rCh = cast[Chunk](trace.chunk)
   for rpc in trace.pcs:
     case cached.opcodes[rpc]
-    of opcCallD, opcPushS, opcGetF, opcSetF, opcGetI, opcSetI, opcGetJ:
+    of opcCallD:
+      # A call roots only if its site can emit a rooting bridge. Pure
+      # arithmetic/comparison/math foreign calls lower exclusively to
+      # raw lanes or allocation-free intrinsics (both return raw
+      # bits/bools, never ring tags — including their slow fallbacks),
+      # so they never churn the ring: exempt them and the per-lap
+      # tag refresh below disappears. `jsAdd`/`jsEq`/`jsNe` keep the
+      # flag: their int-lane slow path is the rooting generic bridge.
+      # User-proc calls keep it too (a leaf-inline body may still
+      # bridge). Anything unresolvable keeps it (fail-open).
+      let rtId = cached.arg2[rpc].int
+      let rtCal = resolveCallTargetTrace(vm, trace, cached, rpc, rtId)
+      if rtCal.tp == nil or rtCal.tp.kind != pkForeign or
+          rtCal.tp.name notin ["jsSub", "jssub", "jsMul", "jsmul",
+            "jsDiv", "jsdiv", "jsMod", "jsmod",
+            "Math_floor", "Math_ceil", "Math_trunc", "Math_abs",
+            "Math_sqrt", "jsLt", "jslt", "jsLe", "jsle",
+            "jsGt", "jsgt", "jsGe", "jsge"]:
+        traceMayRoot = true
+        break
+    of opcPushS, opcGetF, opcSetF, opcGetI, opcSetI, opcGetJ:
       traceMayRoot = true
       break
     of opcPushG:
@@ -1878,44 +1977,45 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
               let tAddFBK = traceTypeStack.tpop()
               let tAddFAK = traceTypeStack.tpop()
               traceTypeStack.tpush(skFloat)
-              nfloatBinop(jit.a, jitFloatAdd,
-                tAddFAK.kindToTypeId or (tAddFBK.kindToTypeId shl 8))
+              emitDynFloatLane(jit.a, 5, cast[pointer](jitFloatAdd),
+                tAddFAK.kindToTypeId or (tAddFBK.kindToTypeId shl 8), pc)
             of opcSubF:
               let tSubFBK = traceTypeStack.tpop()
               let tSubFAK = traceTypeStack.tpop()
               traceTypeStack.tpush(skFloat)
-              nfloatBinop(jit.a, jitFloatSub,
-                tSubFAK.kindToTypeId or (tSubFBK.kindToTypeId shl 8))
+              emitDynFloatLane(jit.a, 0, cast[pointer](jitFloatSub),
+                tSubFAK.kindToTypeId or (tSubFBK.kindToTypeId shl 8), pc)
             of opcMultF:
               let tMulFBK = traceTypeStack.tpop()
               let tMulFAK = traceTypeStack.tpop()
               traceTypeStack.tpush(skFloat)
-              nfloatBinop(jit.a, jitFloatMul,
-                tMulFAK.kindToTypeId or (tMulFBK.kindToTypeId shl 8))
+              emitDynFloatLane(jit.a, 1, cast[pointer](jitFloatMul),
+                tMulFAK.kindToTypeId or (tMulFBK.kindToTypeId shl 8), pc)
             of opcDivF:
               let tDivFBK = traceTypeStack.tpop()
               let tDivFAK = traceTypeStack.tpop()
               traceTypeStack.tpush(skFloat)
-              nfloatBinop(jit.a, jitFloatDiv,
-                tDivFAK.kindToTypeId or (tDivFBK.kindToTypeId shl 8))
+              emitDynFloatLane(jit.a, 2, cast[pointer](jitFloatDiv),
+                tDivFAK.kindToTypeId or (tDivFBK.kindToTypeId shl 8), pc)
             of opcEqF:
               let tEqFBK = traceTypeStack.tpop()
               let tEqFAK = traceTypeStack.tpop()
               traceTypeStack.tpush(skBool)
-              nfloatBinop(jit.a, jitFloatEq,
-                tEqFAK.kindToTypeId or (tEqFBK.kindToTypeId shl 8))
+              emitDynFloatLane(jit.a, 6, cast[pointer](jitFloatEq),
+                tEqFAK.kindToTypeId or (tEqFBK.kindToTypeId shl 8), pc)
             of opcLessF:
               let tLessFBK = traceTypeStack.tpop()
               let tLessFAK = traceTypeStack.tpop()
               traceTypeStack.tpush(skBool)
-              nfloatBinop(jit.a, jitFloatLess,
-                tLessFAK.kindToTypeId or (tLessFBK.kindToTypeId shl 8))
+              emitDynFloatLane(jit.a, 3, cast[pointer](jitFloatLess),
+                tLessFAK.kindToTypeId or (tLessFBK.kindToTypeId shl 8), pc)
             of opcGreaterF:
               let tGreaterFBK = traceTypeStack.tpop()
               let tGreaterFAK = traceTypeStack.tpop()
               traceTypeStack.tpush(skBool)
-              nfloatBinop(jit.a, jitFloatGreater,
-                tGreaterFAK.kindToTypeId or (tGreaterFBK.kindToTypeId shl 8))
+              emitDynFloatLane(jit.a, 4, cast[pointer](jitFloatGreater),
+                tGreaterFAK.kindToTypeId or
+                  (tGreaterFBK.kindToTypeId shl 8), pc)
             of opcDiscard:
               if pc == skipDiscardAt:
                 # Void-call trailing Discard: already accounted (see above).
@@ -2050,11 +2150,23 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                 let tCallTypes = jitImmortalTypes(tCallArgKinds)
                 # Guarded raw lanes: same contract as the method
                 # compiler above — int pairs for `+`/`==`/`!=`, float pairs
-                # for `-`/`*`/`/`/`<`/`>`. Placed before the intrinsics so
-                # covered sites never emit the per-lap call. Both lanes
-                # carry x64 and ARM64 backends (selected in the emitters).
+                # for `+`/`-`/`*`/`/`/`<`/`>` and `Math.floor`. Placed before
+                # the intrinsics so covered sites never emit the per-lap call.
+                # All lanes carry x64 and ARM64 backends (in the emitters).
+                # `jsAdd` routes float-first (int+int stays int); the float
+                # lane records `skFloat` (raw bits never travel under `any`).
                 if callee.tp.kind == pkForeign and callee.hasResult and
                     callee.nArgs == 2:
+                  if callee.tp.name in ["jsAdd", "jsadd"] and
+                      dynFloatLaneKindOk(tCallArgKinds[0]) and
+                      dynFloatLaneKindOk(tCallArgKinds[1]) and
+                      (tCallArgKinds[0] == tyFloat.int32 or
+                        tCallArgKinds[1] == tyFloat.int32):
+                    emitDynAddFloatLane(jit.a, callee.bridgeFn, tCallTypes,
+                      callee.procRef, targetProc.int32,
+                      tCallArgKinds[0] or (tCallArgKinds[1] shl 8), pc)
+                    traceTypeStack.tpush(skFloat)
+                    continue
                   if callee.tp.name in ["jsAdd", "jsadd",
                       "jsEq", "jseq", "==", "jsNe", "jsne", "!="] and
                       dynIntLaneKindOk(tCallArgKinds[0]) and
@@ -2065,6 +2177,22 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                     emitDynIntLane(jit.a, dlCmp, dlNe, targetProc.int32,
                       callee.bridgeFn, tCallTypes, callee.procRef,
                       tCallArgKinds[0], tCallArgKinds[1], pc)
+                    traceTypeStack.tpush(callee.tp.procResultKind)
+                    continue
+                  if callee.tp.name in ["jsEq", "jseq", "==",
+                      "jsNe", "jsne", "!="] and
+                      dynFloatLaneKindOk(tCallArgKinds[0]) and
+                      dynFloatLaneKindOk(tCallArgKinds[1]) and
+                      (tCallArgKinds[0] == tyFloat.int32 or
+                        tCallArgKinds[1] == tyFloat.int32):
+                    let dlOp: int32 = if callee.tp.name in ["jsNe", "jsne",
+                        "!="]: 7 else: 6
+                    let dlFn = if callee.tp.name in ["jsNe", "jsne", "!="]:
+                      cast[pointer](jitCmpNe)
+                    else:
+                      cast[pointer](jitCmpEq)
+                    emitDynFloatLane(jit.a, dlOp, dlFn,
+                      tCallArgKinds[0] or (tCallArgKinds[1] shl 8), pc)
                     traceTypeStack.tpush(callee.tp.procResultKind)
                     continue
                   if callee.tp.name in ["jsSub", "jssub", "jsMul", "jsmul",
@@ -2093,6 +2221,14 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                 # Same allocation-free intrinsics as the method compiler
                 # (see intrinsicForCall): a bridged host call per lap
                 # costs ~10x an inline float op.
+                if callee.tp.kind == pkForeign and callee.hasResult and
+                    callee.nArgs == 1 and callee.tp.name == "Math_floor" and
+                    tCallArgKinds[0] in {tyInt.int32, tyFloat.int32,
+                      tyAny.int32}:
+                  emitDynFloorLane(jit.a, cast[pointer](jitMathFloor),
+                    tCallArgKinds[0], pc)
+                  traceTypeStack.tpush(skFloat)
+                  continue
                 if callee.tp.kind == pkForeign and callee.hasResult:
                   let tIntr = intrinsicForCall(callee.tp.name,
                     callee.nArgs, tCallArgKinds)
@@ -2310,6 +2446,14 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                               ibFNK.kindToTypeId)
                           of opcAddF, opcSubF, opcMultF, opcDivF,
                               opcEqF, opcLessF, opcGreaterF:
+                            let ibFOp: int32 = case cOps[cpc]
+                              of opcAddF: 5
+                              of opcSubF: 0
+                              of opcMultF: 1
+                              of opcDivF: 2
+                              of opcEqF: 6
+                              of opcLessF: 3
+                              else: 4
                             let ibFBFn = case cOps[cpc]
                               of opcAddF: jitFloatAdd
                               of opcSubF: jitFloatSub
@@ -2324,8 +2468,9 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                               traceTypeStack.tpush(skBool)
                             else:
                               traceTypeStack.tpush(skFloat)
-                            nfloatBinop(jit.a, ibFBFn,
-                              ibFAK.kindToTypeId or (ibFBK.kindToTypeId shl 8))
+                            emitDynFloatLane(jit.a, ibFOp, ibFBFn,
+                              ibFAK.kindToTypeId or
+                                (ibFBK.kindToTypeId shl 8), pc, "i" & $cpc)
                           of opcNoop:
                             discard
                           of opcCallD:
@@ -2348,9 +2493,28 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                                 ibKindOk = false
                             let ibFn = intrinsicBridgeFor(ibCal.tp.name)
                             if ibKindOk and ibFn.fn != nil:
-                              if ibN == 2:
+                              if ibN == 2 and ibCal.tp.name in ["jsSub",
+                                  "jssub", "jsMul", "jsmul", "jsDiv", "jsdiv",
+                                  "jsLt", "jslt", "jsGt", "jsgt"] and
+                                  dynFloatLaneKindOk(ibKinds[0]) and
+                                  dynFloatLaneKindOk(ibKinds[1]):
+                                let ibOp: int32 = case ibCal.tp.name
+                                  of "jsSub", "jssub": 0
+                                  of "jsMul", "jsmul": 1
+                                  of "jsDiv", "jsdiv": 2
+                                  of "jsLt", "jslt": 3
+                                  else: 4
+                                emitDynFloatLane(jit.a, ibOp, ibFn.fn,
+                                  ibKinds[0] or (ibKinds[1] shl 8), pc,
+                                  "i" & $cpc)
+                              elif ibN == 2:
                                 nfloatBinop(jit.a, ibFn.fn,
                                   ibKinds[0] or (ibKinds[1] shl 8))
+                              elif ibCal.tp.name == "Math_floor" and
+                                  ibKinds[0] in {tyInt.int32, tyFloat.int32,
+                                    tyAny.int32}:
+                                emitDynFloorLane(jit.a, ibFn.fn, ibKinds[0],
+                                  pc, "i" & $cpc)
                               else:
                                 nfloatNeg(jit.a, ibFn.fn, ibKinds[0])
                               traceTypeStack.tpush(ibFn.resKind)
