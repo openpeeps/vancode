@@ -36,6 +36,10 @@ const
     ## Offset of the `fields` seq value inside an `Object` (24).
   offObjFieldsPtr* = offObjFields + 8
     ## Offset of the heap block pointer inside the `fields` seq value (32).
+  offObjArrKind* = offsetof(Object, arrKind)
+    ## Offset of the array indexing-kind byte inside an `Object` (JSC
+    ## `IndexingType`-lite). Read by the `GetI`/`SetI` fast paths to select
+    ## the tag-check-free `IntOnly` lane; `Generic` always takes it slow.
   seqLenOff* = 0
     ## Offset of the inline length inside a seq value (verified live: the
     ## slot itself holds the length, which is why `len` never dereferences).
@@ -62,3 +66,6 @@ static:
   assert offVsType == 0
   assert offVsInt == 8
   assert offVsInt == 8
+  assert offObjArrKind > offObjFields
+    # The kind byte lives past the `fields` seq value so the seq offset
+    # above (and every emitter chasing it) stays frozen.

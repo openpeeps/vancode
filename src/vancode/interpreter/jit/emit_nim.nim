@@ -114,16 +114,35 @@ proc npushFalse*(a: var Assembler) =
       arch aarch64
       str xzr, [sp, -16], pre
 
-proc npushNil*(a: var Assembler) =
+proc npushNil*(a: var Assembler, fn: pointer) =
+  ## Nil pushes a freshly rooted tag (never raw 0: a zero slot re-boxes
+  ## as int 0 through `unknown`-kind consumers, miscompiling nil — e.g.
+  ## `nil === undefined` read as `0 === undefined`). Net +1.
+  let fnAddr = cast[int64](fn)
   when defined(amd64):
     dynasm a:
       arch x64
-      # Nil is also a zero slot; bridges re-box it on the way out
-      push 0
+      push rbx
+      mov rbx, rsp
+      `and` rsp, -16
+      movabs rax, fnAddr
+      call rax
+      mov rsp, rbx
+      pop rbx
+      push rax
   else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
     dynasm a:
       arch aarch64
-      str xzr, [sp, -16], pre
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+      str x0, [sp, -16], pre
 
 proc npushL*(a: var Assembler, slot: int) =
   let disp = slot * 8
@@ -411,8 +430,48 @@ proc njumpBack*(a: var Assembler, target: int) =
       arch aarch64
       b bwd(lbl)
 
-proc njumpFwdF*(a: var Assembler, target: int) =
+proc njumpFwdF*(a: var Assembler, target: int,
+    condFn: pointer = nil, kind: int32 = 0) =
   let lbl = "L" & $target
+  if condFn != nil:
+    # Kind-aware condition: preserve the slot in callee-saved scratch,
+    # ask the bridge whether the interpreter would branch, then push the
+    # slot back only on fall-through (taken paths leave it consumed).
+    let fnAddr = cast[int64](condFn)
+    when defined(amd64):
+      dynasm a:
+        arch x64
+        pop rdi
+        mov r12, rdi
+        mov esi, kind
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        test rax, rax
+        jz fwd(lbl)
+        push r12
+    else:
+      let fn0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+      let fn1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+      let fn2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+      let fn3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+      dynasm a:
+        arch aarch64
+        ldr x0, [sp], 16
+        mov x20, x0
+        mov x1, kind
+        movz x16, fn0
+        movk x16, fn1, lsl, 16
+        movk x16, fn2, lsl, 32
+        movk x16, fn3, lsl, 48
+        blr x16
+        cbz x0, fwd(lbl)
+        str x20, [sp, -16], pre
+    return
   when defined(amd64):
     dynasm a:
       arch x64
@@ -430,8 +489,45 @@ proc njumpFwdF*(a: var Assembler, target: int) =
       b.eq fwd(lbl)
       str x9, [sp, -16], pre
 
-proc njumpFwdT*(a: var Assembler, target: int) =
+proc njumpFwdT*(a: var Assembler, target: int,
+    condFn: pointer = nil, kind: int32 = 0) =
   let lbl = "L" & $target
+  if condFn != nil:
+    let fnAddr = cast[int64](condFn)
+    when defined(amd64):
+      dynasm a:
+        arch x64
+        pop rdi
+        mov r12, rdi
+        mov esi, kind
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        test rax, rax
+        jnz fwd(lbl)
+        push r12
+    else:
+      let fn0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+      let fn1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+      let fn2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+      let fn3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+      dynasm a:
+        arch aarch64
+        ldr x0, [sp], 16
+        mov x20, x0
+        mov x1, kind
+        movz x16, fn0
+        movk x16, fn1, lsl, 16
+        movk x16, fn2, lsl, 32
+        movk x16, fn3, lsl, 48
+        blr x16
+        cbnz x0, fwd(lbl)
+        str x20, [sp, -16], pre
+    return
   when defined(amd64):
     dynasm a:
       arch x64
@@ -447,6 +543,167 @@ proc njumpFwdT*(a: var Assembler, target: int) =
       cmp x9, 0
       b.ne fwd(lbl)
       str x9, [sp, -16], pre
+
+proc nconvertArgAt*(a: var Assembler, depthBytes: int, fn: pointer,
+    want: int32, have: int32) =
+  ## Rewrite the operand at `[rsp + depthBytes]` through `jitConvertSlot`.
+  ## The trampoline restores rsp, so the slot address stays valid.
+  let fnAddr = cast[int64](fn)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov rdi, [rsp + depthBytes]
+      mov esi, want
+      mov edx, have
+      push rbx
+      mov rbx, rsp
+      `and` rsp, -16
+      movabs rax, fnAddr
+      call rax
+      mov rsp, rbx
+      pop rbx
+      mov [rsp + depthBytes], rax
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      ldr x0, [sp, depthBytes]
+      mov x1, want
+      mov x2, have
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+      str x0, [sp, depthBytes]
+
+proc nringCheckpoint*(a: var Assembler, fn: pointer) =
+  ## Push the ring watermark for a native-to-native call
+  ## (`jitRingCheckpoint`). No stack effect; rax is clobbered (no live
+  ## value at the call-prep point).
+  let fnAddr = cast[int64](fn)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      push rbx
+      mov rbx, rsp
+      `and` rsp, -16
+      movabs rax, fnAddr
+      call rax
+      mov rsp, rbx
+      pop rbx
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+
+proc nringCommit*(a: var Assembler, fn: pointer) =
+  ## Re-root the self-call result in rax (`jitRingCommit`): discards the
+  ## callee's ring temporaries, keeps ancestor tags alive. No stack
+  ## effect (result stays in rax for `ncallFinish`).
+  let fnAddr = cast[int64](fn)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov rdi, rax
+      push rbx
+      mov rbx, rsp
+      `and` rsp, -16
+      movabs rax, fnAddr
+      call rax
+      mov rsp, rbx
+      pop rbx
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+
+proc ntoFloatBits*(a: var Assembler, fn: pointer, kind: int32) =
+  ## Resolve the top operand to raw float bits (`jitToFloatBits`, used
+  ## for float-declared proc returns whose static kind is imprecise).
+  ## Net stack effect 0.
+  let fnAddr = cast[int64](fn)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      pop rdi
+      mov esi, kind
+      push rbx
+      mov rbx, rsp
+      `and` rsp, -16
+      movabs rax, fnAddr
+      call rax
+      mov rsp, rbx
+      pop rbx
+      push rax
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      ldr x0, [sp], 16
+      mov x1, kind
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+      str x0, [sp, -16], pre
+
+proc nboxSlot*(a: var Assembler, fn: pointer, kind: int32) =
+  ## Replace the top operand with its tagged-convention encoding
+  ## (`jitBoxSlot`, used for string/ref/any returns). Net stack effect 0.
+  let fnAddr = cast[int64](fn)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      pop rdi
+      mov esi, kind
+      push rbx
+      mov rbx, rsp
+      `and` rsp, -16
+      movabs rax, fnAddr
+      call rax
+      mov rsp, rbx
+      pop rbx
+      push rax
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      # Same pair through x0/x1: slot, then kind
+      ldr x0, [sp], 16
+      mov x1, kind
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+      str x0, [sp, -16], pre
 
 proc nreturnVal*(a: var Assembler) =
   when defined(amd64):
@@ -605,6 +862,46 @@ proc npushG*(a: var Assembler, namePtr: pointer, bridgeFn: pointer) =
       arch aarch64
       # Same call through x0/x16; 64-bit addresses need four movz/movk
       # halfwords each because arm64 has no movabs
+      movz x0, p0
+      movk x0, p1, lsl, 16
+      movk x0, p2, lsl, 32
+      movk x0, p3, lsl, 48
+      movz x16, r0
+      movk x16, r1, lsl, 16
+      movk x16, r2, lsl, 32
+      movk x16, r3, lsl, 48
+      blr x16
+      str x0, [sp, -16], pre
+
+proc npushS*(a: var Assembler, strPtr: pointer, bridgeFn: pointer) =
+  ## Push a string constant: the bridge interns the immortal C string
+  ## once, boxes a fresh Value, and returns a rooted tag. Same shape as
+  ## `npushG` (net +1).
+  let strAddr = cast[int64](strPtr)
+  let bridgeAddr = cast[int64](bridgeFn)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      push rbx
+      mov rbx, rsp
+      `and` rsp, -16
+      movabs rdi, strAddr
+      movabs rax, bridgeAddr
+      call rax
+      mov rsp, rbx
+      pop rbx
+      push rax
+  else:
+    let p0 = int(cast[uint64](strPtr) and 0xFFFF'u64)
+    let p1 = int((cast[uint64](strPtr) shr 16) and 0xFFFF'u64)
+    let p2 = int((cast[uint64](strPtr) shr 32) and 0xFFFF'u64)
+    let p3 = int((cast[uint64](strPtr) shr 48) and 0xFFFF'u64)
+    let r0 = int(cast[uint64](bridgeFn) and 0xFFFF'u64)
+    let r1 = int((cast[uint64](bridgeFn) shr 16) and 0xFFFF'u64)
+    let r2 = int((cast[uint64](bridgeFn) shr 32) and 0xFFFF'u64)
+    let r3 = int((cast[uint64](bridgeFn) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
       movz x0, p0
       movk x0, p1, lsl, 16
       movk x0, p2, lsl, 32
@@ -1053,9 +1350,11 @@ proc ngetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
   ## the slow bridge, which reproduces `opcGetI` semantics exactly.
   let slowLbl = "giS" & $pc
   let doneLbl = "giD" & $pc
+  let tagCheckLbl = "giT" & $pc
   let slowAddr = cast[int64](slowFn)
   let ringBase = jitRingBase()
   let epochBase = jitRingEpochBase()
+  let intOnlyK = arrIntOnly.int
   when defined(amd64):
     dynasm a:
       arch x64
@@ -1094,8 +1393,28 @@ proc ngetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
       jl fwd(slowLbl)
       cmp r12, r10
       jge fwd(slowLbl)
+      # Stage 4b: IntOnly kind lane (JSC IndexingType-style): homogeneous
+      # int arrays skip the per-element tag check entirely. The kind byte
+      # is maintained by every array store (see arrNoteStore); anything
+      # else falls through to the tag-checked lane below, never wrong.
+      movzx eax, byte [r8 + offObjArrKind]
+      cmp al, intOnlyK
+      jne fwd(tagCheckLbl)
+      mov r8, [r8 + offObjFieldsPtr]
+      test r8, r8
+      jz fwd(slowLbl)
+      mov r10, r12
+      `shl` r10, 4
+      add r10, r8
+      add r10, blockDataOff
+      mov rax, [r10 + offVsInt]
+      push rax
+      jmp fwd(doneLbl)
+    a.localLabel(tagCheckLbl)
+    dynasm a:
+      arch x64
       # Stage 5: element address = block + idx * 16 + data offset;
-      # fast path only serves int elements, rest goes to the bridge
+      # generic lane serves int elements via tag check, rest to the bridge
       mov r8, [r8 + offObjFieldsPtr]
       test r8, r8
       jz fwd(slowLbl)
@@ -1177,6 +1496,21 @@ proc ngetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
       b.lt fwd(slowLbl)
       cmp x9, x14
       b.ge fwd(slowLbl)
+      # IntOnly kind lane: homogeneous int arrays skip the tag check.
+      ldrb w11, [x13, offObjArrKind]
+      cmp w11, intOnlyK
+      b.ne fwd(tagCheckLbl)
+      ldr x15, [x13, offObjFieldsPtr]
+      cbz x15, fwd(slowLbl)
+      lsl x14, x9, 4
+      add x14, x14, x15
+      add x14, x14, blockDataOff
+      ldr x11, [x14, offVsInt]
+      str x11, [sp, -16], pre
+      b fwd(doneLbl)
+    a.localLabel(tagCheckLbl)
+    dynasm a:
+      arch aarch64
       ldr x15, [x13, offObjFieldsPtr]
       cbz x15, fwd(slowLbl)
       lsl x14, x9, 4
@@ -1205,9 +1539,12 @@ proc ngetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
 
 proc nsetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
   ## Indexed store `a[i] = v`: inline fast path when the compiler proves
-  ## the stored value is int/bool (raw slot stored with the matching tag),
-  ## slow bridge otherwise. Net stack effect -3 (pops val+idx+arr).
-  ## Guard chain (container resolve, bounds) is identical to `ngetI`.
+  ## the stored value is int (raw slot stored with the int tag), slow
+  ## bridge otherwise. Int-only so the array kind needs no update: an int
+  ## store preserves `Empty`/`IntOnly`/`Numeric`/`Generic` alike (`Empty`
+  ## never reaches here — bounds fail first — and bool/float/nil/ref
+  ## stores widen the kind via the bridge). Net stack effect -3
+  ## (pops val+idx+arr). Guard chain is identical to `ngetI`.
   let slowLbl = "siS" & $pc
   let doneLbl = "siD" & $pc
   let slowAddr = cast[int64](slowFn)
@@ -1215,7 +1552,7 @@ proc nsetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
   let ringBase = jitRingBase()
   let epochBase = jitRingEpochBase()
   when defined(amd64):
-    if valKind == tyInt.int32 or valKind == tyBool.int32:
+    if valKind == tyInt.int32:
       dynasm a:
         arch x64
         # Pop value (r11), index (r12), container (rsi); same resolve +
@@ -1312,7 +1649,7 @@ proc nsetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
     let sb3 = int((cast[uint64](slowAddr) shr 48) and 0xFFFF'u64)
     let kk0 = int(kinds and 0xFFFF)
     let kk1 = int((kinds shr 16) and 0xFFFF)
-    if valKind == tyInt.int32 or valKind == tyBool.int32:
+    if valKind == tyInt.int32:
       dynasm a:
         arch aarch64
         # Pops: value x9, index x10, container x11; then the ngetI-style
@@ -1402,9 +1739,11 @@ proc ngetF*(a: var Assembler, slowFn: pointer, objKind: int32,
   ## while the bridge reproduces `opcGetF` exactly (arrays included).
   let slowLbl = "gfS" & $pc
   let doneLbl = "gfD" & $pc
+  let tagCheckLbl = "gfT" & $pc
   let slowAddr = cast[int64](slowFn)
   let ringBase = jitRingBase()
   let epochBase = jitRingEpochBase()
+  let intOnlyK = arrIntOnly.int
   when defined(amd64):
     dynasm a:
       arch x64
@@ -1443,8 +1782,26 @@ proc ngetF*(a: var Assembler, slowFn: pointer, objKind: int32,
       mov r10, [r8 + offObjFields]
       cmp r10, fieldId
       jle fwd(slowLbl)
-      # Stage 5: static element offset (fieldId * 16 + data); fast path
-      # only serves int fields
+      # Stage 4b: IntOnly kind lane — homogeneous int objects skip the
+      # per-field tag check (same contract as the array lane).
+      movzx eax, byte [r8 + offObjArrKind]
+      cmp al, intOnlyK
+      jne fwd(tagCheckLbl)
+      mov r8, [r8 + offObjFieldsPtr]
+      test r8, r8
+      jz fwd(slowLbl)
+      mov r10, fieldId
+      `shl` r10, 4
+      add r10, r8
+      add r10, blockDataOff
+      mov rax, [r10 + offVsInt]
+      push rax
+      jmp fwd(doneLbl)
+    a.localLabel(tagCheckLbl)
+    dynasm a:
+      arch x64
+      # Stage 5: static element offset (fieldId * 16 + data); generic lane
+      # serves int fields via tag check, rest to the bridge
       mov r8, [r8 + offObjFieldsPtr]
       test r8, r8
       jz fwd(slowLbl)
@@ -1523,6 +1880,19 @@ proc ngetF*(a: var Assembler, slowFn: pointer, objKind: int32,
       ldr x14, [x13, offObjFields]
       cmp x14, fieldId
       b.le fwd(slowLbl)
+      # IntOnly kind lane: homogeneous int objects skip the tag check.
+      ldrb w11, [x13, offObjArrKind]
+      cmp w11, intOnlyK
+      b.ne fwd(tagCheckLbl)
+      ldr x15, [x13, offObjFieldsPtr]
+      cbz x15, fwd(slowLbl)
+      add x14, x15, elemOff
+      ldr x11, [x14, offVsInt]
+      str x11, [sp, -16], pre
+      b fwd(doneLbl)
+    a.localLabel(tagCheckLbl)
+    dynasm a:
+      arch aarch64
       ldr x15, [x13, offObjFieldsPtr]
       cbz x15, fwd(slowLbl)
       # Static offset (fieldId * 16 + data) fits an add immediate
@@ -1551,20 +1921,26 @@ proc ngetF*(a: var Assembler, slowFn: pointer, objKind: int32,
 proc nsetF*(a: var Assembler, slowFn: pointer, kinds: int32,
     fieldId: int, pc: int) =
   ## Field store `o.f = v`: inline fast path when the compiler proves the
-  ## stored value is int/bool, slow bridge otherwise. Net stack effect -2
-  ## (pops val+obj). `kinds` packs obj/val slot kinds (bits 0-7/8-15).
+  ## stored value is int or bool, slow bridge otherwise. Ints preserve any
+  ## object kind (no update needed); bools only stay fast on `Generic`
+  ## objects (a bool widens `IntOnly`/`Numeric`, so those go through the
+  ## bridge, which maintains the kind). Float/nil/ref widen via the
+  ## bridge. Net stack effect -2 (pops val+obj).
+  ## `kinds` packs obj/val slot kinds (bits 0-7/8-15).
   let slowLbl = "sfS" & $pc
   let doneLbl = "sfD" & $pc
   let slowAddr = cast[int64](slowFn)
   let valKind = ((kinds shr 8) and 0xFF).int32
   let ringBase = jitRingBase()
   let epochBase = jitRingEpochBase()
+  let genericK = arrGeneric.int
   when defined(amd64):
-    if valKind == tyInt.int32 or valKind == tyBool.int32:
+    if valKind == tyInt.int32:
       dynasm a:
         arch x64
         # Pop value (r11) and container (rsi); same resolve + bounds
-        # chain as ngetF, then store tag + payload inline, no boxing
+        # chain as ngetF, then store tag + payload inline, no boxing.
+        # Ints preserve any object kind, so no kind update is needed.
         pop r11
         pop rsi
         mov rax, rsi
@@ -1620,12 +1996,58 @@ proc nsetF*(a: var Assembler, slowFn: pointer, kinds: int32,
         mov rsp, rbx
         pop rbx
       a.localLabel(doneLbl)
-    else:
+    elif valKind == tyBool.int32:
       dynasm a:
         arch x64
-        # Non-int/bool values always go through the bridge (needs rooting)
+        # Bool store: same chain, plus a kind guard — a bool widens
+        # `IntOnly`/`Numeric` objects, so only `Generic` stays inline
+        # (no update needed there); the rest take the maintaining bridge.
         pop r11
         pop rsi
+        mov rax, rsi
+        `shr` rax, 32
+        test eax, eax
+        jz fwd(slowLbl)
+        mov ecx, esi
+        `and` ecx, jitRingMask
+        `shl` rcx, 3
+        movabs r8, ringBase
+        add r8, rcx
+        mov r9, [r8]
+        `shr` rcx, 1
+        movabs r8, epochBase
+        add r8, rcx
+        cmp [r8], eax
+        jne fwd(slowLbl)
+        mov rax, [r9]
+        cmp rax, tyObjectStorage
+        jne fwd(slowLbl)
+        mov r8, [r9 + offValObj]
+        test r8, r8
+        jz fwd(slowLbl)
+        cmp byte [r8], 0
+        jne fwd(slowLbl)
+        mov r10, [r8 + offObjFields]
+        cmp r10, fieldId
+        jle fwd(slowLbl)
+        movzx eax, byte [r8 + offObjArrKind]
+        cmp al, genericK
+        jne fwd(slowLbl)
+        mov r8, [r8 + offObjFieldsPtr]
+        test r8, r8
+        jz fwd(slowLbl)
+        mov r10, fieldId
+        `shl` r10, 4
+        add r10, r8
+        add r10, blockDataOff
+        mov rax, valKind
+        mov [r10], rax
+        mov [r10 + offVsInt], r11
+        jmp fwd(doneLbl)
+      a.localLabel(slowLbl)
+      dynasm a:
+        arch x64
+        # Slow path: container, value, field id plus packed kinds
         mov rdi, rsi
         mov rsi, r11
         mov edx, fieldId
@@ -1637,6 +2059,101 @@ proc nsetF*(a: var Assembler, slowFn: pointer, kinds: int32,
         call rax
         mov rsp, rbx
         pop rbx
+      a.localLabel(doneLbl)
+    else:
+      # JSC PutByIdReplace analog for unknown/ref values: same object
+      # guard chain as the int fast path, then an int-only value guard
+      # (raw slots store as int like the bridge; tagged ints resolve and
+      # store; everything else — nil, bool, float, refs — takes the exact
+      # slow bridge). Net stack effect -2.
+      let rawLbl = "sfR" & $pc
+      dynasm a:
+        arch x64
+        pop r11
+        pop rsi
+        mov rax, rsi
+        `shr` rax, 32
+        test eax, eax
+        jz fwd(slowLbl)
+        mov ecx, esi
+        `and` ecx, jitRingMask
+        `shl` rcx, 3
+        movabs r8, ringBase
+        add r8, rcx
+        mov r9, [r8]
+        `shr` rcx, 1
+        movabs r8, epochBase
+        add r8, rcx
+        cmp [r8], eax
+        jne fwd(slowLbl)
+        mov rax, [r9]
+        cmp rax, tyObjectStorage
+        jne fwd(slowLbl)
+        mov r8, [r9 + offValObj]
+        test r8, r8
+        jz fwd(slowLbl)
+        cmp byte [r8], 0
+        jne fwd(slowLbl)
+        mov r10, [r8 + offObjFields]
+        cmp r10, fieldId
+        jle fwd(slowLbl)
+        mov r8, [r8 + offObjFieldsPtr]
+        test r8, r8
+        jz fwd(slowLbl)
+        mov r10, fieldId
+        `shl` r10, 4
+        add r10, r8
+        add r10, blockDataOff
+        # Value guard: raw slots are ints (bridge boxes them as int);
+        # tagged slots must resolve to tyInt, else slow.
+        mov rax, r11
+        `shr` rax, 32
+        test eax, eax
+        jz fwd(rawLbl)
+        mov rcx, r11
+        `and` ecx, jitRingMask
+        `shl` rcx, 3
+        movabs rdx, ringBase
+        add rdx, rcx
+        mov rdx, [rdx]
+        `shr` rcx, 1
+        movabs r8, epochBase
+        add r8, rcx
+        cmp [r8], eax
+        jne fwd(slowLbl)
+        test rdx, rdx
+        jz fwd(slowLbl)
+        mov rax, [rdx]
+        cmp rax, tyInt
+        jne fwd(slowLbl)
+        mov rdx, [rdx + offValObj]
+        mov rax, tyInt
+        mov [r10], rax
+        mov [r10 + offVsInt], rdx
+        jmp fwd(doneLbl)
+      a.localLabel(rawLbl)
+      dynasm a:
+        arch x64
+        mov rax, tyInt
+        mov [r10], rax
+        mov [r10 + offVsInt], r11
+        jmp fwd(doneLbl)
+      a.localLabel(slowLbl)
+      dynasm a:
+        arch x64
+        # Slow path: container, value, field id plus packed kinds
+        mov rdi, rsi
+        mov rsi, r11
+        mov edx, fieldId
+        mov ecx, kinds
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, slowAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+      a.localLabel(doneLbl)
   else:
     let rb0 = int(cast[uint64](ringBase) and 0xFFFF'u64)
     let rb1 = int((cast[uint64](ringBase) shr 16) and 0xFFFF'u64)
@@ -1652,7 +2169,7 @@ proc nsetF*(a: var Assembler, slowFn: pointer, kinds: int32,
     let sb3 = int((cast[uint64](slowAddr) shr 48) and 0xFFFF'u64)
     let kk0 = int(kinds and 0xFFFF)
     let elemOffS = blockDataOff + fieldId * sizeVs
-    if valKind == tyInt.int32 or valKind == tyBool.int32:
+    if valKind == tyInt.int32:
       dynasm a:
         arch aarch64
         # Pops: value x9, container x11; resolve + bounds, inline store
@@ -1727,12 +2244,19 @@ proc nsetF*(a: var Assembler, slowFn: pointer, kinds: int32,
         blr x16
 
 proc ncallInvokeTyped*(a: var Assembler, nArgs: int, procId: int,
-    bridgeFn: pointer, typesPtr: pointer) =
+    bridgeFn: pointer, typesPtr: pointer, procRef: pointer = nil) =
   ## Like `ncallInvoke` but passes a baked arg-kind array (`jitImmortalTypes`)
   ## so the bridge boxes raw slots with exact types (int/bool/float) instead
   ## of defaulting everything to `tyInt`. Nil `typesPtr` == `ncallInvoke`.
+  ##
+  ## `procRef`, when non-nil, is the resolved callee `Proc` pointer and is
+  ## passed in place of the per-script `procId`. The compiler resolves the
+  ## callee once; baking its identity into the call site keeps the bridge
+  ## from aliasing another module's proc that happens to share the id.
   let bridgeAddr = cast[int64](bridgeFn)
   let typesAddr = cast[int64](typesPtr)
+  let procRefAddr = cast[int64](procRef)
+  let procArg = if procRef != nil: procRefAddr else: procId.int64
   when defined(amd64):
     dynasm a:
       arch x64
@@ -1744,7 +2268,7 @@ proc ncallInvokeTyped*(a: var Assembler, nArgs: int, procId: int,
       lea rsi, [rbx + 8]
       mov edx, nArgs
       movabs rcx, typesAddr
-      mov edi, procId
+      movabs rdi, procArg
       movabs rax, bridgeAddr
       call rax
       mov rsp, rbx
@@ -1758,6 +2282,10 @@ proc ncallInvokeTyped*(a: var Assembler, nArgs: int, procId: int,
     let t1 = int((cast[uint64](typesAddr) shr 16) and 0xFFFF'u64)
     let t2 = int((cast[uint64](typesAddr) shr 32) and 0xFFFF'u64)
     let t3 = int((cast[uint64](typesAddr) shr 48) and 0xFFFF'u64)
+    let p0 = int(cast[uint64](procArg) and 0xFFFF'u64)
+    let p1 = int((cast[uint64](procArg) shr 16) and 0xFFFF'u64)
+    let p2 = int((cast[uint64](procArg) shr 32) and 0xFFFF'u64)
+    let p3 = int((cast[uint64](procArg) shr 48) and 0xFFFF'u64)
     dynasm a:
       arch aarch64
       # Same triple as ncallInvoke, but x3 carries the kinds array
@@ -1767,7 +2295,10 @@ proc ncallInvokeTyped*(a: var Assembler, nArgs: int, procId: int,
       movk x3, t1, lsl, 16
       movk x3, t2, lsl, 32
       movk x3, t3, lsl, 48
-      mov x0, procId
+      movz x0, p0
+      movk x0, p1, lsl, 16
+      movk x0, p2, lsl, 32
+      movk x0, p3, lsl, 48
       mov x1, x20
       movz x16, r0
       movk x16, r1, lsl, 16

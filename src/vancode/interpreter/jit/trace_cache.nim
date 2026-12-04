@@ -22,6 +22,19 @@ type
     anchorPc*: int
     numLocals*: int
     chunk*: pointer
+    entryKinds*: seq[int32]
+      ## Sampled local kinds at recording time (tyInt/tyBool/tyFloat/
+      ## tyAny). The interpreter only enters this trace while the live
+      ## locals still sample to the same kinds.
+    hoisted*: seq[string]
+      ## Loop-carried int globals mapped to hidden frame slots
+      ## [numLocals .. numLocals+hoisted.len). Synced from the live
+      ## globals table on entry (int-guarded) and written back on exit.
+    inlineSlots*: int = 0
+      ## Scratch native-frame slots past the hoisted region for inlined
+      ## leaf calls: [numLocals+hoisted.len .. +inlineSlots). Zeroed on
+      ## entry (deterministic like a fresh method frame); dead after each
+      ## inline completes, so the exit write-back ignores them.
 
 const maxTraceWork* = 100_000
   ## Bounds total recorded-but-uncompilable operations per anchor. A loop
