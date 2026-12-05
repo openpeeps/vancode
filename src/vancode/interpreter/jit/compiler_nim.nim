@@ -1405,16 +1405,21 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                         return nil
                       if ibN == 2 and ibCal.tp.name in ["jsSub", "jssub",
                           "jsMul", "jsmul", "jsDiv", "jsdiv",
-                          "jsLt", "jslt", "jsGt", "jsgt"] and
+                          "jsLt", "jslt", "jsGt", "jsgt",
+                          "jsEq", "jseq", "==", "jsNe", "jsne", "!="] and
                           dynFloatLaneKindOk(ibKinds[0]) and
                           dynFloatLaneKindOk(ibKinds[1]):
                         # Raw lane inside the inline (same contract as the
                         # CallD lanes; label tagged with the inner index).
+                        # Eq/Ne use the NaN-exact float lane (op 6/7),
+                        # like direct sites — no intrinsic call per lap.
                         let ibOp: int32 = case ibCal.tp.name
                           of "jsSub", "jssub": 0
                           of "jsMul", "jsmul": 1
                           of "jsDiv", "jsdiv": 2
                           of "jsLt", "jslt": 3
+                          of "jsEq", "jseq", "==": 6
+                          of "jsNe", "jsne", "!=": 7
                           else: 4
                         emitDynFloatLane(jit.a, ibOp, ibFn.fn,
                           ibKinds[0] or (ibKinds[1] shl 8), pc, "i" & $cpc)
@@ -2812,7 +2817,9 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                             if ibKindOk and ibFn.fn != nil:
                               if ibN == 2 and ibCal.tp.name in ["jsSub",
                                   "jssub", "jsMul", "jsmul", "jsDiv", "jsdiv",
-                                  "jsLt", "jslt", "jsGt", "jsgt"] and
+                                  "jsLt", "jslt", "jsGt", "jsgt",
+                                  "jsEq", "jseq", "==", "jsNe", "jsne",
+                                  "!="] and
                                   dynFloatLaneKindOk(ibKinds[0]) and
                                   dynFloatLaneKindOk(ibKinds[1]):
                                 let ibOp: int32 = case ibCal.tp.name
@@ -2820,6 +2827,8 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                                   of "jsMul", "jsmul": 1
                                   of "jsDiv", "jsdiv": 2
                                   of "jsLt", "jslt": 3
+                                  of "jsEq", "jseq", "==": 6
+                                  of "jsNe", "jsne", "!=": 7
                                   else: 4
                                 emitDynFloatLane(jit.a, ibOp, ibFn.fn,
                                   ibKinds[0] or (ibKinds[1] shl 8), pc,
