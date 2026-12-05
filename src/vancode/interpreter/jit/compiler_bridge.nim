@@ -371,6 +371,7 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
   ## (x64): both operands resolve to doubles exactly like the intrinsic
   ## bridges (`tyInt` converts via `cvtsi2sd`, `tyFloat` passes bits;
   ## untagged small ints always convert regardless of the static kind,
+  ## raw float bits (nonzero, non-0xFFFFFFFF exponent) move directly,
   ## which may be stale after a walk-ahead flip), then one raw IEEE op —
   ## bit-identical to the host (doubles never trap; division by zero and
   ## NaN propagate in hardware exactly like `jsToNum` arithmetic;
@@ -385,6 +386,8 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
   ## ARM64 mirrors the x64 lane (same guards, same fallback).
   let slowLbl = "dfS" & $pc & pcTag
   let doneLbl = "dfD" & $pc & pcTag
+  let bExpL = "dfbE" & $pc & pcTag
+  let aExpL = "dfaE" & $pc & pcTag
   let zeroLbl = "dfZ" & $pc & pcTag
   let oneLbl = "dfO" & $pc & pcTag
   when defined(amd64):
@@ -416,7 +419,7 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
       movabs r8, epochBase
       add r8, rcx
       cmp [r8], eax
-      jne fwd(slowLbl)
+      jne fwd(bExpL)
       test r9, r9
       jz fwd(slowLbl)
       mov rax, [r9]
@@ -430,6 +433,24 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
       cmp rax, tyFloat
       jne fwd(slowLbl)
       movsd xmm1, [r9 + offValObj]
+      jmp fwd(bOkL)
+    a.localLabel(bExpL)
+    # Epoch mismatch: not a live tag. A nonzero exponent means genuine
+    # float bits (tags carry small epochs); move them directly instead
+    # of bridging. Zero-exponent raws (+0.0 handled at bRawL, denormals,
+    # -0.0) and 0xFFFFFFFF high32 (negative int32, exotic NaN payloads)
+    # keep the exact slow bridge, agreeing with jitDecodeFloatBits.
+    dynasm a:
+      arch x64
+      mov ecx, eax
+      `shr` ecx, 20
+      `and` ecx, 0x7ff
+      jz fwd(slowLbl)
+      cmp eax, 0xFFFFFFFF
+      je fwd(slowLbl)
+      push r12
+      movsd xmm1, [rsp]
+      add rsp, 8
       jmp fwd(bOkL)
     a.localLabel(bRawL)
     # Raw b with zero high32 is a raw int (or +0.0, which converts
@@ -463,7 +484,7 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
       movabs r8, epochBase
       add r8, rcx
       cmp [r8], eax
-      jne fwd(slowLbl)
+      jne fwd(aExpL)
       test r9, r9
       jz fwd(slowLbl)
       mov rax, [r9]
@@ -477,6 +498,21 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
       cmp rax, tyFloat
       jne fwd(slowLbl)
       movsd xmm0, [r9 + offValObj]
+      jmp fwd(aOkL)
+    a.localLabel(aExpL)
+    # Epoch mismatch with nonzero exponent that is not 0xFFFFFFFF:
+    # genuine float bits (see bExpL above).
+    dynasm a:
+      arch x64
+      mov ecx, eax
+      `shr` ecx, 20
+      `and` ecx, 0x7ff
+      jz fwd(slowLbl)
+      cmp eax, 0xFFFFFFFF
+      je fwd(slowLbl)
+      push r11
+      movsd xmm0, [rsp]
+      add rsp, 8
       jmp fwd(aOkL)
     a.localLabel(aRawL)
     # Raw a with zero high32 is a raw int (or +0.0): convert, never
@@ -639,7 +675,7 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
       add x13, x13, x12
       ldr w15, [x13]
       cmp w15, w11
-      b.ne fwd(slowLbl)
+      b.ne fwd(bExpL)
       cbz x14, fwd(slowLbl)
       ldr x13, [x14]
       cmp x13, tyInt
@@ -653,6 +689,18 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
       cmp x13, tyFloat
       b.ne fwd(slowLbl)
       ldr d1, [x14, offValObj]
+      b fwd(bOkL)
+    a.localLabel(bExpL)
+    # Epoch mismatch with nonzero, non-0xFFFFFFFF exponent: genuine
+    # float bits (see the x64 lane note); move them directly.
+    dynasm a:
+      arch aarch64
+      mvn w12, w11
+      cbz w12, fwd(slowLbl)
+      lsr w12, w11, 20
+      `and` w12, w12, 0x7ff
+      cbz w12, fwd(slowLbl)
+      fmov d1, x9
       b fwd(bOkL)
     a.localLabel(bRawL)
     # Raw b with zero high32 is a raw int (or +0.0, which converts
@@ -686,7 +734,7 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
       add x13, x13, x12
       ldr w15, [x13]
       cmp w15, w11
-      b.ne fwd(slowLbl)
+      b.ne fwd(aExpL)
       cbz x14, fwd(slowLbl)
       ldr x13, [x14]
       cmp x13, tyInt
@@ -700,6 +748,18 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
       cmp x13, tyFloat
       b.ne fwd(slowLbl)
       ldr d0, [x14, offValObj]
+      b fwd(aOkL)
+    a.localLabel(aExpL)
+    # Epoch mismatch with nonzero, non-0xFFFFFFFF exponent: genuine
+    # float bits (see bExpL above).
+    dynasm a:
+      arch aarch64
+      mvn w12, w11
+      cbz w12, fwd(slowLbl)
+      lsr w12, w11, 20
+      `and` w12, w12, 0x7ff
+      cbz w12, fwd(slowLbl)
+      fmov d0, x10
       b fwd(aOkL)
     a.localLabel(aRawL)
     # Raw a with zero high32 is a raw int (or +0.0): always convert,
@@ -804,7 +864,8 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
     procRef: pointer, procId: int32, kinds: int32, pc: int) =
   ## Guarded float lane for dynamic `jsAdd` (x64+ARM64): both operands
   ## resolve to doubles exactly like the `fastAdd` bridge's numeric path
-  ## (tagged `tyInt` converts, `tyFloat` passes bits; untagged small ints
+  ## (tagged `tyInt` converts, `tyFloat` passes bits, raw float bits move
+  ## directly; untagged small ints
   ## always convert regardless of the static kind, which may be stale
   ## after a walk-ahead flip), then one raw IEEE add — bit-identical to
   ## numeric pairs (NaN propagates in hardware exactly like `jsToNum`
@@ -816,6 +877,8 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
   ## this lane serves sites where at least one side is statically float.
   let slowLbl = "daS" & $pc
   let doneLbl = "daD" & $pc
+  let bExpL = "dabE" & $pc
+  let aExpL = "daaE" & $pc
   when defined(amd64):
     let bRawL = "dabR" & $pc
     let bConvL = "dabC" & $pc
@@ -845,7 +908,7 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
       movabs r8, epochBase
       add r8, rcx
       cmp [r8], eax
-      jne fwd(slowLbl)
+      jne fwd(bExpL)
       test r9, r9
       jz fwd(slowLbl)
       mov rax, [r9]
@@ -859,6 +922,21 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
       cmp rax, tyFloat
       jne fwd(slowLbl)
       movsd xmm1, [r9 + offValObj]
+      jmp fwd(bOkL)
+    a.localLabel(bExpL)
+    # Epoch mismatch with nonzero, non-0xFFFFFFFF exponent: genuine
+    # float bits (see the float lane note); move them directly.
+    dynasm a:
+      arch x64
+      mov ecx, eax
+      `shr` ecx, 20
+      `and` ecx, 0x7ff
+      jz fwd(slowLbl)
+      cmp eax, 0xFFFFFFFF
+      je fwd(slowLbl)
+      push r12
+      movsd xmm1, [rsp]
+      add rsp, 8
       jmp fwd(bOkL)
     a.localLabel(bRawL)
     # Raw b with zero high32 is a raw int (or +0.0, which converts
@@ -892,7 +970,7 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
       movabs r8, epochBase
       add r8, rcx
       cmp [r8], eax
-      jne fwd(slowLbl)
+      jne fwd(aExpL)
       test r9, r9
       jz fwd(slowLbl)
       mov rax, [r9]
@@ -906,6 +984,21 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
       cmp rax, tyFloat
       jne fwd(slowLbl)
       movsd xmm0, [r9 + offValObj]
+      jmp fwd(aOkL)
+    a.localLabel(aExpL)
+    # Epoch mismatch with nonzero, non-0xFFFFFFFF exponent: genuine
+    # float bits (see bExpL above).
+    dynasm a:
+      arch x64
+      mov ecx, eax
+      `shr` ecx, 20
+      `and` ecx, 0x7ff
+      jz fwd(slowLbl)
+      cmp eax, 0xFFFFFFFF
+      je fwd(slowLbl)
+      push r11
+      movsd xmm0, [rsp]
+      add rsp, 8
       jmp fwd(aOkL)
     a.localLabel(aRawL)
     # Raw a with zero high32 is a raw int (or +0.0): convert, never
@@ -973,7 +1066,7 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
       add x13, x13, x12
       ldr w15, [x13]
       cmp w15, w11
-      b.ne fwd(slowLbl)
+      b.ne fwd(bExpL)
       cbz x14, fwd(slowLbl)
       ldr x13, [x14]
       cmp x13, tyInt
@@ -987,6 +1080,18 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
       cmp x13, tyFloat
       b.ne fwd(slowLbl)
       ldr d1, [x14, offValObj]
+      b fwd(bOkL)
+    a.localLabel(bExpL)
+    # Epoch mismatch with nonzero, non-0xFFFFFFFF exponent: genuine
+    # float bits (see the x64 lane note); move them directly.
+    dynasm a:
+      arch aarch64
+      mvn w12, w11
+      cbz w12, fwd(slowLbl)
+      lsr w12, w11, 20
+      `and` w12, w12, 0x7ff
+      cbz w12, fwd(slowLbl)
+      fmov d1, x9
       b fwd(bOkL)
     a.localLabel(bRawL)
     # Raw b with zero high32 is a raw int (or +0.0, which converts
@@ -1020,7 +1125,7 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
       add x13, x13, x12
       ldr w15, [x13]
       cmp w15, w11
-      b.ne fwd(slowLbl)
+      b.ne fwd(aExpL)
       cbz x14, fwd(slowLbl)
       ldr x13, [x14]
       cmp x13, tyInt
@@ -1034,6 +1139,18 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
       cmp x13, tyFloat
       b.ne fwd(slowLbl)
       ldr d0, [x14, offValObj]
+      b fwd(aOkL)
+    a.localLabel(aExpL)
+    # Epoch mismatch with nonzero, non-0xFFFFFFFF exponent: genuine
+    # float bits (see bExpL above).
+    dynasm a:
+      arch aarch64
+      mvn w12, w11
+      cbz w12, fwd(slowLbl)
+      lsr w12, w11, 20
+      `and` w12, w12, 0x7ff
+      cbz w12, fwd(slowLbl)
+      fmov d0, x10
       b fwd(aOkL)
     a.localLabel(aRawL)
     # Raw a with zero high32 is a raw int (or +0.0): always convert,
@@ -1070,6 +1187,7 @@ proc emitDynFloorLane*(a: var Assembler, mathFn: pointer, kind: int32,
   ## inlined copies).
   let slowLbl = "flS" & $pc & pcTag
   let doneLbl = "flD" & $pc & pcTag
+  let flExpL = "flE" & $pc & pcTag
   let rawLbl = "flR" & $pc & pcTag
   let fltLbl = "flF" & $pc & pcTag
   let pushLbl = "flP" & $pc & pcTag
@@ -1096,7 +1214,7 @@ proc emitDynFloorLane*(a: var Assembler, mathFn: pointer, kind: int32,
       movabs r8, epochBase
       add r8, rcx
       cmp [r8], eax
-      jne fwd(slowLbl)
+      jne fwd(flExpL)
       test r9, r9
       jz fwd(slowLbl)
       mov rax, [r9]
@@ -1111,6 +1229,22 @@ proc emitDynFloorLane*(a: var Assembler, mathFn: pointer, kind: int32,
       cmp rax, tyFloat
       jne fwd(slowLbl)
       movsd xmm0, [r9 + offValObj]
+      roundsd xmm0, xmm0, 1
+      jmp fwd(pushLbl)
+    a.localLabel(flExpL)
+    # Epoch mismatch with nonzero, non-0xFFFFFFFF exponent: genuine
+    # float bits; round them directly (see the float lane note).
+    dynasm a:
+      arch x64
+      mov ecx, eax
+      `shr` ecx, 20
+      `and` ecx, 0x7ff
+      jz fwd(slowLbl)
+      cmp eax, 0xFFFFFFFF
+      je fwd(slowLbl)
+      push r11
+      movsd xmm0, [rsp]
+      add rsp, 8
       roundsd xmm0, xmm0, 1
       jmp fwd(pushLbl)
     a.localLabel(rawLbl)
@@ -1169,7 +1303,7 @@ proc emitDynFloorLane*(a: var Assembler, mathFn: pointer, kind: int32,
       add x13, x13, x12
       ldr w15, [x13]
       cmp w15, w11
-      b.ne fwd(slowLbl)
+      b.ne fwd(flExpL)
       cbz x14, fwd(slowLbl)
       ldr x13, [x14]
       cmp x13, tyInt
@@ -1183,6 +1317,19 @@ proc emitDynFloorLane*(a: var Assembler, mathFn: pointer, kind: int32,
       cmp x13, tyFloat
       b.ne fwd(slowLbl)
       ldr d0, [x14, offValObj]
+      frintm d0, d0
+      b fwd(pushLbl)
+    a.localLabel(flExpL)
+    # Epoch mismatch with nonzero, non-0xFFFFFFFF exponent: genuine
+    # float bits; round them directly (see the x64 lane note).
+    dynasm a:
+      arch aarch64
+      mvn w12, w11
+      cbz w12, fwd(slowLbl)
+      lsr w12, w11, 20
+      `and` w12, w12, 0x7ff
+      cbz w12, fwd(slowLbl)
+      fmov d0, x9
       frintm d0, d0
       b fwd(pushLbl)
     a.localLabel(rawLbl)
