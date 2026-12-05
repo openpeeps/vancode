@@ -842,6 +842,14 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
               # the tagged convention; already-tagged slots pass through.
               nboxSlot(jit.a, cast[pointer](jitBoxSlot),
                 retKind.kindToTypeId)
+            elif not (theProc.jitReturnBool or theProc.jitReturnFloat) and
+                retKind in {skBool, skFloat}:
+              # `any`-declared result holding a raw bool or raw float
+              # bits: an `unknown`-kind consumer cannot tell a raw 0/1
+              # bool from a raw int (or float bits from an int), so root
+              # it; raw ints stay raw. Already-tagged slots pass through.
+              nboxSlot(jit.a, cast[pointer](jitBoxSlot),
+                retKind.kindToTypeId)
             elif theProc.jitReturnFloat and retKind != skFloat:
               # The closure reinterprets the result as raw float bits. A
               # loop-boxed (tagged) or int/bool result would read as

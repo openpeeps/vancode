@@ -154,15 +154,15 @@ proc jitUnpackArg*(slot: int64): Value =
   else: result = initValue(slot)
 
 proc jitPackSlotValue*(v: Value): int64 =
-  ## Container-read convention (GetI/GetF/global pushes): ints and bools
-  ## stay raw; nil travels as a tagged nil (raw 0 would read as int 0);
-  ## everything else (floats included) travels as a tagged ring index,
-  ## so a consumer with an `unknown` stack kind resolves it by tag.
-  ## Raw float bits here would be indistinguishable from an int.
+  ## Container-read convention (GetI/GetF/global pushes): ints stay raw;
+  ## nil travels as a tagged nil (raw 0 would read as int 0); bools,
+  ## floats and everything else travel as tagged ring indices, so a
+  ## consumer with an `unknown` stack kind resolves them by tag. A raw
+  ## 0/1 bool is indistinguishable from a raw int to such consumers
+  ## (int-falsy branches, int re-boxing), so it must not travel raw.
   if v == nil: return jitRootValue(nil)
   case v.typeId
   of tyInt: result = v.intVal
-  of tyBool: result = v.boolVal.ord.int64
   else: result = jitRootValue(v)
 
 proc jitPackResult*(callResult: Value, tagAll = false): int64 =
@@ -207,11 +207,15 @@ proc jitConvertSlot*(slot: int64, want: int32, have: int32): int64 {.cdecl, expo
   of tyBool.int32:
     result = if v == nil: 0 else: v.boolVal.ord.int64
   else:
+    # `any`/ref/string params: resolve non-primitives by tag, so a raw
+    # float coming from a trace or compiled caller must be tagged. Raw
+    # bools need the same treatment: a raw 0/1 under an `unknown` walk
+    # kind is indistinguishable from a raw int (int-falsy branches, int
+    # re-boxing), so root it; raw ints stay raw.
     if v == nil: result = jitRootValue(nil)
     else:
       case v.typeId
       of tyInt: result = v.intVal
-      of tyBool: result = v.boolVal.ord.int64
       else: result = jitRootValue(v)
 
 proc nativeParamSlot*(v: Value, pk: int32, hasDeclared: bool): int64 =
@@ -223,7 +227,14 @@ proc nativeParamSlot*(v: Value, pk: int32, hasDeclared: bool): int64 =
   if hasDeclared:
     if v == nil: return jitRootValue(nil)
     if v.typeId == tyInt: return v.intVal
-    if v.typeId == tyBool: return v.boolVal.ord.int64
+    if v.typeId == tyBool:
+      # Raw bools travel raw only for bool/int-declared params. Under
+      # `any`/ref/string params a raw 0/1 is indistinguishable from a
+      # raw int to `unknown`-kind consumers (int-falsy branches, int
+      # re-boxing), so root it; raw ints stay raw.
+      if pk == tyBool.int32 or pk == tyInt.int32:
+        return v.boolVal.ord.int64
+      return jitRootValue(v)
     if pk == tyFloat.int32:
       if v.typeId == tyFloat: return cast[int64](v.floatVal)
       if v.typeId == tyInt: return cast[int64](float(v.intVal))
@@ -255,9 +266,16 @@ proc jitJumpCond*(slot: int64, kind: int32): int64 {.cdecl, exportc.} =
   ## ring indices, so a raw nonzero test would always take the branch;
   ## resolve the Value and mirror `opcJumpFwdF/T` (only tyBool is true).
   let (v, ok) = jitTryUnroot(slot)
-  let bv = if ok: v else: jitSlotToValue(slot, kind)
-  if bv == nil: return 0
-  if bv.typeId == tyBool: result = (if bv.boolVal: 1 else: 0)
+  if ok:
+    if v == nil: return 0
+    if v.typeId == tyBool: result = (if v.boolVal: 1 else: 0)
+    else: result = 0
+    return
+  # Raw slot: only ints and bools travel raw, and the static kind says
+  # which. Raw under `unknown` is always an int by the producer
+  # invariant (params, container reads and `any` returns root bools),
+  # so it is falsy exactly like the interpreter.
+  if kind == tyBool.int32: result = (if slot != 0: 1 else: 0)
   else: result = 0
 
 proc jitRefreshTag*(slot: int64): int64 {.cdecl, exportc.} =

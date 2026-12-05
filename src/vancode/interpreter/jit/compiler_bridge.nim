@@ -1397,9 +1397,11 @@ proc jitBridgePushStr*(strPtr: pointer): int64 {.cdecl, exportc.} =
 proc jitBridgePushG*(namePtr: pointer): int64 {.cdecl, exportc.} =
   ## JIT bridge: push a global variable value by name. Reads the LIVE
   ## `vm.globals` table on every call (never the snapshot cache, which
-  ## would go stale the moment either side writes): ints/bools travel raw,
-  ## everything else as a fresh tagged ring index — the same convention as
-  ## every other native-stack producer. Missing keys raise exactly like
+  ## would go stale the moment either side writes): ints travel raw,
+  ## everything else as a freshly tagged ring index — the same convention
+  ## as every other native-stack producer. A raw 0/1 bool would be
+  ## indistinguishable from a raw int to `unknown`-kind consumers, so
+  ## bools are rooted too. Missing keys raise exactly like
   ## the interpreter's `opcPushG` (`Table.[]`).
   if jitGlobalVm == nil: return 0
   let v = jitGlobalVm.globals[jitGlobalName(namePtr)]
@@ -1407,7 +1409,6 @@ proc jitBridgePushG*(namePtr: pointer): int64 {.cdecl, exportc.} =
     return jitRootValue(nil)
   case v.typeId
   of tyInt: result = v.intVal
-  of tyBool: result = v.boolVal.ord.int64
   else: result = jitRootValue(v)
 
 proc jitBridgePopG*(namePtr: pointer, val: int64, typeId: int32) {.cdecl, exportc.} =
@@ -1638,8 +1639,9 @@ proc jitGetFieldSlow*(objSlot: int64, fieldId: int32,
   let obj =
     if ook: ov
     else: jitSlotToValue(objSlot, objKind)
-  # Container reads hand back raw ints/bools and tagged everything else;
-  # a tagged float is resolvable by consumers whose kind is unknown.
+  # Container reads hand back raw ints and tagged everything else
+  # (bools included: raw 0/1 is indistinguishable from raw int); a
+  # tagged value is resolvable by consumers whose kind is unknown.
   result = jitPackSlotValue(obj.objectVal.fields[fieldId].toValue)
 
 proc jitSetFieldSlow*(objSlot, valSlot: int64, fieldId: int32,
@@ -2170,10 +2172,18 @@ proc normalizeProcArgs(theProc: Proc, src: ptr UncheckedArray[int64],
     else:
       # `any`/ref/string params resolve non-primitives by tag, so a raw
       # float coming from a trace or compiled caller must be tagged.
+      # Raw bools need the same treatment: a raw 0/1 under an `unknown`
+      # walk kind is indistinguishable from a raw int, so root it; raw
+      # ints stay raw.
       if have == tyFloat.int32:
         let (rv, rok) = jitTryUnroot(slot)
         if not rok:
           slot = jitRootValue(initValue(cast[float64](slot)))
+        result = true
+      elif have == tyBool.int32:
+        let (rv, rok) = jitTryUnroot(slot)
+        if not rok:
+          slot = jitRootValue(Value(typeId: tyBool, boolVal: slot != 0))
         result = true
     dst[i] = slot
 
@@ -2236,6 +2246,15 @@ proc jitCallProcBridgeFlat*(procId: int32, flatArgs: ptr int64, argc: int32, arg
       p.jitCallCount += 1
       if p.jitCallCount >= hotRecompileThreshold:
         if jitRecompileHook != nil: jitRecompileHook(p)
+    if p != nil and argc >= 0 and argc <= 256 and argTypes != nil:
+      # Same callee-convention normalization as the Proc-pointer
+      # bridge below: a raw bool heading for an `any` param is tagged,
+      # so the callee never sees a raw bool under an `unknown` kind.
+      var norm: array[256, int64]
+      if normalizeProcArgs(p, cast[ptr UncheckedArray[int64]](flatArgs),
+          argc, argTypes,
+          cast[ptr UncheckedArray[int64]](addr norm[0])):
+        return callJitNative(fnPtr, p, cast[ptr int64](addr norm[0]), argc)
     return callJitNative(fnPtr, p, flatArgs, argc)
   let theProc =
     if jitProcCache[procId] != nil:
@@ -2255,6 +2274,13 @@ proc jitCallProcBridgeFlat*(procId: int32, flatArgs: ptr int64, argc: int32, arg
       theProc.jitCallCount += 1
       if theProc.jitCallCount >= hotRecompileThreshold:
         if jitRecompileHook != nil: jitRecompileHook(theProc)
+    if argc >= 0 and argc <= 256 and argTypes != nil:
+      var norm2: array[256, int64]
+      if normalizeProcArgs(theProc,
+          cast[ptr UncheckedArray[int64]](flatArgs), argc, argTypes,
+          cast[ptr UncheckedArray[int64]](addr norm2[0])):
+        return callJitNative(fnPtr2, theProc, cast[ptr int64](addr norm2[0]),
+          argc)
     return callJitNative(fnPtr2, theProc, flatArgs, argc)
   if argc > 256: return 0
   let arr = cast[ptr UncheckedArray[int64]](flatArgs)
