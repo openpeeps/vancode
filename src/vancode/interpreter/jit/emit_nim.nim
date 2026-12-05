@@ -470,154 +470,280 @@ proc njumpBack*(a: var Assembler, target: int) =
       b bwd(lbl)
 
 proc njumpFwdF*(a: var Assembler, target: int,
-    condFn: pointer = nil, kind: int32 = 0) =
+    condFn: pointer = nil, kind: int32 = 0, peekTaken: bool = false) =
   let lbl = "L" & $target
   if condFn != nil:
     # Kind-aware condition: preserve the slot in callee-saved scratch,
     # ask the bridge whether the interpreter would branch, then push the
     # slot back only on fall-through (taken paths leave it consumed).
+    # With peekTaken the slot is only peeked (chain re-test): nothing is
+    # popped or pushed back on either path.
     let fnAddr = cast[int64](condFn)
     when defined(amd64):
       when defined(windows):
-        dynasm a:
-          arch x64
-          pop rcx
-          mov r12, rcx
-          mov edx, kind
-          push rbx
-          mov rbx, rsp
-          `and` rsp, -16
-          sub rsp, 32
-          movabs rax, fnAddr
-          call rax
-          mov rsp, rbx
-          pop rbx
-          test rax, rax
-          jz fwd(lbl)
-          push r12
+        if peekTaken:
+          dynasm a:
+            arch x64
+            mov rcx, [rsp]
+            mov r12, rcx
+            mov edx, kind
+            push rbx
+            mov rbx, rsp
+            `and` rsp, -16
+            sub rsp, 32
+            movabs rax, fnAddr
+            call rax
+            mov rsp, rbx
+            pop rbx
+            test rax, rax
+            jz fwd(lbl)
+        else:
+          dynasm a:
+            arch x64
+            pop rcx
+            mov r12, rcx
+            mov edx, kind
+            push rbx
+            mov rbx, rsp
+            `and` rsp, -16
+            sub rsp, 32
+            movabs rax, fnAddr
+            call rax
+            mov rsp, rbx
+            pop rbx
+            test rax, rax
+            jz fwd(lbl)
+            push r12
       else:
-        dynasm a:
-          arch x64
-          pop rdi
-          mov r12, rdi
-          mov esi, kind
-          push rbx
-          mov rbx, rsp
-          `and` rsp, -16
-          movabs rax, fnAddr
-          call rax
-          mov rsp, rbx
-          pop rbx
-          test rax, rax
-          jz fwd(lbl)
-          push r12
+        if peekTaken:
+          dynasm a:
+            arch x64
+            mov rdi, [rsp]
+            mov r12, rdi
+            mov esi, kind
+            push rbx
+            mov rbx, rsp
+            `and` rsp, -16
+            movabs rax, fnAddr
+            call rax
+            mov rsp, rbx
+            pop rbx
+            test rax, rax
+            jz fwd(lbl)
+        else:
+          dynasm a:
+            arch x64
+            pop rdi
+            mov r12, rdi
+            mov esi, kind
+            push rbx
+            mov rbx, rsp
+            `and` rsp, -16
+            movabs rax, fnAddr
+            call rax
+            mov rsp, rbx
+            pop rbx
+            test rax, rax
+            jz fwd(lbl)
+            push r12
     else:
       let fn0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
       let fn1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
       let fn2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
       let fn3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
-      dynasm a:
-        arch aarch64
-        ldr x0, [sp], 16
-        mov x20, x0
-        mov x1, kind
-        movz x16, fn0
-        movk x16, fn1, lsl, 16
-        movk x16, fn2, lsl, 32
-        movk x16, fn3, lsl, 48
-        blr x16
-        cbz x0, fwd(lbl)
-        str x20, [sp, -16], pre
+      if peekTaken:
+        dynasm a:
+          arch aarch64
+          ldr x0, [sp]
+          mov x20, x0
+          mov x1, kind
+          movz x16, fn0
+          movk x16, fn1, lsl, 16
+          movk x16, fn2, lsl, 32
+          movk x16, fn3, lsl, 48
+          blr x16
+          cbz x0, fwd(lbl)
+      else:
+        dynasm a:
+          arch aarch64
+          ldr x0, [sp], 16
+          mov x20, x0
+          mov x1, kind
+          movz x16, fn0
+          movk x16, fn1, lsl, 16
+          movk x16, fn2, lsl, 32
+          movk x16, fn3, lsl, 48
+          blr x16
+          cbz x0, fwd(lbl)
+          str x20, [sp, -16], pre
     return
   when defined(amd64):
-    dynasm a:
-      arch x64
-      # Jump-if-false: consume the condition; taken path leaves the stack
-      # popped, fallthrough pushes the value back for the trailing Discard
-      pop rax
-      test rax, rax
-      jz fwd(lbl)
-      push rax
+    if peekTaken:
+      dynasm a:
+        arch x64
+        # Chained re-test: the target consumes the condition exactly
+        # like the interpreter's peek (no pop/push here).
+        mov rax, [rsp]
+        test rax, rax
+        jz fwd(lbl)
+    else:
+      dynasm a:
+        arch x64
+        # Jump-if-false: consume the condition; taken path leaves the stack
+        # popped, fallthrough pushes the value back for the trailing Discard.
+        pop rax
+        test rax, rax
+        jz fwd(lbl)
+        push rax
   else:
-    dynasm a:
-      arch aarch64
-      ldr x9, [sp], 16
-      cmp x9, 0
-      b.eq fwd(lbl)
-      str x9, [sp, -16], pre
+    if peekTaken:
+      dynasm a:
+        arch aarch64
+        ldr x9, [sp]
+        cmp x9, 0
+        b.eq fwd(lbl)
+    else:
+      dynasm a:
+        arch aarch64
+        ldr x9, [sp], 16
+        cmp x9, 0
+        b.eq fwd(lbl)
+        str x9, [sp, -16], pre
 
 proc njumpFwdT*(a: var Assembler, target: int,
-    condFn: pointer = nil, kind: int32 = 0) =
+    condFn: pointer = nil, kind: int32 = 0, peekTaken: bool = false) =
   let lbl = "L" & $target
   if condFn != nil:
     let fnAddr = cast[int64](condFn)
     when defined(amd64):
       when defined(windows):
-        dynasm a:
-          arch x64
-          pop rcx
-          mov r12, rcx
-          mov edx, kind
-          push rbx
-          mov rbx, rsp
-          `and` rsp, -16
-          sub rsp, 32
-          movabs rax, fnAddr
-          call rax
-          mov rsp, rbx
-          pop rbx
-          test rax, rax
-          jnz fwd(lbl)
-          push r12
+        if peekTaken:
+          dynasm a:
+            arch x64
+            mov rcx, [rsp]
+            mov r12, rcx
+            mov edx, kind
+            push rbx
+            mov rbx, rsp
+            `and` rsp, -16
+            sub rsp, 32
+            movabs rax, fnAddr
+            call rax
+            mov rsp, rbx
+            pop rbx
+            test rax, rax
+            jnz fwd(lbl)
+        else:
+          dynasm a:
+            arch x64
+            pop rcx
+            mov r12, rcx
+            mov edx, kind
+            push rbx
+            mov rbx, rsp
+            `and` rsp, -16
+            sub rsp, 32
+            movabs rax, fnAddr
+            call rax
+            mov rsp, rbx
+            pop rbx
+            test rax, rax
+            jnz fwd(lbl)
+            push r12
       else:
-        dynasm a:
-          arch x64
-          pop rdi
-          mov r12, rdi
-          mov esi, kind
-          push rbx
-          mov rbx, rsp
-          `and` rsp, -16
-          movabs rax, fnAddr
-          call rax
-          mov rsp, rbx
-          pop rbx
-          test rax, rax
-          jnz fwd(lbl)
-          push r12
+        if peekTaken:
+          dynasm a:
+            arch x64
+            mov rdi, [rsp]
+            mov r12, rdi
+            mov esi, kind
+            push rbx
+            mov rbx, rsp
+            `and` rsp, -16
+            movabs rax, fnAddr
+            call rax
+            mov rsp, rbx
+            pop rbx
+            test rax, rax
+            jnz fwd(lbl)
+        else:
+          dynasm a:
+            arch x64
+            pop rdi
+            mov r12, rdi
+            mov esi, kind
+            push rbx
+            mov rbx, rsp
+            `and` rsp, -16
+            movabs rax, fnAddr
+            call rax
+            mov rsp, rbx
+            pop rbx
+            test rax, rax
+            jnz fwd(lbl)
+            push r12
     else:
       let fn0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
       let fn1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
       let fn2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
       let fn3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
-      dynasm a:
-        arch aarch64
-        ldr x0, [sp], 16
-        mov x20, x0
-        mov x1, kind
-        movz x16, fn0
-        movk x16, fn1, lsl, 16
-        movk x16, fn2, lsl, 32
-        movk x16, fn3, lsl, 48
-        blr x16
-        cbnz x0, fwd(lbl)
-        str x20, [sp, -16], pre
+      if peekTaken:
+        dynasm a:
+          arch aarch64
+          ldr x0, [sp]
+          mov x20, x0
+          mov x1, kind
+          movz x16, fn0
+          movk x16, fn1, lsl, 16
+          movk x16, fn2, lsl, 32
+          movk x16, fn3, lsl, 48
+          blr x16
+          cbnz x0, fwd(lbl)
+      else:
+        dynasm a:
+          arch aarch64
+          ldr x0, [sp], 16
+          mov x20, x0
+          mov x1, kind
+          movz x16, fn0
+          movk x16, fn1, lsl, 16
+          movk x16, fn2, lsl, 32
+          movk x16, fn3, lsl, 48
+          blr x16
+          cbnz x0, fwd(lbl)
+          str x20, [sp, -16], pre
     return
   when defined(amd64):
-    dynasm a:
-      arch x64
-      # Jump-if-true: mirror of the false case, branching on nonzero
-      pop rax
-      test rax, rax
-      jnz fwd(lbl)
-      push rax
+    if peekTaken:
+      dynasm a:
+        arch x64
+        # Chained re-test: the target consumes the condition exactly
+        # like the interpreter's peek (no pop/push here).
+        mov rax, [rsp]
+        test rax, rax
+        jnz fwd(lbl)
+    else:
+      dynasm a:
+        arch x64
+        # Jump-if-true: mirror of the false case, branching on nonzero
+        pop rax
+        test rax, rax
+        jnz fwd(lbl)
+        push rax
   else:
-    dynasm a:
-      arch aarch64
-      ldr x9, [sp], 16
-      cmp x9, 0
-      b.ne fwd(lbl)
-      str x9, [sp, -16], pre
+    if peekTaken:
+      dynasm a:
+        arch aarch64
+        ldr x9, [sp]
+        cmp x9, 0
+        b.ne fwd(lbl)
+    else:
+      dynasm a:
+        arch aarch64
+        ldr x9, [sp], 16
+        cmp x9, 0
+        b.ne fwd(lbl)
+        str x9, [sp, -16], pre
 
 proc nconvertArgAt*(a: var Assembler, depthBytes: int, fn: pointer,
     want: int32, have: int32) =

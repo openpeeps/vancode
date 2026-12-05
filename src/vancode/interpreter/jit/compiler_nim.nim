@@ -25,6 +25,67 @@ proc dynIntLaneKindOk*(k: int32): bool {.inline.} =
   ## for them — the gate only licenses the raw case.
   k == tyInt.int32 or k == tyAny.int32
 
+type ChainTakeKind* = enum
+  ## How a taken conditional forward jump must treat its condition slot
+  ## when the target is another conditional jump (`&&`/`||` short-circuit
+  ## re-test idiom, which the interpreter models with peek semantics:
+  ## the jump peeks, the target re-tests the same stale value).
+  ctkPop
+    ## Normal: pop the condition (target is not a chained test).
+  ctkPeek
+    ## Keep the condition for the chained test to consume: the target
+    ## re-tests the same value exactly like the interpreter, so the
+    ## native stack stays balanced. Sound only for pure skipped ranges
+    ## (no frame writes the taken path would skip while the walk models).
+  ctkBail
+    ## Chained shape the peek cannot cover soundly (frame writes in the
+    ## skipped range, or a shared/divergent chain target): fail the trace
+    ## instead of emitting known-broken code.
+
+proc chainTakeKind*(cached: CachedOps, jtTargets: openArray[int],
+    pcs: seq[int], pc: int): ChainTakeKind =
+  ## Classify a taken conditional forward jump for stack handling.
+  ## Returns ctkPeek when `pc` jumps directly to another in-window
+  ## conditional jump (forward only): the target re-tests the same
+  ## value, so popping would make it test an underflow slot and
+  ## unbalance the native stack. Anything else pops as before; shapes
+  ## the peek cannot cover fail safe (ctkBail) instead of miscompiling.
+  result = ctkPop
+  if cached.opcodes[pc] notin {opcJumpFwdF, opcJumpFwdT}: return
+  let tgt = jtTargets[pc]
+  if tgt <= pc: return  # forward chain links only (no loops/self)
+  var tgtInTrace = false
+  for p in pcs:
+    if p == tgt: tgtInTrace = true; break
+  if not tgtInTrace: return
+  if cached.opcodes[tgt] notin {opcJumpFwdF, opcJumpFwdT}: return
+  # Sole taken-predecessor: exactly this pc among conditional jumps,
+  # and no unconditional/back-edge jumps target it (mixed conventions
+  # would unbalance the shared target).
+  var preds = 0
+  for q in pcs:
+    let oq = cached.opcodes[q]
+    if oq in {opcJumpFwdF, opcJumpFwdT}:
+      if jtTargets[q] == tgt:
+        if q == pc: inc preds
+        else: return ctkBail
+    elif oq == opcJumpFwd or oq == opcJumpBack:
+      if jtTargets[q] == tgt: return ctkBail
+  if preds != 1: return ctkBail
+  # Skipped fall segment must hold no frame writes (the taken path
+  # skips them while the linear walk models them) and no control flow
+  # (that needs its own window).
+  var w = pc + 1
+  while w < tgt:
+    if cached.opcodes[w] in {opcPopL, opcIncL, opcDecL,
+        opcSetI, opcSetF}:
+      return ctkBail
+    if cached.opcodes[w] in {opcJumpFwd, opcJumpFwdF, opcJumpFwdT,
+        opcJumpBack, opcReturnVal, opcReturnVoid, opcHalt}:
+      return ctkBail
+    inc w
+  result = ctkPeek
+
 proc jitNimSupported*(oc: Opcode): bool =
   ## Allowlist for the pure-Nim proc compiler: the same opcode set the
   ## Lua backend accepts, so accept/reject decisions stay identical.
@@ -2681,22 +2742,37 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
               let tgt = jtTargets[pc]
               let tFwdLbl = if tgt >= 0 and tgt in labelForTarget:
                 labelForTarget[tgt] else: 1
+              # Chained short-circuit re-test (`&&`/`||`): jumping
+              # directly to another conditional jump re-tests the same
+              # value, so peek instead of popping — popping would make
+              # the target test an underflow slot and unbalance the
+              # native stack. Anything the peek cannot cover fails safe.
+              let tChainF = chainTakeKind(cached, jtTargets, trace.pcs, pc)
+              if tChainF == ctkBail:
+                trace.failKind = tfShape
+                jit.a.execBuf.destroy()
+                return nil
               if tCondK in {skInt, skBool}:
-                njumpFwdF(jit.a, tFwdLbl)
+                njumpFwdF(jit.a, tFwdLbl, nil, 0, tChainF == ctkPeek)
               else:
                 njumpFwdF(jit.a, tFwdLbl, cast[pointer](jitJumpCond),
-                  tCondK.kindToTypeId)
+                  tCondK.kindToTypeId, tChainF == ctkPeek)
               traceTypeStack.tpush(tCondK)
             of opcJumpFwdT:
               let tCondKT = traceTypeStack.tpop()
               let tgtT = jtTargets[pc]
               let tFwdTLbl = if tgtT >= 0 and tgtT in labelForTarget:
                 labelForTarget[tgtT] else: 1
+              let tChainT = chainTakeKind(cached, jtTargets, trace.pcs, pc)
+              if tChainT == ctkBail:
+                trace.failKind = tfShape
+                jit.a.execBuf.destroy()
+                return nil
               if tCondKT in {skInt, skBool}:
-                njumpFwdT(jit.a, tFwdTLbl)
+                njumpFwdT(jit.a, tFwdTLbl, nil, 0, tChainT == ctkPeek)
               else:
                 njumpFwdT(jit.a, tFwdTLbl, cast[pointer](jitJumpCond),
-                  tCondKT.kindToTypeId)
+                  tCondKT.kindToTypeId, tChainT == ctkPeek)
               traceTypeStack.tpush(tCondKT)
             of opcJumpBack:
               # Native-stack balance: the loop must return the operand
