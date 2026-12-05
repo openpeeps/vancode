@@ -2058,6 +2058,40 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
       if clash: continue
       naturalTriples.add((i, j, k))
 
+  # Fully-validated window: every in-window conditional branch is the
+  # head of a phi-validated diamond (completed or natural), and the
+  # window holds no opaque calls. Back-edge guards may then be skipped
+  # for slots whose entry kind equals the walk kind (see the guard
+  # emission): the walk provably describes every lap, so magnitudes
+  # may grow freely (full int64) without tripping a magnitude check.
+  # Windows with user calls keep today's guards (a callee is opaque to
+  # the linear walk); bridged globals (PushG/PopG) are fine — they never
+  # reassign native-frame locals.
+  var traceFullyValidated = true
+  var traceHasOpaqueCall = false
+  block windowValidation:
+    if trace.pcs.len == 0: break windowValidation
+    let vlo = trace.pcs[0]
+    let vhi = trace.pcs[^1]
+    for bpc in trace.pcs:
+      let boc = cached.opcodes[bpc]
+      if boc == opcCallD:
+        traceHasOpaqueCall = true
+      if boc notin {opcJumpFwdF, opcJumpFwdT}: continue
+      let bt = jtTargets[bpc]
+      if bt < vlo or bt > vhi: continue  # loop exit, not a diamond
+      var covered = false
+      for t in completeTriples:
+        if trace.pcs[t[0]] == bpc: covered = true; break
+      if not covered:
+        for t in naturalTriples:
+          if trace.pcs[t[0]] == bpc: covered = true; break
+      if not covered:
+        traceFullyValidated = false
+        break
+    if traceHasOpaqueCall:
+      traceFullyValidated = false
+
   for pc in trace.pcs:
     let oc = cached.opcodes[pc]
     if oc in {opcJumpFwd, opcJumpFwdF, opcJumpFwdT}:
@@ -2692,18 +2726,48 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
               # slots are guarded: float handling resolves tags
               # everywhere, and unknown kinds are generic by
               # construction. Hoisted int globals get the same check.
+              # Proven slots skip the guard: entry kind == walk kind in
+              # a fully validated call-free window means the slot is
+              # raw of that kind on every lap, at any magnitude — the
+              # magnitude check would trip on legitimate int64 values
+              # (e.g. an accumulator past 2^32), so skipping is both
+              # faster and more exact. Anything else keeps the guard.
               for gi in 0 ..< trace.numLocals:
                 if gi < trace.initLocalKinds.len and
                     (trace.initLocalKinds[gi] == tyInt.int32 or
                      trace.initLocalKinds[gi] == tyBool.int32):
-                  ntraceKindGuard(jit.a, gi,
-                    trace.initLocalKinds[gi] == tyBool.int32,
-                    traceSideLbl, "b" & $pc)
-                  needSideExit = true
+                  var skipGuard = false
+                  if traceFullyValidated and not traceHasOpaqueCall and
+                      gi < trace.spillKinds.len:
+                    if trace.initLocalKinds[gi] == tyInt.int32 and
+                        trace.spillKinds[gi] == tyInt.int32:
+                      skipGuard = true
+                    elif trace.initLocalKinds[gi] == tyBool.int32 and
+                        trace.spillKinds[gi] == tyBool.int32:
+                      skipGuard = true
+                  if skipGuard:
+                    when defined(vancodeJitLog):
+                      stderr.writeLine("[jit] trace guard skipped slot=",
+                        gi)
+                  else:
+                    ntraceKindGuard(jit.a, gi,
+                      trace.initLocalKinds[gi] == tyBool.int32,
+                      traceSideLbl, "b" & $pc)
+                    needSideExit = true
               for gh in 0 ..< trace.hoistedGlobals.len:
-                ntraceKindGuard(jit.a, trace.numLocals + gh, false,
-                  traceSideLbl, "h" & $pc)
-                needSideExit = true
+                # Hoisted slots are int by construction (every PopG site
+                # is walk-int-checked or the compile retries unhoisted,
+                # and mixed-kind joins de-hoist), so in a fully
+                # validated call-free window they are raw int64 on every
+                # lap: skip the magnitude check like proven locals.
+                if traceFullyValidated and not traceHasOpaqueCall:
+                  when defined(vancodeJitLog):
+                    stderr.writeLine("[jit] trace guard skipped hoisted=",
+                      trace.hoistedGlobals[gh])
+                else:
+                  ntraceKindGuard(jit.a, trace.numLocals + gh, false,
+                    traceSideLbl, "h" & $pc)
+                  needSideExit = true
               # Refresh long-lived tagged locals before looping: every host
               # call result consumes a ring slot, so a long trace with churn
               # would wrap the ring and invalidate the entry tags still held
