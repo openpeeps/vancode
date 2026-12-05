@@ -369,8 +369,9 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
     kinds: int32, pc: int, pcTag = "") =
   ## Guarded float lane for dynamic `jsSub`/`jsMul`/`jsDiv`/`jsLt`/`jsGt`
   ## (x64): both operands resolve to doubles exactly like the intrinsic
-  ## bridges (`tyInt` converts via `cvtsi2sd`, `tyFloat` passes bits, raw
-  ## slots follow the static gate above), then one raw IEEE op —
+  ## bridges (`tyInt` converts via `cvtsi2sd`, `tyFloat` passes bits;
+  ## untagged small ints always convert regardless of the static kind,
+  ## which may be stale after a walk-ahead flip), then one raw IEEE op —
   ## bit-identical to the host (doubles never trap; division by zero and
   ## NaN propagate in hardware exactly like `jsToNum` arithmetic;
   ## NaN comparisons exit to the intrinsic, which returns false like JS).
@@ -397,10 +398,6 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
     let aOkL = "dfaO" & $pc & pcTag
     let ringBase = jitRingBase()
     let epochBase = jitRingEpochBase()
-    let ka = kinds and 0xFF
-    let kb = (kinds shr 8) and 0xFF
-    let kaIsFloat = ka == tyFloat.int32
-    let kbIsFloat = kb == tyFloat.int32
     dynasm a:
       arch x64
       # Resolve b (top) to xmm1.
@@ -435,15 +432,14 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
       movsd xmm1, [r9 + offValObj]
       jmp fwd(bOkL)
     a.localLabel(bRawL)
-    # Raw b: float bits via the stack (dynasm has no GPR<->XMM move),
-    # ints fall through to the convert below (kind decided above).
-    if kbIsFloat:
-      dynasm a:
-        arch x64
-        push r12
-        movsd xmm1, [rsp]
-        add rsp, 8
-        jmp fwd(bOkL)
+    # Raw b with zero high32 is a raw int (or +0.0, which converts
+    # identically) — never float bits, which always carry a nonzero
+    # exponent. Convert instead of bit-casting: the static kind may be
+    # stale (walk-ahead int under a float walk), and bit-casting a small
+    # int yields denormal garbage instead of its value. (Denormal bits
+    # would convert as huge ints instead — accepted: denormal
+    # loop-carried values are essentially nonexistent, while
+    # walk-ahead ints are common.)
     a.localLabel(bConvL)
     dynasm a:
       arch x64
@@ -483,13 +479,8 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
       movsd xmm0, [r9 + offValObj]
       jmp fwd(aOkL)
     a.localLabel(aRawL)
-    if kaIsFloat:
-      dynasm a:
-        arch x64
-        push r11
-        movsd xmm0, [rsp]
-        add rsp, 8
-        jmp fwd(aOkL)
+    # Raw a with zero high32 is a raw int (or +0.0): convert, never
+    # bit-cast (see bRawL above for why the static kind is not enough).
     a.localLabel(aConvL)
     dynasm a:
       arch x64
@@ -625,14 +616,10 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
     let aConvL = "dfaC" & $pc & pcTag
     let aFlL = "dfaF" & $pc & pcTag
     let aOkL = "dfaO" & $pc & pcTag
-    let ka = kinds and 0xFF
-    let kb = (kinds shr 8) and 0xFF
-    let kaIsFloat = ka == tyFloat.int32
-    let kbIsFloat = kb == tyFloat.int32
     dynasm a:
       arch aarch64
       # Resolve b (top, [sp]) to d1: tagged int converts, tagged float
-      # passes bits, raw follows the static kind.
+      # passes bits, raw ints convert (zero high32).
       ldr x9, [sp]
       lsr x11, x9, 32
       cbz x11, fwd(bRawL)
@@ -668,16 +655,14 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
       ldr d1, [x14, offValObj]
       b fwd(bOkL)
     a.localLabel(bRawL)
-    # Raw b: kind decided at emit time (float bits vs int64 convert).
-    if kbIsFloat:
-      dynasm a:
-        arch aarch64
-        fmov d1, x9
-        b fwd(bOkL)
-    else:
-      dynasm a:
-        arch aarch64
-        scvtf d1, x9
+    # Raw b with zero high32 is a raw int (or +0.0, which converts
+    # identically): always convert, never bit-cast — the static kind
+    # may be stale (walk-ahead int under a float walk), and fmov would
+    # read a small int as denormal garbage. (Denormal bits read here
+    # convert as huge ints instead — accepted; see the x64 lane note.)
+    dynasm a:
+      arch aarch64
+      scvtf d1, x9
     a.localLabel(bOkL)
     dynasm a:
       arch aarch64
@@ -717,15 +702,11 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
       ldr d0, [x14, offValObj]
       b fwd(aOkL)
     a.localLabel(aRawL)
-    if kaIsFloat:
-      dynasm a:
-        arch aarch64
-        fmov d0, x10
-        b fwd(aOkL)
-    else:
-      dynasm a:
-        arch aarch64
-        scvtf d0, x10
+    # Raw a with zero high32 is a raw int (or +0.0): always convert,
+    # never bit-cast (see bRawL above).
+    dynasm a:
+      arch aarch64
+      scvtf d0, x10
     a.localLabel(aOkL)
     case op
     of 0:
@@ -823,8 +804,9 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
     procRef: pointer, procId: int32, kinds: int32, pc: int) =
   ## Guarded float lane for dynamic `jsAdd` (x64+ARM64): both operands
   ## resolve to doubles exactly like the `fastAdd` bridge's numeric path
-  ## (tagged `tyInt` converts, `tyFloat` passes bits, raw slots follow the
-  ## static gate), then one raw IEEE add — bit-identical to the host for
+  ## (tagged `tyInt` converts, `tyFloat` passes bits; untagged small ints
+  ## always convert regardless of the static kind, which may be stale
+  ## after a walk-ahead flip), then one raw IEEE add — bit-identical to
   ## numeric pairs (NaN propagates in hardware exactly like `jsToNum`
   ## arithmetic). Strings, bools and other exotics fall back to the
   ## callee's own `fastAdd` bridge, so concatenation and bool/overflow
@@ -845,10 +827,6 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
     let aOkL = "daaO" & $pc
     let ringBase = jitRingBase()
     let epochBase = jitRingEpochBase()
-    let ka = kinds and 0xFF
-    let kb = (kinds shr 8) and 0xFF
-    let kaIsFloat = ka == tyFloat.int32
-    let kbIsFloat = kb == tyFloat.int32
     dynasm a:
       arch x64
       # Resolve b (top) to xmm1.
@@ -883,15 +861,14 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
       movsd xmm1, [r9 + offValObj]
       jmp fwd(bOkL)
     a.localLabel(bRawL)
-    # Raw b: float bits via the stack (dynasm has no GPR<->XMM move),
-    # ints fall through to the convert below (kind decided above).
-    if kbIsFloat:
-      dynasm a:
-        arch x64
-        push r12
-        movsd xmm1, [rsp]
-        add rsp, 8
-        jmp fwd(bOkL)
+    # Raw b with zero high32 is a raw int (or +0.0, which converts
+    # identically) — never float bits, which always carry a nonzero
+    # exponent. Convert instead of bit-casting: the static kind may be
+    # stale (walk-ahead int under a float walk), and bit-casting a small
+    # int yields denormal garbage instead of its value. (Denormal bits
+    # would convert as huge ints instead — accepted: denormal
+    # loop-carried values are essentially nonexistent, while
+    # walk-ahead ints are common.)
     a.localLabel(bConvL)
     dynasm a:
       arch x64
@@ -931,13 +908,8 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
       movsd xmm0, [r9 + offValObj]
       jmp fwd(aOkL)
     a.localLabel(aRawL)
-    if kaIsFloat:
-      dynasm a:
-        arch x64
-        push r11
-        movsd xmm0, [rsp]
-        add rsp, 8
-        jmp fwd(aOkL)
+    # Raw a with zero high32 is a raw int (or +0.0): convert, never
+    # bit-cast (see bRawL above for why the static kind is not enough).
     a.localLabel(aConvL)
     dynasm a:
       arch x64
@@ -978,14 +950,10 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
     let aRawL = "daaR" & $pc
     let aFlL = "daaF" & $pc
     let aOkL = "daaO" & $pc
-    let ka = kinds and 0xFF
-    let kb = (kinds shr 8) and 0xFF
-    let kaIsFloat = ka == tyFloat.int32
-    let kbIsFloat = kb == tyFloat.int32
     dynasm a:
       arch aarch64
       # Resolve b (top, [sp]) to d1: tagged int converts, tagged float
-      # passes bits, raw follows the static kind.
+      # passes bits, raw ints convert (zero high32).
       ldr x9, [sp]
       lsr x11, x9, 32
       cbz x11, fwd(bRawL)
@@ -1021,16 +989,14 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
       ldr d1, [x14, offValObj]
       b fwd(bOkL)
     a.localLabel(bRawL)
-    # Raw b: float bits move, ints convert (kind decided above).
-    if kbIsFloat:
-      dynasm a:
-        arch aarch64
-        fmov d1, x9
-        b fwd(bOkL)
-    else:
-      dynasm a:
-        arch aarch64
-        scvtf d1, x9
+    # Raw b with zero high32 is a raw int (or +0.0, which converts
+    # identically): always convert, never bit-cast — the static kind
+    # may be stale (walk-ahead int under a float walk), and fmov would
+    # read a small int as denormal garbage. (Denormal bits read here
+    # convert as huge ints instead — accepted; see the x64 lane note.)
+    dynasm a:
+      arch aarch64
+      scvtf d1, x9
     a.localLabel(bOkL)
     dynasm a:
       arch aarch64
@@ -1070,15 +1036,11 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
       ldr d0, [x14, offValObj]
       b fwd(aOkL)
     a.localLabel(aRawL)
-    if kaIsFloat:
-      dynasm a:
-        arch aarch64
-        fmov d0, x10
-        b fwd(aOkL)
-    else:
-      dynasm a:
-        arch aarch64
-        scvtf d0, x10
+    # Raw a with zero high32 is a raw int (or +0.0): always convert,
+    # never bit-cast (see bRawL above).
+    dynasm a:
+      arch aarch64
+      scvtf d0, x10
     a.localLabel(aOkL)
     dynasm a:
       arch aarch64
@@ -1097,7 +1059,8 @@ proc emitDynFloorLane*(a: var Assembler, mathFn: pointer, kind: int32,
     pc: int, pcTag = "") =
   ## Guarded raw lane for `Math.floor` (x64+ARM64): the operand resolves
   ## exactly like the `jitMathFloor` intrinsic (tagged `tyInt` converts,
-  ## `tyFloat` passes, raw slots follow the static gate), then one raw
+  ## `tyFloat` passes; untagged small ints always convert regardless of
+  ## the static kind, which may be stale after a walk-ahead flip), then
   ## rounding op — `roundsd` mode 1 on x64, `frintm` on ARM64. NaN,
   ## infinities, huge magnitudes and -0 propagate in hardware exactly
   ## like libm floor, so no fallback is needed for those; strings, bools
@@ -1113,7 +1076,6 @@ proc emitDynFloorLane*(a: var Assembler, mathFn: pointer, kind: int32,
   when defined(amd64):
     let ringBase = jitRingBase()
     let epochBase = jitRingEpochBase()
-    let kIsFloat = kind == tyFloat.int32
     dynasm a:
       arch x64
       # Resolve the top slot to xmm0 (peeked; the slow call below sees
@@ -1152,18 +1114,14 @@ proc emitDynFloorLane*(a: var Assembler, mathFn: pointer, kind: int32,
       roundsd xmm0, xmm0, 1
       jmp fwd(pushLbl)
     a.localLabel(rawLbl)
-    # Raw slot: float bits round, ints convert (kind decided above).
-    if kIsFloat:
-      dynasm a:
-        arch x64
-        push r11
-        movsd xmm0, [rsp]
-        add rsp, 8
-        roundsd xmm0, xmm0, 1
-    else:
-      dynasm a:
-        arch x64
-        cvtsi2sd xmm0, r11
+    # Raw slot with zero high32 is a raw int (or +0.0, which converts
+    # identically): always convert, never bit-cast — the static kind
+    # may be stale (walk-ahead int under a float walk). Denormals are
+    # the documented exception (see the float lane notes).
+    dynasm a:
+      arch x64
+      cvtsi2sd xmm0, r11
+      roundsd xmm0, xmm0, 1
     a.localLabel(pushLbl)
     dynasm a:
       arch x64
@@ -1189,7 +1147,6 @@ proc emitDynFloorLane*(a: var Assembler, mathFn: pointer, kind: int32,
     let eb1 = int((cast[uint64](epochBase) shr 16) and 0xFFFF'u64)
     let eb2 = int((cast[uint64](epochBase) shr 32) and 0xFFFF'u64)
     let eb3 = int((cast[uint64](epochBase) shr 48) and 0xFFFF'u64)
-    let kIsFloat = kind == tyFloat.int32
     dynasm a:
       arch aarch64
       # Resolve the top slot ([sp], peeked) to d0.
@@ -1229,15 +1186,13 @@ proc emitDynFloorLane*(a: var Assembler, mathFn: pointer, kind: int32,
       frintm d0, d0
       b fwd(pushLbl)
     a.localLabel(rawLbl)
-    if kIsFloat:
-      dynasm a:
-        arch aarch64
-        fmov d0, x9
-        frintm d0, d0
-    else:
-      dynasm a:
-        arch aarch64
-        scvtf d0, x9
+    # Raw slot with zero high32 is a raw int (or +0.0, which converts
+    # identically): always convert, never bit-cast (see the x64 lane
+    # and float-lane notes for why the static kind is not enough).
+    dynasm a:
+      arch aarch64
+      scvtf d0, x9
+      frintm d0, d0
     a.localLabel(pushLbl)
     dynasm a:
       arch aarch64
@@ -1742,7 +1697,13 @@ proc jitNumCoerce*(slot: int64, kind: int32): float64 {.inline.} =
     else: return 0.0/0.0
   case kind
   of tyInt: result = slot.float
-  of tyFloat: result = cast[float64](slot)
+  of tyFloat:
+    # A raw slot with zero high32 is a raw int (or +0.0, which converts
+    # identically): convert instead of bit-casting. The static kind may
+    # be stale (walk-ahead int under a float walk); denormals are the
+    # documented exception (see the float lane notes).
+    if (cast[uint64](slot) shr 32) == 0: result = float(slot)
+    else: result = cast[float64](slot)
   of tyBool: result = if slot != 0: 1.0 else: 0.0
   else: result = slot.float
 

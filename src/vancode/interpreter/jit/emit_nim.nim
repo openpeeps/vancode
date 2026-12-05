@@ -943,6 +943,126 @@ proc ntraceExit*(a: var Assembler) =
       ldp x29, x30, [sp], 48
       ret()
 
+proc ntraceSideExit*(a: var Assembler, flagFn: pointer) =
+  ## Guard-failure exit: records the bailout flag, then tears down
+  ## exactly like ntraceExit. Cold path only (a guard just failed), so
+  ## the bridge call cost is irrelevant; the frame teardown must match
+  ## ntraceExit or the caller's stack is corrupt. The VM spills the
+  ## native frame (the operand array doubles as the spill area) and
+  ## resumes interpreting at the loop header.
+  let fnAddr = cast[int64](flagFn)
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        pop rdi
+        pop rsi
+        pop r12
+        pop rbx
+        pop rbp
+        `xor` eax, eax
+        ret()
+    else:
+      dynasm a:
+        arch x64
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        pop r12
+        pop rbx
+        pop rbp
+        `xor` eax, eax
+        ret()
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+      mov x0, 0
+      ldp x19, x20, [sp, 16]
+      ldp x29, x30, [sp], 48
+      ret()
+
+proc ntraceKindGuard*(a: var Assembler, slot: int, wantBool: bool,
+    sideLbl, tag: string) =
+  ## Back-edge kind guard for one loop-carried slot. Int slots pass
+  ## raw values whose high32 reads 0 (proven raw: epoch 0 is never
+  ## issued, so no live tag reads that way) or 0xFFFFFFFF (raw
+  ## negative int); anything else (tagged values, raw float bits,
+  ## stale indices) fails safe to the interpreter, which resolves by
+  ## exact type. Bool slots pass only raw 0/1 via a single unsigned
+  ## compare (tagged values, raw ints, and raw floats all read as >1).
+  ## Raw static consumers (`nincL`, raw lanes) cannot resolve tags, so
+  ## even a type-matching tagged value must exit — the walk baked
+  ## raw-only assumptions.
+  ## `slot` addresses the native frame (rbx/x19); x64 slots are 8 bytes,
+  ## ARM64 slots 16 bytes. Labels are tag-suffixed per guard site.
+  let passLbl = "tgP" & tag
+  when defined(amd64):
+    let disp = slot * 8
+    if wantBool:
+      # Bools travel raw only as 0/1: a single unsigned compare
+      # covers raw ints/floats (huge), negative raws, and tags (all
+      # read as large unsigned) — anything but 0/1 exits.
+      dynasm a:
+        arch x64
+        mov rax, [rbx + disp]
+        cmp rax, 1
+        ja fwd(sideLbl)
+    else:
+      dynasm a:
+        arch x64
+        # High32 0: proven raw (no live tag reads epoch 0). High32
+        # 0xFFFFFFFF (4294967295): raw negative int, also passes.
+        # Anything else (tagged values, raw float bits, stale
+        # indices) exits: raw static consumers cannot resolve tags.
+        mov rax, [rbx + disp]
+        mov rcx, rax
+        `shr` rcx, 32
+        test ecx, ecx
+        jz fwd(passLbl)
+        cmp ecx, 4294967295
+        jne fwd(sideLbl)
+    a.localLabel(passLbl)
+  else:
+    let disp = slot * 16
+    if wantBool:
+      dynasm a:
+        arch aarch64
+        ldr x9, [x19, disp]
+        cmp x9, 1
+        b.hi fwd(sideLbl)
+    else:
+      dynasm a:
+        arch aarch64
+        ldr x9, [x19, disp]
+        lsr x10, x9, 32
+        cbz x10, fwd(passLbl)
+        movz x11, 0xffff
+        movk x11, 0xffff, lsl, 16
+        cmp w10, w11
+        b.ne fwd(sideLbl)
+    a.localLabel(passLbl)
+
 proc nfib*(a: var Assembler) =
   ## Iterative fib(n) with n = [flatLocals], result in rax/x0.
   ## Needs a fresh session (standalone entry point).

@@ -26,6 +26,11 @@ type
       ## Sampled local kinds at recording time (tyInt/tyBool/tyFloat/
       ## tyAny). The interpreter only enters this trace while the live
       ## locals still sample to the same kinds.
+    spillKinds*: seq[int32]
+      ## Walk kinds at the loop back-edge (flow-sensitive end-of-body
+      ## state). The side-exit spill decodes raw native slots with
+      ## these — not the entry kinds, which no longer apply after the
+      ## mid-run flip that triggered the exit.
     hoisted*: seq[string]
       ## Loop-carried int globals mapped to hidden frame slots
       ## [numLocals .. numLocals+hoisted.len). Synced from the live

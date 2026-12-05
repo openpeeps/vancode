@@ -2157,6 +2157,10 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
         # live machine slot (or underflow into the saved frame) once per
         # lap, so void calls suppress the immediately following Discard.
         var skipDiscardAt = -1
+        # Side-exit stub (back-edge kind guards): defined once per
+        # trace after the epilogue; guards jump forward to it.
+        var needSideExit = false
+        let traceSideLbl = "tgX" & $trace.anchorPc
         for emitIdx, pc in trace.pcs:
           let oc = cached.opcodes[pc]
 
@@ -2425,6 +2429,35 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                 trace.failKind = tfShape
                 jit.a.execBuf.destroy()
                 return nil
+              # Snapshot the flow-sensitive walk kinds for the side-exit
+              # spill: the entry kinds may no longer decode the live
+              # slots if a flip happened (the reason for exiting).
+              trace.spillKinds = newSeq[int32](trace.numLocals)
+              for sli in 0 ..< trace.numLocals:
+                trace.spillKinds[sli] =
+                  if sli < traceLocalTypes.len:
+                    traceLocalTypes[sli].kindToTypeId
+                  else: tyAny.int32
+              # Back-edge kind guards (speculative JIT): loop-carried
+              # slots must still match the recorded entry kinds every
+              # lap. A flip mid-run would run all remaining laps under
+              # stale single-pass types, so exit to the interpreter
+              # instead (spill + resume at the header). Only int/bool
+              # slots are guarded: float handling resolves tags
+              # everywhere, and unknown kinds are generic by
+              # construction. Hoisted int globals get the same check.
+              for gi in 0 ..< trace.numLocals:
+                if gi < trace.initLocalKinds.len and
+                    (trace.initLocalKinds[gi] == tyInt.int32 or
+                     trace.initLocalKinds[gi] == tyBool.int32):
+                  ntraceKindGuard(jit.a, gi,
+                    trace.initLocalKinds[gi] == tyBool.int32,
+                    traceSideLbl, "b" & $pc)
+                  needSideExit = true
+              for gh in 0 ..< trace.hoistedGlobals.len:
+                ntraceKindGuard(jit.a, trace.numLocals + gh, false,
+                  traceSideLbl, "h" & $pc)
+                needSideExit = true
               # Refresh long-lived tagged locals before looping: every host
               # call result consumes a ring slot, so a long trace with churn
               # would wrap the ring and invalidate the entry tags still held
@@ -2928,6 +2961,22 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
 
         ndefLabel(jit.a, 1)
         ntraceExit(jit.a)
+        if needSideExit:
+          # Guard-failure landing pad (dead unless a back-edge guard
+          # jumps here): record the bailout and tear down. The VM
+          # spills the native frame and resumes interpreting at the
+          # loop header.
+          jit.a.localLabel(traceSideLbl)
+          ntraceSideExit(jit.a, cast[pointer](jitTraceSideExitFlag))
+        when defined(vancodeJitLog):
+          var guardCount = 0
+          for gi in 0 ..< trace.numLocals:
+            if gi < trace.initLocalKinds.len and
+                (trace.initLocalKinds[gi] == tyInt.int32 or
+                 trace.initLocalKinds[gi] == tyBool.int32):
+              inc guardCount
+          stderr.writeLine("[jit] trace guards=", guardCount,
+            " kinds=", trace.initLocalKinds)
 
         var codeBuf = nimJitFinish(jit)
         if codeBuf.length == 0:

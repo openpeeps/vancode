@@ -285,6 +285,20 @@ proc jitRefreshTag*(slot: int64): int64 {.cdecl, exportc.} =
   if ok: result = jitRootValue(v)
   else: result = slot
 
+var traceSideExitFlag* {.global.}: bool = false
+  ## Set by natively compiled traces when a back-edge kind guard fails
+  ## mid-run (see ntraceKindGuard). The interpreter checks and clears it
+  ## immediately after each trace call, so nested trace executions nest
+  ## correctly: the innermost resume consumes its own flag first.
+
+proc jitTraceSideExitFlag*(): int64 {.cdecl, exportc.} =
+  ## Niladic bridge for the trace side-exit stub: records the bailout.
+  ## Never raises, allocates nothing; the interpreter spills the native
+  ## frame (which doubles as the spill area) and resumes interpreting
+  ## at the loop header.
+  traceSideExitFlag = true
+  result = 0
+
 proc jitBoxSlot*(slot: int64, kind: int32): int64 {.cdecl, exportc.} =
   ## Force a slot to the tagged convention. Used by compiled procs whose
   ## declared return is `string`/`ref`/`any`: the interpreted caller and

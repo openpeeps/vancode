@@ -55,6 +55,12 @@ type
       ## trace (each site reuses [base .. base+inlineFrameMax) sequentially;
       ## values never carry across sites). Filled by compileTraceNim as the
       ## max frame need over inlined sites (0 when nothing inlined).
+    spillKinds*: seq[int32]  # walk kinds at the loop back-edge, filled
+      ## by compileTraceNim (flow-sensitive end-of-body state). The side
+      ## exit spills the native frame with these — NOT the entry kinds:
+      ## a mid-run flip (the reason for exiting) means the entry kinds
+      ## no longer decode the live slots (e.g. raw float bits under an
+      ## int-recorded slot read back as garbage int).
 
   TraceExitReason* = enum
     terNormal

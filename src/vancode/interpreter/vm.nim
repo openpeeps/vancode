@@ -1397,68 +1397,132 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                   # somewhere valid even if no slot is addressed).
                   var traceNoLocals: int64 = 0
                   discard fnPtr(addr traceNoLocals, 0)
-                for j in 0..<numLocals:
-                  let idx = stackBottom + j
-                  # Materialize missing slots exactly like the interpreter
-                  # does on first touch (ensureLocal): a traced loop that
-                  # popped a local below the stack top (ordinary Discard /
-                  # frame-truncate churn) would otherwise leave it stale or
-                  # missing here, while nojit regrows it. The native frame
-                  # holds the true value, so grow first, then write it
-                  # back unconditionally.
-                  while stack.len <= idx:
-                    stack.push(initValue(999))
-                  # Resolve-first: bridge-produced values (floats from
-                  # CallD/GetF slow paths, refs) travel as tagged ring
-                  # indices; unconditionally casting the slot bits by the
-                  # entry type reinterprets tags as raw values (denormal
-                  # garbage for floats). Untagged slots keep the exact
-                  # previous behavior.
-                  let (wv, wok) = jitTryUnroot(traceFlatLocals[j])
-                  if wok:
-                    stack[idx] = wv
-                  else:
-                    case traceOrigTypes[j]
-                    of tyInt: stack[idx] = initValue(traceFlatLocals[j])
-                    of tyBool: stack[idx] = initValue(traceFlatLocals[j] != 0)
-                    of tyFloat:
-                      stack[idx] = initValue(cast[float64](traceFlatLocals[j]))
+                if traceSideExitFlag:
+                  # A back-edge kind guard failed mid-run: the native
+                  # frame holds current loop state. Spill it exactly
+                  # like the normal writeback (resolve-first, recorded
+                  # kinds as fallback), then resume interpreting AT the
+                  # loop header instead of past it — no trailing-discard
+                  # reconcile (that only applies to loop exits).
+                  traceSideExitFlag = false
+                  when defined(vancodeJitLog):
+                    stderr.writeLine("[jit] side exit anchor=", tgt)
+                  for j in 0..<numLocals:
+                    let idx = stackBottom + j
+                    while stack.len <= idx:
+                      stack.push(initValue(999))
+                    let (wv, wok) = jitTryUnroot(traceFlatLocals[j])
+                    if wok:
+                      stack[idx] = wv
                     else:
-                      # Ref locals (arrays, objects): the native code mutates
-                      # them in place and never reassigns the slot, so the
-                      # tagged entry index still resolves to the same Value.
-                      # A replaced slot resolves to its new Value; a raw int
-                      # left behind boxes as before.
-                      stack[idx] = initValue(traceFlatLocals[j])
-                # Write hoisted globals back to the live table once per
-                # trace run (not per lap): the native frame held the only
-                # copy. Slots are raw ints by construction (entry-guarded,
-                # all write sites proven int, no calls in between).
-                for h in 0..<numHoisted:
-                  vm.globals[entry.hoisted[h]] =
-                    initValue(traceFlatLocals[numLocals + h])
-                # Reconcile trailing loop-exit discards. In nojit the exit
-                # lap pushes the condition triple and these discards pop it
-                # plus the loop's now-dead temps, landing exactly on the
-                # live base. The native run evaluated the exit on its own
-                # stack, so the interpreter triple was never pushed — but
-                # the dead temps below ARE still here and must go, or every
-                # later base-relative slot read resolves off-by-debris.
-                # Pop count = (missing slots regrown above) + K - 1 (the
-                # condition the guard consumed): m==0,K==1 (plain while)
-                # pops 0, m==1,K==3 (for/range with a scratch) pops all 3.
-                var scanPc = pcIdx + 1
-                while scanPc < co.opcodes.len and co.opcodes[scanPc] == opcDiscard:
-                  inc scanPc
-                let trailK = scanPc - (pcIdx + 1)
-                let missingM = max(0, numLocals - preSyncDepth)
-                var popN = 0
-                if trailK > 0:
-                  popN = max(0, missingM + trailK - 1)
-                if popN > 0 and stack.len >= popN:
-                  stack.setLen(stack.len - popN)
-                if scanPc > pcIdx + 1:
-                  pcIdx = scanPc - 1  # will be inc'd by inc(pcIdx)
+                      # Raw slot: decode with the recorded entry kind,
+                      # unless the back-edge guard tripped for this slot
+                      # (live value no longer matches it — exactly why we
+                      # are exiting). A tripped int/bool slot holds either
+                      # a conditional flip the single-pass walk already
+                      # saw (use the back-edge walk kind) or garbage; a
+                      # tripped slot with an unknown walk kind reads as
+                      # float (an int flip reads back equivalent, a float
+                      # flip exact, garbage stays garbage).
+                      let sv = traceFlatLocals[j]
+                      let recK =
+                        if j < entry.entryKinds.len: entry.entryKinds[j]
+                        else: tyAny.int32
+                      let hu = cast[uint64](sv) shr 32
+                      var tripped = false
+                      if recK == tyInt.int32:
+                        tripped = hu != 0 and hu != 0xFFFFFFFF'u64
+                      elif recK == tyBool.int32:
+                        tripped = sv != 0 and sv != 1
+                      if tripped:
+                        let wk =
+                          if j < entry.spillKinds.len:
+                            entry.spillKinds[j]
+                          else: tyFloat.int32
+                        case wk
+                        of tyInt.int32:
+                          stack[idx] = initValue(sv)
+                        of tyBool.int32:
+                          stack[idx] = initValue(sv != 0)
+                        else:
+                          stack[idx] = initValue(cast[float64](sv))
+                      elif recK == tyInt.int32:
+                        stack[idx] = initValue(sv)
+                      elif recK == tyBool.int32:
+                        stack[idx] = initValue(sv != 0)
+                      elif recK == tyFloat.int32:
+                        stack[idx] = initValue(cast[float64](sv))
+                      else:
+                        stack[idx] = initValue(sv)
+                  for h in 0..<numHoisted:
+                    vm.globals[entry.hoisted[h]] =
+                      initValue(traceFlatLocals[numLocals + h])
+                  if stack.len > stackBottom + numLocals:
+                    stack.setLen(stackBottom + numLocals)
+                  pcIdx = tgt - 1
+                else:
+                  for j in 0..<numLocals:
+                    let idx = stackBottom + j
+                    # Materialize missing slots exactly like the interpreter
+                    # does on first touch (ensureLocal): a traced loop that
+                    # popped a local below the stack top (ordinary Discard /
+                    # frame-truncate churn) would otherwise leave it stale or
+                    # missing here, while nojit regrows it. The native frame
+                    # holds the true value, so grow first, then write it
+                    # back unconditionally.
+                    while stack.len <= idx:
+                      stack.push(initValue(999))
+                    # Resolve-first: bridge-produced values (floats from
+                    # CallD/GetF slow paths, refs) travel as tagged ring
+                    # indices; unconditionally casting the slot bits by the
+                    # entry type reinterprets tags as raw values (denormal
+                    # garbage for floats). Untagged slots keep the exact
+                    # previous behavior.
+                    let (wv, wok) = jitTryUnroot(traceFlatLocals[j])
+                    if wok:
+                      stack[idx] = wv
+                    else:
+                      case traceOrigTypes[j]
+                      of tyInt: stack[idx] = initValue(traceFlatLocals[j])
+                      of tyBool: stack[idx] = initValue(traceFlatLocals[j] != 0)
+                      of tyFloat:
+                        stack[idx] = initValue(cast[float64](traceFlatLocals[j]))
+                      else:
+                        # Ref locals (arrays, objects): the native code mutates
+                        # them in place and never reassigns the slot, so the
+                        # tagged entry index still resolves to the same Value.
+                        # A replaced slot resolves to its new Value; a raw int
+                        # left behind boxes as before.
+                        stack[idx] = initValue(traceFlatLocals[j])
+                  # Write hoisted globals back to the live table once per
+                  # trace run (not per lap): the native frame held the only
+                  # copy. Slots are raw ints by construction (entry-guarded,
+                  # all write sites proven int, no calls in between).
+                  for h in 0..<numHoisted:
+                    vm.globals[entry.hoisted[h]] =
+                      initValue(traceFlatLocals[numLocals + h])
+                  # Reconcile trailing loop-exit discards. In nojit the exit
+                  # lap pushes the condition triple and these discards pop it
+                  # plus the loop's now-dead temps, landing exactly on the
+                  # live base. The native run evaluated the exit on its own
+                  # stack, so the interpreter triple was never pushed — but
+                  # the dead temps below ARE still here and must go, or every
+                  # later base-relative slot read resolves off-by-debris.
+                  # Pop count = (missing slots regrown above) + K - 1 (the
+                  # condition the guard consumed): m==0,K==1 (plain while)
+                  # pops 0, m==1,K==3 (for/range with a scratch) pops all 3.
+                  var scanPc = pcIdx + 1
+                  while scanPc < co.opcodes.len and co.opcodes[scanPc] == opcDiscard:
+                    inc scanPc
+                  let trailK = scanPc - (pcIdx + 1)
+                  let missingM = max(0, numLocals - preSyncDepth)
+                  var popN = 0
+                  if trailK > 0:
+                    popN = max(0, missingM + trailK - 1)
+                  if popN > 0 and stack.len >= popN:
+                    stack.setLen(stack.len - popN)
+                  if scanPc > pcIdx + 1:
+                    pcIdx = scanPc - 1  # will be inc'd by inc(pcIdx)
             elif traceState == tsRecording and tgt == traceStartPc:
               traceBuf.anchorPc = tgt
               traceBuf.numLocals = traceNumLocals
@@ -1499,7 +1563,8 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                   chunk: cast[pointer](currentChunk),
                   entryKinds: traceBuf.initLocalKinds,
                   hoisted: traceBuf.hoistedGlobals,
-                  inlineSlots: traceBuf.inlineFrameMax))
+                  inlineSlots: traceBuf.inlineFrameMax,
+                  spillKinds: traceBuf.spillKinds))
               else:
                 # Stable compile failures (unsupported opcode in the loop
                 # body, resource exhaustion): every recording of this loop
