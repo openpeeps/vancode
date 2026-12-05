@@ -681,6 +681,17 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
       if t[0] >= emitStart and t[2] < emitEnd: dmKept.add(t)
     dmTriples = dmKept
 
+    # Chain-guard window for the method `&&`/`||` re-test idiom: a taken
+    # conditional jump landing directly on another conditional jump
+    # re-tests the same condition (interpreter peek semantics), so the
+    # pop-emitting sites below would test an underflow slot and unbalance
+    # the native stack (e.g. `if (a && (b ? c : d))` crashes). Simple
+    # chains already bail via the degenerate-diamond check; nested ones
+    # (jumps in the fall-through range) reach emission, so fail the whole
+    # proc to the exact interpreter here instead of miscompiling.
+    var methodPcs: seq[int] = @[]
+    for i in emitStart ..< emitEnd: methodPcs.add(i)
+
     for pc in emitStart ..< emitEnd:
       let oc = cached.opcodes[pc]
 
@@ -1044,6 +1055,16 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           # the truthiness bridge. Fall-through keeps the condition slot
           # (pop then push back) for the trailing Discard; the taken path
           # leaves it popped.
+          #
+          # Chained re-test (`&&`/`||` taken jump landing on another
+          # conditional jump) cannot use pop semantics: the target tests
+          # the same condition value, so popping feeds it an underflow
+          # slot and corrupts the native stack. Fail the proc to the
+          # interpreter instead (simple chains already bail via the
+          # diamond check above; this covers nested shapes).
+          if chainTakeKind(cached, jtTargets, methodPcs, pc) != ctkPop:
+            jit.a.execBuf.destroy()
+            return nil
           let condK = typeStack.tpop()
           let jfLbl = labelForTarget.getOrDefault(jtTargets[pc], 0)
           if condK in {skInt, skBool}:
@@ -1053,6 +1074,10 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
               condK.kindToTypeId)
           typeStack.tpush(condK)
         of opcJumpFwdT:
+          # Same chained re-test guard as JumpFwdF above (`||` idiom).
+          if chainTakeKind(cached, jtTargets, methodPcs, pc) != ctkPop:
+            jit.a.execBuf.destroy()
+            return nil
           let condKT = typeStack.tpop()
           let jtLbl = labelForTarget.getOrDefault(jtTargets[pc], 0)
           if condKT in {skInt, skBool}:
