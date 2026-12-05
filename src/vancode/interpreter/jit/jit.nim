@@ -45,14 +45,17 @@ proc detectRecursiveAndCompile*(vm: Vm; enableJit: bool = true) =
           # guarded — only single int args below the overflow boundary
           # take it (exact: the host's int path computes the same sums).
           # Anything else (floats, strings, huge ints, wrong arity) runs
-          # the exact generic compile, so behavior never diverges.
+          # the exact generic compile, so behavior never diverges. If the
+          # generic body fails to compile (e.g. a divergent diamond bails
+          # the method compiler), the guarded fast path still installs
+          # and the fallback interprets the chunk — exact by construction.
           let genericFn = compileProc(vm, p)
-          if genericFn == nil:
-            continue
           let code = compileRecursiveIterativeNim(cached)
           if code == nil:
             continue
           let nLocals = p.paramCount
+          let ownerScript = s
+          let pChunk = p.chunk
           type JitFn = proc (locals: ptr int64, count: cint): int64 {.cdecl.}
           p.jitForeign = proc (args: StackView, argc: int): Value {.closure.} =
             if argc == nLocals and nLocals == 1 and args[0] != nil and
@@ -62,8 +65,12 @@ proc detectRecursiveAndCompile*(vm: Vm; enableJit: bool = true) =
               let fn = cast[JitFn](code)
               let resultI = fn(addr flatLocals[0], argc.cint)
               result = initValue(resultI)
-            else:
+            elif genericFn != nil:
               result = genericFn(args, argc)
+            else:
+              var fargs = newSeq[Value](argc)
+              for i in 0 ..< argc: fargs[i] = args[i]
+              result = interpret(globalVm, ownerScript, pChunk, fargs)
 
 proc installJit*(vm: Vm) =
   globalBackend = cast[pointer](1)
