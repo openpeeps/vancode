@@ -1986,6 +1986,78 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
         progressed = true
         break
 
+  # Natural-diamond triples: branches whose taken path was RECORDED (so
+  # the target is present) with the skipped fall-through path appended
+  # right after the branch by the recorder: [B, fall..., taken...,
+  # rejoin...]. Unlike completed diamonds these need no insertion — but
+  # the linear walk conflates the arms (the taken Discard pops fall
+  # residue instead of the condition), and a stale walk kind can
+  # mis-decode live values in slow bridges (e.g. float bits boxed as
+  # int). Validate like completed diamonds: save the fall end, restart
+  # at the branch state, compare at the rejoin. Only strict recorder
+  # layouts qualify (taken target present, contiguous appended fall,
+  # straight-line arms, taken arm starting with the cond-cleanup
+  # Discard); anything else keeps today's behavior. Overlaps with
+  # completed triples or other natural triples are skipped (nesting
+  # keeps today's behavior).
+  var naturalTriples: seq[(int, int, int)] = @[]
+  block naturalDiamonds:
+    if trace.pcs.len == 0: break naturalDiamonds
+    let nlo = trace.pcs[0]
+    let nhi = trace.pcs[^1]
+    for i, pc in trace.pcs:
+      if cached.opcodes[pc] notin {opcJumpFwdF, opcJumpFwdT}: continue
+      let tgt = jtTargets[pc]
+      if tgt < nlo or tgt > nhi: continue  # loop exit, not a diamond
+      # Taken arm present? Must sit exactly after the appended fall range.
+      let fallLen = tgt - pc - 1
+      if fallLen < 1: continue
+      if i + fallLen + 1 >= trace.pcs.len: continue
+      var layoutOk = true
+      for k in 0 ..< fallLen:
+        if trace.pcs[i + 1 + k] != pc + 1 + k:
+          layoutOk = false; break
+      if not layoutOk: continue
+      if trace.pcs[i + fallLen + 1] != tgt: continue
+      let j = i + fallLen + 1
+      # Fall arm straight-line ending in a terminal unconditional jump
+      # to the rejoin (genIf always emits it after a branch body).
+      let lastFall = tgt - 1
+      if cached.opcodes[lastFall] != opcJumpFwd: continue
+      let rjnPc = jtTargets[lastFall]
+      if rjnPc < nlo or rjnPc > nhi: continue
+      for wp in (pc + 1) ..< lastFall:
+        if cached.opcodes[wp] in {opcJumpFwd, opcJumpFwdF, opcJumpFwdT,
+            opcJumpBack, opcReturnVal, opcReturnVoid, opcHalt}:
+          layoutOk = false; break
+      if not layoutOk: continue
+      # Taken arm: cond-cleanup Discard first, then straight-line to the
+      # rejoin (no terminal jump — it falls through).
+      if cached.opcodes[tgt] != opcDiscard: continue
+      let takeLen = rjnPc - tgt
+      if takeLen < 1: continue
+      if j + takeLen >= trace.pcs.len: continue
+      for k in 0 ..< takeLen:
+        if trace.pcs[j + k] != tgt + k:
+          layoutOk = false; break
+      if not layoutOk: continue
+      for k in 0 ..< takeLen:
+        if cached.opcodes[tgt + k] in {opcJumpFwd, opcJumpFwdF,
+            opcJumpFwdT, opcJumpBack, opcReturnVal, opcReturnVoid,
+            opcHalt}:
+          layoutOk = false; break
+      if not layoutOk: continue
+      if trace.pcs[j + takeLen] != rjnPc: continue
+      let k = j + takeLen
+      var clash = false
+      for t in completeTriples:
+        if not (k <= t[0] or i >= t[2]): clash = true; break
+      if not clash:
+        for t in naturalTriples:
+          if not (k <= t[0] or i >= t[2]): clash = true; break
+      if clash: continue
+      naturalTriples.add((i, j, k))
+
   for pc in trace.pcs:
     let oc = cached.opcodes[pc]
     if oc in {opcJumpFwd, opcJumpFwdF, opcJumpFwdT}:
@@ -2130,11 +2202,10 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
     # save the fall end, restart the walk at the branch state (the
     # taken Discard then pops the condition exactly like the
     # interpreter; natively the jump already popped it so the Discard
-    # emits nothing), and require the taken end to equal the saved fall
-    # end exactly at the rejoin — same depth, value kind, and locals.
-    # Mixed-kind arms stay on the interpreter (a float-merged raw int
-    # would decode wrong under entry-kind spills, whose float slots are
-    # unguarded; see the side-exit spill).
+    # emits nothing), and merge at the rejoin: identical kinds pass
+    # through, int/float mixes join as float (every downstream
+    # float-kind reader converts raw ints via jitDecodeFloatBits).
+    # Anything else fails the trace.
     type MergeSnap = tuple[branch: int, depth: int, kinds: seq[SlotKind],
       locals: seq[SlotKind], rejoin: int, armLen: int,
       armKinds: seq[SlotKind], armLocals: seq[SlotKind], expr: bool]
@@ -2175,6 +2246,53 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
             else: skUnknown
           if ka != kb: okE = false; break
       okE
+    template mergeExprJoin(sn: MergeSnap): bool =
+      ## Expression-join rule (restarted diamonds, completed or natural):
+      ## the taken arm end must match the saved fall-through end. The
+      ## operand stack below the top must be identical; the pushed value
+      ## passes through identical, or joins int/float in either order to
+      ## float (every downstream float-kind reader converts raw ints via
+      ## jitDecodeFloatBits, so both arms stay exact). Locals must match,
+      ## except int/float mixes on entry-guarded slots (the back-edge
+      ## guard converts temporal flips into side exits, keeping the walk
+      ## honest) — those are forced float. Anything else fails the
+      ## trace. Mutates the walk kinds on a joined merge. An empty join
+      ## stack (statement diamond) skips the top compare.
+      var okJ = traceTypeStack.len == sn.armLen and
+        traceTypeStack.len == sn.armKinds.len
+      if okJ and traceTypeStack.len > 0:
+        for i in 0 ..< traceTypeStack.len - 1:
+          if traceTypeStack[i] != sn.armKinds[i]: okJ = false; break
+      if okJ and traceTypeStack.len > 0:
+        let topA = traceTypeStack[^1]
+        let topB = sn.armKinds[^1]
+        if topA != topB:
+          if (topA == skInt and topB == skFloat) or
+              (topA == skFloat and topB == skInt):
+            traceTypeStack[^1] = skFloat
+          else:
+            okJ = false
+      if okJ:
+        let nL = max(sn.armLocals.len, traceLocalTypes.len)
+        for i in 0 ..< nL:
+          let ka = if i < sn.armLocals.len: sn.armLocals[i]
+            else: skUnknown
+          let kb = if i < traceLocalTypes.len: traceLocalTypes[i]
+            else: skUnknown
+          if ka != kb:
+            if (ka == skInt and kb == skFloat) or
+                (ka == skFloat and kb == skInt):
+              if i < trace.initLocalKinds.len and
+                  (trace.initLocalKinds[i] == tyInt.int32 or
+                   trace.initLocalKinds[i] == tyBool.int32):
+                while traceLocalTypes.len <= i:
+                  traceLocalTypes.add(skUnknown)
+                traceLocalTypes[i] = skFloat
+              else:
+                okJ = false; break
+            else:
+              okJ = false; break
+      okJ
     block emitOnce:
       try:
         nprologue(jit.a)
@@ -2201,7 +2319,9 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
           # condition (statement diamonds) or the expression shape
           # below. Rejoins validate (and pop) before branches push,
           # so adjacent and nested diamonds stack correctly; any
-          # disorder or mismatch fails the trace.
+          # disorder or mismatch fails the trace. Natural diamonds
+          # (both arms recorded, no insertion) validate through the
+          # same snapshots immediately afterwards.
           for (bbi, bnd, rjn) in completeTriples:
             if rjn == emitIdx:
               if mergeSnaps.len == 0 or mergeSnaps[^1].branch != bbi or
@@ -2210,25 +2330,10 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                 jit.a.execBuf.destroy()
                 return nil
               if mergeSnaps[^1].expr:
-                # Expression diamond: the taken arm end must equal the
-                # saved fall-through end exactly (same depth, value
-                # kind, and locals) — mixed-kind arms fail safe.
+                # Restarted expression diamond: join rule with
+                # int/float merging (see mergeExprJoin).
                 let snE = mergeSnaps.pop()
-                var okE = traceTypeStack.len == snE.armLen and
-                  traceTypeStack.len == snE.armKinds.len
-                if okE:
-                  for i in 0 ..< traceTypeStack.len:
-                    if traceTypeStack[i] != snE.armKinds[i]:
-                      okE = false; break
-                if okE:
-                  let nL = max(snE.armLocals.len, traceLocalTypes.len)
-                  for i in 0 ..< nL:
-                    let ka = if i < snE.armLocals.len: snE.armLocals[i]
-                      else: skUnknown
-                    let kb = if i < traceLocalTypes.len:
-                      traceLocalTypes[i] else: skUnknown
-                    if ka != kb: okE = false; break
-                if not okE:
+                if not mergeExprJoin(snE):
                   trace.failKind = tfShape
                   jit.a.execBuf.destroy()
                   return nil
@@ -2238,11 +2343,30 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                   jit.a.execBuf.destroy()
                   return nil
                 discard mergeSnaps.pop()
+          for (nbi, nbd, nrn) in naturalTriples:
+            if nrn == emitIdx:
+              if mergeSnaps.len == 0 or mergeSnaps[^1].branch != nbi or
+                  mergeSnaps[^1].rejoin != nrn:
+                trace.failKind = tfShape
+                jit.a.execBuf.destroy()
+                return nil
+              # Natural diamonds always restart (see the bnd hook), so
+              # the join rule is the expression one.
+              let snN = mergeSnaps.pop()
+              if not mergeExprJoin(snN):
+                trace.failKind = tfShape
+                jit.a.execBuf.destroy()
+                return nil
           for (bbi, bnd, rjn) in completeTriples:
             if bbi == emitIdx:
               mergeSnaps.add((bbi, traceTypeStack.len,
                 traceTypeStack[0..^1], traceLocalTypes[0..^1], rjn,
                 -1, @[], @[], false))
+          for (nbi, nbd, nrn) in naturalTriples:
+            if nbi == emitIdx:
+              mergeSnaps.add((nbi, traceTypeStack.len,
+                traceTypeStack[0..^1], traceLocalTypes[0..^1], nrn,
+                -1, @[], @[], true))
           for (bbi, bnd, rjn) in completeTriples:
             if bnd == emitIdx:
               if mergeSnaps.len == 0 or mergeSnaps[^1].branch != bbi or
@@ -2273,6 +2397,32 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                 trace.failKind = tfShape
                 jit.a.execBuf.destroy()
                 return nil
+          for (nbi, nbd, nrn) in naturalTriples:
+            if nbd == emitIdx:
+              if mergeSnaps.len == 0 or mergeSnaps[^1].branch != nbi or
+                  mergeSnaps[^1].rejoin != nrn:
+                trace.failKind = tfShape
+                jit.a.execBuf.destroy()
+                return nil
+              if pc notin labelForTarget or
+                  cached.opcodes[pc] != opcDiscard:
+                # Structural guarantee from detection (the taken arm
+                # starts with the label-silent cond Discard); never
+                # silently walk wrong.
+                trace.failKind = tfShape
+                jit.a.execBuf.destroy()
+                return nil
+              # Natural diamond: the walk holds the fall-through end, so
+              # always save it and restart at the branch state — the
+              # taken Discard then pops the condition exactly like the
+              # interpreter (natively the jump already popped it).
+              var snN = mergeSnaps.pop()
+              snN.armLen = traceTypeStack.len
+              snN.armKinds = traceTypeStack[0..^1]
+              snN.armLocals = traceLocalTypes[0..^1]
+              mergeSnaps.add(snN)
+              traceTypeStack = snN.kinds[0..^1]
+              traceLocalTypes = snN.locals[0..^1]
 
           if pc in labelForTarget and labelForTarget[pc] notin definedLabels:
             definedLabels.add(labelForTarget[pc])
@@ -2303,11 +2453,24 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
               traceLocalTypes[tPopIdx] = traceTypeStack.tpop()
             of opcIncL:
               let tIncIdx = cached.getArg1Int(pc).int
+              if tIncIdx < traceLocalTypes.len and
+                  traceLocalTypes[tIncIdx] == skFloat:
+                # Raw inc on a float-bits slot corrupts it (same guard
+                # as the method compiler): merged-join floats and other
+                # float-kind locals must not take this path.
+                trace.failKind = tfShape
+                jit.a.execBuf.destroy()
+                return nil
               nincL(jit.a, tIncIdx)
               while traceLocalTypes.len <= tIncIdx: traceLocalTypes.add(skUnknown)
               traceLocalTypes[tIncIdx] = skInt
             of opcDecL:
               let tDecIdx = cached.getArg1Int(pc).int
+              if tDecIdx < traceLocalTypes.len and
+                  traceLocalTypes[tDecIdx] == skFloat:
+                trace.failKind = tfShape
+                jit.a.execBuf.destroy()
+                return nil
               ndecL(jit.a, tDecIdx)
               while traceLocalTypes.len <= tDecIdx: traceLocalTypes.add(skUnknown)
               traceLocalTypes[tDecIdx] = skInt
