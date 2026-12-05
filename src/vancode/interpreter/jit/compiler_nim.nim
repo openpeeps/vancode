@@ -2124,8 +2124,20 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
     # must leave the branch-point state unchanged modulo the taken-path
     # condition pop — i.e. the join observes the same depth, kinds and
     # locals on both runtime paths. Any divergence fails the trace.
+    # One-sided expression diamonds (e.g. a ternary whose taken arm was
+    # skipped during recording) complete with a value-pushing arm: the
+    # fall-through end is the branch state plus one pushed value. Those
+    # save the fall end, restart the walk at the branch state (the
+    # taken Discard then pops the condition exactly like the
+    # interpreter; natively the jump already popped it so the Discard
+    # emits nothing), and require the taken end to equal the saved fall
+    # end exactly at the rejoin — same depth, value kind, and locals.
+    # Mixed-kind arms stay on the interpreter (a float-merged raw int
+    # would decode wrong under entry-kind spills, whose float slots are
+    # unguarded; see the side-exit spill).
     type MergeSnap = tuple[branch: int, depth: int, kinds: seq[SlotKind],
-      locals: seq[SlotKind], rejoin: int]
+      locals: seq[SlotKind], rejoin: int, armLen: int,
+      armKinds: seq[SlotKind], armLocals: seq[SlotKind], expr: bool]
     var mergeSnaps: seq[MergeSnap] = @[]
     template mergeMatches(sn: MergeSnap): bool =
       ## Join state equals branch state minus the taken-path condition
@@ -2144,6 +2156,25 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
             else: skUnknown
           if ka != kb: okM = false; break
       okM
+    template exprMatches(sn: MergeSnap): bool =
+      ## Fall-through end of a one-sided expression diamond: the branch
+      ## state plus exactly one pushed value (the arm result), locals
+      ## unchanged. The pushed value kind is checked again against the
+      ## taken arm at the rejoin; anything else fails safe.
+      var okE = traceTypeStack.len == sn.depth and
+        traceTypeStack.len == sn.kinds.len and
+        sn.kinds.len == sn.depth
+      if okE:
+        for i in 0 ..< sn.depth - 1:
+          if traceTypeStack[i] != sn.kinds[i]: okE = false; break
+      if okE:
+        let nL = max(sn.locals.len, traceLocalTypes.len)
+        for i in 0 ..< nL:
+          let ka = if i < sn.locals.len: sn.locals[i] else: skUnknown
+          let kb = if i < traceLocalTypes.len: traceLocalTypes[i]
+            else: skUnknown
+          if ka != kb: okE = false; break
+      okE
     block emitOnce:
       try:
         nprologue(jit.a)
@@ -2167,26 +2198,78 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
           # Phi-merge validation for statically completed diamonds.
           # Snapshot at the branch; both the inserted arm's start and
           # the rejoin must show the branch state minus the taken-path
-          # condition. Rejoins validate (and pop) before branches push,
+          # condition (statement diamonds) or the expression shape
+          # below. Rejoins validate (and pop) before branches push,
           # so adjacent and nested diamonds stack correctly; any
           # disorder or mismatch fails the trace.
           for (bbi, bnd, rjn) in completeTriples:
             if rjn == emitIdx:
               if mergeSnaps.len == 0 or mergeSnaps[^1].branch != bbi or
-                  mergeSnaps[^1].rejoin != rjn or
-                  not mergeMatches(mergeSnaps[^1]):
+                  mergeSnaps[^1].rejoin != rjn:
                 trace.failKind = tfShape
                 jit.a.execBuf.destroy()
                 return nil
-              discard mergeSnaps.pop()
+              if mergeSnaps[^1].expr:
+                # Expression diamond: the taken arm end must equal the
+                # saved fall-through end exactly (same depth, value
+                # kind, and locals) — mixed-kind arms fail safe.
+                let snE = mergeSnaps.pop()
+                var okE = traceTypeStack.len == snE.armLen and
+                  traceTypeStack.len == snE.armKinds.len
+                if okE:
+                  for i in 0 ..< traceTypeStack.len:
+                    if traceTypeStack[i] != snE.armKinds[i]:
+                      okE = false; break
+                if okE:
+                  let nL = max(snE.armLocals.len, traceLocalTypes.len)
+                  for i in 0 ..< nL:
+                    let ka = if i < snE.armLocals.len: snE.armLocals[i]
+                      else: skUnknown
+                    let kb = if i < traceLocalTypes.len:
+                      traceLocalTypes[i] else: skUnknown
+                    if ka != kb: okE = false; break
+                if not okE:
+                  trace.failKind = tfShape
+                  jit.a.execBuf.destroy()
+                  return nil
+              else:
+                if not mergeMatches(mergeSnaps[^1]):
+                  trace.failKind = tfShape
+                  jit.a.execBuf.destroy()
+                  return nil
+                discard mergeSnaps.pop()
           for (bbi, bnd, rjn) in completeTriples:
             if bbi == emitIdx:
               mergeSnaps.add((bbi, traceTypeStack.len,
-                traceTypeStack[0..^1], traceLocalTypes[0..^1], rjn))
+                traceTypeStack[0..^1], traceLocalTypes[0..^1], rjn,
+                -1, @[], @[], false))
           for (bbi, bnd, rjn) in completeTriples:
             if bnd == emitIdx:
               if mergeSnaps.len == 0 or mergeSnaps[^1].branch != bbi or
-                  not mergeMatches(mergeSnaps[^1]):
+                  mergeSnaps[^1].rejoin != rjn:
+                trace.failKind = tfShape
+                jit.a.execBuf.destroy()
+                return nil
+              if mergeMatches(mergeSnaps[^1]):
+                discard  # statement diamond: the walk continues linearly
+              elif exprMatches(mergeSnaps[^1]) and
+                  pc in labelForTarget and
+                  cached.opcodes[pc] == opcDiscard:
+                # One-sided expression diamond (the inserted taken arm
+                # starts with the taken-path Discard, which is a jump
+                # target so it emits nothing natively): save the
+                # fall-through end and restart the walk at the branch
+                # state, so the Discard pops the condition exactly like
+                # the interpreter. Anything else fails safe.
+                var snX = mergeSnaps.pop()
+                snX.armLen = traceTypeStack.len
+                snX.armKinds = traceTypeStack[0..^1]
+                snX.armLocals = traceLocalTypes[0..^1]
+                snX.expr = true
+                mergeSnaps.add(snX)
+                traceTypeStack = snX.kinds[0..^1]
+                traceLocalTypes = snX.locals[0..^1]
+              else:
                 trace.failKind = tfShape
                 jit.a.execBuf.destroy()
                 return nil
