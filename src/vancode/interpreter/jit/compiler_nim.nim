@@ -415,6 +415,104 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           labelForTarget[target] = nextLabel
           inc nextLabel
 
+    # Structured-diamond phi validation (see the emission loop hooks
+    # below): for each conditional branch with a statically recognizable
+    # join, snapshot the branch-point state. At the taken arm the walk
+    # restarts from that state minus the consumed condition; at the join
+    # both arm ends must match, or the proc falls back to the interpreter
+    # instead of running one path under the other's types. Catches
+    # divergent local writes (e.g. `if (c) x = 1.5 else x = 2` recording
+    # x=int) that last-wins typing would miscompile. Only straight-line
+    # single-level diamonds qualify (no nested control flow; calls are
+    # fine); anything else keeps today's behavior.
+    type dmSnap = tuple[branch: int, depth: int, kinds: seq[SlotKind],
+      locals: seq[SlotKind], boxed: seq[(int, SlotKind)], rejoin: int,
+      armLen: int, armKinds: seq[SlotKind], armLocals: seq[SlotKind],
+      armBoxed: seq[(int, SlotKind)]]
+    var dmSnaps: seq[dmSnap] = @[]
+    proc dmBoxedSnap(t: Table[int, SlotKind]): seq[(int, SlotKind)] =
+      result = @[]
+      for k, v in t: result.add((k, v))
+    proc dmBoxedEq(a: seq[(int, SlotKind)]; t: Table[int, SlotKind]): bool =
+      if a.len != t.len: return false
+      for (k, v) in a:
+        if not t.hasKey(k) or t[k] != v: return false
+      true
+    proc dmLocalsEq(a, b: seq[SlotKind]): bool =
+      let n = max(a.len, b.len)
+      for i in 0 ..< n:
+        let ka = if i < a.len: a[i] else: skUnknown
+        let kb = if i < b.len: b[i] else: skUnknown
+        if ka != kb: return false
+      true
+    proc dmBoxedEqSeq(a, b: seq[(int, SlotKind)]): bool =
+      if a.len != b.len: return false
+      for (k, v) in a:
+        var found = false
+        for (k2, v2) in b:
+          if k2 == k and v2 == v: found = true; break
+        if not found: return false
+      true
+    var dmTriples: seq[(int, int, int)] = @[]  # (branch, armB, rejoin)
+    block findDiamonds:
+      for br in 0 ..< opCount:
+        if cached.opcodes[br] notin {opcJumpFwdF, opcJumpFwdT}: continue
+        if dmTriples.len >= 32: break
+        let tgt = jtTargets[br]
+        # Forward in-range target only (loop exits stay exits, backward
+        # targets are loop edges, not diamonds).
+        if tgt <= br or tgt >= opCount: continue
+        # Fall-through arm: straight-line from br+1. Nested control
+        # flow, returns, or loop edges disqualify (status quo ante).
+        var joinJmp = -1
+        var pA = br + 1
+        var okA = true
+        while pA < tgt:
+          if pA - br > 512: okA = false; break
+          let oA = cached.opcodes[pA]
+          if oA in {opcJumpFwdF, opcJumpFwdT, opcJumpBack, opcReturnVal,
+              opcReturnVoid, opcHalt}:
+            okA = false; break
+          if oA == opcJumpFwd:
+            let jA = jtTargets[pA]
+            if jA <= pA or jA >= opCount: okA = false; break
+            joinJmp = pA
+            break
+          inc pA
+        if not okA: continue
+        var joinJ = -1
+        if pA == tgt:
+          # if-without-else shape: the taken arm is empty, join = tgt.
+          joinJ = tgt
+        else:
+          # if/else (or ternary) shape: armA ends in an unconditional
+          # jump to the join; the taken arm runs from tgt to it.
+          joinJ = jtTargets[joinJmp]
+          var pB = tgt
+          var okB = true
+          while pB != joinJ:
+            if pB < 0 or pB >= opCount or pB - tgt > 512:
+              okB = false; break
+            let oB = cached.opcodes[pB]
+            if oB in {opcJumpFwd, opcJumpFwdF, opcJumpFwdT, opcJumpBack,
+                opcReturnVal, opcReturnVoid, opcHalt}:
+              okB = false; break
+            inc pB
+          if not okB: continue
+        # Skip overlapping diamonds (nesting stays as today) and reused
+        # joins — the emission stack disciplines strictly nested shapes.
+        var clash = false
+        for t in dmTriples:
+          let (eb, er) = (t[0], t[2])
+          if not (joinJ < eb or br > er): clash = true; break
+        if clash: continue
+        var dupJoin = false
+        for t in dmTriples:
+          if t[2] == joinJ: dupJoin = true; break
+        if dupJoin: continue
+        # ArmB start is tgt (possibly == join for the empty taken arm).
+        dmTriples.add((br, tgt, joinJ))
+
     nprologue(jit.a)
 
     # Static operand-stack depth. Mirrors the interpreter's safe Discard
@@ -515,8 +613,82 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
         else: discard
       emitStart = 2
 
+    # Drop diamonds clipped by dead-code truncation above: validation
+    # needs every hook point emitted.
+    var dmKept: seq[(int, int, int)] = @[]
+    for t in dmTriples:
+      if t[0] >= emitStart and t[2] < emitEnd: dmKept.add(t)
+    dmTriples = dmKept
+
     for pc in emitStart ..< emitEnd:
       let oc = cached.opcodes[pc]
+
+      # Phi-merge validation for statically recognized diamonds: snapshot
+      # the branch state at each branch; at each taken arm, save the
+      # fall-through end state and restart the arm from the branch state
+      # minus the consumed condition; at the join both arm ends must
+      # match, or the proc falls back to the interpreter instead of
+      # running one path under the other's types. Each step verifies the
+      # top frame belongs to its triple so disorder fails safe.
+      for (mBr, mBnd, mRjn) in dmTriples:
+        if pc == mRjn and mBnd < mRjn:
+          if dmSnaps.len == 0 or dmSnaps[^1].branch != mBr or
+              dmSnaps[^1].rejoin != mRjn:
+            jit.a.execBuf.destroy()
+            return nil
+          let snR = dmSnaps.pop()
+          if typeStack.len != snR.armLen or typeStack != snR.armKinds:
+            jit.a.execBuf.destroy()
+            return nil
+          if not dmLocalsEq(localTypes, snR.armLocals) or
+              not dmBoxedEq(snR.armBoxed, boxedKinds):
+            jit.a.execBuf.destroy()
+            return nil
+      for (mBr, mBnd, mRjn) in dmTriples:
+        if pc == mBr:
+          dmSnaps.add((mBr, typeStack.len, typeStack[0..^1],
+            localTypes[0..^1], dmBoxedSnap(boxedKinds), mRjn,
+            -1, @[], @[], @[]))
+      for (mBr, mBnd, mRjn) in dmTriples:
+        if pc == mBnd:
+          if dmSnaps.len == 0 or dmSnaps[^1].branch != mBr or
+              dmSnaps[^1].rejoin != mRjn:
+            jit.a.execBuf.destroy()
+            return nil
+          # Save the fall-through end state, then restart the taken arm
+          # from the branch state minus the consumed condition.
+          var snA = dmSnaps.pop()
+          snA.armLen = typeStack.len
+          snA.armKinds = typeStack[0..^1]
+          snA.armLocals = localTypes[0..^1]
+          snA.armBoxed = dmBoxedSnap(boxedKinds)
+          dmSnaps.add(snA)
+          if snA.depth < 1:
+            jit.a.execBuf.destroy()
+            return nil
+          stackDepth = snA.depth - 1
+          typeStack = snA.kinds[0 ..< snA.depth - 1]
+          localTypes = snA.locals[0..^1]
+          boxedKinds.clear()
+          for (bk, bv) in snA.boxed: boxedKinds[bk] = bv
+      for (mBr, mBnd, mRjn) in dmTriples:
+        if pc == mRjn and mBnd == mRjn:
+          # Empty taken arm: the fall-through arm must equal the branch
+          # state minus the taken-path condition (the taken path runs no
+          # code, so the join has to match it exactly).
+          if dmSnaps.len == 0 or dmSnaps[^1].branch != mBr or
+              dmSnaps[^1].rejoin != mRjn:
+            jit.a.execBuf.destroy()
+            return nil
+          let snE = dmSnaps.pop()
+          if snE.armLen != snE.depth - 1 or
+              snE.armKinds != snE.kinds[0 ..< snE.depth - 1]:
+            jit.a.execBuf.destroy()
+            return nil
+          if not dmLocalsEq(snE.armLocals, snE.locals) or
+              not dmBoxedEqSeq(snE.armBoxed, snE.boxed):
+            jit.a.execBuf.destroy()
+            return nil
 
       if pc in labelForTarget:
         ndefLabel(jit.a, labelForTarget[pc])
