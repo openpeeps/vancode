@@ -1178,6 +1178,9 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         var result = Value(typeId: tyString)
         new(result.stringVal)
         result.stringVal[] = a.stringVal[] & b.stringVal[]
+        if a != nil and b != nil and a.typeId == tyString and
+            b.typeId == tyString:
+          strCombineMeta(result, a, b)
         stack.push(result)
       #
       # Logic

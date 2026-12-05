@@ -1639,6 +1639,8 @@ proc jitBridgeConcatStr*(a: int64, b: int64): int64 {.cdecl, exportc.} =
   if av == nil or bv == nil: return 0
   let resultVal = Value(typeId: tyString, stringVal: new string)
   resultVal.stringVal[] = av.stringVal[] & bv.stringVal[]
+  if av.typeId == tyString and bv.typeId == tyString:
+    strCombineMeta(resultVal, av, bv)
   result = cast[int64](resultVal)
 
 proc jitBridgeEqStr*(a: int64, b: int64): int64 {.cdecl, exportc.} =

@@ -10,7 +10,7 @@
 #          Made by Humans from OpenPeeps
 #          https://github.com/openpeeps/vancode
 
-import std/[strutils]
+import std/[strutils, unicode]
 import pkg/openparser/json
 
 ## This module defines the Value type, which represents a value in the
@@ -109,6 +109,19 @@ type
       floatVal*: float64
     of tyString:
       stringVal*: ref string
+      strRunes*: int
+        ## Cached rune count (JS `.length` uses rune semantics here, not
+        ## UTF-16 units — pre-existing gap, unchanged). Valid only when
+        ## `strHasMeta` is set.
+      strAscii*: bool
+        ## Cached ASCII-only flag (valid only when `strHasMeta` is set).
+        ## ASCII strings index by byte, so `charCodeAt`/`s[i]` skip the
+        ## rune walk entirely.
+      strHasMeta*: bool
+        ## Whether the two fields above are populated. String buffers
+        ## are never mutated in place (every op builds a new buffer),
+        ## so a lazily filled cache never goes stale; constructors
+        ## leave it false (= unknown) by default.
     of tyJsonStorage:
       jsonVal*: JsonNode
     of tyProc:
@@ -277,6 +290,39 @@ proc initValue*(v: string): Value =
   result = Value(typeId: tyString)
   new(result.stringVal)
   result.stringVal[] = v
+
+proc strMeta*(v: Value): tuple[runes: int, ascii: bool] =
+  ## Rune count + ASCII-only flag for a string Value (callers guarantee
+  ## `v != nil` and `typeId == tyString`). Computed once with a single
+  ## byte walk, then O(1); nil buffers read as "". Never invalidated:
+  ## string buffers are never mutated in place.
+  if v.strHasMeta:
+    return (v.strRunes, v.strAscii)
+  var runes = 0
+  var ascii = true
+  if v.stringVal != nil:
+    for r in v.stringVal[].runes:
+      inc runes
+      if r.ord > 127:
+        ascii = false
+  v.strRunes = runes
+  v.strAscii = ascii
+  v.strHasMeta = true
+  (runes, ascii)
+
+proc strRuneLen*(v: Value): int64 {.inline.} =
+  ## Cached rune length (see `strMeta`).
+  strMeta(v).runes.int64
+
+proc strCombineMeta*(dst, a, b: Value) =
+  ## Propagate cached metadata through concatenation (`dst = a & b`):
+  ## rune counts add, ASCII-ness conjoins. Callers guarantee non-nil
+  ## string Values; anything unknown stays lazy. Never touches buffers,
+  ## so nil buffers are safe (a nil buffer reads as "").
+  if a.strHasMeta and b.strHasMeta:
+    dst.strRunes = a.strRunes + b.strRunes
+    dst.strAscii = a.strAscii and b.strAscii
+    dst.strHasMeta = true
 
 proc initValue*(v: JsonNode): Value =
   ## Initializes a JSON value.
