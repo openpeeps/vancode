@@ -126,6 +126,25 @@ proc jitRingEpochBase*(): int64 =
   ## Base address of the ring epoch table (baked into JIT guards).
   result = cast[int64](addr jitRingEpoch[0])
 
+proc jitDecodeFloatBits*(slot: int64): float64 {.inline.} =
+  ## Decode a raw slot under a float kind. Zero-high32 slots (small
+  ## non-negative ints, or +0.0 whose bits convert identically) and
+  ## 0xFFFFFFFF-high32 slots (negative int32-range ints) convert instead
+  ## of bit-casting: the static kind may be stale (walk-ahead int under
+  ## a float walk, or an int arm of a mixed int/float merge), and
+  ## bit-casting a small int yields denormal garbage instead of its
+  ## value. Anything else is genuine float bits. Resolve-first stays
+  ## with callers: only raw slots reach here (a live tag resolves
+  ## before this, so even epoch 0xFFFFFFFF cannot misroute).
+  ## Denormal float bits with zero high32 convert as huge ints instead,
+  ## and exotic NaN payloads with 0xFFFFFFFF high32 convert as negative
+  ## ints — both accepted: denormal loop-carried values are essentially
+  ## nonexistent, and arithmetic never emits such NaN payloads, while
+  ## walk-ahead and merged ints are common.
+  let hu = (cast[uint64](slot) shr 32).uint32
+  if hu == 0 or hu == 0xFFFFFFFF'u32: float(slot)
+  else: cast[float64](slot)
+
 proc jitSlotToValue*(slot: int64, kind: int32): Value =
   ## Resolve one native-stack slot to a `Value` using the compiler-baked
   ## kind tag (a `TypeId`: `tyInt` = raw int, `tyBool` = raw 0/1,
@@ -138,7 +157,9 @@ proc jitSlotToValue*(slot: int64, kind: int32): Value =
   of tyBool:
     result = Value(typeId: tyBool, boolVal: slot != 0)
   of tyFloat:
-    result = Value(typeId: tyFloat, floatVal: cast[float64](slot))
+    # Raw ints under a float kind (walk-ahead or merged-join ints)
+    # convert; genuine float bits pass through (see jitDecodeFloatBits).
+    result = Value(typeId: tyFloat, floatVal: jitDecodeFloatBits(slot))
   of tyInt:
     result = initValue(slot)
   else:

@@ -1227,7 +1227,11 @@ proc jitFillTmpBuf*(arr: ptr UncheckedArray[int64], argc: int32,
         case types[i]
         of tyInt: jitBridgeTmpBuf[i] = initValue(arr[i])
         of tyBool: jitBridgeTmpBuf[i] = Value(typeId: tyBool, boolVal: arr[i] != 0)
-        of tyFloat: jitBridgeTmpBuf[i] = initValue(cast[float64](arr[i]))
+        of tyFloat:
+          # Same walk-stale convention as the lanes (see
+          # jitDecodeFloatBits): a raw int under a float kind converts
+          # so the slow bridge agrees with the fast lane bit-for-bit.
+          jitBridgeTmpBuf[i] = initValue(jitDecodeFloatBits(arr[i]))
         else: jitBridgeTmpBuf[i] = jitUnpackArg(arr[i])
 
 var jitHostBridges = initTable[string, pointer]()
@@ -1651,7 +1655,7 @@ proc jitFloatArg*(slot: int64, kind: int32): float64 {.inline.} =
     else: discard
   case kind
   of tyInt: slot.float
-  of tyFloat: cast[float64](slot)
+  of tyFloat: jitDecodeFloatBits(slot)
   else:
     let vv = jitSlotToValue(slot, kind)
     if vv.typeId == tyInt: vv.intVal.float
@@ -1698,11 +1702,13 @@ proc jitNumCoerce*(slot: int64, kind: int32): float64 {.inline.} =
   case kind
   of tyInt: result = slot.float
   of tyFloat:
-    # A raw slot with zero high32 is a raw int (or +0.0, which converts
-    # identically): convert instead of bit-casting. The static kind may
-    # be stale (walk-ahead int under a float walk); denormals are the
-    # documented exception (see the float lane notes).
-    if (cast[uint64](slot) shr 32) == 0: result = float(slot)
+    # A raw slot with zero or 0xFFFFFFFF high32 is a raw int (or +0.0,
+    # which converts identically): convert instead of bit-casting. The
+    # static kind may be stale (walk-ahead int under a float walk, or
+    # an int arm of a mixed int/float merge); denormals and exotic NaN
+    # payloads are the documented exceptions (see jitDecodeFloatBits).
+    let hu = (cast[uint64](slot) shr 32).uint32
+    if hu == 0 or hu == 0xFFFFFFFF'u32: result = float(slot)
     else: result = cast[float64](slot)
   of tyBool: result = if slot != 0: 1.0 else: 0.0
   else: result = slot.float
@@ -1910,13 +1916,13 @@ proc jitEqImpl*(op: int32, a, b: int64, kinds: int32): int64 =
           let bf: float64 =
             if okb:
               if vb == nil: 0.0 else: vb.floatVal
-            else: cast[float64](b)
+            else: jitDecodeFloatBits(b)
           eq = float(ai) == bf
         elif ta == tyFloat.int32 and tb == tyInt.int32:
           let af: float64 =
             if oka:
               if va == nil: 0.0 else: va.floatVal
-            else: cast[float64](a)
+            else: jitDecodeFloatBits(a)
           let bi: int64 =
             if okb:
               if vb == nil: 0 else: vb.intVal
@@ -1950,11 +1956,11 @@ proc jitEqImpl*(op: int32, a, b: int64, kinds: int32): int64 =
           let af: float64 =
             if oka:
               if va == nil: 0.0 else: va.floatVal
-            else: cast[float64](a)
+            else: jitDecodeFloatBits(a)
           let bf: float64 =
             if okb:
               if vb == nil: 0.0 else: vb.floatVal
-            else: cast[float64](b)
+            else: jitDecodeFloatBits(b)
           eq = af == bf
         of tyString.int32:
           if oka and okb and va != nil and vb != nil and

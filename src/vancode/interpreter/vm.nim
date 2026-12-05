@@ -1445,13 +1445,17 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                         of tyBool.int32:
                           stack[idx] = initValue(sv != 0)
                         else:
-                          stack[idx] = initValue(cast[float64](sv))
+                          stack[idx] = initValue(jitDecodeFloatBits(sv))
                       elif recK == tyInt.int32:
                         stack[idx] = initValue(sv)
                       elif recK == tyBool.int32:
                         stack[idx] = initValue(sv != 0)
                       elif recK == tyFloat.int32:
-                        stack[idx] = initValue(cast[float64](sv))
+                        # Raw ints under a float entry kind (walk-ahead or
+                        # merged-join ints; float slots are unguarded so no
+                        # trip fires) convert — same convention as the
+                        # lanes, or the spill disagrees with them.
+                        stack[idx] = initValue(jitDecodeFloatBits(sv))
                       else:
                         stack[idx] = initValue(sv)
                   for h in 0..<numHoisted:
@@ -1486,7 +1490,10 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                       of tyInt: stack[idx] = initValue(traceFlatLocals[j])
                       of tyBool: stack[idx] = initValue(traceFlatLocals[j] != 0)
                       of tyFloat:
-                        stack[idx] = initValue(cast[float64](traceFlatLocals[j]))
+                        # Same walk-stale convention as the side-exit spill:
+                        # a raw int under a float entry kind converts.
+                        stack[idx] =
+                          initValue(jitDecodeFloatBits(traceFlatLocals[j]))
                       else:
                         # Ref locals (arrays, objects): the native code mutates
                         # them in place and never reassigns the slot, so the
