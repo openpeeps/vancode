@@ -15,7 +15,16 @@ import ./compiler_nim
 proc compileProc*(vm: Vm, theProc: Proc,
     isMain = false): ForeignProc =
   if theProc == nil or theProc.kind != pkNative or theProc.chunk == nil: return nil
-  compiler_nim.compileProcNim(vm, theProc, isMain)
+  # Raw-float first attempt, boxed retry on shape violation (see
+  # `RetryBoxed`): the retry reproduces today's compile exactly, and it
+  # never raises, so this terminates after at most two attempts.
+  try:
+    result = compiler_nim.compileProcNim(vm, theProc, isMain, false)
+  except RetryBoxed:
+    try:
+      result = compiler_nim.compileProcNim(vm, theProc, isMain, true)
+    except RetryBoxed:
+      result = nil
 
 proc compileMainHookImpl*(vm: Vm, script: Script, main: Chunk): ForeignProc =
   ## Eagerly JIT-compile a main chunk so hosts can run it natively instead

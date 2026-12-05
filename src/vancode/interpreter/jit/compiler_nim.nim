@@ -17,6 +17,15 @@ import ./compiler_bridge, ./emit_nim, ./host_emit
 import ./trace_types, ./trace_cache, ./jit_layout
 import ../[vm, value, chunk]
 
+type RetryBoxed* = object of CatchableError
+  ## Control flow for the method compiler's raw-float retry: loop-carried
+  ## floats compile unboxed (raw bits, no per-lap root) when every pop to
+  ## the slot is float and no unknown-kind generic consumer can observe
+  ## stale bits at a loop top. Either shape violation raises this mid-
+  ## emission; the `compileProc` dispatcher catches it and recompiles
+  ## with `forceBox` (today's boxing, bit-identical fallback). Never
+  ## escapes the dispatcher (the boxed attempt never raises).
+
 proc dynIntLaneKindOk*(k: int32): bool {.inline.} =
   ## Static-kind gate for the dynamic-int lanes (mirrors the bridge
   ## bit-for-bit): raw slots count as int only with int/any kinds (a raw
@@ -161,6 +170,25 @@ proc tpop*(s: var seq[SlotKind]): SlotKind {.inline.} =
 
 proc tpopN*(s: var seq[SlotKind], n: int) {.inline.} =
   for _ in 0 ..< min(n, s.len): discard s.pop()
+
+proc peekKind*(s: seq[SlotKind], depth: int): SlotKind {.inline.} =
+  ## Kind `depth` from the top (0 = top); skUnknown when short.
+  if depth < s.len: s[s.len - 1 - depth] else: skUnknown
+
+template flagUnknownBinOp() =
+  ## Flag an unknown-kind operand to a kind-ignorant static op: with raw
+  ## loop-carried floats in flight it could read stale float bits at a
+  ## loop top (the bridge would box bits as int). Retries boxed instead.
+  if hasBackEdge and not forceBox and
+      (peekKind(typeStack, 0) == skUnknown or
+        peekKind(typeStack, 1) == skUnknown):
+    sawRiskyUnknown = true
+
+template flagUnknownUnOp() =
+  ## Unary form of flagUnknownBinOp.
+  if hasBackEdge and not forceBox and
+      peekKind(typeStack, 0) == skUnknown:
+    sawRiskyUnknown = true
 
 proc localKind*(locals: var seq[SlotKind], idx: int): SlotKind {.inline.} =
   while locals.len <= idx: locals.add(skUnknown)
@@ -438,7 +466,11 @@ proc resolveCallTargetTrace(vm: Vm, trace: TraceBuffer, cached: CachedOps,
       result.procRef = cast[pointer](tp)
 
 proc compileProcNim*(vm: Vm, theProc: Proc,
-    isMain = false): ForeignProc =
+    isMain = false, forceBox = false): ForeignProc =
+  ## Method-at-a-time compile. With `forceBox = false` (first attempt)
+  ## loop-carried floats stay unboxed (raw bits, no per-lap root); shapes
+  ## the raw form cannot prove exact raise `RetryBoxed` and the caller
+  ## retries with `forceBox = true` (today's boxing, bit-identical).
   if theProc.kind != pkNative or theProc.chunk == nil: return nil
   let cached = vm.getCachedOps(theProc.chunk)
   let opCount = cached.opcodes.len
@@ -465,6 +497,14 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
 
   var jit = initNimJit()
   var selfHoles: seq[int] = @[]
+  var rawFloatSlots = initTable[int, bool]()
+    ## Slots holding raw float bits this attempt (every pop was float).
+  var sawRiskyUnknown = false
+    ## An unknown-kind generic consumer (bridge, jump, item/field op)
+    ## emitted in a looping proc: with raw floats in flight it could
+    ## read stale bits at a loop top through a resolve-first bridge, so
+    ## the attempt retries boxed instead. Lanes and intrinsics with
+    ## float/int/bool kinds need no flag (exact on raw bits and tags).
   try:
     var labelForTarget = initTable[int, int]()
     var nextLabel = 0
@@ -795,13 +835,30 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
         of opcPopL:
           let popIdx = cached.getArg1Int(pc).int
           let popKind = typeStack.tpop()
-          if hasBackEdge and popKind == skFloat:
-            # Loop-carried floats travel tagged: raw float bits re-read
-            # with a first-pass-stale kind would be reinterpreted as
-            # ints. Box once here (tagged slots resolve exactly); later
-            # reads see unknown and consult the kind. Narrowing a
-            # float slot to int/bool below is a kind change no static
-            # baking covers — bail to the exact interpreter instead.
+          if hasBackEdge and popKind == skFloat and not forceBox:
+            # Unboxed loop-carried float: keep raw bits in the frame
+            # instead of rooting a fresh Value per lap (the collatz cost:
+            # one ARC alloc plus resolve traffic per lap per float slot).
+            # Sound via fail-open: float-kind readers (guarded lanes,
+            # intrinsics, float bridges) decode raw ints and bits exactly
+            # and resolve tags first, so raw is transparent to them.
+            # Narrowing a typed (int/bool/ref) slot to float is a flip no
+            # static baking covers — retry boxed (today's exact handling)
+            # instead of running later laps under a stale kind.
+            if popIdx < localTypes.len and
+                localTypes[popIdx] in {skInt, skBool, skRef}:
+              jit.a.execBuf.destroy()
+              raise newException(RetryBoxed, "float narrows typed slot")
+            npopL(jit.a, popIdx)
+            dec stackDepth
+            while localTypes.len <= popIdx: localTypes.add(skUnknown)
+            localTypes[popIdx] = skFloat
+            rawFloatSlots[popIdx] = true
+          elif hasBackEdge and popKind == skFloat:
+            # Boxed fallback (first-attempt shapes that retry, or
+            # `forceBox`): loop-carried floats travel tagged so every
+            # reader resolves exactly; later reads see unknown and consult
+            # the kind. Unchanged from before the raw-float attempt loop.
             nboxSlot(jit.a, cast[pointer](jitBoxSlot),
               skFloat.kindToTypeId)
             npopL(jit.a, popIdx)
@@ -812,10 +869,16 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           else:
             if hasBackEdge and popKind in {skInt, skBool}:
               while localTypes.len <= popIdx: localTypes.add(skUnknown)
+              if not forceBox and rawFloatSlots.hasKey(popIdx):
+                # Reverse flip (float slot narrowed to int/bool): the raw
+                # bits already in flight would mis-decode — retry boxed.
+                jit.a.execBuf.destroy()
+                raise newException(RetryBoxed, "int/bool narrows raw float")
               if localTypes[popIdx] == skFloat:
                 jit.a.execBuf.destroy()
                 return nil
             boxedKinds.del(popIdx)
+            rawFloatSlots.del(popIdx)
             npopL(jit.a, popIdx)
             dec stackDepth
             while localTypes.len <= popIdx: localTypes.add(skUnknown)
@@ -857,56 +920,69 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           inc stackDepth
           typeStack.tpush(skRef)
         of opcPopG:
-          let popGKind = typeStack.tpop().kindToTypeId
+          let popGK = typeStack.tpop()
+          if hasBackEdge and not forceBox and popGK == skUnknown:
+            sawRiskyUnknown = true
+          let popGKind = popGK.kindToTypeId
           npopG(jit.a,
             jitImmortalStr(cached.getArg1Str(pc, theProc.chunk)),
             cast[pointer](jitBridgePopG), popGKind)
           dec stackDepth
         of opcAddI:
+          flagUnknownBinOp()
           naddI(jit.a)
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skInt)
         of opcSubI:
+          flagUnknownBinOp()
           nsubI(jit.a)
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skInt)
         of opcMultI:
+          flagUnknownBinOp()
           nmulI(jit.a)
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skInt)
         of opcDivI:
+          flagUnknownBinOp()
           ndivI(jit.a)
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skInt)
         of opcModI:
+          flagUnknownBinOp()
           nmodI(jit.a)
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skInt)
         of opcNegI:
+          flagUnknownUnOp()
           nnegI(jit.a)
           discard typeStack.tpop()
           typeStack.tpush(skInt)
         of opcEqI:
+          flagUnknownBinOp()
           neqI(jit.a)
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skBool)
         of opcLessI:
+          flagUnknownBinOp()
           nlessI(jit.a)
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skBool)
         of opcGreaterI:
+          flagUnknownBinOp()
           ngreaterI(jit.a)
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skBool)
         of opcInvB:
+          flagUnknownUnOp()
           ninvB(jit.a)
           discard typeStack.tpop()
           typeStack.tpush(skBool)
@@ -914,6 +990,12 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           let getIdxK = typeStack.tpop()
           let getArrK = typeStack.tpop()
           typeStack.tpush(skUnknown)
+          if hasBackEdge and not forceBox and
+              (getArrK == skUnknown or getIdxK == skUnknown):
+            # An unknown-kind operand may read stale raw float bits at a
+            # loop top through the resolve-first bridge (which would box
+            # bits as int) — retry boxed, where the slot is tagged.
+            sawRiskyUnknown = true
           ngetI(jit.a, jitGetItemSlow,
             getArrK.kindToTypeId or (getIdxK.kindToTypeId shl 8), pc)
           dec stackDepth
@@ -921,6 +1003,9 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           let setValK = typeStack.tpop()
           let setIdxK = typeStack.tpop()
           let setArrK = typeStack.tpop()
+          if hasBackEdge and not forceBox and (setArrK == skUnknown or
+              setIdxK == skUnknown or setValK == skUnknown):
+            sawRiskyUnknown = true
           nsetI(jit.a, jitSetItemSlow,
             setArrK.kindToTypeId or (setIdxK.kindToTypeId shl 8) or
             (setValK.kindToTypeId shl 16), pc)
@@ -928,11 +1013,16 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
         of opcGetF:
           let getObjK = typeStack.tpop()
           typeStack.tpush(skUnknown)
+          if hasBackEdge and not forceBox and getObjK == skUnknown:
+            sawRiskyUnknown = true
           ngetF(jit.a, jitGetFieldSlow, getObjK.kindToTypeId,
             cached.getArg1Int(pc).int, pc)
         of opcSetF:
           let setFValK = typeStack.tpop()
           let setFObjK = typeStack.tpop()
+          if hasBackEdge and not forceBox and
+              (setFObjK == skUnknown or setFValK == skUnknown):
+            sawRiskyUnknown = true
           nsetF(jit.a, jitSetFieldSlow,
             setFObjK.kindToTypeId or (setFValK.kindToTypeId shl 8),
             cached.getArg1Int(pc).int, pc)
@@ -1066,6 +1156,11 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             jit.a.execBuf.destroy()
             return nil
           let condK = typeStack.tpop()
+          if hasBackEdge and not forceBox and condK == skUnknown:
+            # An unknown-kind condition may read stale raw float bits at
+            # a loop top through the truthiness bridge (which would box
+            # bits as int) — retry boxed, where the slot is tagged.
+            sawRiskyUnknown = true
           let jfLbl = labelForTarget.getOrDefault(jtTargets[pc], 0)
           if condK in {skInt, skBool}:
             njumpFwdF(jit.a, jfLbl)
@@ -1079,6 +1174,8 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             jit.a.execBuf.destroy()
             return nil
           let condKT = typeStack.tpop()
+          if hasBackEdge and not forceBox and condKT == skUnknown:
+            sawRiskyUnknown = true
           let jtLbl = labelForTarget.getOrDefault(jtTargets[pc], 0)
           if condKT in {skInt, skBool}:
             njumpFwdT(jit.a, jtLbl)
@@ -1093,6 +1190,10 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             skipReturnAt = -1
           else:
             let retKind = typeStack.tpop()
+            if hasBackEdge and not forceBox and retKind == skUnknown:
+              # A loop-top early return could read stale raw float bits
+              # through the unboxed return path — retry boxed instead.
+              sawRiskyUnknown = true
             if theProc.jitReturnString or theProc.jitReturnRef:
               # Ref/string/`any` results are resolved by the caller with
               # a trusted unroot. A raw int/bool/float returned here
@@ -1321,6 +1422,12 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                   of "jsMul", "jsmul": cast[pointer](jitArithMul)
                   of "jsDiv", "jsdiv": cast[pointer](jitArithDiv)
                   else: cast[pointer](jitArithMod)
+                if hasBackEdge and not forceBox and
+                    (callArgKinds[0] == tyAny.int32 or
+                      callArgKinds[1] == tyAny.int32):
+                  # The coercion bridge boxes an unknown-kind slot via its
+                  # kind tag; stale raw float bits would box as int.
+                  sawRiskyUnknown = true
                 nfloatBinop(jit.a, arithFn,
                   callArgKinds[0] or (callArgKinds[1] shl 8))
                 dec stackDepth
@@ -1350,6 +1457,9 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 of "Math_abs": cast[pointer](jitMathAbs)
                 else: cast[pointer](jitMathSqrt)
               # Unary float bridge: same pop/call/push shape as negation.
+              if hasBackEdge and not forceBox and
+                  callArgKinds[0] == tyAny.int32:
+                sawRiskyUnknown = true
               nfloatNeg(jit.a, mathFn, callArgKinds[0])
               typeStack.tpush(skFloat)
               continue
@@ -1365,6 +1475,10 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 of "jsLe", "jsle": cast[pointer](jitCmpLe)
                 of "jsGt", "jsgt": cast[pointer](jitCmpGt)
                 else: cast[pointer](jitCmpGe)
+              if hasBackEdge and not forceBox and
+                  (callArgKinds[0] == tyAny.int32 or
+                    callArgKinds[1] == tyAny.int32):
+                sawRiskyUnknown = true
               nfloatBinop(jit.a, cmpFn,
                 callArgKinds[0] or (callArgKinds[1] shl 8))
               dec stackDepth
@@ -1511,6 +1625,10 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                           ibKinds[0] or (ibKinds[1] shl 8), pc, "i" & $cpc)
                         dec stackDepth
                       elif ibN == 2:
+                        if hasBackEdge and not forceBox and
+                            (ibKinds[0] == tyAny.int32 or
+                              ibKinds[1] == tyAny.int32):
+                          sawRiskyUnknown = true
                         nfloatBinop(jit.a, ibFn.fn,
                           ibKinds[0] or (ibKinds[1] shl 8))
                         dec stackDepth
@@ -1519,6 +1637,9 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                         emitDynFloorLane(jit.a, ibFn.fn, ibKinds[0], pc,
                           "i" & $cpc)
                       else:
+                        if hasBackEdge and not forceBox and
+                            ibKinds[0] == tyAny.int32:
+                          sawRiskyUnknown = true
                         nfloatNeg(jit.a, ibFn.fn, ibKinds[0])
                       typeStack.tpush(ibFn.resKind)
                     of opcPushTrue:
@@ -1676,6 +1797,16 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 # interpreter instead of miscompiling the call.
                 jit.a.execBuf.destroy()
                 return nil
+              if hasBackEdge and not forceBox:
+                for k in callArgKinds:
+                  if k == tyAny.int32:
+                    # Generic bridge with an unknown-kind arg: with raw
+                    # loop floats in flight it could read stale bits at a
+                    # loop top (boxed as int). Retry boxed instead. (The
+                    # tyAny bucket also holds refs, which are always
+                    # tagged and safe — over-flagging just retries.)
+                    sawRiskyUnknown = true
+                    break
               if callee.nArgs > 0:
                 emitCallArgsNim(jit.a, callee.nArgs)
                 ncallInvokeTyped(jit.a, callee.nArgs, targetProcId,
@@ -1694,8 +1825,8 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                   ncallFinishVoid(jit.a, 0)
               # Native call sequence consumes args and pushes result.
               # Declared float results stay raw-bit precise (skFloat):
-              # loop-carried floats are boxed to the tagged convention
-              # at their popL, so direct consumers here are always exact
+              # loop-carried floats travel raw this attempt (tagged in the
+              # boxed retry), so direct consumers here are always exact
               # and no per-call boxing is needed.
               stackDepth -= callee.nArgs
               if callee.hasResult:
@@ -1706,11 +1837,21 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                   typeStack.tpush(skUnknown)
             else:
               # Inlined body done: its result sits on top with its precise
-              # kind. Like call results above, loop-carried floats are
-              # boxed at their popL, so no eager boxing here.
+              # kind. Like call results above, loop-carried floats travel
+              # raw this attempt (tagged in the boxed retry), so no eager
+              # boxing here.
               discard
         else:
           discard
+
+    if hasBackEdge and not forceBox and rawFloatSlots.len > 0 and
+        sawRiskyUnknown:
+      # An unknown-kind generic consumer was emitted while raw floats are
+      # in flight: it could observe stale bits at a loop top. Retry with
+      # today's boxing (the boxed attempt never sets the flag, so this
+      # terminates after at most one retry).
+      jit.a.execBuf.destroy()
+      raise newException(RetryBoxed, "unknown-kind consumer with raw floats")
 
     var codeBuf = nimJitFinish(jit)
     if codeBuf.length == 0:
