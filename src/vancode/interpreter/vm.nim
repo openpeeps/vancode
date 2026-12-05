@@ -119,6 +119,30 @@ type
       ## CachedOps for `targetProc.chunk` (native procs only), so repeated
       ## calls skip the `getCachedOps` hash lookup per activation.
 
+  LoopKindProfile* = object
+    ## Phase-1 kind profiling for speculative compilation: observed
+    ## slot kinds at one loop header (`JumpBack` target), sampled over
+    ## interpreted laps. Profiling never changes execution; guarded
+    ## entry compilation (Phase 2) consumes `slots` once `stableLaps`
+    ## passes the threshold.
+    slots*: seq[int32]
+      ## Last observed local kind ids (`tyInt`/`tyBool`/`tyFloat`/`tyAny`).
+    stableLaps*: int
+      ## Consecutive laps matching `slots`.
+    totalLaps*: int
+
+  ProcArgProfile* = object
+    ## Observed argument kinds for one proc over the warmup window
+    ## (frozen after `2 * hotProcThreshold` calls — exactly what method
+    ## entry guards, Phase 3, need). Keyed by raw pointer with the same
+    ## (procId, name, paramCount) validation as `procParamKinds`, since
+    ## ids are not unique across modules or VM generations.
+    procId*: int
+    name*: string
+    paramCount*: int
+    kinds*: seq[int32]
+    stable*: int
+
   CachedOps* = ref object
     opcodes*: seq[Opcode]
     arg1*: seq[int64]
@@ -135,6 +159,12 @@ type
     opCache: Table[Hash, CachedOps]
     hotCounts*: Table[string, int]
     hotProcCounts*: Table[string, int]
+    # Phase-1 kind profiling (speculative JIT): observed slot kinds at
+    # loop headers and per-proc arg kinds over the warmup window.
+    # Consumed by guarded entry compilation (Phase 2/3); profiling
+    # itself never changes execution.
+    loopKindProfiles*: Table[(Hash, int), LoopKindProfile]
+    procArgProfiles*: Table[pointer, ProcArgProfile]
 
     preferences: VMPreferences
     importedModules*: Table[string, Script]
@@ -235,6 +265,111 @@ proc parseChunk(currentChunk: Chunk): CachedOps
 proc markHot(vm: Vm, currentChunk: Chunk) =
   if vm.preferences.enableHotCodeDetection and currentChunk != nil:
     vm.hotCounts.mgetOrPut($currentChunk, 0).inc
+const
+  maxProfileSlots* = 32
+    ## Slots sampled per loop header (frame slice cap).
+  maxProfileEntries* = 1024
+    ## Table cap: pathological programs cannot grow profiles unboundedly.
+  profileStableThreshold* = 8
+    ## Consecutive matching laps/calls before a profile counts as stable.
+
+proc recordLoopKinds(vm: Vm, key: (Hash, int), stack: seq[Value],
+    base, count: int) =
+  ## Sample frame-slot kinds at a loop back-edge (Phase-1 profiling).
+  ## Interpreter-only, JIT-gated, zero effect on execution.
+  if not vm.preferences.enableHotCodeDetection:
+    return
+  if vm.loopKindProfiles.len >= maxProfileEntries and
+      not vm.loopKindProfiles.hasKey(key):
+    return
+  if base < 0 or count <= 0 or base + min(count, maxProfileSlots) > stack.len:
+    return
+  let n = min(count, maxProfileSlots)
+  var prof = vm.loopKindProfiles.getOrDefault(key)
+  # Compare without allocating: stable laps (the common case after
+  # warmup) must not burn a seq alloc per back-edge.
+  var same = prof.slots.len == n
+  if same:
+    for i in 0 ..< n:
+      let v = stack[base + i]
+      let k =
+        if v == nil: tyAny.int32
+        else:
+          case v.typeId
+          of tyInt: tyInt.int32
+          of tyBool: tyBool.int32
+          of tyFloat: tyFloat.int32
+          else: tyAny.int32
+      if k != prof.slots[i]:
+        same = false
+        break
+  if same:
+    prof.stableLaps.inc
+  else:
+    var kinds = newSeq[int32](n)
+    for i in 0 ..< n:
+      let v = stack[base + i]
+      kinds[i] =
+        if v == nil: tyAny.int32
+        else:
+          case v.typeId
+          of tyInt: tyInt.int32
+          of tyBool: tyBool.int32
+          of tyFloat: tyFloat.int32
+          else: tyAny.int32
+    prof.slots = kinds
+    prof.stableLaps = 1
+  prof.totalLaps.inc
+  when defined(vancodeJitLog):
+    if prof.stableLaps == profileStableThreshold:
+      stderr.writeLine("[jit] kinds stable loop=", key[1],
+        " kinds=", prof.slots)
+  vm.loopKindProfiles[key] = prof
+
+proc recordProcArgKinds(vm: Vm, p: Proc, stack: seq[Value]) =
+  ## Sample argument typeIds for one proc (Phase-1 profiling). Bounded:
+  ## only during the warmup window, frozen once the method compiler
+  ## takes over — exactly the sample Phase-3 entry guards need.
+  if not vm.preferences.enableHotCodeDetection:
+    return
+  if p == nil or p.kind != pkNative or p.paramCount <= 0:
+    return
+  if p.jitCallCount >= vm.preferences.hotProcThreshold * 2:
+    return
+  if stack.len < p.paramCount:
+    return
+  let key = cast[pointer](p)
+  if vm.procArgProfiles.len >= maxProfileEntries and
+      not vm.procArgProfiles.hasKey(key):
+    return
+  var kinds = newSeq[int32](p.paramCount)
+  for i in 0 ..< p.paramCount:
+    let v = stack[stack.len - p.paramCount + i]
+    kinds[i] =
+      if v == nil: tyAny.int32
+      else:
+        case v.typeId
+        of tyInt: tyInt.int32
+        of tyBool: tyBool.int32
+        of tyFloat: tyFloat.int32
+        else: tyAny.int32
+  let e = vm.procArgProfiles.getOrDefault(key)
+  if e.paramCount == p.paramCount and e.procId == p.procId and
+      e.name == p.name:
+    var upd = e
+    if upd.kinds == kinds:
+      upd.stable.inc
+    else:
+      upd.kinds = kinds
+      upd.stable = 1
+    when defined(vancodeJitLog):
+      if upd.stable == profileStableThreshold:
+        stderr.writeLine("[jit] kinds stable proc=", p.name,
+          " kinds=", kinds)
+    vm.procArgProfiles[key] = upd
+  else:
+    vm.procArgProfiles[key] = ProcArgProfile(procId: p.procId,
+      name: p.name, paramCount: p.paramCount, kinds: kinds, stable: 1)
 
 proc markHotProc(vm: Vm, theProc: Proc) =
   # Only native procs can JIT-compile (threshold + queue below); foreign
@@ -1171,6 +1306,10 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
       of opcJumpBack:
         let tgt = co.jumpTargets[pcIdx]
         if tgt >= 0:
+          # Phase-1 kind profiling: sample frame-slot kinds at the loop
+          # back-edge (bounded slice, zero effect on execution).
+          vm.recordLoopKinds((hash(currentChunk), tgt), stack,
+            stackBottom, stack.len - stackBottom)
           when defined(vancodeJitNim):
             if traceState == tsIdle and vm.preferences.enableHotCodeDetection and vm.traceCache != nil and vm.traceCache.probe(tgt, cast[pointer](currentChunk)) == 1:
               let entry = vm.traceCache.get(tgt, cast[pointer](currentChunk))
@@ -1451,6 +1590,9 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
             co.callSites[pcIdx].calleeOps = vm.getCachedOps(p.chunk)
           co.callSites[pcIdx].resolved = true
         vm.markHotProc(p)
+        # Phase-1 kind profiling: sample argument types for future
+        # method entry guards (bounded warmup window, zero effect).
+        vm.recordProcArgKinds(p, stack)
         when defined(vancodeJitNim):
           if p.kind == pkNative and p.jitForeign == nil and
              atomicLoadN(addr p.jitCodePtr, AtomicAcquire) == nil:
