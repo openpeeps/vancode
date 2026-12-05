@@ -29,7 +29,20 @@ const jitRingMask* = 0x3FFF
 var jitValueRing: array[jitValueRingSize, Value]
 var jitRingEpoch: array[jitValueRingSize, uint32]
 var jitValueRingPos = 0
-var jitEpoch: uint32 = 0
+const jitEpochStart* = 1'u32 shl 24
+  ## First issued epoch. Epochs must never be small: a raw int64 slot
+  ## whose high32 equals a live slot epoch (and whose low bits index
+  ## that slot) is indistinguishable from a genuine tag. Starting at
+  ## 16M keeps every sane raw value (all ints below 2^56, denormals)
+  ## permanently uncollidable — notably small-high32 constants like
+  ## 2^32 (high32 1, slot 0), which otherwise deterministically
+  ## resolved to slot 0's first root (e.g. `x / 4294967296` in a
+  ## method-compiled proc read a stale quotient as its divisor).
+  ## Genuine tags still match by equality; only the magnitude floor
+  ## moved. The 0 epoch stays reserved for untagged raw ints.
+var jitEpoch: uint32 = jitEpochStart - 1
+  ## Predecremented so the first issued epoch is exactly jitEpochStart
+  ## (`jitRootValue` increments before use).
 
 proc jitRootValue*(v: Value): int64 {.cdecl, exportc.} =
   ## Root a `Value` for native-stack transit and return its tagged index.
