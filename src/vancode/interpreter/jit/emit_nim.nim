@@ -3213,3 +3213,228 @@ proc nfloatNeg*(a: var Assembler, fn: pointer, kind: int32) =
       movk x16, f3, lsl, 48
       blr x16
       str x0, [sp, -16], pre
+
+# --- B1: volatile TOS cache (SLJIT-style manual reg discipline) ---
+#
+# The method compiler keeps the top operand-stack slot in a caller-saved
+# scratch (rax on x64, x9 on ARM64) across straight-line runs instead of
+# round-tripping it through memory per op (baseline `naddI` is pop/pop/
+# push = 3 mem ops; cached it is 1 pop). No frame change: the reg is
+# volatile across calls, so every bridge/call/label/jump/return flushes
+# (`ntosFlush`) first and the stack invariant is restored at each
+# observable point. Semantics bit-identical: only where the top value
+# transiently lives changes. ARM64 slots are 16 bytes, x64 slots 8.
+proc ntosFlush*(a: var Assembler) =
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      push rax
+  else:
+    dynasm a:
+      arch aarch64
+      str x9, [sp, -16], pre
+
+proc ntosLoadImm*(a: var Assembler, value: int) =
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov rax, value
+  else:
+    let lo = value and 0xFFFF
+    let hi = (value shr 16) and 0xFFFF
+    dynasm a:
+      arch aarch64
+      movz x9, lo
+      movk x9, hi, lsl, 16
+      lsl x9, x9, 32
+      asr x9, x9, 32
+
+proc ntosLoadTrue*(a: var Assembler) =
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov rax, 1
+  else:
+    dynasm a:
+      arch aarch64
+      mov x9, 1
+
+proc ntosLoadFalse*(a: var Assembler) =
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      `xor` eax, eax
+  else:
+    dynasm a:
+      arch aarch64
+      mov x9, xzr
+
+proc ntosLoadLocal*(a: var Assembler, slot: int) =
+  let disp = slot * 8
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov rax, [rbx + disp]
+  else:
+    dynasm a:
+      arch aarch64
+      ldr x9, [x19, disp]
+
+proc ntosStoreLocal*(a: var Assembler, slot: int) =
+  let disp = slot * 8
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov [rbx + disp], rax
+  else:
+    dynasm a:
+      arch aarch64
+      str x9, [x19, disp]
+
+proc ntosRefill*(a: var Assembler) =
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      pop rax
+  else:
+    dynasm a:
+      arch aarch64
+      ldr x9, [sp], 16
+
+proc ntosAdd*(a: var Assembler) =
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      pop r12
+      add rax, r12
+  else:
+    dynasm a:
+      arch aarch64
+      ldr x10, [sp], 16
+      add x9, x10, x9
+
+proc ntosSub*(a: var Assembler) =
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      pop r12
+      sub r12, rax
+      mov rax, r12
+  else:
+    dynasm a:
+      arch aarch64
+      ldr x10, [sp], 16
+      sub x9, x10, x9
+
+proc ntosMul*(a: var Assembler) =
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      pop r12
+      imul rax, r12
+  else:
+    dynasm a:
+      arch aarch64
+      ldr x10, [sp], 16
+      mul x9, x10, x9
+
+proc ntosDiv*(a: var Assembler) =
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      # TOS(divisor) in rax, dividend on stack top: quotient = a/b.
+      mov r12, rax
+      pop rax
+      cqo
+      idiv r12
+  else:
+    dynasm a:
+      arch aarch64
+      mov x10, x9
+      ldr x9, [sp], 16
+      sdiv x9, x9, x10
+
+proc ntosMod*(a: var Assembler) =
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov r12, rax
+      pop rax
+      cqo
+      idiv r12
+      mov rax, rdx
+  else:
+    dynasm a:
+      arch aarch64
+      mov x10, x9
+      ldr x9, [sp], 16
+      sdiv x11, x9, x10
+      msub x9, x11, x10, x9
+
+proc ntosNeg*(a: var Assembler) =
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      neg rax
+  else:
+    dynasm a:
+      arch aarch64
+      neg x9, x9
+
+proc ntosEq*(a: var Assembler) =
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      pop r12
+      cmp r12, rax
+      sete al
+      movzx rax, al
+  else:
+    dynasm a:
+      arch aarch64
+      ldr x10, [sp], 16
+      cmp x10, x9
+      cset w9, eq
+
+proc ntosLess*(a: var Assembler) =
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      pop r12
+      cmp r12, rax
+      setl al
+      movzx rax, al
+  else:
+    dynasm a:
+      arch aarch64
+      ldr x10, [sp], 16
+      cmp x10, x9
+      cset w9, lt
+
+proc ntosGreater*(a: var Assembler) =
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      pop r12
+      cmp r12, rax
+      setg al
+      movzx rax, al
+  else:
+    dynasm a:
+      arch aarch64
+      ldr x10, [sp], 16
+      cmp x10, x9
+      cset w9, gt
+
+proc ntosInv*(a: var Assembler) =
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      test rax, rax
+      sete al
+      movzx rax, al
+  else:
+    dynasm a:
+      arch aarch64
+      cmp x9, 0
+      cset w9, eq

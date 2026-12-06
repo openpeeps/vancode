@@ -623,6 +623,11 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
     # unconditionally (`add rsp,n*8`) corrupts the native stack and crashes
     # on `ret`. Skip no-op discards instead.
     var stackDepth = 0
+    # B1 TOS cache: the top logical operand slot lives in a caller-saved
+    # scratch (rax on x64, x9 on ARM64) across straight-line runs instead
+    # of round-tripping through memory per op. Volatile across calls, so
+    # every bridge/call/label/jump/return flushes first (see below).
+    var tosLive = false
     var typeStack: seq[SlotKind] = @[]
     var localTypes: seq[SlotKind] = @[]
     # Precise kinds for loop-carried floats that popL boxed to the
@@ -803,20 +808,44 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             return nil
 
       if pc in labelForTarget:
+        if tosLive:
+          # Control-flow merge: the stack invariant must be memory, so
+          # spill the cached top before binding the label.
+          ntosFlush(jit.a)
+          tosLive = false
         ndefLabel(jit.a, labelForTarget[pc])
+
+      # Flush at every observable stack point (bridges, calls, jumps,
+      # guards, returns, item/field ops, float lanes). Pure TOS ops below
+      # manage the cache themselves and must stay in this list.
+      if tosLive and oc notin {opcPushI, opcPushTrue, opcPushFalse,
+          opcPushL, opcPopL, opcAddI, opcSubI, opcMultI, opcDivI, opcModI,
+          opcNegI, opcEqI, opcLessI, opcGreaterI, opcInvB, opcIncL,
+          opcDecL, opcDiscard}:
+        ntosFlush(jit.a)
+        tosLive = false
 
       extendableCase "vmJitNimEmitCase":
         case oc
         of opcPushI:
-          npushI(jit.a, cached.getArg1Int(pc).int)
+          if tosLive:
+            ntosFlush(jit.a)
+          ntosLoadImm(jit.a, cached.getArg1Int(pc).int)
+          tosLive = true
           inc stackDepth
           typeStack.tpush(skInt)
         of opcPushTrue:
-          npushTrue(jit.a)
+          if tosLive:
+            ntosFlush(jit.a)
+          ntosLoadTrue(jit.a)
+          tosLive = true
           inc stackDepth
           typeStack.tpush(skBool)
         of opcPushFalse:
-          npushFalse(jit.a)
+          if tosLive:
+            ntosFlush(jit.a)
+          ntosLoadFalse(jit.a)
+          tosLive = true
           inc stackDepth
           typeStack.tpush(skBool)
         of opcPushNil:
@@ -825,7 +854,10 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           typeStack.tpush(skRef)
         of opcPushL:
           let pushIdx = cached.getArg1Int(pc).int
-          npushL(jit.a, pushIdx)
+          if tosLive:
+            ntosFlush(jit.a)
+          ntosLoadLocal(jit.a, pushIdx)
+          tosLive = true
           inc stackDepth
           # Boxed loop-carried floats report their precise kind (the
           # slot holds a tagged float by construction); everything else
@@ -849,8 +881,16 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 localTypes[popIdx] in {skInt, skBool, skRef}:
               jit.a.execBuf.destroy()
               raise newException(RetryBoxed, "float narrows typed slot")
-            npopL(jit.a, popIdx)
-            dec stackDepth
+            if tosLive:
+              ntosStoreLocal(jit.a, popIdx)
+              dec stackDepth
+              if stackDepth > 0:
+                ntosRefill(jit.a)
+              else:
+                tosLive = false
+            else:
+              npopL(jit.a, popIdx)
+              dec stackDepth
             while localTypes.len <= popIdx: localTypes.add(skUnknown)
             localTypes[popIdx] = skFloat
             rawFloatSlots[popIdx] = true
@@ -859,6 +899,9 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             # `forceBox`): loop-carried floats travel tagged so every
             # reader resolves exactly; later reads see unknown and consult
             # the kind. Unchanged from before the raw-float attempt loop.
+            if tosLive:
+              ntosFlush(jit.a)
+              tosLive = false
             nboxSlot(jit.a, cast[pointer](jitBoxSlot),
               skFloat.kindToTypeId)
             npopL(jit.a, popIdx)
@@ -879,8 +922,16 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 return nil
             boxedKinds.del(popIdx)
             rawFloatSlots.del(popIdx)
-            npopL(jit.a, popIdx)
-            dec stackDepth
+            if tosLive:
+              ntosStoreLocal(jit.a, popIdx)
+              dec stackDepth
+              if stackDepth > 0:
+                ntosRefill(jit.a)
+              else:
+                tosLive = false
+            else:
+              npopL(jit.a, popIdx)
+              dec stackDepth
             while localTypes.len <= popIdx: localTypes.add(skUnknown)
             localTypes[popIdx] = popKind
         of opcIncL:
@@ -930,60 +981,90 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           dec stackDepth
         of opcAddI:
           flagUnknownBinOp()
-          naddI(jit.a)
+          if tosLive:
+            ntosAdd(jit.a)
+          else:
+            naddI(jit.a)
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skInt)
         of opcSubI:
           flagUnknownBinOp()
-          nsubI(jit.a)
+          if tosLive:
+            ntosSub(jit.a)
+          else:
+            nsubI(jit.a)
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skInt)
         of opcMultI:
           flagUnknownBinOp()
-          nmulI(jit.a)
+          if tosLive:
+            ntosMul(jit.a)
+          else:
+            nmulI(jit.a)
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skInt)
         of opcDivI:
           flagUnknownBinOp()
-          ndivI(jit.a)
+          if tosLive:
+            ntosDiv(jit.a)
+          else:
+            ndivI(jit.a)
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skInt)
         of opcModI:
           flagUnknownBinOp()
-          nmodI(jit.a)
+          if tosLive:
+            ntosMod(jit.a)
+          else:
+            nmodI(jit.a)
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skInt)
         of opcNegI:
           flagUnknownUnOp()
-          nnegI(jit.a)
+          if tosLive:
+            ntosNeg(jit.a)
+          else:
+            nnegI(jit.a)
           discard typeStack.tpop()
           typeStack.tpush(skInt)
         of opcEqI:
           flagUnknownBinOp()
-          neqI(jit.a)
+          if tosLive:
+            ntosEq(jit.a)
+          else:
+            neqI(jit.a)
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skBool)
         of opcLessI:
           flagUnknownBinOp()
-          nlessI(jit.a)
+          if tosLive:
+            ntosLess(jit.a)
+          else:
+            nlessI(jit.a)
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skBool)
         of opcGreaterI:
           flagUnknownBinOp()
-          ngreaterI(jit.a)
+          if tosLive:
+            ntosGreater(jit.a)
+          else:
+            ngreaterI(jit.a)
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skBool)
         of opcInvB:
           flagUnknownUnOp()
-          ninvB(jit.a)
+          if tosLive:
+            ntosInv(jit.a)
+          else:
+            ninvB(jit.a)
           discard typeStack.tpop()
           typeStack.tpush(skBool)
         of opcGetI:
@@ -1125,12 +1206,26 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             # Jump target: condition already popped by jump_fwd_f/t. The
             # interpreter's trailing Discard would pop it, but native already
             # did. Skip to keep stack balanced. Depth already accounts for
-            # the pop at the jump, so no change here.
+            # the pop at the jump, so no change here. Taken and fallthrough
+            # paths both arrive flushed, so the cache is dead either way.
             discard typeStack.tpop()
+            tosLive = false
           elif stackDepth >= n and n > 0:
-            ndiscard(jit.a, n)
-            stackDepth -= n
-            typeStack.tpopN(n)
+            if tosLive:
+              # Drop the cached top without emitting, spill the rest, then
+              # re-cache the new top so the chain stays in the register.
+              tosLive = false
+              if n > 1:
+                ndiscard(jit.a, n - 1)
+              stackDepth -= n
+              typeStack.tpopN(n)
+              if stackDepth > 0:
+                ntosRefill(jit.a)
+                tosLive = true
+            else:
+              ndiscard(jit.a, n)
+              stackDepth -= n
+              typeStack.tpopN(n)
           else:
             # No-op in interpreter (`if stack.len >= n`), skip to avoid
             # corrupting saved regs / return address.
