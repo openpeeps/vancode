@@ -1937,17 +1937,29 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                     # tagged and safe — over-flagging just retries.)
                     sawRiskyUnknown = true
                     break
+              # C1 monomorphic direct bridge: when the callee is native
+              # and the baked kinds provably need no convention
+              # normalization (pure function of static kinds — the same
+              # verdict the runtime check would reach), link the direct
+              # entry and skip the per-call table lookup, string copy
+              # and norm-array zeroing. Everything else keeps the
+              # generic bridge, bit-identical.
+              var genBridge = callee.bridgeFn
+              if callee.tp != nil and callee.tp.kind == pkNative and
+                  not callNeedsNormalize(getProcParamKinds(callee.tp),
+                    callArgKinds):
+                genBridge = cast[pointer](jitCallDirectFlatProc)
               if callee.nArgs > 0:
                 emitCallArgsNim(jit.a, callee.nArgs)
                 ncallInvokeTyped(jit.a, callee.nArgs, targetProcId,
-                  callee.bridgeFn, callTypes, callee.procRef)
+                  genBridge, callTypes, callee.procRef)
                 if callee.hasResult:
                   ncallFinish(jit.a, jitCallDropBytes(callee.nArgs))
                 else:
                   ncallFinishVoid(jit.a, jitCallDropBytes(callee.nArgs))
               else:
                 ncallAlloc(jit.a, 0)
-                ncallInvokeTyped(jit.a, 0, targetProcId, callee.bridgeFn,
+                ncallInvokeTyped(jit.a, 0, targetProcId, genBridge,
                   callTypes, callee.procRef)
                 if callee.hasResult:
                   ncallFinish(jit.a, 0)
@@ -3610,17 +3622,26 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                 # (int lanes for `+`/`==`/`!=`, float lanes for `-`/`*`/`/`
                 # /`<`/`>`); reaching here means the guards declined, so
                 # emit the exact bridge.
+                # C1 monomorphic direct bridge (same contract as the method
+                # compiler): statically no-normalize native callees skip
+                # the per-call table lookup, string copy and norm-array
+                # zeroing.
+                var tGenBridge = callee.bridgeFn
+                if callee.tp != nil and callee.tp.kind == pkNative and
+                    not callNeedsNormalize(getProcParamKinds(callee.tp),
+                      tCallArgKinds):
+                  tGenBridge = cast[pointer](jitCallDirectFlatProc)
                 if callee.nArgs > 0:
                   emitCallArgsNim(jit.a, callee.nArgs)
                   ncallInvokeTyped(jit.a, callee.nArgs, targetProc,
-                    callee.bridgeFn, tCallTypes, callee.procRef)
+                    tGenBridge, tCallTypes, callee.procRef)
                   if callee.hasResult:
                     ncallFinish(jit.a, jitCallDropBytes(callee.nArgs))
                   else:
                     ncallFinishVoid(jit.a, jitCallDropBytes(callee.nArgs))
                 else:
                   ncallAlloc(jit.a, 0)
-                  ncallInvokeTyped(jit.a, 0, targetProc, callee.bridgeFn,
+                  ncallInvokeTyped(jit.a, 0, targetProc, tGenBridge,
                     tCallTypes, callee.procRef)
                   if callee.hasResult:
                     ncallFinish(jit.a, 0)

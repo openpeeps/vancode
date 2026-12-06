@@ -2613,6 +2613,51 @@ proc jitCallProcBridgeFlatProc*(theProcPtr: pointer, flatArgs: ptr int64, argc: 
   return jitPackResult(callResult,
     theProc.jitReturnString or theProc.jitReturnRef)
 
+proc callNeedsNormalize*(want: openArray[int32],
+    have: openArray[int32]): bool =
+  ## Compile-time form of `normalizeProcArgs`' verdict below (C1): the
+  ## decision is a pure function of the static (want, have) kinds —
+  ## runtime slot values only matter once a conversion is already
+  ## decided — so a `false` here lets the call site link the direct
+  ## bridge with bit-identical behavior. Mirrors the rules exactly,
+  ## including the `pk.len == 0` early-out.
+  if want.len == 0 or have.len == 0: return false
+  for i in 0 ..< have.len:
+    let w = if i < want.len: want[i] else: tyAny.int32
+    let h = have[i]
+    if w == tyFloat.int32:
+      if h != tyFloat.int32: return true
+    elif w == tyInt.int32:
+      if h != tyInt.int32: return true
+    elif w == tyBool.int32:
+      if h != tyBool.int32: return true
+    else:
+      if h == tyFloat.int32: return true
+      elif h == tyBool.int32: return true
+  result = false
+
+proc jitCallDirectFlatProc*(theProcPtr: pointer, flatArgs: ptr int64,
+    argc: int32, argTypes: ptr int32): int64 {.cdecl, exportc.} =
+  ## Monomorphic direct-call bridge (C1, same ABI as
+  ## `jitCallProcBridgeFlatProc`): for call sites whose arg kinds
+  ## provably need no callee-convention normalization (decided at
+  ## compile time by `callNeedsNormalize` from the baked kinds), this
+  ## skips `normalizeProcArgs` entirely — no `getProcParamKinds` table
+  ## lookup plus string copy, no 2KB `norm` stack zeroing, on the hot
+  ## path. Falls back to the full bridge when the callee is not (or no
+  ## longer) natively compiled. Ring scoping and recompile counting
+  ## are preserved, so tiering behavior is unchanged.
+  let theProc = cast[Proc](theProcPtr)
+  if theProc == nil: return 0
+  let fnPtr = atomicLoadN(addr theProc.jitCodePtr, AtomicAcquire)
+  if fnPtr == nil:
+    return jitCallProcBridgeFlatProc(theProcPtr, flatArgs, argc, argTypes)
+  if not theProc.jitRecompiled:
+    theProc.jitCallCount += 1
+    if theProc.jitCallCount >= hotRecompileThreshold:
+      if jitRecompileHook != nil: jitRecompileHook(theProc)
+  return callJitNative(fnPtr, theProc, flatArgs, argc)
+
 proc jitCallProcBridgeFlat*(procId: int32, flatArgs: ptr int64, argc: int32, argTypes: ptr int32): int64 {.cdecl, exportc.} =
   ## JIT bridge: call a proc by procId with flat int64 args (used by opcCallD JIT codegen)
   let fnPtr = jitFnTable[procId]
