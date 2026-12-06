@@ -1007,7 +1007,8 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
     a.localLabel(doneLbl)
 
 proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
-    procRef: pointer, procId: int32, kinds: int32, pc: int) =
+    procRef: pointer, procId: int32, kinds: int32, pc: int,
+    topInReg = false) =
   ## Guarded float lane for dynamic `jsAdd` (x64+ARM64): both operands
   ## resolve to doubles exactly like the `fastAdd` bridge's numeric path
   ## (tagged `tyInt` converts, `tyFloat` passes bits, raw float bits move
@@ -1036,10 +1037,20 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
     let aOkL = "daaO" & $pc
     let ringBase = jitRingBase()
     let epochBase = jitRingEpochBase()
+    if topInReg:
+      dynasm a:
+        arch x64
+        # B2b: b arrives cached in rax — park it in r10 (slow-path
+        # rebuild below) and resolve from there.
+        mov r10, rax
+        mov r12, r10
+    else:
+      dynasm a:
+        arch x64
+        # Resolve b (top) to xmm1.
+        mov r12, [rsp]
     dynasm a:
       arch x64
-      # Resolve b (top) to xmm1.
-      mov r12, [rsp]
       mov rax, r12
       `shr` rax, 32
       test eax, eax
@@ -1098,10 +1109,18 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
       arch x64
       cvtsi2sd xmm1, r12
     a.localLabel(bOkL)
+    if topInReg:
+      # B2b: a is the memory top now (b never pushed).
+      dynasm a:
+        arch x64
+        mov r11, [rsp]
+    else:
+      dynasm a:
+        arch x64
+        # Resolve a ([rsp+8]) to xmm0 the same way.
+        mov r11, [rsp + 8]
     dynasm a:
       arch x64
-      # Resolve a ([rsp+8]) to xmm0 the same way.
-      mov r11, [rsp + 8]
       mov rax, r11
       `shr` rax, 32
       test eax, eax
@@ -1154,16 +1173,24 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
       arch x64
       cvtsi2sd xmm0, r11
     a.localLabel(aOkL)
+    # B2b: cached top means one fewer stacked slot — drop one, not two.
+    let daDrop = if topInReg: 8 else: 16
     dynasm a:
       arch x64
       addsd xmm0, xmm1
       sub rsp, 8
       movsd [rsp], xmm0
       pop rax
-      add rsp, 16
+      add rsp, daDrop
       push rax
       jmp fwd(doneLbl)
     a.localLabel(slowLbl)
+    if topInReg:
+      # B2b: rebuild the baseline [b, a] layout from parked r10 (cold
+      # path only); the shared `fastAdd` bridge below then runs unchanged.
+      dynasm a:
+        arch x64
+        push r10
     # Exact fallback: the callee's own `fastAdd` bridge with identical
     # arg resolution, so strings/bools/overflow behave exactly as before.
     emitCallArgsNim(a, 2)
@@ -1189,11 +1216,20 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
     let aRawL = "daaR" & $pc
     let aFlL = "daaF" & $pc
     let aOkL = "daaO" & $pc
+    # B2b: b arrives cached in x9 — park it in x16 (slow-path rebuild
+    # below) and resolve from there.
+    if topInReg:
+      dynasm a:
+        arch aarch64
+        mov x16, x9
+    else:
+      dynasm a:
+        arch aarch64
+        # Resolve b (top, [sp]) to d1: tagged int converts, tagged float
+        # passes bits, raw ints convert (zero high32).
+        ldr x9, [sp]
     dynasm a:
       arch aarch64
-      # Resolve b (top, [sp]) to d1: tagged int converts, tagged float
-      # passes bits, raw ints convert (zero high32).
-      ldr x9, [sp]
       lsr x11, x9, 32
       cbz x11, fwd(bRawL)
       `and` x12, x9, jitRingMask
@@ -1249,10 +1285,18 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
       arch aarch64
       scvtf d1, x9
     a.localLabel(bOkL)
+    if topInReg:
+      # B2b: a is the memory top now (b never pushed).
+      dynasm a:
+        arch aarch64
+        ldr x10, [sp]
+    else:
+      dynasm a:
+        arch aarch64
+        # Resolve a ([sp+16]) to d0 the same way.
+        ldr x10, [sp, 16]
     dynasm a:
       arch aarch64
-      # Resolve a ([sp+16]) to d0 the same way.
-      ldr x10, [sp, 16]
       lsr x11, x10, 32
       cbz x11, fwd(aRawL)
       `and` x12, x10, jitRingMask
@@ -1305,21 +1349,38 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
       arch aarch64
       scvtf d0, x10
     a.localLabel(aOkL)
-    dynasm a:
-      arch aarch64
-      fadd d0, d0, d1
-      fmov x9, d0
-      add sp, sp, 32
-      str x9, [sp, -16], pre
-      b fwd(doneLbl)
+    if topInReg:
+      # B2b: cached top means one fewer stacked slot — drop 16, not 32
+      # (literals only; see nlaneDropPush).
+      dynasm a:
+        arch aarch64
+        fadd d0, d0, d1
+        fmov x9, d0
+        add sp, sp, 16
+        str x9, [sp, -16], pre
+        b fwd(doneLbl)
+    else:
+      dynasm a:
+        arch aarch64
+        fadd d0, d0, d1
+        fmov x9, d0
+        add sp, sp, 32
+        str x9, [sp, -16], pre
+        b fwd(doneLbl)
     a.localLabel(slowLbl)
+    if topInReg:
+      # B2b: rebuild the baseline [b, a] layout from parked x16 (cold
+      # path only); the shared `fastAdd` bridge below then runs unchanged.
+      dynasm a:
+        arch aarch64
+        str x16, [sp, -16], pre
     emitCallArgsNim(a, 2)
     ncallInvokeTyped(a, 2, procId, bridgeFn, typesPtr, procRef)
     ncallFinish(a, jitCallDropBytes(2))
     a.localLabel(doneLbl)
 
 proc emitDynFloorLane*(a: var Assembler, mathFn: pointer, kind: int32,
-    pc: int, pcTag = "") =
+    pc: int, pcTag = "", topInReg = false) =
   ## Guarded raw lane for `Math.floor` (x64+ARM64): the operand resolves
   ## exactly like the `jitMathFloor` intrinsic (tagged `tyInt` converts,
   ## `tyFloat` passes; untagged small ints always convert regardless of
@@ -1340,12 +1401,22 @@ proc emitDynFloorLane*(a: var Assembler, mathFn: pointer, kind: int32,
   when defined(amd64):
     let ringBase = jitRingBase()
     let epochBase = jitRingEpochBase()
+    if topInReg:
+      dynasm a:
+        arch x64
+        # B2b: operand arrives cached in rax — park it in r10
+        # (slow-path rebuild below) and resolve from there.
+        mov r10, rax
+        mov r11, r10
+    else:
+      dynasm a:
+        arch x64
+        # Resolve the top slot to xmm0 (peeked; the slow call below sees
+        # intact operands). Ints convert (floor of an integral double is
+        # itself); floats round toward -inf in hardware.
+        mov r11, [rsp]
     dynasm a:
       arch x64
-      # Resolve the top slot to xmm0 (peeked; the slow call below sees
-      # intact operands). Ints convert (floor of an integral double is
-      # itself); floats round toward -inf in hardware.
-      mov r11, [rsp]
       mov rax, r11
       `shr` rax, 32
       test eax, eax
@@ -1403,15 +1474,33 @@ proc emitDynFloorLane*(a: var Assembler, mathFn: pointer, kind: int32,
       cvtsi2sd xmm0, r11
       roundsd xmm0, xmm0, 1
     a.localLabel(pushLbl)
-    dynasm a:
-      arch x64
-      # Replace the top slot in place (net effect 0).
-      sub rsp, 8
-      movsd [rsp], xmm0
-      pop rax
-      mov [rsp], rax
-      jmp fwd(doneLbl)
+    if topInReg:
+      # B2b: the logical top lives in rax, so there is no slot to
+      # replace — push the rounded result instead (memory top, walk
+      # clears `tosLive`).
+      dynasm a:
+        arch x64
+        sub rsp, 8
+        movsd [rsp], xmm0
+        pop rax
+        push rax
+        jmp fwd(doneLbl)
+    else:
+      dynasm a:
+        arch x64
+        # Replace the top slot in place (net effect 0).
+        sub rsp, 8
+        movsd [rsp], xmm0
+        pop rax
+        mov [rsp], rax
+        jmp fwd(doneLbl)
     a.localLabel(slowLbl)
+    if topInReg:
+      # B2b: rebuild the baseline [operand] layout from parked r10
+      # (cold path only); the shared intrinsic below then runs unchanged.
+      dynasm a:
+        arch x64
+        push r10
     nfloatNeg(a, mathFn, kind)
     a.localLabel(doneLbl)
   else:
@@ -1427,10 +1516,19 @@ proc emitDynFloorLane*(a: var Assembler, mathFn: pointer, kind: int32,
     let eb1 = int((cast[uint64](epochBase) shr 16) and 0xFFFF'u64)
     let eb2 = int((cast[uint64](epochBase) shr 32) and 0xFFFF'u64)
     let eb3 = int((cast[uint64](epochBase) shr 48) and 0xFFFF'u64)
+    # B2b: operand arrives cached in x9 — park it in x16
+    # (slow-path rebuild below) and resolve from there.
+    if topInReg:
+      dynasm a:
+        arch aarch64
+        mov x16, x9
+    else:
+      dynasm a:
+        arch aarch64
+        # Resolve the top slot ([sp], peeked) to d0.
+        ldr x9, [sp]
     dynasm a:
       arch aarch64
-      # Resolve the top slot ([sp], peeked) to d0.
-      ldr x9, [sp]
       lsr x11, x9, 32
       cbz x11, fwd(rawLbl)
       `and` x12, x9, jitRingMask
@@ -1487,12 +1585,28 @@ proc emitDynFloorLane*(a: var Assembler, mathFn: pointer, kind: int32,
       scvtf d0, x9
       frintm d0, d0
     a.localLabel(pushLbl)
-    dynasm a:
-      arch aarch64
-      fmov x9, d0
-      str x9, [sp]
-      b fwd(doneLbl)
+    if topInReg:
+      # B2b: the logical top lives in x9, so there is no slot to
+      # replace — push the rounded result instead (memory top, walk
+      # clears `tosLive`).
+      dynasm a:
+        arch aarch64
+        fmov x9, d0
+        str x9, [sp, -16], pre
+        b fwd(doneLbl)
+    else:
+      dynasm a:
+        arch aarch64
+        fmov x9, d0
+        str x9, [sp]
+        b fwd(doneLbl)
     a.localLabel(slowLbl)
+    if topInReg:
+      # B2b: rebuild the baseline [operand] layout from parked x16
+      # (cold path only); the shared intrinsic below then runs unchanged.
+      dynasm a:
+        arch aarch64
+        str x16, [sp, -16], pre
     nfloatNeg(a, mathFn, kind)
     a.localLabel(doneLbl)
 

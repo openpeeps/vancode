@@ -1441,13 +1441,12 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                   dynFloatLaneKindOk(callArgKinds[1]) and
                   (callArgKinds[0] == tyFloat.int32 or
                     callArgKinds[1] == tyFloat.int32):
-                # B2: no TOS variant yet (B2b) — flush, run the baseline.
-                if tosLive:
-                  ntosFlush(jit.a)
-                  tosLive = false
                 emitDynAddFloatLane(jit.a, callee.bridgeFn, callTypes,
                   callee.procRef, targetProcId.int32,
-                  callArgKinds[0] or (callArgKinds[1] shl 8), pc)
+                  callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                  topInReg = tosLive)
+                # Variant leaves the result on the memory top.
+                tosLive = false
                 dec stackDepth
                 typeStack.tpush(skFloat)
                 continue
@@ -1558,12 +1557,10 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                   tyAny.int32}:
               # Raw floor lane (`roundsd`/`frintm`, NaN/Inf/-0 exact in
               # hardware); exotics fall back to the intrinsic below.
-              # B2: no TOS variant yet (B2b) — flush, run the baseline.
-              if tosLive:
-                ntosFlush(jit.a)
-                tosLive = false
               emitDynFloorLane(jit.a, cast[pointer](jitMathFloor),
-                callArgKinds[0], pc)
+                callArgKinds[0], pc, topInReg = tosLive)
+              # Variant leaves the result on the memory top.
+              tosLive = false
               typeStack.tpush(skFloat)
               continue
             if callee.tp != nil and callee.tp.kind == pkForeign and
