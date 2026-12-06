@@ -1189,6 +1189,49 @@ proc ntraceKindGuard*(a: var Assembler, slot: int, wantBool: bool,
         b.ne fwd(sideLbl)
     a.localLabel(passLbl)
 
+proc ntraceKindGuardFloat*(a: var Assembler, slot: int,
+    sideLbl, tag: string) =
+  ## Back-edge float guard for one hoisted float global (D2a). Passes
+  ## genuine float bits (nonzero high32 that is not 0xFFFFFFFF);
+  ## anything else — raw ints (an int flip, including int 0), tags,
+  ## stale indices, +0.0/denormals (zero high32, indistinguishable
+  ## from int 0) — fails safe to the interpreter via the side exit
+  ## (spill decodes the tripped slot as float bits, exact except for
+  ## the documented denormal non-case). Guarded float consumers
+  ## resolve-first and stay exact for any encoding, so the guard only
+  ## protects the spill decoder (and future unguarded lanes, D2b).
+  ## Hoisted slots are written only by kind-checked in-trace pops, so
+  ## a trip means an int flip or a +0.0/denormal lap: rare and exact.
+  let passLbl = "tgF" & tag
+  when defined(amd64):
+    let disp = slot * 8
+    dynasm a:
+      arch x64
+      # Genuine float bits carry a nonzero exponent (high32 0 and
+      # 0xFFFFFFFF are raw ints, never float bits a lane would emit;
+      # a live tag with a huge epoch could also pass, but guarded
+      # consumers and the spill resolve tags first, so it stays exact).
+      mov rax, [rbx + disp]
+      mov rcx, rax
+      `shr` rcx, 32
+      test ecx, ecx
+      jz fwd(sideLbl)
+      cmp ecx, 4294967295
+      je fwd(sideLbl)
+    a.localLabel(passLbl)
+  else:
+    let disp = slot * 16
+    dynasm a:
+      arch aarch64
+      ldr x9, [x19, disp]
+      lsr x10, x9, 32
+      cbz x10, fwd(sideLbl)
+      movz x11, 0xffff
+      movk x11, 0xffff, lsl, 16
+      cmp w10, w11
+      b.eq fwd(sideLbl)
+    a.localLabel(passLbl)
+
 proc nfib*(a: var Assembler) =
   ## Iterative fib(n) with n = [flatLocals], result in rax/x0.
   ## Needs a fresh session (standalone entry point).

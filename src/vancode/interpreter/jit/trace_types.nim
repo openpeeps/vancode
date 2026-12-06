@@ -45,11 +45,20 @@ type
       ## (unlike initLocalKinds, no int/bool/float/any collapse). Used
       ## by the entry guard and to pick which locals need tag refresh.
     failKind*: TraceFailKind  # set by compileTrace on failure (tfNone = ok)
-    hoistedGlobals*: seq[string]  # loop-carried int globals kept in hidden
-      ## native-frame slots (past numLocals) instead of bridging the live
-      ## table per lap. Filled by compileTraceNim; empty unless every
-      ## write site provably stores an int and the trace has no calls.
-      ## The VM guards the int entry type and syncs in/out per trace run.
+    hoistedGlobals*: seq[string]  # loop-carried int/float globals kept
+      ## in hidden native-frame slots (past numLocals) instead of
+      ## bridging the live table per lap. Filled by compileTraceNim;
+      ## empty unless every write site provably stores the recorded
+      ## kind and every call in the trace is foreign (user calls read
+      ## the live table and would observe stale hoisted copies, so
+      ## they fail the trace back to exact bridged globals). The VM
+      ## guards the entry type per recorded kind and syncs in/out per
+      ## trace run.
+    hoistedKinds*: seq[int32]  # entry TypeId per hoisted global,
+      ## parallel to hoistedGlobals (int or float only). Sampled at
+      ## compile start (steady state); verified against every pop at
+      ## emission (a mixed-kind recorded path retries unhoisted) and
+      ## re-validated at every trace entry.
     inlineFrameMax*: int  # scratch native-frame slots past the hoisted
       ## region for inlined leaf calls, shared by all inline sites in the
       ## trace (each site reuses [base .. base+inlineFrameMax) sequentially;

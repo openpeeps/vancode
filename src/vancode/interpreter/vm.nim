@@ -1343,13 +1343,25 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                     entryKindsMatch = false
                     break
               if entryKindsMatch:
-                # Hoisted globals must hold ints at entry (the native
-                # frame keeps them raw for the whole run; a miss or a
-                # non-int skips the trace so the interpreter observes
-                # the exact state, including missing-key errors).
+                # Hoisted globals must hold their recorded kind at entry
+                # (the native frame keeps them raw for the whole run; a
+                # miss or a different kind skips the trace so the
+                # interpreter observes the exact state, including
+                # missing-key errors). Ints travel raw, floats as raw
+                # bits — same convention as hoisted-slot writes.
                 for h in 0..<numHoisted:
                   let gv = vm.globals.getOrDefault(entry.hoisted[h], nil)
-                  if gv == nil or gv.typeId != tyInt:
+                  if gv == nil:
+                    entryKindsMatch = false
+                    break
+                  let hk = if h < entry.hoistedKinds.len:
+                    entry.hoistedKinds[h] else: tyInt.int32
+                  let gk = case gv.typeId
+                    of tyInt: tyInt.int32
+                    of tyBool: tyBool.int32
+                    of tyFloat: tyFloat.int32
+                    else: tyAny.int32
+                  if gk != hk:
                     entryKindsMatch = false
                     break
               if not entryKindsMatch:
@@ -1391,8 +1403,14 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                 let fnPtr = cast[TraceFn](entry.code)
                 if frameSize > 0:
                   for h in 0..<numHoisted:
+                    let hgv = vm.globals[entry.hoisted[h]]
+                    let hk = if h < entry.hoistedKinds.len:
+                      entry.hoistedKinds[h] else: tyInt.int32
+                    # Entry kinds were validated above, so the live
+                    # value matches the recorded kind: pack raw.
                     traceFlatLocals[numLocals + h] =
-                      vm.globals[entry.hoisted[h]].intVal
+                      if hk == tyFloat.int32: cast[int64](hgv.floatVal)
+                      else: hgv.intVal
                   discard fnPtr(addr traceFlatLocals[0], frameSize.cint)
                 else:
                   # Zero-local traces (globals-only loops) still execute for
@@ -1462,8 +1480,22 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                       else:
                         stack[idx] = initValue(sv)
                   for h in 0..<numHoisted:
-                    vm.globals[entry.hoisted[h]] =
-                      initValue(traceFlatLocals[numLocals + h])
+                    # Resolve-first writeback: a tripped float slot may
+                    # hold int bits (guard fired on the flip) or a live
+                    # tag; decode like the locals above (int flips read
+                    # back equivalent, +0.0 stays exact, denormals are
+                    # the documented non-case).
+                    let hslot = traceFlatLocals[numLocals + h]
+                    let hkk = if h < entry.hoistedKinds.len:
+                      entry.hoistedKinds[h] else: tyInt.int32
+                    let (hwv, hwok) = jitTryUnroot(hslot)
+                    if hwok:
+                      vm.globals[entry.hoisted[h]] = hwv
+                    elif hkk == tyFloat.int32:
+                      vm.globals[entry.hoisted[h]] =
+                        initValue(jitDecodeFloatBits(hslot))
+                    else:
+                      vm.globals[entry.hoisted[h]] = initValue(hslot)
                   if stack.len > stackBottom + numLocals:
                     stack.setLen(stackBottom + numLocals)
                   pcIdx = tgt - 1
@@ -1506,11 +1538,21 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                         stack[idx] = initValue(traceFlatLocals[j])
                   # Write hoisted globals back to the live table once per
                   # trace run (not per lap): the native frame held the only
-                  # copy. Slots are raw ints by construction (entry-guarded,
-                  # all write sites proven int, no calls in between).
+                  # copy. Slots are raw by construction (entry-guarded per
+                  # recorded kind, all write sites kind-checked, calls in
+                  # between are foreign-only and never touch the table).
                   for h in 0..<numHoisted:
-                    vm.globals[entry.hoisted[h]] =
-                      initValue(traceFlatLocals[numLocals + h])
+                    let hslot = traceFlatLocals[numLocals + h]
+                    let hkk = if h < entry.hoistedKinds.len:
+                      entry.hoistedKinds[h] else: tyInt.int32
+                    let (hwv, hwok) = jitTryUnroot(hslot)
+                    if hwok:
+                      vm.globals[entry.hoisted[h]] = hwv
+                    elif hkk == tyFloat.int32:
+                      vm.globals[entry.hoisted[h]] =
+                        initValue(jitDecodeFloatBits(hslot))
+                    else:
+                      vm.globals[entry.hoisted[h]] = initValue(hslot)
                   # Reconcile trailing loop-exit discards. In nojit the exit
                   # lap pushes the condition triple and these discards pop it
                   # plus the loop's now-dead temps, landing exactly on the
@@ -1573,6 +1615,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                   chunk: cast[pointer](currentChunk),
                   entryKinds: traceBuf.initLocalKinds,
                   hoisted: traceBuf.hoistedGlobals,
+                  hoistedKinds: traceBuf.hoistedKinds,
                   inlineSlots: traceBuf.inlineFrameMax,
                   spillKinds: traceBuf.spillKinds))
               else:

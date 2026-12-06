@@ -32,9 +32,13 @@ type
       ## these — not the entry kinds, which no longer apply after the
       ## mid-run flip that triggered the exit.
     hoisted*: seq[string]
-      ## Loop-carried int globals mapped to hidden frame slots
+      ## Loop-carried int/float globals mapped to hidden frame slots
       ## [numLocals .. numLocals+hoisted.len). Synced from the live
-      ## globals table on entry (int-guarded) and written back on exit.
+      ## globals table on entry (kind-guarded) and written back on exit.
+    hoistedKinds*: seq[int32]
+      ## Entry TypeId per hoisted global, parallel to `hoisted`
+      ## (int or float only). Decodes the raw frame slots on exit
+      ## and side-exit spill.
     inlineSlots*: int = 0
       ## Scratch native-frame slots past the hoisted region for inlined
       ## leaf calls: [numLocals+hoisted.len .. +inlineSlots). Zeroed on

@@ -217,8 +217,10 @@ const intrinsicArithNames* = ["jsSub", "jssub", "jsMul", "jsmul",
   ## equivalents (see the method-compiler intrinsic emission for the
   ## exactness contract; keep in sync with intrinsicBridgeFor).
 const intrinsicMathNames* = ["Math_floor", "Math_ceil",
-  "Math_trunc", "Math_abs", "Math_sqrt"]
+  "Math_trunc", "Math_abs", "Math_sqrt", "jsNeg", "jsneg"]
   ## Pure single-arg float hosts with native equivalents (same contract).
+  ## `jsNeg` lowers through `jitNegNum`, exact like the host on every
+  ## operand kind (see its contract).
 const intrinsicCmpNames* = ["jsLt", "jslt", "jsLe", "jsle",
   "jsGt", "jsgt", "jsGe", "jsge",
   "jsEq", "jseq", "jsNe", "jsne", "==", "!="]
@@ -244,6 +246,7 @@ proc intrinsicBridgeFor*(name: string): tuple[fn: pointer, resKind: SlotKind] =
   of "jsGe", "jsge": result = (cast[pointer](jitCmpGe), skBool)
   of "jsEq", "jseq", "==": result = (cast[pointer](jitCmpEq), skBool)
   of "jsNe", "jsne", "!=": result = (cast[pointer](jitCmpNe), skBool)
+  of "jsNeg", "jsneg": result = (cast[pointer](jitNegNum), skFloat)
   else: result = (nil, skUnknown)
 
 proc intrinsicForCall*(name: string, nArgs: int,
@@ -1565,6 +1568,23 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
               continue
             if callee.tp != nil and callee.tp.kind == pkForeign and
                 callee.hasResult and callee.nArgs == 1 and
+                callee.tp.name in ["jsNeg", "jsneg"] and
+                callArgKinds[0] in {tyInt.int32, tyBool.int32,
+                  tyFloat.int32, tyAny.int32}:
+              # ToNumber unary minus through `jitNegNum` (exact like the
+              # host on every operand kind, float result always). Same
+              # pop/call/push shape as the math intrinsics below.
+              if hasBackEdge and not forceBox and
+                  callArgKinds[0] == tyAny.int32:
+                sawRiskyUnknown = true
+              nfloatNeg(jit.a, cast[pointer](jitNegNum),
+                callArgKinds[0], topInReg = tosLive)
+              # Variant leaves the result on the memory top.
+              tosLive = false
+              typeStack.tpush(skFloat)
+              continue
+            if callee.tp != nil and callee.tp.kind == pkForeign and
+                callee.hasResult and callee.nArgs == 1 and
                 callee.tp.name in ["Math_floor", "Math_ceil",
                   "Math_trunc", "Math_abs", "Math_sqrt"] and
                 callArgKinds[0] in {tyInt.int32, tyBool.int32,
@@ -2504,20 +2524,24 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
             return nil
 
   # Loop-carried global hoisting (see TraceBuffer.hoistedGlobals): names
-  # both read and written in a call-free loop trace get hidden frame
-  # slots past numLocals. Whole-proc traces (anchorPc < 0) never hoist.
-  # Every write site must provably store an int — verified during
-  # emission below (a mismatch retries the whole compile unhoisted, so a
-  # mixed-type loop keeps its exact bridged code instead of failing).
+  # both read and written in a loop trace get hidden frame slots past
+  # numLocals. Whole-proc traces (anchorPc < 0) never hoist. Calls do
+  # not block hoisting up front: any callD that emits a generic bridge
+  # (user code, which may observe the live table) retries the whole
+  # compile unhoisted at emission time, while lane/intrinsic-lowered
+  # foreign calls provably never touch script globals (ForeignProc
+  # ABI passes only args; no in-tree foreign host accesses scope —
+  # a future scope-touching host must opt out here). Every write site
+  # must provably store the recorded kind — verified during emission
+  # below (a mismatch retries unhoisted, so a mixed-type loop keeps
+  # its exact bridged code instead of failing).
   var hoistNames: seq[string] = @[]
   if trace.anchorPc >= 0:
     let hCh = cast[Chunk](trace.chunk)
-    var sawCall = false
     var gRead: seq[string] = @[]
     var gWrote: seq[string] = @[]
     for hpc in trace.pcs:
       case cached.opcodes[hpc]
-      of opcCallD: sawCall = true
       of opcPushG:
         let hn = cached.getArg1Str(hpc, hCh)
         if hn notin gRead: gRead.add(hn)
@@ -2525,9 +2549,24 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
         let hn = cached.getArg1Str(hpc, hCh)
         if hn notin gWrote: gWrote.add(hn)
       else: discard
-    if not sawCall:
-      for hn in gWrote:
-        if hn in gRead: hoistNames.add(hn)
+    for hn in gWrote:
+      if hn in gRead: hoistNames.add(hn)
+  # Kind per hoisted global sampled at compile start (steady state):
+  # int or float only; anything else (missing, ref, nil) drops the
+  # name back to exact bridged globals. Verified against every pop at
+  # emission and re-validated at every trace entry.
+  var hoistKinds = initTable[string, int32]()
+  if hoistNames.len > 0:
+    var kept: seq[string] = @[]
+    for hn in hoistNames:
+      let gv = vm.globals.getOrDefault(hn, nil)
+      if gv != nil and gv.typeId == tyInt:
+        hoistKinds[hn] = tyInt.int32
+        kept.add(hn)
+      elif gv != nil and gv.typeId == tyFloat:
+        hoistKinds[hn] = tyFloat.int32
+        kept.add(hn)
+    hoistNames = kept
 
   var hoistActive = hoistNames.len > 0
   var hoistSlot = initTable[string, int]()
@@ -2575,8 +2614,12 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
       for hi, hn in hoistNames:
         hoistSlot[hn] = trace.numLocals + hi
       trace.hoistedGlobals = hoistNames
+      trace.hoistedKinds = newSeq[int32](hoistNames.len)
+      for hi, hn in hoistNames:
+        trace.hoistedKinds[hi] = hoistKinds[hn]
     else:
       trace.hoistedGlobals = @[]
+      trace.hoistedKinds = @[]
     # Inline-leaf scratch region: shared by all inlined call sites in
     # this trace (each site rewrites params before reading, values never
     # carry across sites), sized to the max frame need found below.
@@ -3012,15 +3055,18 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
               let ch = cast[Chunk](trace.chunk)
               let gnm = cached.getArg1Str(pc, ch)
               if hoistSlot.hasKey(gnm):
+                let hk = kindFromTypeId(hoistKinds[gnm])
                 if oc == opcPushG:
                   npushL(jit.a, hoistSlot[gnm])
-                  traceTypeStack.tpush(skInt)
+                  traceTypeStack.tpush(hk)
                 else:
-                  if traceTypeStack.tpop() != skInt:
-                    # A write of a non-int into a hoisted slot breaks the
-                    # int-frame invariant the VM relies on: drop hoisting
-                    # and recompile with plain bridged globals (retryable —
-                    # the type sample can differ per recording window).
+                  if traceTypeStack.tpop() != hk:
+                    # A write of a different kind into a hoisted slot
+                    # breaks the raw-frame invariant the VM relies on
+                    # (ints travel raw int64, floats raw bits): drop
+                    # hoisting and recompile with plain bridged globals
+                    # (retryable — the type sample can differ per
+                    # recording window).
                     trace.failKind = tfShape
                     jit.a.execBuf.destroy()
                     needRetry = true
@@ -3139,12 +3185,20 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                       traceSideLbl, "b" & $pc)
                     needSideExit = true
               for gh in 0 ..< trace.hoistedGlobals.len:
-                # Hoisted slots are int by construction (every PopG site
-                # is walk-int-checked or the compile retries unhoisted,
-                # and mixed-kind joins de-hoist), so in a fully
-                # validated call-free window they are raw int64 on every
-                # lap: skip the magnitude check like proven locals.
-                if traceFullyValidated and not traceHasOpaqueCall:
+                # Hoisted slots: every PopG site is kind-checked at
+                # emission (a mismatch retries unhoisted), so the slot
+                # holds the recorded kind on every lap. Int slots keep
+                # the magnitude check (skipped like proven locals in a
+                # fully validated call-free window); float slots get the
+                # genuine-bits guard, which also protects the spill
+                # decoder (resolve-first keeps everything else exact).
+                let hk = if gh < trace.hoistedKinds.len:
+                  trace.hoistedKinds[gh] else: tyInt.int32
+                if hk == tyFloat.int32:
+                  ntraceKindGuardFloat(jit.a, trace.numLocals + gh,
+                    traceSideLbl, "h" & $pc)
+                  needSideExit = true
+                elif traceFullyValidated and not traceHasOpaqueCall:
                   when defined(vancodeJitLog):
                     stderr.writeLine("[jit] trace guard skipped hoisted=",
                       trace.hoistedGlobals[gh])
@@ -3622,6 +3676,17 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                 # (int lanes for `+`/`==`/`!=`, float lanes for `-`/`*`/`/`
                 # /`<`/`>`); reaching here means the guards declined, so
                 # emit the exact bridge.
+                # Hoist bail-out (D2a): a generic bridge call may run
+                # user code, which observes the live globals table and
+                # would see stale hoisted copies (lane/intrinsic-lowered
+                # foreign calls never touch script globals, so only the
+                # generic path bails). Retry unhoisted — exact.
+                if hoistActive and (callee.tp == nil or
+                    callee.tp.kind != pkForeign):
+                  trace.failKind = tfShape
+                  jit.a.execBuf.destroy()
+                  needRetry = true
+                  break emitOnce
                 # C1 monomorphic direct bridge (same contract as the method
                 # compiler): statically no-normalize native callees skip
                 # the per-call table lookup, string copy and norm-array

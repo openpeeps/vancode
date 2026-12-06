@@ -2415,6 +2415,14 @@ proc jitFloatNeg*(a: int64, kind: int32): int64 {.cdecl, exportc.} =
   else:
     result = cast[int64](-jitSlotToValue(a, kind).floatVal)
 
+proc jitNegNum*(a: int64, kind: int32): int64 {.cdecl, exportc.} =
+  ## ToNumber unary minus for dynamic `jsNeg` (D2a): exact like the
+  ## host (`-jsToNum(v)`, float result always, `-0.0` for `-0`).
+  ## `jitNumCoerce` mirrors the host's conversion on every `Value`
+  ## (ints/bools convert, floats pass, nil/strings/refs coerce the
+  ## same), so int/bool/float/any operand kinds are all exact here.
+  result = cast[int64](-jitNumCoerce(a, kind))
+
 proc jitImmortalTypes*(kinds: openArray[int32]): pointer =
   ## Immortal per-`CallD`-site arg-kind array for typed native calls
   ## (mirrors `jitImmortalFloat`). Content-deduplicated; freed at
