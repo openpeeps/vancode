@@ -818,10 +818,13 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
       # Flush at every observable stack point (bridges, calls, jumps,
       # guards, returns, item/field ops, float lanes). Pure TOS ops below
       # manage the cache themselves and must stay in this list.
+      # `opcCallD` is pure-listed: it manages the cache itself — every
+      # non-TOS-lane path (self, inline, generic, addFloat/floor) flushes
+      # explicitly, and TOS lanes consume the cached top directly.
       if tosLive and oc notin {opcPushI, opcPushTrue, opcPushFalse,
           opcPushL, opcPopL, opcAddI, opcSubI, opcMultI, opcDivI, opcModI,
           opcNegI, opcEqI, opcLessI, opcGreaterI, opcInvB, opcIncL,
-          opcDecL, opcDiscard}:
+          opcDecL, opcDiscard, opcCallD}:
         ntosFlush(jit.a)
         tosLive = false
 
@@ -1331,6 +1334,10 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             # after finalize, so emit a hole and back-patch below.
             # Void callees leave nothing behind (FinishVoid), matching the
             # interpreter; anything else would leak a phantom slot.
+            # B2: self-call arg shuffling reads memory — flush the cache.
+            if tosLive:
+              ntosFlush(jit.a)
+              tosLive = false
             let selfParamKinds = getProcParamKinds(theProc)
             let selfFrame = max(callee.nArgs, callerMaxLocal)
             # Self-calls bypass the proc bridge and its argument
@@ -1434,6 +1441,10 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                   dynFloatLaneKindOk(callArgKinds[1]) and
                   (callArgKinds[0] == tyFloat.int32 or
                     callArgKinds[1] == tyFloat.int32):
+                # B2: no TOS variant yet (B2b) — flush, run the baseline.
+                if tosLive:
+                  ntosFlush(jit.a)
+                  tosLive = false
                 emitDynAddFloatLane(jit.a, callee.bridgeFn, callTypes,
                   callee.procRef, targetProcId.int32,
                   callArgKinds[0] or (callArgKinds[1] shl 8), pc)
@@ -1449,7 +1460,10 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 let dlNe = callee.tp.name in ["jsNe", "jsne", "!="]
                 emitDynIntLane(jit.a, dlCmp, dlNe, targetProcId.int32,
                   callee.bridgeFn, callTypes, callee.procRef,
-                  callArgKinds[0], callArgKinds[1], pc)
+                  callArgKinds[0], callArgKinds[1], pc,
+                  topInReg = tosLive)
+                # Variant leaves the result on the memory top.
+                tosLive = false
                 dec stackDepth
                 typeStack.tpush(callee.tp.procResultKind)
                 continue
@@ -1468,7 +1482,10 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 else:
                   cast[pointer](jitCmpEq)
                 emitDynFloatLane(jit.a, dlOp, dlFn,
-                  callArgKinds[0] or (callArgKinds[1] shl 8), pc)
+                  callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                  topInReg = tosLive)
+                # Variant leaves the result on the memory top.
+                tosLive = false
                 dec stackDepth
                 typeStack.tpush(callee.tp.procResultKind)
                 continue
@@ -1489,7 +1506,10 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                   of "jsLt", "jslt": cast[pointer](jitCmpLt)
                   else: cast[pointer](jitCmpGt)
                 emitDynFloatLane(jit.a, dlOp, dlFn,
-                  callArgKinds[0] or (callArgKinds[1] shl 8), pc)
+                  callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                  topInReg = tosLive)
+                # Variant leaves the result on the memory top.
+                tosLive = false
                 dec stackDepth
                 if callee.tp.name in ["jsLt", "jslt", "jsGt", "jsgt"]:
                   typeStack.tpush(skBool)
@@ -1524,7 +1544,10 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                   # kind tag; stale raw float bits would box as int.
                   sawRiskyUnknown = true
                 nfloatBinop(jit.a, arithFn,
-                  callArgKinds[0] or (callArgKinds[1] shl 8))
+                  callArgKinds[0] or (callArgKinds[1] shl 8),
+                  topInReg = tosLive)
+                # Variant leaves the result on the memory top.
+                tosLive = false
                 dec stackDepth
                 typeStack.tpush(skFloat)
                 continue
@@ -1535,6 +1558,10 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                   tyAny.int32}:
               # Raw floor lane (`roundsd`/`frintm`, NaN/Inf/-0 exact in
               # hardware); exotics fall back to the intrinsic below.
+              # B2: no TOS variant yet (B2b) — flush, run the baseline.
+              if tosLive:
+                ntosFlush(jit.a)
+                tosLive = false
               emitDynFloorLane(jit.a, cast[pointer](jitMathFloor),
                 callArgKinds[0], pc)
               typeStack.tpush(skFloat)
@@ -1555,7 +1582,10 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
               if hasBackEdge and not forceBox and
                   callArgKinds[0] == tyAny.int32:
                 sawRiskyUnknown = true
-              nfloatNeg(jit.a, mathFn, callArgKinds[0])
+              nfloatNeg(jit.a, mathFn, callArgKinds[0],
+                topInReg = tosLive)
+              # Variant leaves the result on the memory top.
+              tosLive = false
               typeStack.tpush(skFloat)
               continue
             if callee.tp != nil and callee.tp.kind == pkForeign and
@@ -1575,10 +1605,18 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                     callArgKinds[1] == tyAny.int32):
                 sawRiskyUnknown = true
               nfloatBinop(jit.a, cmpFn,
-                callArgKinds[0] or (callArgKinds[1] shl 8))
+                callArgKinds[0] or (callArgKinds[1] shl 8),
+                topInReg = tosLive)
+              # Variant leaves the result on the memory top.
+              tosLive = false
               dec stackDepth
               typeStack.tpush(skBool)
               continue
+            # B2: inline expansion and the generic bridge shuffle read
+            # memory — flush the cache once for both.
+            if tosLive:
+              ntosFlush(jit.a)
+              tosLive = false
             var didInline = false
             if callee.tp != nil and callee.tp.kind == pkNative and
                 callee.tp.chunk != nil:

@@ -3104,115 +3104,213 @@ proc npushF*(a: var Assembler, bits: int64) =
       movk x9, fb3, lsl, 48
       str x9, [sp, -16], pre
 
-proc nfloatBinop*(a: var Assembler, fn: pointer, kinds: int32) =
+proc nfloatBinop*(a: var Assembler, fn: pointer, kinds: int32,
+    topInReg = false) =
   ## Float binary op through a bridge (`jitFloatAdd/Sub/Mul/Div/Eq/Less/
   ## Greater`): pops b, a; calls fn(a, b, kinds); pushes the bit-cast
   ## result (0/1 for comparisons). Net stack effect -1. `kinds` packs the
   ## compiler-baked operand kinds (a in bits 0-7, b in bits 8-15) so
   ## mixed int/float operands convert exactly like the interpreter.
+  ## With `topInReg` (B2 TOS cache) b arrives in rax/x9 instead of on top:
+  ## only a is popped, the result is pushed as usual (memory top, so the
+  ## walk clears `tosLive`).
   let fnAddr = cast[int64](fn)
   when defined(amd64):
     when defined(windows):
-      dynasm a:
-        arch x64
-        # Windows x64: a in rcx, b in rdx, kinds in r8, plus shadow.
-        pop rdx
-        pop rcx
-        mov r8d, kinds
-        push rbx
-        mov rbx, rsp
-        `and` rsp, -16
-        sub rsp, 32
-        movabs rax, fnAddr
-        call rax
-        mov rsp, rbx
-        pop rbx
-        push rax
+      if topInReg:
+        dynasm a:
+          arch x64
+          # Windows x64: a in rcx (popped), b in rdx (cached); shadow.
+          pop rcx
+          mov rdx, rax
+          mov r8d, kinds
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          sub rsp, 32
+          movabs rax, fnAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+          push rax
+      else:
+        dynasm a:
+          arch x64
+          # Windows x64: a in rcx, b in rdx, kinds in r8, plus shadow.
+          pop rdx
+          pop rcx
+          mov r8d, kinds
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          sub rsp, 32
+          movabs rax, fnAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+          push rax
     else:
-      dynasm a:
-        arch x64
-        # Pop b (rsi) then a (rdi) for the (a, b, kinds) bridge; the bit-cast
-        # result comes back in rax and is pushed
-        pop rsi
-        pop rdi
-        mov edx, kinds
-        push rbx
-        mov rbx, rsp
-        `and` rsp, -16
-        movabs rax, fnAddr
-        call rax
-        mov rsp, rbx
-        pop rbx
-        push rax
+      if topInReg:
+        dynasm a:
+          arch x64
+          # SysV: a in rdi (popped), b in rsi (cached top).
+          pop rdi
+          mov rsi, rax
+          mov edx, kinds
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          movabs rax, fnAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+          push rax
+      else:
+        dynasm a:
+          arch x64
+          # Pop b (rsi) then a (rdi) for the (a, b, kinds) bridge; the bit-cast
+          # result comes back in rax and is pushed
+          pop rsi
+          pop rdi
+          mov edx, kinds
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          movabs rax, fnAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+          push rax
   else:
     let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
     let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
     let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
     let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
     let kk0 = int(kinds and 0xFFFF)
-    dynasm a:
-      arch aarch64
-      # Same triple through x0/x1/x2: a, b, then packed kinds
-      ldr x1, [sp], 16
-      ldr x0, [sp], 16
-      movz x2, kk0
-      movz x16, f0
-      movk x16, f1, lsl, 16
-      movk x16, f2, lsl, 32
-      movk x16, f3, lsl, 48
-      blr x16
-      str x0, [sp, -16], pre
+    if topInReg:
+      dynasm a:
+        arch aarch64
+        # a in x0 (popped), b in x1 (cached top), then packed kinds.
+        ldr x0, [sp], 16
+        mov x1, x9
+        movz x2, kk0
+        movz x16, f0
+        movk x16, f1, lsl, 16
+        movk x16, f2, lsl, 32
+        movk x16, f3, lsl, 48
+        blr x16
+        str x0, [sp, -16], pre
+    else:
+      dynasm a:
+        arch aarch64
+        # Same triple through x0/x1/x2: a, b, then packed kinds
+        ldr x1, [sp], 16
+        ldr x0, [sp], 16
+        movz x2, kk0
+        movz x16, f0
+        movk x16, f1, lsl, 16
+        movk x16, f2, lsl, 32
+        movk x16, f3, lsl, 48
+        blr x16
+        str x0, [sp, -16], pre
 
-proc nfloatNeg*(a: var Assembler, fn: pointer, kind: int32) =
+proc nfloatNeg*(a: var Assembler, fn: pointer, kind: int32,
+    topInReg = false) =
   ## Float negation through `jitFloatNeg`: pops a; calls fn(a, kind);
   ## pushes the bit-cast result. Net stack effect 0.
+  ## With `topInReg` (B2 TOS cache) the operand arrives in rax/x9: no
+  ## stack traffic at all, the result is pushed as usual.
   let fnAddr = cast[int64](fn)
   when defined(amd64):
     when defined(windows):
-      dynasm a:
-        arch x64
-        # Windows x64: slot in rcx, kind in edx, plus shadow.
-        pop rcx
-        mov edx, kind
-        push rbx
-        mov rbx, rsp
-        `and` rsp, -16
-        sub rsp, 32
-        movabs rax, fnAddr
-        call rax
-        mov rsp, rbx
-        pop rbx
-        push rax
+      if topInReg:
+        dynasm a:
+          arch x64
+          # Windows x64: slot in rcx (cached), kind in edx, plus shadow.
+          mov rcx, rax
+          mov edx, kind
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          sub rsp, 32
+          movabs rax, fnAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+          push rax
+      else:
+        dynasm a:
+          arch x64
+          # Windows x64: slot in rcx, kind in edx, plus shadow.
+          pop rcx
+          mov edx, kind
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          sub rsp, 32
+          movabs rax, fnAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+          push rax
     else:
-      dynasm a:
-        arch x64
-        # Unary variant: popped slot in rdi, baked kind in esi
-        pop rdi
-        mov esi, kind
-        push rbx
-        mov rbx, rsp
-        `and` rsp, -16
-        movabs rax, fnAddr
-        call rax
-        mov rsp, rbx
-        pop rbx
-        push rax
+      if topInReg:
+        dynasm a:
+          arch x64
+          # SysV: cached slot in rdi, baked kind in esi.
+          mov rdi, rax
+          mov esi, kind
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          movabs rax, fnAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+          push rax
+      else:
+        dynasm a:
+          arch x64
+          # Unary variant: popped slot in rdi, baked kind in esi
+          pop rdi
+          mov esi, kind
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          movabs rax, fnAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+          push rax
   else:
     let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
     let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
     let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
     let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
-    dynasm a:
-      arch aarch64
-      # Same pair through x0/x1: slot, then kind
-      ldr x0, [sp], 16
-      mov x1, kind
-      movz x16, f0
-      movk x16, f1, lsl, 16
-      movk x16, f2, lsl, 32
-      movk x16, f3, lsl, 48
-      blr x16
-      str x0, [sp, -16], pre
+    if topInReg:
+      dynasm a:
+        arch aarch64
+        # Cached slot through x0, then kind.
+        mov x0, x9
+        mov x1, kind
+        movz x16, f0
+        movk x16, f1, lsl, 16
+        movk x16, f2, lsl, 32
+        movk x16, f3, lsl, 48
+        blr x16
+        str x0, [sp, -16], pre
+    else:
+      dynasm a:
+        arch aarch64
+        # Same pair through x0/x1: slot, then kind
+        ldr x0, [sp], 16
+        mov x1, kind
+        movz x16, f0
+        movk x16, f1, lsl, 16
+        movk x16, f2, lsl, 32
+        movk x16, f3, lsl, 48
+        blr x16
+        str x0, [sp, -16], pre
 
 # --- B1: volatile TOS cache (SLJIT-style manual reg discipline) ---
 #
@@ -3438,3 +3536,23 @@ proc ntosInv*(a: var Assembler) =
       arch aarch64
       cmp x9, 0
       cset w9, eq
+
+proc nlaneDropPush*(a: var Assembler, dropTwoSlots: bool) =
+  ## Lane epilogue helper (B2, ARM64 only): drop one or two 16-byte
+  ## operand slots, then push x9. Literals only — a variable SP
+  ## immediate risks the shifted-register form this assembler rejects
+  ## on device (see `ndiscard`). x64 lanes use `add rsp, dfDrop` with a
+  ## Nim int instead (x86 accepts arbitrary immediates).
+  when defined(amd64):
+    discard
+  else:
+    if dropTwoSlots:
+      dynasm a:
+        arch aarch64
+        add sp, sp, 32
+        str x9, [sp, -16], pre
+    else:
+      dynasm a:
+        arch aarch64
+        add sp, sp, 16
+        str x9, [sp, -16], pre
