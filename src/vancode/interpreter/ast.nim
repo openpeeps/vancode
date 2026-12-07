@@ -90,6 +90,17 @@ type
     nkDocComment     # doc comment - <!-- ... -->
     nkObjectStorage  # object storage - used to store JSON-like objects
 
+    # exception handling (generic engine: any language frontend can emit
+    # these; the VM keeps a handler stack, see `TryHandler` in vm.nim).
+    # Positional children (no variant fields), so generic walkers
+    # (`children`/`len`/`items`, hashing) work unchanged:
+    # - nkTry: [tryBody, catchParam|Empty, catchBody|Empty, finallyBody|Empty]
+    # - nkThrow: [thrownValue]
+    # - nkTryEnd: no children (pop one handler on abrupt paths)
+    nkTry
+    nkThrow
+    nkTryEnd
+
   HtmlAttributeType* = enum
     htmlAttrClass, htmlAttrId, htmlAttrIdent, htmlAttr
 

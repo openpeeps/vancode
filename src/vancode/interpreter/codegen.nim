@@ -4213,6 +4213,56 @@ proc genComment*(node: Node) {.codegen.} =
   # into the final code, but they are useful for documentation
   gen.chunk.emit(opcNoop)
 
+proc genTry*(node: Node): Sym {.codegen.} =
+  ## `try { body } catch (e)? { ... } finally? { ... }` codegen.
+  ## Positional children: [tryBody, catchParam|Empty,
+  ## catchBody|Empty, finallyBody|Empty]. Any language frontend can emit
+  ## `nkTry`; abrupt completions that would leave the region must pop
+  ## the handler first (frontends rewrite `return`/`break`/`continue`
+  ## accordingly — e.g. to `nkTryEnd` plus a finally copy).
+  ##
+  ## Normal path: TryBegin, body, TryEnd, finally?, jump end.
+  ## Throw path (via `opcThrow`, which pops the handler): the thrown
+  ## value rides the stack; with a catch it binds the param, then an
+  ## optional finally runs; without a catch the finally runs and the
+  ## value is rethrown to the outer handler.
+  let hasCatch = node[2].kind != nkEmpty
+  let hasFinally = node[3].kind != nkEmpty
+  gen.chunk.emit(opcTryBegin)
+  let catchHole = gen.chunk.emitHole(2)
+  discard gen.genBlock(node[0], true)
+  gen.chunk.emit(opcTryEnd)
+  var endHoles: seq[int] = @[]
+  if hasFinally:
+    discard gen.genBlock(node[3], true)
+  gen.chunk.emit(opcJumpFwd)
+  endHoles.add(gen.chunk.emitHole(2))
+  gen.chunk.patchHole(catchHole)
+  if hasCatch:
+    if node[1].kind != nkEmpty:
+      gen.pushScope()
+      discard gen.declareVar(node[1], skLet, gen.module.sym"any")
+      gen.popVar(node[1])
+      discard gen.genBlock(node[2], true)
+      gen.popScope()
+    else:
+      # `catch {}` (no binding): drop the thrown value.
+      gen.chunk.emit(opcDiscard)
+      gen.chunk.emit(1'u8)
+      discard gen.genBlock(node[2], true)
+    if hasFinally:
+      discard gen.genBlock(node[3], true)
+  else:
+    if hasFinally:
+      discard gen.genBlock(node[3], true)
+    # Rethrow the pending value to the outer handler (the value the
+    # `opcThrow` dispatch left on the stack rides through the balanced
+    # finally body untouched).
+    gen.chunk.emit(opcThrow)
+  for h in endHoles:
+    gen.chunk.patchHole(h)
+  result = gen.module.sym"void"
+
 proc genStmt*(node: Node) {.codegen.} =
   ## Generate code for a statement. The case of this procedure is fully extendable,
   ## so that new statement types can be added by other modules without modifying this file
@@ -4228,6 +4278,11 @@ proc genStmt*(node: Node) {.codegen.} =
     of nkContinue: gen.genContinue(node)          # continue statement
     of nkReturn: gen.genReturn(node)              # return statement
     of nkYield: gen.genYield(node)                # yield statement
+    of nkTry: discard gen.genTry(node)            # try/catch/finally
+    of nkThrow:                                  # throw statement
+      discard gen.genExpr(node[0])
+      gen.chunk.emit(opcThrow)
+    of nkTryEnd: gen.chunk.emit(opcTryEnd)        # pop one handler
     of nkProc: discard gen.genProc(node)          # procedure declaration
     of nkIterator: discard gen.genIterator(node)  # iterator declaration
     of nkCoroutine: discard gen.genCoroutineDecl(node)  # coroutine declaration
