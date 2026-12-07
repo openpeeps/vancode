@@ -651,6 +651,62 @@ proc provUnionDeps(deps: openArray[seq[int]], n: int): seq[int] =
     for d in deps[i]:
       if d notin result: result.add(d)
 
+proc divCSEOperands*(cached: CachedOps, pc: int,
+    labelForTarget: Table[int, int]): tuple[bOk: bool, bVal: int64,
+      aOk: bool, aSlot: int] =
+  ## Div-CSE operand proof: the top lane operand is a single-use PushI
+  ## constant and the second an adjacent PushL. One backward scan over
+  ## noops only; no labels in the span (no alternate entries, so stack
+  ## discipline makes these exactly the consumed operands). Anything
+  ## else fails open to today's lanes.
+  result = (false, 0, false, -1)
+  var q = pc - 1
+  while q >= 0 and cached.opcodes[q] == opcNoop: dec q
+  if q < 0 or cached.opcodes[q] != opcPushI: return
+  let bv = cached.getArg1Int(q)
+  var q2 = q - 1
+  while q2 >= 0 and cached.opcodes[q2] == opcNoop: dec q2
+  if q2 < 0 or cached.opcodes[q2] != opcPushL: return
+  for t in q2 .. pc:
+    if t in labelForTarget: return
+  result = (true, bv, true, cached.getArg1Int(q2).int)
+
+proc divCSECallerArg*(cached: CachedOps, pc: int,
+    labelForTarget: Table[int, int]): tuple[ok: bool, slot: int] =
+  ## Div-CSE caller-side proof: the top stack operand was pushed by an
+  ## adjacent PushL (single-use by stack discipline). Used to identify
+  ## which caller slot an inlined call's argument came from (the inline
+  ## entry flush makes the memory top authoritative).
+  result = (false, -1)
+  var q = pc - 1
+  while q >= 0 and cached.opcodes[q] == opcNoop: dec q
+  if q < 0 or cached.opcodes[q] != opcPushL: return
+  for t in q .. pc:
+    if t in labelForTarget: return
+  result = (true, cached.getArg1Int(q).int)
+
+proc cseDivRangeOk*(cached: CachedOps,
+    labelForTarget: Table[int, int],
+    defPc, usePc, slot: int): bool =
+  ## Div-CSE range proof: the span (defPc, usePc) is entry-clean (no
+  ## labels, so no path bypasses the def) and value-clean (no writes
+  ## to slot, no calls, no returns, so the spilled value stays valid).
+  ## Endpoints are excluded: defPc is the inlined call itself and usePc
+  ## is covered by the operand back-scan (which fails a labeled use).
+  ## Jump sites need no separate check: any jump landing in the span
+  ## lands on a label, which fails the span.
+  result = false
+  if defPc < 0 or usePc <= defPc + 1: return
+  for t in defPc + 1 ..< usePc:
+    if t in labelForTarget: return
+    case cached.opcodes[t]
+    of opcPopL, opcIncL, opcDecL:
+      if cached.getArg1Int(t).int == slot: return
+    of opcCallD, opcReturnVal, opcReturnVoid, opcHalt:
+      return
+    else: discard
+  result = true
+
 proc compileProcNim*(vm: Vm, theProc: Proc,
     isMain = false, forceBox = false, forceGuarded = false): ForeignProc =
   ## Method-at-a-time compile. With `forceBox = false` (first attempt)
@@ -683,6 +739,14 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
 
   var jit = initNimJit()
   var selfHoles: seq[int] = @[]
+  var divCSEDefValid = false
+    ## Div-CSE: an inlined div on (param slot, const) dominates a later
+    ## direct div on the same slot and const; divCSESpill holds a copy
+    ## of its result. First record wins per compile (fail-open).
+  var divCSESlot = -1
+  var divCSEConst = 0'i64
+  var divCSESpill = -1
+  var divCSEDefPc = -1
   var rawFloatSlots = initTable[int, bool]()
     ## Slots holding raw float bits this attempt (every pop was float).
   var sawRiskyUnknown = false
@@ -2386,7 +2450,59 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                       "jsGt", "jsgt"]
                     let outEncArith: ProvEnc =
                       if isCmpArith: peInt else: peFloat
-                    if untaggedSite and bothFloatArith:
+                    # Div-CSE use: this div is identical to the inlined
+                    # one recorded above (same slot, same const, clean
+                    # span); reuse its spilled result instead of running
+                    # the lane. Same abstract post-state as the guarded
+                    # lane: one result slot on the memory top, depth -1,
+                    # skFloat raw with no deps (spill holds raw bits by
+                    # construction, like a guarded lane's output).
+                    var divCSEUse = false
+                    if dlOp == 2 and divCSEDefValid:
+                      let usp = divCSEOperands(cached, pc,
+                        labelForTarget)
+                      if usp.bOk and usp.bVal == divCSEConst and
+                          usp.aOk and usp.aSlot == divCSESlot and
+                          cseDivRangeOk(cached, labelForTarget,
+                            divCSEDefPc, pc, divCSESlot):
+                        divCSEUse = true
+                        when defined(vancodeJitLog):
+                          stderr.writeLine("[jit] divCSE use pc=", pc,
+                            " slot=", divCSESlot)
+                    if divCSEUse:
+                      let cseDispUse = divCSESpill * 8
+                      when defined(amd64):
+                        if tosLive:
+                          dynasm jit.a:
+                            arch x64
+                            add rsp, 8
+                            movsd xmm0, [rbx + cseDispUse]
+                            sub rsp, 8
+                            movsd [rsp], xmm0
+                        else:
+                          dynasm jit.a:
+                            arch x64
+                            add rsp, 16
+                            movsd xmm0, [rbx + cseDispUse]
+                            sub rsp, 8
+                            movsd [rsp], xmm0
+                      else:
+                        # ARM64 operand slots are 16 bytes; drop one or
+                        # two slots, then push the spilled double.
+                        if tosLive:
+                          dynasm jit.a:
+                            arch aarch64
+                            add sp, sp, 16
+                            ldr x9, [x19, cseDispUse]
+                            str x9, [sp, -16], pre
+                        else:
+                          dynasm jit.a:
+                            arch aarch64
+                            add sp, sp, 32
+                            ldr x9, [x19, cseDispUse]
+                            str x9, [sp, -16], pre
+                      provPushE(true, outEncArith, @[])
+                    elif untaggedSite and bothFloatArith:
                       if tosLive:
                         ntosFlush(jit.a)
                         tosLive = false
@@ -2769,6 +2885,55 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                             else: 4
                           emitDynFloatLane(jit.a, ibOp, ibFn.fn,
                             ibKinds[0] or (ibKinds[1] shl 8), pc, "i" & $cpc)
+                          # Div-CSE def: an inlined div on (param slot,
+                          # const) whose result a later direct div can
+                          # reuse. Caller TOS was flushed at inline entry
+                          # (B2), so the adjacent caller pushL is the true
+                          # memory top. First record wins; fail open.
+                          var divCSEStored = false
+                          if ibOp == 2 and not divCSEDefValid and
+                              callee.nArgs == 1:
+                            let dsp = divCSEOperands(cCached, cpc,
+                              labelForTarget)
+                            if dsp.bOk and dsp.aOk and dsp.aSlot == 0:
+                              var dspBodyClean = true
+                              for wpc in cStart ..< cpc:
+                                if cCached.opcodes[wpc] in {opcPopL,
+                                    opcIncL, opcDecL} and
+                                    cCached.getArg1Int(wpc).int == 0:
+                                  dspBodyClean = false
+                                  break
+                              if dspBodyClean:
+                                let dspCaller = divCSECallerArg(
+                                  cached, pc, labelForTarget)
+                                if dspCaller.ok:
+                                  divCSEDefValid = true
+                                  divCSESlot = dspCaller.slot
+                                  divCSEConst = dsp.bVal
+                                  divCSESpill = inlineHigh
+                                  inc inlineHigh
+                                  divCSEDefPc = pc
+                                  divCSEStored = true
+                                  when defined(vancodeJitLog):
+                                    stderr.writeLine(
+                                      "[jit] divCSE def pc=", pc,
+                                      " slot=", divCSESlot,
+                                      " const=", divCSEConst,
+                                      " spill=", divCSESpill)
+                          if divCSEStored:
+                            # Result is on the memory top (both backends);
+                            # keep a copy in the reserved spill slot.
+                            let cseDispDef = divCSESpill * 8
+                            when defined(amd64):
+                              dynasm jit.a:
+                                arch x64
+                                movsd xmm0, [rsp]
+                                movsd [rbx + cseDispDef], xmm0
+                            else:
+                              dynasm jit.a:
+                                arch aarch64
+                                ldr x9, [sp]
+                                str x9, [x19, cseDispDef]
                           dec stackDepth
                         elif ibN == 2:
                           if hasBackEdge and not forceBox and
