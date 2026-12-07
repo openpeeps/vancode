@@ -2423,6 +2423,297 @@ proc jitNegNum*(a: int64, kind: int32): int64 {.cdecl, exportc.} =
   ## same), so int/bool/float/any operand kinds are all exact here.
   result = cast[int64](-jitNumCoerce(a, kind))
 
+proc emitRawFloatLane*(a: var Assembler, op: int32, aKind, bKind: int32,
+    pc: int, pcTag = "") =
+  ## Unguarded float lane (D2b): both operands are PROVEN raw (raw
+  ## int64 or raw float bits — see the trace walk's end-of-walk purity
+  ## validation, which retries guarded on any doubt). No tag/epoch
+  ## checks, no bridge, no slow path: convert-or-move each operand to
+  ## a double and run one IEEE op, pushing raw bits. Bit-identical to
+  ## the guarded lane's fast path (same conversions, same hardware
+  ## ops; NaN unordered pushes false/true directly, like the host).
+  ## aKind/bKind are exact static kinds (tyInt or tyFloat). `op`: same
+  ## numbering as `emitDynFloatLane` (0=sub, 1=mul, 2=div, 3=lt, 4=gt,
+  ## 5=add, 6=eq, 7=ne). Net stack effect -1 (pops 2, pushes 1).
+  ## Labels are pc-suffixed (`pcTag` disambiguates inlined copies).
+  let doneLbl = "rfD" & $pc & pcTag
+  let zeroLbl = "rfZ" & $pc & pcTag
+  let oneLbl = "rfO" & $pc & pcTag
+  when defined(amd64):
+    if aKind == tyInt.int32:
+      dynasm a:
+        arch x64
+        # Raw int converts exactly like the guarded lane (the walk
+        # guarantees untagged raw int64, never a ring index).
+        mov rax, [rsp + 8]
+        cvtsi2sd xmm0, rax
+    else:
+      dynasm a:
+        arch x64
+        # Raw float bits move directly (proven by the walk).
+        movsd xmm0, [rsp + 8]
+    if bKind == tyInt.int32:
+      dynasm a:
+        arch x64
+        mov rax, [rsp]
+        cvtsi2sd xmm1, rax
+    else:
+      dynasm a:
+        arch x64
+        movsd xmm1, [rsp]
+    case op
+    of 0:
+      dynasm a:
+        arch x64
+        subsd xmm0, xmm1
+        sub rsp, 8
+        movsd [rsp], xmm0
+        pop rax
+        add rsp, 16
+        push rax
+        jmp fwd(doneLbl)
+    of 1:
+      dynasm a:
+        arch x64
+        mulsd xmm0, xmm1
+        sub rsp, 8
+        movsd [rsp], xmm0
+        pop rax
+        add rsp, 16
+        push rax
+        jmp fwd(doneLbl)
+    of 2:
+      dynasm a:
+        arch x64
+        divsd xmm0, xmm1
+        sub rsp, 8
+        movsd [rsp], xmm0
+        pop rax
+        add rsp, 16
+        push rax
+        jmp fwd(doneLbl)
+    of 5:
+      dynasm a:
+        arch x64
+        addsd xmm0, xmm1
+        sub rsp, 8
+        movsd [rsp], xmm0
+        pop rax
+        add rsp, 16
+        push rax
+        jmp fwd(doneLbl)
+    of 6:
+      dynasm a:
+        arch x64
+        # Raw strict `==`: unordered (NaN) pushes false directly.
+        ucomisd xmm0, xmm1
+        jp fwd(zeroLbl)
+        sete al
+        movzx eax, al
+        add rsp, 16
+        push rax
+        jmp fwd(doneLbl)
+    of 7:
+      dynasm a:
+        arch x64
+        # Raw strict `!=`: unordered pushes true.
+        ucomisd xmm0, xmm1
+        jp fwd(oneLbl)
+        setne al
+        movzx eax, al
+        add rsp, 16
+        push rax
+        jmp fwd(doneLbl)
+    of 3:
+      dynasm a:
+        arch x64
+        # NaN is unordered: push false, like the host.
+        ucomisd xmm0, xmm1
+        jp fwd(zeroLbl)
+        setb al
+        movzx eax, al
+        add rsp, 16
+        push rax
+        jmp fwd(doneLbl)
+    else:
+      dynasm a:
+        arch x64
+        ucomisd xmm0, xmm1
+        jp fwd(zeroLbl)
+        seta al
+        movzx eax, al
+        add rsp, 16
+        push rax
+        jmp fwd(doneLbl)
+    a.localLabel(zeroLbl)
+    dynasm a:
+      arch x64
+      `xor` eax, eax
+      add rsp, 16
+      push rax
+      jmp fwd(doneLbl)
+    a.localLabel(oneLbl)
+    dynasm a:
+      arch x64
+      mov eax, 1
+      add rsp, 16
+      push rax
+      jmp fwd(doneLbl)
+    a.localLabel(doneLbl)
+  else:
+    if aKind == tyInt.int32:
+      dynasm a:
+        arch aarch64
+        # Raw int converts (16-byte operand slots).
+        ldr x9, [sp, 16]
+        scvtf d0, x9
+    else:
+      dynasm a:
+        arch aarch64
+        ldr x9, [sp, 16]
+        fmov d0, x9
+    if bKind == tyInt.int32:
+      dynasm a:
+        arch aarch64
+        ldr x9, [sp]
+        scvtf d1, x9
+    else:
+      dynasm a:
+        arch aarch64
+        ldr x9, [sp]
+        fmov d1, x9
+    case op
+    of 0:
+      dynasm a:
+        arch aarch64
+        fsub d0, d0, d1
+        fmov x9, d0
+        add sp, sp, 32
+        str x9, [sp, -16], pre
+        b fwd(doneLbl)
+    of 1:
+      dynasm a:
+        arch aarch64
+        fmul d0, d0, d1
+        fmov x9, d0
+        add sp, sp, 32
+        str x9, [sp, -16], pre
+        b fwd(doneLbl)
+    of 2:
+      dynasm a:
+        arch aarch64
+        fdiv d0, d0, d1
+        fmov x9, d0
+        add sp, sp, 32
+        str x9, [sp, -16], pre
+        b fwd(doneLbl)
+    of 5:
+      dynasm a:
+        arch aarch64
+        fadd d0, d0, d1
+        fmov x9, d0
+        add sp, sp, 32
+        str x9, [sp, -16], pre
+        b fwd(doneLbl)
+    of 6:
+      dynasm a:
+        arch aarch64
+        fcmp d0, d1
+        b.vs fwd(zeroLbl)
+        cset w9, eq
+        add sp, sp, 32
+        str x9, [sp, -16], pre
+        b fwd(doneLbl)
+    of 7:
+      dynasm a:
+        arch aarch64
+        fcmp d0, d1
+        b.vs fwd(oneLbl)
+        cset w9, ne
+        add sp, sp, 32
+        str x9, [sp, -16], pre
+        b fwd(doneLbl)
+    of 3:
+      dynasm a:
+        arch aarch64
+        fcmp d0, d1
+        b.vs fwd(zeroLbl)
+        cset w9, lt
+        add sp, sp, 32
+        str x9, [sp, -16], pre
+        b fwd(doneLbl)
+    else:
+      dynasm a:
+        arch aarch64
+        fcmp d0, d1
+        b.vs fwd(zeroLbl)
+        cset w9, gt
+        add sp, sp, 32
+        str x9, [sp, -16], pre
+        b fwd(doneLbl)
+    a.localLabel(zeroLbl)
+    dynasm a:
+      arch aarch64
+      movz x9, 0
+      add sp, sp, 32
+      str x9, [sp, -16], pre
+      b fwd(doneLbl)
+    a.localLabel(oneLbl)
+    dynasm a:
+      arch aarch64
+      movz x9, 1
+      add sp, sp, 32
+      str x9, [sp, -16], pre
+      b fwd(doneLbl)
+    a.localLabel(doneLbl)
+
+proc emitRawFloatNeg*(a: var Assembler, kind: int32) =
+  ## Unguarded unary minus (D2b): the operand is PROVEN raw (int64 or
+  ## raw float bits). No tag/epoch checks, no bridge: convert (ints)
+  ## or move (float bits) then flip the IEEE sign bit in the integer
+  ## domain (bit-exact for -0/+0/NaN payloads, unlike `0.0 - x`),
+  ## pushing raw bits. Net stack effect 0.
+  when defined(amd64):
+    if kind == tyInt.int32:
+      dynasm a:
+        arch x64
+        # Raw int converts exactly like the bridge, then the sign bit
+        # flips (same value, no call).
+        mov rax, [rsp]
+        cvtsi2sd xmm0, rax
+        movsd [rsp], xmm0
+        mov rax, [rsp]
+        mov rcx, 1
+        `shl` rcx, 63
+        `xor` rax, rcx
+        mov [rsp], rax
+    else:
+      dynasm a:
+        arch x64
+        # Proven float bits: flipping the sign bit IS IEEE negation.
+        mov rax, [rsp]
+        mov rcx, 1
+        `shl` rcx, 63
+        `xor` rax, rcx
+        mov [rsp], rax
+  else:
+    if kind == tyInt.int32:
+      dynasm a:
+        arch aarch64
+        ldr x9, [sp]
+        scvtf d0, x9
+        fneg d0, d0
+        fmov x9, d0
+        str x9, [sp]
+    else:
+      dynasm a:
+        arch aarch64
+        ldr x9, [sp]
+        fmov d0, x9
+        fneg d0, d0
+        fmov x9, d0
+        str x9, [sp]
+
 proc jitImmortalTypes*(kinds: openArray[int32]): pointer =
   ## Immortal per-`CallD`-site arg-kind array for typed native calls
   ## (mirrors `jitImmortalFloat`). Content-deduplicated; freed at

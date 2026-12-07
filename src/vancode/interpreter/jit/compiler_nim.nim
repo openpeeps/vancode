@@ -2608,6 +2608,11 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
         traceMayRoot = true
         break
     else: discard
+  # D2b force-guarded retry flag: persists across attempts (unlike the
+  # per-attempt tables above, which reset). Set once when end-of-walk
+  # validation fails; the retry emits everything guarded and skips
+  # validation, so compilation always terminates.
+  var forceGuarded = false
   while true:
     hoistSlot.clear()
     if hoistActive:
@@ -2637,6 +2642,259 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
     for k in trace.initLocalKinds:
       traceLocalTypes.add(kindFromTypeId(k))
     var needRetry = false
+    # D2b unguarded-lane proof state (reset per attempt; all inside the
+    # retry loop). Unguarded float lanes skip the tag/epoch/resolve
+    # prologue, so every value they consume must be provably raw (raw
+    # int64 or raw float bits — never a tagged ring index). Proof is by
+    # backward scan plus end-of-walk validation, with full guarded retry
+    # on any doubt:
+    # - `rawLanePcs`: trace positions that emitted allocation-free raw
+    #   producers (guarded float lanes, intrinsics, neg/floor). Their
+    #   slow paths stay raw (intrinsics) or are unreachable when the
+    #   walk proves numeric operands — never a generic bridge.
+    # - `addLanePcs`: trace positions that emitted float-add lanes.
+    #   Their slow path is the generic bridge (may tag), so the scanner
+    #   passes THROUGH them to validate their operands instead of
+    #   trusting the result.
+    # - `slotPops`: per local slot, the trace positions that pop to it
+    #   (hoisted slots are kind-checked at emission instead).
+    # - `unguardedSites`: every site emitted unguarded (emitIdx plus
+    #   operand count), validated at the end of the walk.
+    # - `skippedDiscards`: Discard pcs that emit nothing (jump-target
+    #   cleanup and void-call suppression); the scanner treats them as
+    #   no-ops, every other Discard aborts it (fail-open).
+    # `forceGuarded` (outside the loop so it persists) re-emits
+    # everything through the exact guarded paths; the retry never fails
+    # validation, so attempts terminate.
+    # laneKinds: 0 = raw-producing lane/intrinsic (guarded float lane,
+    # floor, cmp/arith intrinsics with raw results), 1 = float-add lane
+    # (transparent: its slow path is the generic bridge and may tag).
+    var laneKinds = initTable[int, int]()
+    var callNargs = initTable[int, int]()
+    var skippedDiscards = initTable[int, bool]()
+    var slotPops = initTable[int, seq[int]]()
+    var unguardedSites: seq[(int, int)] = @[]
+    var needGuardedRetry = false
+    # D2b backward scanner: resolve the top `need` operand slots of the
+    # trace position `siteIdx` to their producers, returning the local
+    # frame slots they transitively depend on (hoisted slots are
+    # established pure by emission checks plus entry re-validation, so
+    # they are accepted without recording). Fails open (`ok=false`) on
+    # anything unprovable: jumps and jump targets (control merges),
+    # returns, item/field access, tagged producers (unhoisted globals,
+    # strings, nil), generic or inlined calls, emitted discards, unknown
+    # opcodes, the lookback bound, and any depth anomaly. Raw producers
+    # (constants, static int ALU, non-add float lanes and allocation-free
+    # intrinsics, neg/floor) terminate the search: they cannot create
+    # tags, so their outputs are raw regardless of inputs. Float-add
+    # lanes are transparent (their slow path is the generic bridge, so
+    # their operands are validated instead); every other callD aborts.
+    # PushL of a loop-carried slot other than `targetSlot` aborts (its
+    # encoding is whatever the loop left); PushL of the target slot
+    # itself is the loop induction hypothesis and is skipped, as are
+    # PushL of read-only slots (validated at the end). `skipped` marks
+    # natively-emitting Discards to skip (jump-target cleanup and void
+    # call suppression both emit nothing).
+    template scanRawDeps(siteIdx, need: int): tuple[ok: bool,
+        deps: seq[int]] =
+      ## Backward scan over trace.pcs (D2b, see proof state above):
+      ## resolve the top `need` operand slots of the site at trace
+      ## position `siteIdx` to their producers. Returns ok=false
+      ## (fail open: emit guarded) on anything unprovable: jumps and
+      ## jump targets (control merges), returns, item/field access,
+      ## tagged producers (unhoisted globals, strings, nil), generic
+      ## or inlined calls, emitted discards, unknown opcodes, and the
+      ## lookback bound. Raw producers (constants, static int ALU,
+      ## non-add lanes and allocation-free intrinsics, neg/floor)
+      ## terminate the search: their outputs are raw by construction,
+      ## so inputs need no checking. Float-add lanes are transparent
+      ## (their slow path is the generic bridge, so their operands are
+      ## validated instead). PushL of a loop-carried slot fails (its
+      ## encoding is whatever the loop left); PushL of a read-only
+      ## slot records a dependency (entry-checked at the end); hoisted
+      ## globals are established pure separately and are accepted
+      ## without recording. Skipped discards are native no-ops.
+      block scanBody:
+        var scanOk = true
+        var scanNeed: seq[int] = @[]
+        for i in 1 .. need: scanNeed.add(-i)
+        var scanDeps: seq[int] = @[]
+        var sj = siteIdx - 1
+        var sGuard = 0
+        while scanNeed.len > 0:
+          inc sGuard
+          if sGuard > 512 or sj < 0:
+            scanOk = false
+            break
+          let spc = trace.pcs[sj]
+          let soc = cached.opcodes[spc]
+          if soc in {opcJumpFwd, opcJumpBack, opcJumpFwdF, opcJumpFwdT,
+              opcReturnVal, opcReturnVoid, opcHalt} or
+              spc in labelForTarget:
+            scanOk = false
+            break
+          case soc
+          of opcDiscard:
+            # Keyed by trace position (emitIdx), like the emission-side
+            # recording.
+            if sj in skippedDiscards:
+              discard
+            else:
+              # Emitted discards pop real slots (and underflow-guarded
+              # ones emit nothing at all): either way the depth model
+              # cannot stay exact, so fail open.
+              scanOk = false
+              break
+          of opcPushI, opcPushTrue, opcPushFalse, opcPushF:
+            var si = 0
+            while si < scanNeed.len:
+              if scanNeed[si] == -1: scanNeed.del(si)
+              else: inc si
+            for i in 0 ..< scanNeed.len: scanNeed[i] += 1
+          of opcPushL:
+            if -1 in scanNeed:
+              var si = 0
+              while si < scanNeed.len:
+                if scanNeed[si] == -1: scanNeed.del(si)
+                else: inc si
+              let sidx = cached.getArg1Int(spc).int
+              var sPopped = false
+              for q in 0 ..< trace.pcs.len:
+                if cached.opcodes[trace.pcs[q]] == opcPopL and
+                    cached.getArg1Int(trace.pcs[q]).int == sidx:
+                  sPopped = true
+                  break
+              if sPopped:
+                # Loop-carried source: unprovable here, fail open.
+                scanOk = false
+                break
+              scanDeps.add(sidx)
+            for i in 0 ..< scanNeed.len: scanNeed[i] += 1
+          of opcPushG:
+            if -1 in scanNeed:
+              var si = 0
+              while si < scanNeed.len:
+                if scanNeed[si] == -1: scanNeed.del(si)
+                else: inc si
+              let gnm = cached.getArg1Str(spc, cast[Chunk](trace.chunk))
+              if not hoistSlot.hasKey(gnm):
+                scanOk = false
+                break
+              # Hoisted slots are established pure (emission-checked
+              # pops plus entry re-check): no dependency recorded.
+            for i in 0 ..< scanNeed.len: scanNeed[i] += 1
+          of opcPushS, opcPushNil, opcGetI, opcSetI, opcGetF, opcSetF,
+              opcGetJ:
+            scanOk = false
+            break
+          of opcPopL, opcPopG:
+            for i in 0 ..< scanNeed.len: scanNeed[i] -= 1
+          of opcIncL, opcDecL, opcNoop:
+            discard
+          of opcAddI, opcSubI, opcMultI, opcDivI, opcModI, opcLessI,
+              opcGreaterI, opcEqI:
+            # Static binary int ALU: raw in, raw out — no tag path
+            # exists, so the output is raw regardless of inputs.
+            var si = 0
+            while si < scanNeed.len:
+              if scanNeed[si] == -1: scanNeed.del(si)
+              else: inc si
+            for i in 0 ..< scanNeed.len: scanNeed[i] += 1 - 2
+          of opcNegI, opcInvB:
+            var si = 0
+            while si < scanNeed.len:
+              if scanNeed[si] == -1: scanNeed.del(si)
+              else: inc si
+          of opcAddF, opcSubF, opcMultF, opcDivF, opcEqF, opcLessF,
+              opcGreaterF:
+            # Static float ALU in traces lowers through the guarded
+            # float lane (raw producers on all paths).
+            var si = 0
+            while si < scanNeed.len:
+              if scanNeed[si] == -1: scanNeed.del(si)
+              else: inc si
+            for i in 0 ..< scanNeed.len: scanNeed[i] += 1 - 2
+          of opcNegF:
+            var si = 0
+            while si < scanNeed.len:
+              if scanNeed[si] == -1: scanNeed.del(si)
+              else: inc si
+          of opcCallD:
+            if sj in laneKinds and laneKinds[sj] == 0:
+              # Raw lane/intrinsic: output raw by construction.
+              var si = 0
+              while si < scanNeed.len:
+                if scanNeed[si] == -1: scanNeed.del(si)
+                else: inc si
+              let nA = if sj in callNargs: callNargs[sj] else: 0
+              for i in 0 ..< scanNeed.len: scanNeed[i] += 1 - nA
+            elif sj in laneKinds:
+              # Add lane: transparent (operands validated instead).
+              var si = 0
+              while si < scanNeed.len:
+                if scanNeed[si] == -1: scanNeed.del(si)
+                else: inc si
+              let nA = if sj in callNargs: callNargs[sj] else: 2
+              for i in 0 ..< scanNeed.len: scanNeed[i] += 1 - nA
+              for k in 1 .. nA:
+                if -k notin scanNeed: scanNeed.add(-k)
+            else:
+              scanOk = false
+              break
+          else:
+            scanOk = false
+            break
+          dec sj
+        (scanOk, scanDeps)
+    template validateUnguarded(): bool =
+      ## End-of-walk D2b validation (see proof state above): every
+      ## recorded unguarded site must resolve to raw producers, and
+      ## every local slot it transitively depends on must hold raw
+      ## numerics on every lap (exact entry kind plus raw-producing
+      ## pops, verified by backward scan). Hoisted slots are
+      ## established separately (emission kind checks plus entry
+      ## re-validation) and need no check here. Any doubt returns
+      ## false and the whole trace recompiles guarded.
+      block validBody:
+        var vOk = true
+        # Entry kind helper: locals from the recording sample,
+        # hoisted from their recorded kinds.
+        for (vSite, vArity) in unguardedSites:
+          let vScan = scanRawDeps(vSite, vArity)
+          if not vScan.ok:
+            vOk = false
+            break
+          for vDep in vScan.deps:
+            if vDep >= trace.numLocals:
+              # Hoisted: established pure, nothing to do.
+              continue
+            let vEk = if vDep < trace.initLocalKinds.len:
+              trace.initLocalKinds[vDep] else: tyAny.int32
+            if vEk != tyInt.int32 and vEk != tyFloat.int32:
+              vOk = false
+              break
+            if vDep in slotPops:
+              for vPop in slotPops[vDep]:
+                let pScan = scanRawDeps(vPop, 1)
+                if not pScan.ok:
+                  vOk = false
+                  break
+                for vPD in pScan.deps:
+                  if vPD == vDep:
+                    continue
+                  if vPD in slotPops:
+                    # Loop-carried source: unprovable here.
+                    vOk = false
+                    break
+                  let vPk = if vPD < trace.initLocalKinds.len:
+                    trace.initLocalKinds[vPD] else: tyAny.int32
+                  if vPk != tyInt.int32 and vPk != tyFloat.int32:
+                    vOk = false
+                    break
+                if not vOk: break
+            if not vOk: break
+          if not vOk: break
+        vOk
     # Phi-merge snapshots for statically completed diamonds, taken at
     # each completion's branch (see completeDiamonds above). Both arms
     # must leave the branch-point state unchanged modulo the taken-path
@@ -2895,6 +3153,9 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
             of opcPopL:
               let tPopIdx = cached.getArg1Int(pc).int
               npopL(jit.a, tPopIdx)
+              # D2b: pop sites define a slot's encoding for later pushes
+              # (validated at the end of the walk).
+              slotPops.mgetOrPut(tPopIdx, @[]).add(emitIdx)
               while traceLocalTypes.len <= tPopIdx: traceLocalTypes.add(skUnknown)
               traceLocalTypes[tPopIdx] = traceTypeStack.tpop()
             of opcIncL:
@@ -2990,43 +3251,64 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
             of opcNegF:
               let tNegFK = traceTypeStack.tpop()
               traceTypeStack.tpush(skFloat)
-              nfloatNeg(jit.a, jitFloatNeg, tNegFK.kindToTypeId)
+              callNargs[emitIdx] = 1
+              if not forceGuarded and tNegFK == skFloat:
+                # D2b: proven float bits — negate the sign bit inline.
+                emitRawFloatNeg(jit.a, tyFloat.int32)
+                laneKinds[emitIdx] = 0
+                unguardedSites.add((emitIdx, 1))
+              else:
+                nfloatNeg(jit.a, jitFloatNeg, tNegFK.kindToTypeId)
+                if tNegFK == skFloat:
+                  laneKinds[emitIdx] = 0
             of opcAddF:
               let tAddFBK = traceTypeStack.tpop()
               let tAddFAK = traceTypeStack.tpop()
               traceTypeStack.tpush(skFloat)
               emitDynFloatLane(jit.a, 5, cast[pointer](jitFloatAdd),
                 tAddFAK.kindToTypeId or (tAddFBK.kindToTypeId shl 8), pc)
+              callNargs[emitIdx] = 2
+              laneKinds[emitIdx] = 0
             of opcSubF:
               let tSubFBK = traceTypeStack.tpop()
               let tSubFAK = traceTypeStack.tpop()
               traceTypeStack.tpush(skFloat)
               emitDynFloatLane(jit.a, 0, cast[pointer](jitFloatSub),
                 tSubFAK.kindToTypeId or (tSubFBK.kindToTypeId shl 8), pc)
+              callNargs[emitIdx] = 2
+              laneKinds[emitIdx] = 0
             of opcMultF:
               let tMulFBK = traceTypeStack.tpop()
               let tMulFAK = traceTypeStack.tpop()
               traceTypeStack.tpush(skFloat)
               emitDynFloatLane(jit.a, 1, cast[pointer](jitFloatMul),
                 tMulFAK.kindToTypeId or (tMulFBK.kindToTypeId shl 8), pc)
+              callNargs[emitIdx] = 2
+              laneKinds[emitIdx] = 0
             of opcDivF:
               let tDivFBK = traceTypeStack.tpop()
               let tDivFAK = traceTypeStack.tpop()
               traceTypeStack.tpush(skFloat)
               emitDynFloatLane(jit.a, 2, cast[pointer](jitFloatDiv),
                 tDivFAK.kindToTypeId or (tDivFBK.kindToTypeId shl 8), pc)
+              callNargs[emitIdx] = 2
+              laneKinds[emitIdx] = 0
             of opcEqF:
               let tEqFBK = traceTypeStack.tpop()
               let tEqFAK = traceTypeStack.tpop()
               traceTypeStack.tpush(skBool)
               emitDynFloatLane(jit.a, 6, cast[pointer](jitFloatEq),
                 tEqFAK.kindToTypeId or (tEqFBK.kindToTypeId shl 8), pc)
+              callNargs[emitIdx] = 2
+              laneKinds[emitIdx] = 0
             of opcLessF:
               let tLessFBK = traceTypeStack.tpop()
               let tLessFAK = traceTypeStack.tpop()
               traceTypeStack.tpush(skBool)
               emitDynFloatLane(jit.a, 3, cast[pointer](jitFloatLess),
                 tLessFAK.kindToTypeId or (tLessFBK.kindToTypeId shl 8), pc)
+              callNargs[emitIdx] = 2
+              laneKinds[emitIdx] = 0
             of opcGreaterF:
               let tGreaterFBK = traceTypeStack.tpop()
               let tGreaterFAK = traceTypeStack.tpop()
@@ -3034,12 +3316,16 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
               emitDynFloatLane(jit.a, 4, cast[pointer](jitFloatGreater),
                 tGreaterFAK.kindToTypeId or
                   (tGreaterFBK.kindToTypeId shl 8), pc)
+              callNargs[emitIdx] = 2
+              laneKinds[emitIdx] = 0
             of opcDiscard:
               if pc == skipDiscardAt:
                 # Void-call trailing Discard: already accounted (see above).
                 skipDiscardAt = -1
+                skippedDiscards[emitIdx] = true
               elif pc in labelForTarget:
                 discard traceTypeStack.tpop()  # jump already popped natively
+                skippedDiscards[emitIdx] = true
               else:
                 # Scope-cleanup discards pop interpreter *local* slots (their
                 # values were already consumed into the flat frame by popL);
@@ -3265,9 +3551,21 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                       dynFloatLaneKindOk(tCallArgKinds[1]) and
                       (tCallArgKinds[0] == tyFloat.int32 or
                         tCallArgKinds[1] == tyFloat.int32):
-                    emitDynAddFloatLane(jit.a, callee.bridgeFn, tCallTypes,
-                      callee.procRef, targetProc.int32,
-                      tCallArgKinds[0] or (tCallArgKinds[1] shl 8), pc)
+                    callNargs[emitIdx] = 2
+                    if not forceGuarded and tCallArgKinds[0] in
+                        {tyInt.int32, tyFloat.int32} and
+                        tCallArgKinds[1] in {tyInt.int32, tyFloat.int32}:
+                      # D2b: operands statically numeric — emit the
+                      # unguarded lane (validated at the end of the walk).
+                      emitRawFloatLane(jit.a, 5, tCallArgKinds[0],
+                        tCallArgKinds[1], pc)
+                      laneKinds[emitIdx] = 0
+                      unguardedSites.add((emitIdx, 2))
+                    else:
+                      emitDynAddFloatLane(jit.a, callee.bridgeFn, tCallTypes,
+                        callee.procRef, targetProc.int32,
+                        tCallArgKinds[0] or (tCallArgKinds[1] shl 8), pc)
+                      laneKinds[emitIdx] = 1
                     traceTypeStack.tpush(skFloat)
                     continue
                   if callee.tp.name in ["jsAdd", "jsadd",
@@ -3280,6 +3578,10 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                     emitDynIntLane(jit.a, dlCmp, dlNe, targetProc.int32,
                       callee.bridgeFn, tCallTypes, callee.procRef,
                       tCallArgKinds[0], tCallArgKinds[1], pc)
+                    callNargs[emitIdx] = 2
+                    # Int lanes can emit a tagged result on their slow
+                    # path (and the eq/ne compare consumes possibly
+                    # tagged operands), so they are not raw producers.
                     traceTypeStack.tpush(callee.tp.procResultKind)
                     continue
                   if callee.tp.name in ["jsEq", "jseq", "==",
@@ -3294,8 +3596,18 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                       cast[pointer](jitCmpNe)
                     else:
                       cast[pointer](jitCmpEq)
-                    emitDynFloatLane(jit.a, dlOp, dlFn,
-                      tCallArgKinds[0] or (tCallArgKinds[1] shl 8), pc)
+                    callNargs[emitIdx] = 2
+                    if not forceGuarded and tCallArgKinds[0] in
+                        {tyInt.int32, tyFloat.int32} and
+                        tCallArgKinds[1] in {tyInt.int32, tyFloat.int32}:
+                      emitRawFloatLane(jit.a, dlOp, tCallArgKinds[0],
+                        tCallArgKinds[1], pc)
+                      laneKinds[emitIdx] = 0
+                      unguardedSites.add((emitIdx, 2))
+                    else:
+                      emitDynFloatLane(jit.a, dlOp, dlFn,
+                        tCallArgKinds[0] or (tCallArgKinds[1] shl 8), pc)
+                      laneKinds[emitIdx] = 0
                     traceTypeStack.tpush(callee.tp.procResultKind)
                     continue
                   if callee.tp.name in ["jsSub", "jssub", "jsMul", "jsmul",
@@ -3314,8 +3626,18 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                       of "jsDiv", "jsdiv": cast[pointer](jitArithDiv)
                       of "jsLt", "jslt": cast[pointer](jitCmpLt)
                       else: cast[pointer](jitCmpGt)
-                    emitDynFloatLane(jit.a, dlOp, dlFn,
-                      tCallArgKinds[0] or (tCallArgKinds[1] shl 8), pc)
+                    callNargs[emitIdx] = 2
+                    if not forceGuarded and tCallArgKinds[0] in
+                        {tyInt.int32, tyFloat.int32} and
+                        tCallArgKinds[1] in {tyInt.int32, tyFloat.int32}:
+                      emitRawFloatLane(jit.a, dlOp, tCallArgKinds[0],
+                        tCallArgKinds[1], pc)
+                      laneKinds[emitIdx] = 0
+                      unguardedSites.add((emitIdx, 2))
+                    else:
+                      emitDynFloatLane(jit.a, dlOp, dlFn,
+                        tCallArgKinds[0] or (tCallArgKinds[1] shl 8), pc)
+                      laneKinds[emitIdx] = 0
                     if callee.tp.name in ["jsLt", "jslt", "jsGt", "jsgt"]:
                       traceTypeStack.tpush(skBool)
                     else:
@@ -3328,19 +3650,37 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                     callee.nArgs == 1 and callee.tp.name == "Math_floor" and
                     tCallArgKinds[0] in {tyInt.int32, tyFloat.int32,
                       tyAny.int32}:
+                  callNargs[emitIdx] = 1
+                  # D2b-v1 scope: there is no raw floor emitter yet, so
+                  # floor stays on the guarded lane (already allocation-
+                  # free) and only feeds the bookkeeping.
                   emitDynFloorLane(jit.a, cast[pointer](jitMathFloor),
                     tCallArgKinds[0], pc)
+                  laneKinds[emitIdx] = 0
                   traceTypeStack.tpush(skFloat)
                   continue
                 if callee.tp.kind == pkForeign and callee.hasResult:
                   let tIntr = intrinsicForCall(callee.tp.name,
                     callee.nArgs, tCallArgKinds)
                   if tIntr.ok:
-                    if callee.nArgs == 2:
+                    callNargs[emitIdx] = callee.nArgs
+                    # D2b: numeric unary/binary intrinsics (jsNeg,
+                    # jsSub/Mul/Div, cmp/math) are raw producers on
+                    # every path — `jitNumCoerce` returns raw double
+                    # bits and never a tag. Emit them unguarded when
+                    # the operands are statically numeric; `jsNeg`
+                    # gets the dedicated register lane.
+                    if not forceGuarded and callee.nArgs == 1 and
+                        callee.tp.name in ["jsNeg", "jsneg"] and
+                        tCallArgKinds[0] in {tyInt.int32, tyFloat.int32}:
+                      emitRawFloatNeg(jit.a, tCallArgKinds[0])
+                      unguardedSites.add((emitIdx, 1))
+                    elif callee.nArgs == 1:
+                      nfloatNeg(jit.a, tIntr.fn, tCallArgKinds[0])
+                    else:
                       nfloatBinop(jit.a, tIntr.fn,
                         tCallArgKinds[0] or (tCallArgKinds[1] shl 8))
-                    else:
-                      nfloatNeg(jit.a, tIntr.fn, tCallArgKinds[0])
+                    laneKinds[emitIdx] = 0
                     traceTypeStack.tpush(tIntr.resKind)
                     continue
                 # Inlined leaf user proc (monomorphic inline-cache analog
@@ -3727,6 +4067,19 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
               return nil
             discard
 
+        # D2b end-of-walk validation: every unguarded site must resolve
+        # to raw producers. Failure destroys the buffer and retries the
+        # whole trace guarded (dropping hoisting first when active — a
+        # cheaper, still-exact intermediate attempt).
+        if not forceGuarded and unguardedSites.len > 0 and
+            not validateUnguarded():
+          when defined(vancodeJitLog):
+            stderr.writeLine("[jit] trace unguarded validation failed")
+          trace.failKind = tfShape
+          jit.a.execBuf.destroy()
+          needGuardedRetry = true
+          break emitOnce
+
         ndefLabel(jit.a, 1)
         ntraceExit(jit.a)
         if needSideExit:
@@ -3767,8 +4120,24 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
         jit.a.execBuf.destroy()
         return nil
     if needRetry and hoistActive:
-      # A write site did not provably store an int: recompile the same
-      # trace with plain bridged globals instead of failing the loop.
+      # A write site did not provably store the recorded kind: recompile
+      # the same trace with plain bridged globals instead of failing the
+      # loop.
       hoistActive = false
+      continue
+    if needGuardedRetry and hoistActive:
+      # D2b validation failed while hoisting: dropping hoisting first
+      # gives the next attempt the best chance (bridged globals stay
+      # exact), then guarded as the last resort.
+      hoistActive = false
+      needGuardedRetry = false
+      continue
+    if needGuardedRetry and not forceGuarded:
+      # D2b: an unguarded site's operands could not be proven raw.
+      # Recompile the whole trace through the exact guarded paths (the
+      # retry skips unguarded emission and validation, so it always
+      # produces code).
+      forceGuarded = true
+      needGuardedRetry = false
       continue
     return result
