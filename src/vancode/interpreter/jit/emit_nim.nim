@@ -1128,6 +1128,142 @@ proc ntraceSideExit*(a: var Assembler, flagFn: pointer) =
       ldp x29, x30, [sp], 48
       ret()
 
+proc nmethodBail*(a: var Assembler, flagFn: pointer) =
+  ## D2d P1 version-loop bail: records `methodBailFlag`, then tears down
+  ## exactly like `nreturnVoid` (method frame, operand stack must be empty
+  ## at the dispatch — loop headers are stack-balanced). Cold path only,
+  ## so the bridge call cost is irrelevant. The host entry points check
+  ## the flag after the native call and run the whole proc via the
+  ## interpreter instead — exact whole-proc fallback.
+  let fnAddr = cast[int64](flagFn)
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        pop rdi
+        pop rsi
+        pop r12
+        pop rbx
+        pop rbp
+        `xor` eax, eax
+        ret()
+    else:
+      dynasm a:
+        arch x64
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        pop r12
+        pop rbx
+        pop rbp
+        `xor` eax, eax
+        ret()
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+      mov x0, 0
+      ldp x19, x20, [sp, 16]
+      ldp x29, x30, [sp], 48
+      ret()
+
+proc nmethodDispatchOneSlot*(a: var Assembler, slot: int,
+    vIntLbl, vFloatLbl, bailLbl: string) =
+  ## D2d P1 per-lap dispatch for one loop-carried slot (frame slot,
+  ## native frame must be live, operand stack empty at the header).
+  ## Routes raw ints (hi32 0 or 0xFFFFFFFF) to V_int, genuine float bits
+  ## to V_float, and live tags to BAIL (whole-proc interpreter fallback).
+  ## Sound: hi32 0/0xFFFFFFFF are never live tags (epoch 0 never issued);
+  ## anything else is tag-checked via the ring/epoch tables (a colliding
+  ## raw float only bails, never misroutes to the wrong version).
+  when defined(amd64):
+    let disp = slot * 8
+    let ringBase = jitRingBase()
+    let epochBase = jitRingEpochBase()
+    dynasm a:
+      arch x64
+      mov rax, [rbx + disp]
+      mov rcx, rax
+      `shr` rcx, 32
+      test ecx, ecx
+      jz fwd(vIntLbl)
+      cmp ecx, 4294967295
+      je fwd(vIntLbl)
+      mov ecx, eax
+      `and` ecx, jitRingMask
+      `shl` rcx, 3
+      movabs r8, ringBase
+      add r8, rcx
+      mov r9, [r8]
+      `shr` rcx, 1
+      movabs r8, epochBase
+      add r8, rcx
+      cmp [r8], eax
+      jne fwd(vFloatLbl)
+      test r9, r9
+      jz fwd(bailLbl)
+      jmp fwd(bailLbl)
+  else:
+    let disp = slot * 8
+    let ringBase = jitRingBase()
+    let epochBase = jitRingEpochBase()
+    let rb0 = int(cast[uint64](ringBase) and 0xFFFF'u64)
+    let rb1 = int((cast[uint64](ringBase) shr 16) and 0xFFFF'u64)
+    let rb2 = int((cast[uint64](ringBase) shr 32) and 0xFFFF'u64)
+    let rb3 = int((cast[uint64](ringBase) shr 48) and 0xFFFF'u64)
+    let eb0 = int(cast[uint64](epochBase) and 0xFFFF'u64)
+    let eb1 = int((cast[uint64](epochBase) shr 16) and 0xFFFF'u64)
+    let eb2 = int((cast[uint64](epochBase) shr 32) and 0xFFFF'u64)
+    let eb3 = int((cast[uint64](epochBase) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      ldr x9, [x19, disp]
+      lsr x10, x9, 32
+      cbz x10, fwd(vIntLbl)
+      movz x11, 0xffff
+      movk x11, 0xffff, lsl, 16
+      cmp w10, w11
+      b.eq fwd(vIntLbl)
+      `and` x12, x9, jitRingMask
+      lsl x12, x12, 3
+      movz x13, rb0
+      movk x13, rb1, lsl, 16
+      movk x13, rb2, lsl, 32
+      movk x13, rb3, lsl, 48
+      add x13, x13, x12
+      ldr x14, [x13]
+      lsr x12, x12, 1
+      movz x13, eb0
+      movk x13, eb1, lsl, 16
+      movk x13, eb2, lsl, 32
+      movk x13, eb3, lsl, 48
+      add x13, x13, x12
+      ldr w15, [x13]
+      cmp w15, w10
+      b.ne fwd(vFloatLbl)
+      cbz x14, fwd(bailLbl)
+      b fwd(bailLbl)
+
 proc ntraceKindGuard*(a: var Assembler, slot: int, wantBool: bool,
     sideLbl, tag: string) =
   ## Back-edge kind guard for one loop-carried slot. Int slots pass

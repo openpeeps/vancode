@@ -2084,6 +2084,18 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
             var flatArgs = newSeq[int64](needArgs)
             fillFlat(flatArgs)
             resultI = fn(addr flatArgs[0], p.paramCount)
+          # D2d P1 whole-proc bail: versioned dispatch saw a tagged seed.
+          # Fall back to interpreting the callee (same as the pkNative
+          # path below: keep the stored frame, switch chunks).
+          if methodBailFlag:
+            methodBailFlag = false
+            currentChunk = p.chunk
+            let siteOpsB = co.callSites[pcIdx].calleeOps
+            cached = if siteOpsB != nil: siteOpsB
+                     else: vm.getCachedOps(currentChunk)
+            co = cached
+            pcIdx = 0
+            continue
           restoreFrame()
           if p.hasResult:
             if p.jitReturnBool:

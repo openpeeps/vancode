@@ -17,7 +17,7 @@ import ./compiler_bridge, ./emit_nim, ./host_emit
 import ./trace_types, ./trace_cache, ./jit_layout
 import ../[vm, value, chunk]
 
-type RetryGuarded* = object of CatchableError
+type RetryGuarded* = object of VmControlError
   ## Control flow for the method compiler's D2c provenance retry: the
   ## walk emitted unguarded lanes optimistically, but the end-of-walk
   ## validation could not prove every writer of a depended-on slot raw
@@ -25,7 +25,7 @@ type RetryGuarded* = object of CatchableError
   ## recompiles with guarded lanes — strictly more conservative, so the
   ## retry never raises this again.
 
-type RetryBoxed* = object of CatchableError
+type RetryBoxed* = object of VmControlError
   ## Control flow for the method compiler's raw-float retry: loop-carried
   ## floats compile unboxed (raw bits, no per-lap root) when every pop to
   ## the slot is float and no unknown-kind generic consumer can observe
@@ -280,6 +280,9 @@ proc intrinsicForCall*(name: string, nArgs: int,
       return
   result = (true, ib.fn, ib.resKind)
 
+const versionMaxBody* = 64
+  ## D2d P1 code-growth cap: versioned bodies duplicate H..B.
+
 proc maxLocalFor*(cached: CachedOps, paramCount: int): int =
   ## Highest local slot index + 1 over the op stream (frame width).
   result = paramCount
@@ -368,6 +371,13 @@ proc publishNimCode(theProc: Proc, codeBuf: ExecutableBuffer,
         smallBuf[0] = args[0].intVal
       type JitFn = proc (flatArgs: ptr int64, argc: int): int64 {.cdecl.}
       let resultI = cast[JitFn](localFn)(addr smallBuf[0], argc)
+      # D2d P1 whole-proc bail: versioned dispatch saw a tagged seed.
+      # Re-run the whole proc via the interpreter — exact.
+      if methodBailFlag:
+        methodBailFlag = false
+        var gargs = newSeq[Value](argc)
+        for gq in 0 ..< argc: gargs[gq] = args[gq]
+        return interpretProcChunk(tp, gargs)
       for i in 0 ..< min(argc, localMaxLocal):
         if args[i].typeId == tyInt:
           args[i].intVal = smallBuf[i]
@@ -402,6 +412,12 @@ proc publishNimCode(theProc: Proc, codeBuf: ExecutableBuffer,
       flatLocals[0] = args[0].intVal
     type JitFn = proc (flatArgs: ptr int64, argc: int): int64 {.cdecl.}
     let resultI = cast[JitFn](localFn)(addr flatLocals[0], argc)
+    # D2d P1 whole-proc bail (big-frame path): see the small-frame hook.
+    if methodBailFlag:
+      methodBailFlag = false
+      var gargs = newSeq[Value](argc)
+      for gq in 0 ..< argc: gargs[gq] = args[gq]
+      return interpretProcChunk(tp, gargs)
     for i in 0 ..< min(argc, localMaxLocal):
       if args[i].typeId == tyInt:
         args[i].intVal = flatLocals[i]
@@ -496,20 +512,111 @@ proc resolveCallTargetTrace(vm: Vm, trace: TraceBuffer, cached: CachedOps,
       result.bridgeFn = cast[pointer](jitCallProcBridgeFlatProc)
       result.procRef = cast[pointer](tp)
 
-type ProvVal* = tuple[raw: bool, deps: seq[int]]
+proc versionCallAllowed*(vm: Vm, theProc: Proc, cached: CachedOps,
+    pc: int): bool =
+  ## D2d P1 eligibility for a CallD inside a version candidate body:
+  ## foreign lane/intrinsic hosts or inlinable native leafs.
+  let tgt = cached.arg2[pc].int
+  let cal = resolveCallTarget(vm, theProc, cached, pc, tgt)
+  if cal.tp != nil and cal.tp.kind == pkForeign:
+    let nm = cal.tp.name
+    if nm in ["jsAdd", "jsadd", "jsSub", "jssub", "jsMul", "jsmul",
+        "jsDiv", "jsdiv", "jsMod", "jsmod", "jsEq", "jseq", "==",
+        "jsNe", "jsne", "!=", "jsLt", "jslt", "jsLe", "jsle",
+        "jsGt", "jsgt", "jsGe", "jsge", "Math_floor", "Math_ceil",
+        "Math_trunc", "Math_abs", "Math_sqrt", "jsNeg", "jsneg"]:
+      return true
+    return false
+  if cal.tp != nil and cal.tp.kind == pkNative and cal.tp.chunk != nil:
+    if tgt == theProc.procId: return false
+    let cCached = vm.getCachedOps(cal.tp.chunk)
+    if cCached == nil: return false
+    let cOps = cCached.opcodes
+    let cCount = cOps.len
+    if cCount < 2 or cCount > maxInlineOps: return false
+    var cEnd = cCount
+    while cEnd > 0 and cOps[cEnd-1] in {opcDiscard, opcNoop}: dec cEnd
+    var cFirstRet = -1
+    for cpc in 0 ..< cEnd:
+      if cOps[cpc] in {opcReturnVal, opcReturnVoid}:
+        cFirstRet = cpc; break
+    if cFirstRet < 0: return false
+    var cStart = 0
+    if cCount >= 2 and cOps[0] in {opcPushS, opcPushI, opcPushF,
+        opcPushTrue, opcPushFalse, opcPushNil} and cOps[1] == opcPopL:
+      cStart = 2
+    for cpc in cStart ..< cFirstRet:
+      if cOps[cpc] in inlineLeafOps: continue
+      if cOps[cpc] == opcCallD:
+        let ibTgt = cCached.arg2[cpc].int
+        var ibCal = resolveCallTarget(vm, theProc, cCached, cpc, ibTgt)
+        if ibCal.tp == nil or ibCal.tp.kind != pkForeign: return false
+        if intrinsicBridgeFor(ibCal.tp.name).fn == nil: return false
+        continue
+      return false
+    return true
+  false
+
+proc findVersionLoop*(cached: CachedOps, jtTargets: seq[int],
+    emitStart, emitEnd, opCount: int): tuple[H, B: int] =
+  ## D2d P1 structural candidate: single JumpBack loop, body <= cap.
+  ## P1 KILLED (banked P0): versioning with mixed-direct reached only
+  ## 0.31s vs 0.33s baseline (need <=0.22s), far from the 0.15s goal.
+  ## The remaining 2x needs a different approach (see plan kill criteria:
+  ## re-profile before P2; possibly a separate method-loop trace instead
+  ## of versioning). Disabled to keep P0 (enc + float-direct) clean with
+  ## no dispatch/bail overhead: float_math 0.02s (was 0.03s), collatz
+  ## unchanged 0.33s, all differentials MATCH.
+  result = (-1, -1)
+  return
+  var backs: seq[(int, int)] = @[]
+  for pc in emitStart ..< emitEnd:
+    if cached.opcodes[pc] == opcJumpBack:
+      let tgt = jtTargets[pc]
+      if tgt >= emitStart and tgt < pc and tgt < emitEnd:
+        if pc - tgt + 1 <= versionMaxBody:
+          backs.add((tgt, pc))
+  if backs.len != 1: return
+  let (H, B) = backs[0]
+  for pc in H ..< B:
+    if cached.opcodes[pc] == opcJumpBack: return (-1, -1)
+  result = (H, B)
+
+type ProvEnc* = enum peInt, peFloat, peEither, peInvalid
+  ## D2d P0 encoding lattice: per-operand / per-slot raw encoding.
+  ## peInt = only raw ints (incl. bools 0/1); peFloat = only raw float bits;
+  ## peEither = mixed raw int+float (needs discriminator); peInvalid = any
+  ## tag-capable / unknown (fail open to guarded lanes).
+
+proc encJoin(a, b: ProvEnc): ProvEnc {.inline.} =
+  if a == peInvalid or b == peInvalid: peInvalid
+  elif a == b: a
+  elif a == peEither or b == peEither:
+    if a == peInvalid or b == peInvalid: peInvalid else: peEither
+  elif (a == peInt and b == peFloat) or (a == peFloat and b == peInt):
+    peEither
+  else: peInvalid
+
+type ProvVal* = tuple[raw: bool, enc: ProvEnc, deps: seq[int]]
   ## D2c: one operand's provenance — provably untagged, and the frame
-  ## slots it transitively came from.
+  ## slots it transitively came from. D2d P0 adds `enc` (int/float/either/
+  ## invalid) for kind-direct lanes; `raw` keeps the original D2c meaning.
+
+proc mkProv(rawv: bool, enc: ProvEnc, deps: seq[int]): ProvVal {.inline.} =
+  (raw: rawv, enc: enc, deps: deps)
 
 proc mkProv(rawv: bool, deps: seq[int]): ProvVal {.inline.} =
-  (raw: rawv, deps: deps)
+  (raw: rawv, enc: if rawv: peEither else: peInvalid, deps: deps)
 
 proc provStackEq(a, b: openArray[ProvVal]): bool =
   ## D2c: two provenance stacks describe the same operand contract (same
   ## length, same per-operand rawness and same dependency sets). Deps
   ## compare as sets: the contract is "these slots are globally raw".
+  ## D2d P0 also requires the same encoding lattice value.
   if a.len != b.len: return false
   for i in 0 ..< a.len:
     if a[i].raw != b[i].raw: return false
+    if a[i].enc != b[i].enc: return false
     if a[i].deps.len != b[i].deps.len: return false
     for d in a[i].deps:
       if d notin b[i].deps: return false
@@ -520,6 +627,23 @@ proc provAllRaw(prov: openArray[bool], n: int): bool {.inline.} =
   for i in 0 ..< min(n, prov.len):
     if not prov[i]: return false
   min(n, prov.len) == n
+
+proc provAllFloat(encs: openArray[ProvEnc], n: int): bool {.inline.} =
+  ## D2d P0: true when the first `n` operands are all proven float bits.
+  for i in 0 ..< min(n, encs.len):
+    if encs[i] != peFloat: return false
+  min(n, encs.len) == n
+
+proc provAllProven(encs: openArray[ProvEnc], n: int): bool {.inline.} =
+  ## D2d P1: true when the first `n` operands are all proven Int/Float
+  ## (no Either/Invalid) — kind-direct (no discriminator) is sound,
+  ## with Float->move and Int->convert. Int constants have no deps, so
+  ## the existing all-Float-deps validation still holds for the common
+  ## Float+Int-constant shape; Float+Int-slot shapes fail open to
+  ## guarded (safe).
+  for i in 0 ..< min(n, encs.len):
+    if encs[i] != peFloat and encs[i] != peInt: return false
+  min(n, encs.len) == n
 
 proc provUnionDeps(deps: openArray[seq[int]], n: int): seq[int] =
   ## D2c: union of the slot dependencies of the first `n` operands.
@@ -844,13 +968,20 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
     # so a missed update can only lose an opportunity, never invent one.
     var provStack: seq[ProvVal] = @[]
     var provSlot = initTable[int, bool]()
+    var provSlotEnc = initTable[int, ProvEnc]()
+      ## D2d P0: per-slot encoding join (Int-only / Float-only / Either /
+      ## Invalid). Join is a must-analysis: unseen writes are Invalid.
     var provFalseWrite = initTable[int, bool]()
     var ungDeps: seq[int] = @[]
     var hadUnguarded = false
+    var ungFloatDeps: seq[int] = @[]
+    var hadFloatDirect = false
     var paramRaw: seq[bool] = @[]
       ## Per-parameter raw-ness at native entry (D2c): declared numeric
       ## kinds pack raw by convention, and a guarded-int param is checked
       ## by the host entry guards. Used by `PushS` (the param push).
+    var paramEnc: seq[ProvEnc] = @[]
+      ## D2d P0: per-parameter encoding at native entry.
     var joinProv = initTable[int, seq[ProvVal]]()
       ## Operand-stack provenance arriving at each forward-jump target,
       ## recorded when the jump is emitted. A label keeps the current
@@ -864,16 +995,51 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
     # the host entry guards and reuses frames through paths this proof
     # does not model (see `hasSelfCall`).
     let canUnguard = not forceBox and not forceGuarded and not hasSelfCall
-    template provInvalid(): ProvVal = mkProv(false, @[])
+    # D2d P1 versioning state: single-version fast path when verH < 0.
+    # Structural candidate (H,B) is found here (no walk yet); the mixed-
+    # slot decision happens after the preheader pass, when header encs
+    # are known. Version labels are allocated here (using nextLabel) so
+    # the preheader pass can already reserve the dispatch label (base).
+    var verH = -1
+    var verB = -1
+    var verMode = 0
+      ## 0 = base (preheader/postloop/single), 1 = V_int body, 2 = V_float.
+    var labelVInt = initTable[int, int]()
+    var labelVFloat = initTable[int, int]()
+    var vIntEntry = -1
+    var vFloatEntry = -1
+    var bailLblNum = -1
+    var verMixedSlot = -1
+    template hasLbl(pc: int): bool =
+      if verMode == 1:
+        if pc >= verH and pc <= verB: labelVInt.hasKey(pc)
+        else: labelForTarget.hasKey(pc)
+      elif verMode == 2:
+        if pc >= verH and pc <= verB: labelVFloat.hasKey(pc)
+        else: labelForTarget.hasKey(pc)
+      else: labelForTarget.hasKey(pc)
+    template getLbl(pc: int): int =
+      if verMode == 1:
+        if pc >= verH and pc <= verB and labelVInt.hasKey(pc): labelVInt[pc]
+        else: labelForTarget.getOrDefault(pc, 0)
+      elif verMode == 2:
+        if pc >= verH and pc <= verB and labelVFloat.hasKey(pc): labelVFloat[pc]
+        else: labelForTarget.getOrDefault(pc, 0)
+      else: labelForTarget.getOrDefault(pc, 0)
+    template hasTgt(tgt: int): bool = hasLbl(tgt)
+    template getTgt(tgt: int): int = getLbl(tgt)
+    template provInvalid(): ProvVal = mkProv(false, peInvalid, @[])
     template provInvalidateAll() =
       if canUnguard:
-        for pi in 0 ..< provStack.len: provStack[pi] = mkProv(false, @[])
+        for pi in 0 ..< provStack.len: provStack[pi] = mkProv(false, peInvalid, @[])
     template provSync() =
       if canUnguard:
         while provStack.len < typeStack.len: provStack.add(provInvalid())
         if provStack.len > typeStack.len: provStack.setLen(typeStack.len)
     template provPush(raw: bool, deps: seq[int]) =
-      if canUnguard: provStack.add(mkProv(raw, deps))
+      if canUnguard: provStack.add(mkProv(raw, if raw: peEither else: peInvalid, deps))
+    template provPushE(raw: bool, enc: ProvEnc, deps: seq[int]) =
+      if canUnguard: provStack.add(mkProv(raw, enc, deps))
     template provPushInv() =
       if canUnguard: provStack.add(provInvalid())
     template provPop(): ProvVal =
@@ -881,15 +1047,44 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
       else: provInvalid()
     template provSlotGet(s: int): bool =
       canUnguard and provSlot.getOrDefault(s, true)
+    template provSlotGetEnc(s: int): ProvEnc =
+      if not canUnguard: peInvalid
+      elif provSlotEnc.hasKey(s): provSlotEnc[s]
+      elif provSlot.hasKey(s):
+        if not provSlot[s]: peInvalid else: peEither
+      else: peInvalid
     template provSlotSet(s: int, raw: bool) =
       if canUnguard:
         provSlot[s] = raw
         if not raw: provFalseWrite[s] = true
+        # Legacy raw-only write: encoding becomes Invalid unless raw
+        # (conservative Either). Callers with precise enc use provSlotSetE.
+        if not raw:
+          provSlotEnc[s] = peInvalid
+        elif not provSlotEnc.hasKey(s):
+          provSlotEnc[s] = peEither
+    template provSlotSetE(s: int, raw: bool, enc: ProvEnc) =
+      if canUnguard:
+        provSlot[s] = raw
+        if not raw: provFalseWrite[s] = true
+        if not provSlotEnc.hasKey(s):
+          provSlotEnc[s] = enc
+        else:
+          provSlotEnc[s] = encJoin(provSlotEnc[s], enc)
+        if not raw:
+          provSlotEnc[s] = peInvalid
     template provRecord(deps: seq[int]) =
       if canUnguard:
         hadUnguarded = true
         for pd in deps:
           if pd notin ungDeps: ungDeps.add(pd)
+    template provRecordFloat(deps: seq[int]) =
+      if canUnguard:
+        hadFloatDirect = true
+        hadUnguarded = true
+        for pd in deps:
+          if pd notin ungDeps: ungDeps.add(pd)
+          if pd notin ungFloatDeps: ungFloatDeps.add(pd)
     if canUnguard:
       # Params: declared numeric kinds are raw by the packer convention;
       # guarded ints are raw by the host entry guards; everything else
@@ -901,1654 +1096,2251 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
         paramRaw.add(prow)
         provSlot[i] = prow
         if not prow: provFalseWrite[i] = true
+        let penc: ProvEnc =
+          if k == tyFloat.int32: peFloat
+          elif k in {tyInt.int32, tyBool.int32}: peInt
+          else: peInvalid
+        paramEnc.add(penc)
+        provSlotEnc[i] = penc
+        if not prow: provSlotEnc[i] = peInvalid
 
-    for pc in emitStart ..< emitEnd:
-      let oc = cached.opcodes[pc]
-
-      # Phi-merge validation for statically recognized diamonds: snapshot
-      # the branch state at each branch; at each taken arm, save the
-      # fall-through end state and restart the arm from the branch state
-      # minus the consumed condition; at the join both arm ends must
-      # match, or the proc falls back to the interpreter instead of
-      # running one path under the other's types. Each step verifies the
-      # top frame belongs to its triple so disorder fails safe.
-      for (mBr, mBnd, mRjn) in dmTriples:
-        if pc == mRjn and mBnd < mRjn:
-          if dmSnaps.len == 0 or dmSnaps[^1].branch != mBr or
-              dmSnaps[^1].rejoin != mRjn:
-            jit.a.execBuf.destroy()
-            return nil
-          let snR = dmSnaps.pop()
-          if typeStack.len != snR.armLen or typeStack != snR.armKinds:
-            jit.a.execBuf.destroy()
-            return nil
-          if not dmLocalsEq(localTypes, snR.armLocals) or
-              not dmBoxedEq(snR.armBoxed, boxedKinds):
-            jit.a.execBuf.destroy()
-            return nil
-      for (mBr, mBnd, mRjn) in dmTriples:
-        if pc == mBr:
-          dmSnaps.add((mBr, typeStack.len, typeStack[0..^1],
-            localTypes[0..^1], dmBoxedSnap(boxedKinds), mRjn,
-            -1, @[], @[], @[]))
-      for (mBr, mBnd, mRjn) in dmTriples:
-        if pc == mBnd:
-          if dmSnaps.len == 0 or dmSnaps[^1].branch != mBr or
-              dmSnaps[^1].rejoin != mRjn:
-            jit.a.execBuf.destroy()
-            return nil
-          # Save the fall-through end state, then restart the taken arm
-          # from the branch state minus the consumed condition.
-          var snA = dmSnaps.pop()
-          snA.armLen = typeStack.len
-          snA.armKinds = typeStack[0..^1]
-          snA.armLocals = localTypes[0..^1]
-          snA.armBoxed = dmBoxedSnap(boxedKinds)
-          dmSnaps.add(snA)
-          if snA.depth < 1:
-            jit.a.execBuf.destroy()
-            return nil
-          stackDepth = snA.depth - 1
-          typeStack = snA.kinds[0 ..< snA.depth - 1]
-          localTypes = snA.locals[0..^1]
+    type VerPass = tuple[lo, hi: int, mode: int]
+    var verPasses: seq[VerPass] = @[(emitStart, emitEnd, 0)]
+    # D2d P1 structural candidate (no walk yet): single JumpBack loop,
+    # no tag ops/calls/jumps/returns/diamond straddles. Full mixed-slot
+    # decision happens after the preheader pass (header encs known).
+    block verStruct:
+      if not canUnguard: break verStruct
+      let (sh, sb) = findVersionLoop(cached, jtTargets, emitStart, emitEnd, opCount)
+      if sh < 0: break verStruct
+      # Tag-capable / return ops inside the body fail open.
+      var okStruct = true
+      for pc in sh .. sb:
+        let ocb = cached.opcodes[pc]
+        if ocb in {opcPushG, opcPopG, opcGetI, opcSetI, opcGetF, opcSetF,
+            opcPushS, opcPushNil, opcReturnVal, opcReturnVoid, opcHalt}:
+          okStruct = false; break
+        if ocb == opcCallD and not versionCallAllowed(vm, theProc, cached, pc):
+          okStruct = false; break
+      if not okStruct: break verStruct
+      # Jumps: intra-body targets inside H..B, exits to >B only.
+      for pc in sh .. sb:
+        let ocb = cached.opcodes[pc]
+        if ocb in {opcJumpFwd, opcJumpFwdF, opcJumpFwdT}:
+          let tgt = jtTargets[pc]
+          if tgt < 0 or tgt >= opCount:
+            okStruct = false; break
+          if tgt >= sh and tgt <= sb: continue
+          if tgt > sb and tgt < emitEnd: continue
+          okStruct = false; break
+      if not okStruct: break verStruct
+      # Diamonds must not straddle preheader/body/postloop.
+      for (dbr, dbnd, drjn) in dmTriples:
+        let inPre = dbr >= emitStart and drjn < sh
+        let inBody = dbr >= sh and drjn <= sb
+        let inPost = dbr > sb and drjn < emitEnd
+        if not (inPre or inBody or inPost):
+          okStruct = false; break
+      if not okStruct: break verStruct
+      verH = sh; verB = sb
+      when defined(vancodeJitLog):
+        stderr.writeLine("[jit] version structural candidate ", theProc.name,
+          " H=", verH, " B=", verB)
+      # Reserve version labels for every base target inside the body.
+      for pc in verH .. verB:
+        if labelForTarget.hasKey(pc):
+          labelVInt[pc] = nextLabel; inc nextLabel
+          labelVFloat[pc] = nextLabel; inc nextLabel
+      vIntEntry = nextLabel; inc nextLabel
+      vFloatEntry = nextLabel; inc nextLabel
+      bailLblNum = nextLabel; inc nextLabel
+      # Split the single walk into preheader + rest (no resets yet —
+      # identical behavior, verifies the pass driver).
+      if verH > emitStart and verH < emitEnd:
+        verPasses = @[(emitStart, verH, 0), (verH, emitEnd, 0)]
+    # D2d P1 header snapshot (captured after the preheader pass when
+    # restructuring for versioning; unused for the single-version fast
+    # path, which keeps today's continuous state).
+    var hdrTypeStack: seq[SlotKind] = @[]
+    var hdrLocalTypes: seq[SlotKind] = @[]
+    var hdrBoxedKinds = initTable[int, SlotKind]()
+    var hdrRawFloats = initTable[int, bool]()
+    var hdrStackDepth = 0
+    var hdrTosLive = false
+    var hdrProvStack: seq[ProvVal] = @[]
+    var hdrProvSlot = initTable[int, bool]()
+    var hdrProvSlotEnc = initTable[int, ProvEnc]()
+    var verPassIx = 0
+    while verPassIx < verPasses.len:
+      let passLo = verPasses[verPassIx].lo
+      let passHi = verPasses[verPassIx].hi
+      verMode = verPasses[verPassIx].mode
+      # D2d P1 per-pass reset for versioned bodies (VInt/VFloat/postloop).
+      # Single-version passes (verMixedSlot < 0) keep today's continuous
+      # state (no reset, identical behavior).
+      if verH >= 0 and verMixedSlot >= 0 and verPassIx > 0:
+        if verMode == 1 or verMode == 2:
+          # Version body: reset to the header snapshot, seeding the mixed
+          # slot Int (VInt) or Float (VFloat). All other slots copy the
+          # header (preheader) state; poison/merge tables start fresh
+          # (per-pass isolated validation, see below).
+          let seedIsFloat = verMode == 2
+          typeStack = hdrTypeStack
+          localTypes = hdrLocalTypes
           boxedKinds.clear()
-          for (bk, bv) in snA.boxed: boxedKinds[bk] = bv
-      for (mBr, mBnd, mRjn) in dmTriples:
-        if pc == mRjn and mBnd == mRjn:
-          # Empty taken arm: the fall-through arm must equal the branch
-          # state minus the taken-path condition (the taken path runs no
-          # code, so the join has to match it exactly).
-          if dmSnaps.len == 0 or dmSnaps[^1].branch != mBr or
-              dmSnaps[^1].rejoin != mRjn:
-            jit.a.execBuf.destroy()
-            return nil
-          let snE = dmSnaps.pop()
-          if snE.armLen != snE.depth - 1 or
-              snE.armKinds != snE.kinds[0 ..< snE.depth - 1]:
-            jit.a.execBuf.destroy()
-            return nil
-          if not dmLocalsEq(snE.armLocals, snE.locals) or
-              not dmBoxedEqSeq(snE.armBoxed, snE.boxed):
-            jit.a.execBuf.destroy()
-            return nil
+          for k, v in hdrBoxedKinds: boxedKinds[k] = v
+          rawFloatSlots.clear()
+          for k, v in hdrRawFloats: rawFloatSlots[k] = v
+          stackDepth = hdrStackDepth
+          tosLive = false
+          provStack = hdrProvStack
+          provSlot.clear()
+          for k, v in hdrProvSlot: provSlot[k] = v
+          provSlotEnc.clear()
+          for k, v in hdrProvSlotEnc: provSlotEnc[k] = v
+          provFalseWrite.clear()
+          joinProv.clear()
+          dmSnaps.setLen(0)
+          sawRiskyUnknown = false
+          ungDeps.setLen(0); hadUnguarded = false
+          ungFloatDeps.setLen(0); hadFloatDirect = false
+          # Seed the mixed slot, overriding the header join.
+          provSlot[verMixedSlot] = true
+          if seedIsFloat:
+            provSlotEnc[verMixedSlot] = peFloat
+            while localTypes.len <= verMixedSlot: localTypes.add(skUnknown)
+            localTypes[verMixedSlot] = skFloat
+            boxedKinds.del(verMixedSlot)
+            rawFloatSlots[verMixedSlot] = true
+          else:
+            provSlotEnc[verMixedSlot] = peInt
+            while localTypes.len <= verMixedSlot: localTypes.add(skUnknown)
+            localTypes[verMixedSlot] = skInt
+            boxedKinds.del(verMixedSlot)
+            rawFloatSlots.del(verMixedSlot)
+        else:
+          # Postloop: merged seed (mixed Either/Unknown, others header).
+          typeStack = hdrTypeStack
+          localTypes = hdrLocalTypes
+          boxedKinds.clear()
+          for k, v in hdrBoxedKinds: boxedKinds[k] = v
+          rawFloatSlots.clear()
+          for k, v in hdrRawFloats: rawFloatSlots[k] = v
+          stackDepth = hdrStackDepth
+          tosLive = false
+          provStack = hdrProvStack
+          provSlot.clear()
+          for k, v in hdrProvSlot: provSlot[k] = v
+          provSlotEnc.clear()
+          for k, v in hdrProvSlotEnc: provSlotEnc[k] = v
+          provFalseWrite.clear()
+          joinProv.clear()
+          dmSnaps.setLen(0)
+          sawRiskyUnknown = false
+          ungDeps.setLen(0); hadUnguarded = false
+          ungFloatDeps.setLen(0); hadFloatDirect = false
+          provSlot[verMixedSlot] = true
+          provSlotEnc[verMixedSlot] = peEither
+          while localTypes.len <= verMixedSlot: localTypes.add(skUnknown)
+          localTypes[verMixedSlot] = skUnknown
+          boxedKinds.del(verMixedSlot)
+          rawFloatSlots.del(verMixedSlot)
+          # Emit the bail stub before the postloop body (bind once, cold).
+          ndefLabel(jit.a, bailLblNum)
+          nmethodBail(jit.a, cast[pointer](jitMethodBailFlag))
+      for pc in passLo ..< passHi:
+        let oc = cached.opcodes[pc]
 
-      if pc in labelForTarget:
-        if tosLive:
-          # Control-flow merge: the stack invariant must be memory, so
-          # spill the cached top before binding the label.
+        # Phi-merge validation for statically recognized diamonds: snapshot
+        # the branch state at each branch; at each taken arm, save the
+        # fall-through end state and restart the arm from the branch state
+        # minus the consumed condition; at the join both arm ends must
+        # match, or the proc falls back to the interpreter instead of
+        # running one path under the other's types. Each step verifies the
+        # top frame belongs to its triple so disorder fails safe.
+        for (mBr, mBnd, mRjn) in dmTriples:
+          if pc == mRjn and mBnd < mRjn:
+            if dmSnaps.len == 0 or dmSnaps[^1].branch != mBr or
+                dmSnaps[^1].rejoin != mRjn:
+              jit.a.execBuf.destroy()
+              return nil
+            let snR = dmSnaps.pop()
+            if typeStack.len != snR.armLen or typeStack != snR.armKinds:
+              jit.a.execBuf.destroy()
+              return nil
+            if not dmLocalsEq(localTypes, snR.armLocals) or
+                not dmBoxedEq(snR.armBoxed, boxedKinds):
+              jit.a.execBuf.destroy()
+              return nil
+        for (mBr, mBnd, mRjn) in dmTriples:
+          if pc == mBr:
+            dmSnaps.add((mBr, typeStack.len, typeStack[0..^1],
+              localTypes[0..^1], dmBoxedSnap(boxedKinds), mRjn,
+              -1, @[], @[], @[]))
+        for (mBr, mBnd, mRjn) in dmTriples:
+          if pc == mBnd:
+            if dmSnaps.len == 0 or dmSnaps[^1].branch != mBr or
+                dmSnaps[^1].rejoin != mRjn:
+              jit.a.execBuf.destroy()
+              return nil
+            # Save the fall-through end state, then restart the taken arm
+            # from the branch state minus the consumed condition.
+            var snA = dmSnaps.pop()
+            snA.armLen = typeStack.len
+            snA.armKinds = typeStack[0..^1]
+            snA.armLocals = localTypes[0..^1]
+            snA.armBoxed = dmBoxedSnap(boxedKinds)
+            dmSnaps.add(snA)
+            if snA.depth < 1:
+              jit.a.execBuf.destroy()
+              return nil
+            stackDepth = snA.depth - 1
+            typeStack = snA.kinds[0 ..< snA.depth - 1]
+            localTypes = snA.locals[0..^1]
+            boxedKinds.clear()
+            for (bk, bv) in snA.boxed: boxedKinds[bk] = bv
+        for (mBr, mBnd, mRjn) in dmTriples:
+          if pc == mRjn and mBnd == mRjn:
+            # Empty taken arm: the fall-through arm must equal the branch
+            # state minus the taken-path condition (the taken path runs no
+            # code, so the join has to match it exactly).
+            if dmSnaps.len == 0 or dmSnaps[^1].branch != mBr or
+                dmSnaps[^1].rejoin != mRjn:
+              jit.a.execBuf.destroy()
+              return nil
+            let snE = dmSnaps.pop()
+            if snE.armLen != snE.depth - 1 or
+                snE.armKinds != snE.kinds[0 ..< snE.depth - 1]:
+              jit.a.execBuf.destroy()
+              return nil
+            if not dmLocalsEq(snE.armLocals, snE.locals) or
+                not dmBoxedEqSeq(snE.armBoxed, snE.boxed):
+              jit.a.execBuf.destroy()
+              return nil
+
+        if hasLbl(pc):
+          if tosLive:
+            # Control-flow merge: the stack invariant must be memory, so
+            # spill the cached top before binding the label.
+            ntosFlush(jit.a)
+            tosLive = false
+          # D2c: keep operand provenance across a merge only when it is
+          # identical to every recorded arrival at this label; otherwise
+          # invalidate (conservative). Slot provenance always survives —
+          # that is the loop induction base.
+          if canUnguard and joinProv.hasKey(pc) and
+              provStackEq(joinProv[pc], provStack):
+            discard
+          else:
+            provInvalidateAll()
+          ndefLabel(jit.a, getLbl(pc))
+
+        # D2c safety net: keep the shadow provenance stack sized to the
+        # type stack. Any branch that changes depth without updating
+        # provenance gets invalid (non-raw) padding — conservative, never
+        # stale-true.
+        provSync()
+
+        # Flush at every observable stack point (bridges, calls, jumps,
+        # guards, returns, item/field ops, float lanes). Pure TOS ops below
+        # manage the cache themselves and must stay in this list.
+        # `opcCallD` is pure-listed: it manages the cache itself — every
+        # non-TOS-lane path (self, inline, generic, addFloat/floor) flushes
+        # explicitly, and TOS lanes consume the cached top directly.
+        if tosLive and oc notin {opcPushI, opcPushTrue, opcPushFalse,
+            opcPushL, opcPopL, opcAddI, opcSubI, opcMultI, opcDivI, opcModI,
+            opcNegI, opcEqI, opcLessI, opcGreaterI, opcInvB, opcIncL,
+            opcDecL, opcDiscard, opcCallD}:
           ntosFlush(jit.a)
           tosLive = false
-        # D2c: keep operand provenance across a merge only when it is
-        # identical to every recorded arrival at this label; otherwise
-        # invalidate (conservative). Slot provenance always survives —
-        # that is the loop induction base.
-        if canUnguard and joinProv.hasKey(pc) and
-            provStackEq(joinProv[pc], provStack):
-          discard
-        else:
-          provInvalidateAll()
-        ndefLabel(jit.a, labelForTarget[pc])
 
-      # D2c safety net: keep the shadow provenance stack sized to the
-      # type stack. Any branch that changes depth without updating
-      # provenance gets invalid (non-raw) padding — conservative, never
-      # stale-true.
-      provSync()
-
-      # Flush at every observable stack point (bridges, calls, jumps,
-      # guards, returns, item/field ops, float lanes). Pure TOS ops below
-      # manage the cache themselves and must stay in this list.
-      # `opcCallD` is pure-listed: it manages the cache itself — every
-      # non-TOS-lane path (self, inline, generic, addFloat/floor) flushes
-      # explicitly, and TOS lanes consume the cached top directly.
-      if tosLive and oc notin {opcPushI, opcPushTrue, opcPushFalse,
-          opcPushL, opcPopL, opcAddI, opcSubI, opcMultI, opcDivI, opcModI,
-          opcNegI, opcEqI, opcLessI, opcGreaterI, opcInvB, opcIncL,
-          opcDecL, opcDiscard, opcCallD}:
-        ntosFlush(jit.a)
-        tosLive = false
-
-      extendableCase "vmJitNimEmitCase":
-        case oc
-        of opcPushI:
-          if tosLive:
-            ntosFlush(jit.a)
-          ntosLoadImm(jit.a, cached.getArg1Int(pc).int)
-          tosLive = true
-          inc stackDepth
-          typeStack.tpush(skInt)
-          provPush(true, @[])
-        of opcPushTrue:
-          if tosLive:
-            ntosFlush(jit.a)
-          ntosLoadTrue(jit.a)
-          tosLive = true
-          inc stackDepth
-          typeStack.tpush(skBool)
-          provPush(true, @[])
-        of opcPushFalse:
-          if tosLive:
-            ntosFlush(jit.a)
-          ntosLoadFalse(jit.a)
-          tosLive = true
-          inc stackDepth
-          typeStack.tpush(skBool)
-          provPush(true, @[])
-        of opcPushNil:
-          npushNil(jit.a, cast[pointer](jitNilTag))
-          inc stackDepth
-          typeStack.tpush(skRef)
-          provPushInv()
-        of opcPushL:
-          let pushIdx = cached.getArg1Int(pc).int
-          if tosLive:
-            ntosFlush(jit.a)
-          ntosLoadLocal(jit.a, pushIdx)
-          tosLive = true
-          inc stackDepth
-          # Boxed loop-carried floats report their precise kind (the
-          # slot holds a tagged float by construction); everything else
-          # uses the first-pass local kind as before.
-          typeStack.tpush(if pushIdx in boxedKinds: boxedKinds[pushIdx]
-            else: localTypes.localKind(pushIdx))
-          # Boxed floats are tagged by construction; the slot flag
-          # already says so (PopL sets it from the popped value).
-          provPush(provSlotGet(pushIdx), @[pushIdx])
-        of opcPopL:
-          let popIdx = cached.getArg1Int(pc).int
-          let popKind = typeStack.tpop()
-          if hasBackEdge and popKind == skFloat and not forceBox:
-            # Unboxed loop-carried float: keep raw bits in the frame
-            # instead of rooting a fresh Value per lap (the collatz cost:
-            # one ARC alloc plus resolve traffic per lap per float slot).
-            # Sound via fail-open: float-kind readers (guarded lanes,
-            # intrinsics, float bridges) decode raw ints and bits exactly
-            # and resolve tags first, so raw is transparent to them.
-            # Narrowing a typed (int/bool/ref) slot to float is a flip no
-            # static baking covers — retry boxed (today's exact handling)
-            # instead of running later laps under a stale kind.
-            if popIdx < localTypes.len and
-                localTypes[popIdx] in {skInt, skBool, skRef}:
-              jit.a.execBuf.destroy()
-              raise newException(RetryBoxed, "float narrows typed slot")
-            if tosLive:
-              ntosStoreLocal(jit.a, popIdx)
-              dec stackDepth
-              if stackDepth > 0:
-                ntosRefill(jit.a)
-              else:
-                tosLive = false
-            else:
-              npopL(jit.a, popIdx)
-              dec stackDepth
-            while localTypes.len <= popIdx: localTypes.add(skUnknown)
-            localTypes[popIdx] = skFloat
-            rawFloatSlots[popIdx] = true
-            # D2c: the slot now holds exactly what was popped.
-            block provPopFloat:
-              let pv = provPop()
-              provSlotSet(popIdx, pv.raw)
-          elif hasBackEdge and popKind == skFloat:
-            # Boxed fallback (first-attempt shapes that retry, or
-            # `forceBox`): loop-carried floats travel tagged so every
-            # reader resolves exactly; later reads see unknown and consult
-            # the kind. Unchanged from before the raw-float attempt loop.
+        extendableCase "vmJitNimEmitCase":
+          case oc
+          of opcPushI:
             if tosLive:
               ntosFlush(jit.a)
-              tosLive = false
-            nboxSlot(jit.a, cast[pointer](jitBoxSlot),
-              skFloat.kindToTypeId)
-            npopL(jit.a, popIdx)
-            dec stackDepth
-            while localTypes.len <= popIdx: localTypes.add(skUnknown)
-            localTypes[popIdx] = skUnknown
-            boxedKinds[popIdx] = skFloat
-            # D2c: boxed by construction → tagged.
-            discard provPop()
-            provSlotSet(popIdx, false)
-          else:
-            if hasBackEdge and popKind in {skInt, skBool}:
+            ntosLoadImm(jit.a, cached.getArg1Int(pc).int)
+            tosLive = true
+            inc stackDepth
+            typeStack.tpush(skInt)
+            provPushE(true, peInt, @[])
+          of opcPushTrue:
+            if tosLive:
+              ntosFlush(jit.a)
+            ntosLoadTrue(jit.a)
+            tosLive = true
+            inc stackDepth
+            typeStack.tpush(skBool)
+            provPushE(true, peInt, @[])
+          of opcPushFalse:
+            if tosLive:
+              ntosFlush(jit.a)
+            ntosLoadFalse(jit.a)
+            tosLive = true
+            inc stackDepth
+            typeStack.tpush(skBool)
+            provPushE(true, peInt, @[])
+          of opcPushNil:
+            npushNil(jit.a, cast[pointer](jitNilTag))
+            inc stackDepth
+            typeStack.tpush(skRef)
+            provPushInv()
+          of opcPushL:
+            let pushIdx = cached.getArg1Int(pc).int
+            if tosLive:
+              ntosFlush(jit.a)
+            ntosLoadLocal(jit.a, pushIdx)
+            tosLive = true
+            inc stackDepth
+            # Boxed loop-carried floats report their precise kind (the
+            # slot holds a tagged float by construction); everything else
+            # uses the first-pass local kind as before.
+            typeStack.tpush(if pushIdx in boxedKinds: boxedKinds[pushIdx]
+              else: localTypes.localKind(pushIdx))
+            # Boxed floats are tagged by construction; the slot flag
+            # already says so (PopL sets it from the popped value).
+            # D2d P0: operand encoding is the slot's current join.
+            provPushE(provSlotGet(pushIdx), provSlotGetEnc(pushIdx), @[pushIdx])
+          of opcPopL:
+            let popIdx = cached.getArg1Int(pc).int
+            let popKind = typeStack.tpop()
+            if hasBackEdge and popKind == skFloat and not forceBox:
+              # Unboxed loop-carried float: keep raw bits in the frame
+              # instead of rooting a fresh Value per lap (the collatz cost:
+              # one ARC alloc plus resolve traffic per lap per float slot).
+              # Sound via fail-open: float-kind readers (guarded lanes,
+              # intrinsics, float bridges) decode raw ints and bits exactly
+              # and resolve tags first, so raw is transparent to them.
+              # Narrowing a typed (int/bool/ref) slot to float is a flip no
+              # static baking covers — retry boxed (today's exact handling)
+              # instead of running later laps under a stale kind.
+              if popIdx < localTypes.len and
+                  localTypes[popIdx] in {skInt, skBool, skRef}:
+                jit.a.execBuf.destroy()
+                raise newException(RetryBoxed, "float narrows typed slot")
+              if tosLive:
+                ntosStoreLocal(jit.a, popIdx)
+                dec stackDepth
+                if stackDepth > 0:
+                  ntosRefill(jit.a)
+                else:
+                  tosLive = false
+              else:
+                npopL(jit.a, popIdx)
+                dec stackDepth
               while localTypes.len <= popIdx: localTypes.add(skUnknown)
-              if not forceBox and rawFloatSlots.hasKey(popIdx):
-                # Reverse flip (float slot narrowed to int/bool): the raw
-                # bits already in flight would mis-decode — retry boxed.
-                jit.a.execBuf.destroy()
-                raise newException(RetryBoxed, "int/bool narrows raw float")
-              if localTypes[popIdx] == skFloat:
-                jit.a.execBuf.destroy()
-                return nil
-            boxedKinds.del(popIdx)
-            rawFloatSlots.del(popIdx)
-            if tosLive:
-              ntosStoreLocal(jit.a, popIdx)
-              dec stackDepth
-              if stackDepth > 0:
-                ntosRefill(jit.a)
-              else:
+              localTypes[popIdx] = skFloat
+              rawFloatSlots[popIdx] = true
+              # D2c: the slot now holds exactly what was popped.
+              block provPopFloat:
+                let pv = provPop()
+                provSlotSetE(popIdx, pv.raw, pv.enc)
+            elif hasBackEdge and popKind == skFloat:
+              # Boxed fallback (first-attempt shapes that retry, or
+              # `forceBox`): loop-carried floats travel tagged so every
+              # reader resolves exactly; later reads see unknown and consult
+              # the kind. Unchanged from before the raw-float attempt loop.
+              if tosLive:
+                ntosFlush(jit.a)
                 tosLive = false
-            else:
+              nboxSlot(jit.a, cast[pointer](jitBoxSlot),
+                skFloat.kindToTypeId)
               npopL(jit.a, popIdx)
               dec stackDepth
-            while localTypes.len <= popIdx: localTypes.add(skUnknown)
-            localTypes[popIdx] = popKind
-            # D2c: the slot now holds exactly what was popped. IncL/DecL
-            # below keep the flag (in-place raw int arithmetic).
-            block provPopPlain:
-              let pv = provPop()
-              provSlotSet(popIdx, pv.raw)
-        of opcIncL:
-          let incIdx = cached.getArg1Int(pc).int
-          if hasBackEdge and (boxedKinds.hasKey(incIdx) or
-              (incIdx < localTypes.len and localTypes[incIdx] == skFloat)):
-            # Raw inc on a tagged (or float) slot corrupts it; refuse.
-            jit.a.execBuf.destroy()
-            return nil
-          nincL(jit.a, incIdx)
-          while localTypes.len <= incIdx: localTypes.add(skUnknown)
-          localTypes[incIdx] = skInt
-          boxedKinds.del(incIdx)
-        of opcDecL:
-          let decIdx = cached.getArg1Int(pc).int
-          if hasBackEdge and (boxedKinds.hasKey(decIdx) or
-              (decIdx < localTypes.len and localTypes[decIdx] == skFloat)):
-            jit.a.execBuf.destroy()
-            return nil
-          ndecL(jit.a, decIdx)
-          while localTypes.len <= decIdx: localTypes.add(skUnknown)
-          localTypes[decIdx] = skInt
-          boxedKinds.del(decIdx)
-        of opcPushG:
-          npushG(jit.a,
-            jitImmortalStr(cached.getArg1Str(pc, theProc.chunk)),
-            cast[pointer](jitBridgePushG))
-          inc stackDepth
-          # Globals are untyped at compile time (they mutate): unknown is
-          # sound — inline guards still fire on the runtime value, only
-          # slow paths consult the kind.
-          typeStack.tpush(skUnknown)
-          provPushInv()
-        of opcPushS:
-          npushS(jit.a,
-            jitImmortalStr(cached.getArg1Str(pc, theProc.chunk)),
-            cast[pointer](jitBridgePushStr))
-          inc stackDepth
-          typeStack.tpush(skRef)
-          block provPushS:
-            # `opcPushS` pushes one of this proc's arguments (arg1 = the
-            # parameter index): raw exactly when the param is provably
-            # numeric at native entry (see `paramRaw`).
-            let psIdx = cached.getArg1Int(pc).int
-            provPush(psIdx < paramRaw.len and paramRaw[psIdx], @[])
-        of opcPopG:
-          let popGK = typeStack.tpop()
-          if hasBackEdge and not forceBox and popGK == skUnknown:
-            sawRiskyUnknown = true
-          let popGKind = popGK.kindToTypeId
-          npopG(jit.a,
-            jitImmortalStr(cached.getArg1Str(pc, theProc.chunk)),
-            cast[pointer](jitBridgePopG), popGKind)
-          dec stackDepth
-          discard provPop()
-        of opcAddI:
-          flagUnknownBinOp()
-          if tosLive:
-            ntosAdd(jit.a)
-          else:
-            naddI(jit.a)
-          dec stackDepth
-          typeStack.tpopN(2)
-          typeStack.tpush(skInt)
-          discard provPop()
-          discard provPop()
-          provPush(true, @[])
-        of opcSubI:
-          flagUnknownBinOp()
-          if tosLive:
-            ntosSub(jit.a)
-          else:
-            nsubI(jit.a)
-          dec stackDepth
-          typeStack.tpopN(2)
-          typeStack.tpush(skInt)
-          discard provPop()
-          discard provPop()
-          provPush(true, @[])
-        of opcMultI:
-          flagUnknownBinOp()
-          if tosLive:
-            ntosMul(jit.a)
-          else:
-            nmulI(jit.a)
-          dec stackDepth
-          typeStack.tpopN(2)
-          typeStack.tpush(skInt)
-          discard provPop()
-          discard provPop()
-          provPush(true, @[])
-        of opcDivI:
-          flagUnknownBinOp()
-          if tosLive:
-            ntosDiv(jit.a)
-          else:
-            ndivI(jit.a)
-          dec stackDepth
-          typeStack.tpopN(2)
-          typeStack.tpush(skInt)
-          discard provPop()
-          discard provPop()
-          provPush(true, @[])
-        of opcModI:
-          flagUnknownBinOp()
-          if tosLive:
-            ntosMod(jit.a)
-          else:
-            nmodI(jit.a)
-          dec stackDepth
-          typeStack.tpopN(2)
-          typeStack.tpush(skInt)
-          discard provPop()
-          discard provPop()
-          provPush(true, @[])
-        of opcNegI:
-          flagUnknownUnOp()
-          if tosLive:
-            ntosNeg(jit.a)
-          else:
-            nnegI(jit.a)
-          discard typeStack.tpop()
-          typeStack.tpush(skInt)
-          discard provPop()
-          provPush(true, @[])
-        of opcEqI:
-          flagUnknownBinOp()
-          if tosLive:
-            ntosEq(jit.a)
-          else:
-            neqI(jit.a)
-          dec stackDepth
-          typeStack.tpopN(2)
-          typeStack.tpush(skBool)
-          discard provPop()
-          discard provPop()
-          provPush(true, @[])
-        of opcLessI:
-          flagUnknownBinOp()
-          if tosLive:
-            ntosLess(jit.a)
-          else:
-            nlessI(jit.a)
-          dec stackDepth
-          typeStack.tpopN(2)
-          typeStack.tpush(skBool)
-          discard provPop()
-          discard provPop()
-          provPush(true, @[])
-        of opcGreaterI:
-          flagUnknownBinOp()
-          if tosLive:
-            ntosGreater(jit.a)
-          else:
-            ngreaterI(jit.a)
-          dec stackDepth
-          typeStack.tpopN(2)
-          typeStack.tpush(skBool)
-          discard provPop()
-          discard provPop()
-          provPush(true, @[])
-        of opcInvB:
-          flagUnknownUnOp()
-          if tosLive:
-            ntosInv(jit.a)
-          else:
-            ninvB(jit.a)
-          discard typeStack.tpop()
-          typeStack.tpush(skBool)
-          discard provPop()
-          provPush(true, @[])
-        of opcGetI:
-          let getIdxK = typeStack.tpop()
-          let getArrK = typeStack.tpop()
-          typeStack.tpush(skUnknown)
-          if hasBackEdge and not forceBox and
-              (getArrK == skUnknown or getIdxK == skUnknown):
-            # An unknown-kind operand may read stale raw float bits at a
-            # loop top through the resolve-first bridge (which would box
-            # bits as int) — retry boxed, where the slot is tagged.
-            sawRiskyUnknown = true
-          ngetI(jit.a, jitGetItemSlow,
-            getArrK.kindToTypeId or (getIdxK.kindToTypeId shl 8), pc)
-          dec stackDepth
-        of opcSetI:
-          let setValK = typeStack.tpop()
-          let setIdxK = typeStack.tpop()
-          let setArrK = typeStack.tpop()
-          if hasBackEdge and not forceBox and (setArrK == skUnknown or
-              setIdxK == skUnknown or setValK == skUnknown):
-            sawRiskyUnknown = true
-          nsetI(jit.a, jitSetItemSlow,
-            setArrK.kindToTypeId or (setIdxK.kindToTypeId shl 8) or
-            (setValK.kindToTypeId shl 16), pc)
-          stackDepth -= 3
-          discard provPop()
-          discard provPop()
-          discard provPop()
-        of opcGetF:
-          let getObjK = typeStack.tpop()
-          typeStack.tpush(skUnknown)
-          if hasBackEdge and not forceBox and getObjK == skUnknown:
-            sawRiskyUnknown = true
-          ngetF(jit.a, jitGetFieldSlow, getObjK.kindToTypeId,
-            cached.getArg1Int(pc).int, pc)
-          discard provPop()
-          provPushInv()
-        of opcSetF:
-          let setFValK = typeStack.tpop()
-          let setFObjK = typeStack.tpop()
-          if hasBackEdge and not forceBox and
-              (setFObjK == skUnknown or setFValK == skUnknown):
-            sawRiskyUnknown = true
-          nsetF(jit.a, jitSetFieldSlow,
-            setFObjK.kindToTypeId or (setFValK.kindToTypeId shl 8),
-            cached.getArg1Int(pc).int, pc)
-          stackDepth -= 2
-          discard provPop()
-          discard provPop()
-        of opcPushF:
-          npushF(jit.a, cast[int64](cached.getArg1Float(pc)))
-          inc stackDepth
-          typeStack.tpush(skFloat)
-          # Raw constant bits: untagged by construction. Denormal
-          # constants keep the lane's exact slow path (see the emitters).
-          provPush(true, @[])
-        of opcNegF:
-          let negFK = typeStack.tpop()
-          if hasBackEdge and negFK notin {skInt, skBool, skFloat}:
-            jit.a.execBuf.destroy()
-            return nil
-          typeStack.tpush(skFloat)
-          block provNegF:
-            let pv = provPop()
-            # Unary neg is a bridge call either way (jitFloatNeg's
-            # union read handles both raw encodings); output is raw.
-            discard pv
-            nfloatNeg(jit.a, jitFloatNeg, negFK.kindToTypeId)
-            provPush(true, @[])
-        of opcAddF:
-          let addFBK = typeStack.tpop()
-          let addFAK = typeStack.tpop()
-          if hasBackEdge and (addFAK notin {skInt, skBool, skFloat} or
-              addFBK notin {skInt, skBool, skFloat}):
-            jit.a.execBuf.destroy()
-            return nil
-          typeStack.tpush(skFloat)
-          # Raw add (resolve-first, same-intrinsic fallback): static float
-          # operands skip the bridge call. Tagged bools take the slow
-          # path; raw bools convert 0/1 exactly like `jitFloatArg`.
-          block provOpaddf:
-            let pvb = provPop()
-            let pva = provPop()
-            if canUnguard and pva.raw and pvb.raw:
-              emitDynFloatLane(jit.a, 5, cast[pointer](jitFloatAdd),
-                addFAK.kindToTypeId or (addFBK.kindToTypeId shl 8), pc,
-                untagged = true)
-              var pdeps = pva.deps
-              for pd in pvb.deps:
-                if pd notin pdeps: pdeps.add(pd)
-              provPush(true, pdeps)
-              provRecord(pdeps)
+              while localTypes.len <= popIdx: localTypes.add(skUnknown)
+              localTypes[popIdx] = skUnknown
+              boxedKinds[popIdx] = skFloat
+              # D2c: boxed by construction → tagged.
+              discard provPop()
+              provSlotSet(popIdx, false)
             else:
-              emitDynFloatLane(jit.a, 5, cast[pointer](jitFloatAdd),
-                addFAK.kindToTypeId or (addFBK.kindToTypeId shl 8), pc)
-              provPush(true, @[])
-          dec stackDepth
-        of opcSubF:
-          let subFBK = typeStack.tpop()
-          let subFAK = typeStack.tpop()
-          if hasBackEdge and (subFAK notin {skInt, skBool, skFloat} or
-              subFBK notin {skInt, skBool, skFloat}):
-            jit.a.execBuf.destroy()
-            return nil
-          typeStack.tpush(skFloat)
-          block provOpsubf:
-            let pvb = provPop()
-            let pva = provPop()
-            if canUnguard and pva.raw and pvb.raw:
-              emitDynFloatLane(jit.a, 0, cast[pointer](jitFloatSub),
-                subFAK.kindToTypeId or (subFBK.kindToTypeId shl 8), pc,
-                untagged = true)
-              var pdeps = pva.deps
-              for pd in pvb.deps:
-                if pd notin pdeps: pdeps.add(pd)
-              provPush(true, pdeps)
-              provRecord(pdeps)
-            else:
-              emitDynFloatLane(jit.a, 0, cast[pointer](jitFloatSub),
-                subFAK.kindToTypeId or (subFBK.kindToTypeId shl 8), pc)
-              provPush(true, @[])
-          dec stackDepth
-        of opcMultF:
-          let mulFBK = typeStack.tpop()
-          let mulFAK = typeStack.tpop()
-          if hasBackEdge and (mulFAK notin {skInt, skBool, skFloat} or
-              mulFBK notin {skInt, skBool, skFloat}):
-            jit.a.execBuf.destroy()
-            return nil
-          typeStack.tpush(skFloat)
-          block provOpmulf:
-            let pvb = provPop()
-            let pva = provPop()
-            if canUnguard and pva.raw and pvb.raw:
-              emitDynFloatLane(jit.a, 1, cast[pointer](jitFloatMul),
-                mulFAK.kindToTypeId or (mulFBK.kindToTypeId shl 8), pc,
-                untagged = true)
-              var pdeps = pva.deps
-              for pd in pvb.deps:
-                if pd notin pdeps: pdeps.add(pd)
-              provPush(true, pdeps)
-              provRecord(pdeps)
-            else:
-              emitDynFloatLane(jit.a, 1, cast[pointer](jitFloatMul),
-                mulFAK.kindToTypeId or (mulFBK.kindToTypeId shl 8), pc)
-              provPush(true, @[])
-          dec stackDepth
-        of opcDivF:
-          let divFBK = typeStack.tpop()
-          let divFAK = typeStack.tpop()
-          if hasBackEdge and (divFAK notin {skInt, skBool, skFloat} or
-              divFBK notin {skInt, skBool, skFloat}):
-            jit.a.execBuf.destroy()
-            return nil
-          typeStack.tpush(skFloat)
-          block provOpdivf:
-            let pvb = provPop()
-            let pva = provPop()
-            if canUnguard and pva.raw and pvb.raw:
-              emitDynFloatLane(jit.a, 2, cast[pointer](jitFloatDiv),
-                divFAK.kindToTypeId or (divFBK.kindToTypeId shl 8), pc,
-                untagged = true)
-              var pdeps = pva.deps
-              for pd in pvb.deps:
-                if pd notin pdeps: pdeps.add(pd)
-              provPush(true, pdeps)
-              provRecord(pdeps)
-            else:
-              emitDynFloatLane(jit.a, 2, cast[pointer](jitFloatDiv),
-                divFAK.kindToTypeId or (divFBK.kindToTypeId shl 8), pc)
-              provPush(true, @[])
-          dec stackDepth
-        of opcEqF:
-          let eqFBK = typeStack.tpop()
-          let eqFAK = typeStack.tpop()
-          if hasBackEdge and (eqFAK notin {skInt, skBool, skFloat} or
-              eqFBK notin {skInt, skBool, skFloat}):
-            jit.a.execBuf.destroy()
-            return nil
-          typeStack.tpush(skBool)
-          # Raw strict `==` (NaN pushes false directly, no call).
-          block provOpeqf:
-            let pvb = provPop()
-            let pva = provPop()
-            if canUnguard and pva.raw and pvb.raw:
-              emitDynFloatLane(jit.a, 6, cast[pointer](jitFloatEq),
-                eqFAK.kindToTypeId or (eqFBK.kindToTypeId shl 8), pc,
-                untagged = true)
-              var pdeps = pva.deps
-              for pd in pvb.deps:
-                if pd notin pdeps: pdeps.add(pd)
-              provPush(true, pdeps)
-              provRecord(pdeps)
-            else:
-              emitDynFloatLane(jit.a, 6, cast[pointer](jitFloatEq),
-                eqFAK.kindToTypeId or (eqFBK.kindToTypeId shl 8), pc)
-              provPush(true, @[])
-          dec stackDepth
-        of opcLessF:
-          let lessFBK = typeStack.tpop()
-          let lessFAK = typeStack.tpop()
-          if hasBackEdge and (lessFAK notin {skInt, skBool, skFloat} or
-              lessFBK notin {skInt, skBool, skFloat}):
-            jit.a.execBuf.destroy()
-            return nil
-          typeStack.tpush(skBool)
-          block provOplessf:
-            let pvb = provPop()
-            let pva = provPop()
-            if canUnguard and pva.raw and pvb.raw:
-              emitDynFloatLane(jit.a, 3, cast[pointer](jitFloatLess),
-                lessFAK.kindToTypeId or (lessFBK.kindToTypeId shl 8), pc,
-                untagged = true)
-              var pdeps = pva.deps
-              for pd in pvb.deps:
-                if pd notin pdeps: pdeps.add(pd)
-              provPush(true, pdeps)
-              provRecord(pdeps)
-            else:
-              emitDynFloatLane(jit.a, 3, cast[pointer](jitFloatLess),
-                lessFAK.kindToTypeId or (lessFBK.kindToTypeId shl 8), pc)
-              provPush(true, @[])
-          dec stackDepth
-        of opcGreaterF:
-          let greaterFBK = typeStack.tpop()
-          let greaterFAK = typeStack.tpop()
-          if hasBackEdge and (greaterFAK notin {skInt, skBool, skFloat} or
-              greaterFBK notin {skInt, skBool, skFloat}):
-            jit.a.execBuf.destroy()
-            return nil
-          typeStack.tpush(skBool)
-          block provOpgreaterf:
-            let pvb = provPop()
-            let pva = provPop()
-            if canUnguard and pva.raw and pvb.raw:
-              emitDynFloatLane(jit.a, 4, cast[pointer](jitFloatGreater),
-                greaterFAK.kindToTypeId or (greaterFBK.kindToTypeId shl 8), pc,
-                untagged = true)
-              var pdeps = pva.deps
-              for pd in pvb.deps:
-                if pd notin pdeps: pdeps.add(pd)
-              provPush(true, pdeps)
-              provRecord(pdeps)
-            else:
-              emitDynFloatLane(jit.a, 4, cast[pointer](jitFloatGreater),
-                greaterFAK.kindToTypeId or (greaterFBK.kindToTypeId shl 8), pc)
-              provPush(true, @[])
-          dec stackDepth
-        of opcDiscard:
-          let n = cached.getArg1Int(pc).int
-          if pc in labelForTarget:
-            # Jump target: condition already popped by jump_fwd_f/t. The
-            # interpreter's trailing Discard would pop it, but native already
-            # did. Skip to keep stack balanced. Depth already accounts for
-            # the pop at the jump, so no change here. Taken and fallthrough
-            # paths both arrive flushed, so the cache is dead either way.
-            discard typeStack.tpop()
-            tosLive = false
-            discard provPop()
-          elif stackDepth >= n and n > 0:
-            if tosLive:
-              # Drop the cached top without emitting, spill the rest, then
-              # re-cache the new top so the chain stays in the register.
-              tosLive = false
-              if n > 1:
-                ndiscard(jit.a, n - 1)
-              stackDepth -= n
-              typeStack.tpopN(n)
-              for pdi in 0 ..< n: discard provPop()
-              if stackDepth > 0:
-                ntosRefill(jit.a)
-                tosLive = true
-            else:
-              ndiscard(jit.a, n)
-              stackDepth -= n
-              typeStack.tpopN(n)
-              for pdi in 0 ..< n: discard provPop()
-          else:
-            # No-op in interpreter (`if stack.len >= n`), skip to avoid
-            # corrupting saved regs / return address.
-            discard
-        of opcJumpFwd:
-          njumpFwd(jit.a, labelForTarget.getOrDefault(jtTargets[pc], 0))
-          if canUnguard and jtTargets[pc] in labelForTarget:
-            joinProv[jtTargets[pc]] = provStack
-        of opcJumpBack:
-          njumpBack(jit.a, labelForTarget.getOrDefault(jtTargets[pc], 0))
-        of opcJumpFwdF:
-          # Raw ints/bools branch natively; tagged refs/any (and raw
-          # floats, which the interpreter treats as non-bool) go through
-          # the truthiness bridge. Fall-through keeps the condition slot
-          # (pop then push back) for the trailing Discard; the taken path
-          # leaves it popped.
-          #
-          # Chained re-test (`&&`/`||` taken jump landing on another
-          # conditional jump) cannot use pop semantics: the target tests
-          # the same condition value, so popping feeds it an underflow
-          # slot and corrupts the native stack. Fail the proc to the
-          # interpreter instead (simple chains already bail via the
-          # diamond check above; this covers nested shapes).
-          if chainTakeKind(cached, jtTargets, methodPcs, pc) != ctkPop:
-            jit.a.execBuf.destroy()
-            return nil
-          let condK = typeStack.tpop()
-          if hasBackEdge and not forceBox and condK == skUnknown:
-            # An unknown-kind condition may read stale raw float bits at
-            # a loop top through the truthiness bridge (which would box
-            # bits as int) — retry boxed, where the slot is tagged.
-            sawRiskyUnknown = true
-          let jfLbl = labelForTarget.getOrDefault(jtTargets[pc], 0)
-          if condK in {skInt, skBool}:
-            njumpFwdF(jit.a, jfLbl)
-          else:
-            njumpFwdF(jit.a, jfLbl, cast[pointer](jitJumpCond),
-              condK.kindToTypeId)
-          typeStack.tpush(condK)
-          if canUnguard and jtTargets[pc] in labelForTarget:
-            joinProv[jtTargets[pc]] = provStack
-        of opcJumpFwdT:
-          # Same chained re-test guard as JumpFwdF above (`||` idiom).
-          if chainTakeKind(cached, jtTargets, methodPcs, pc) != ctkPop:
-            jit.a.execBuf.destroy()
-            return nil
-          let condKT = typeStack.tpop()
-          if hasBackEdge and not forceBox and condKT == skUnknown:
-            sawRiskyUnknown = true
-          let jtLbl = labelForTarget.getOrDefault(jtTargets[pc], 0)
-          if condKT in {skInt, skBool}:
-            njumpFwdT(jit.a, jtLbl)
-          else:
-            njumpFwdT(jit.a, jtLbl, cast[pointer](jitJumpCond),
-              condKT.kindToTypeId)
-          typeStack.tpush(condKT)
-          if canUnguard and jtTargets[pc] in labelForTarget:
-            joinProv[jtTargets[pc]] = provStack
-        of opcReturnVal:
-          if pc == skipReturnAt:
-            # Consumed by a self-tail back-edge above (dead after the
-            # jump): emit nothing, depth/types already match loop top.
-            skipReturnAt = -1
-          else:
-            let retKind = typeStack.tpop()
-            if hasBackEdge and not forceBox and retKind == skUnknown:
-              # A loop-top early return could read stale raw float bits
-              # through the unboxed return path — retry boxed instead.
+              if hasBackEdge and popKind in {skInt, skBool}:
+                while localTypes.len <= popIdx: localTypes.add(skUnknown)
+                if not forceBox and rawFloatSlots.hasKey(popIdx):
+                  # Reverse flip (float slot narrowed to int/bool): the raw
+                  # bits already in flight would mis-decode — retry boxed.
+                  jit.a.execBuf.destroy()
+                  raise newException(RetryBoxed, "int/bool narrows raw float")
+                if localTypes[popIdx] == skFloat:
+                  jit.a.execBuf.destroy()
+                  return nil
+              boxedKinds.del(popIdx)
+              rawFloatSlots.del(popIdx)
+              if tosLive:
+                ntosStoreLocal(jit.a, popIdx)
+                dec stackDepth
+                if stackDepth > 0:
+                  ntosRefill(jit.a)
+                else:
+                  tosLive = false
+              else:
+                npopL(jit.a, popIdx)
+                dec stackDepth
+              while localTypes.len <= popIdx: localTypes.add(skUnknown)
+              localTypes[popIdx] = popKind
+              # D2c: the slot now holds exactly what was popped. IncL/DecL
+              # below keep the flag (in-place raw int arithmetic).
+              block provPopPlain:
+                let pv = provPop()
+                provSlotSetE(popIdx, pv.raw, pv.enc)
+          of opcIncL:
+            let incIdx = cached.getArg1Int(pc).int
+            if hasBackEdge and (boxedKinds.hasKey(incIdx) or
+                (incIdx < localTypes.len and localTypes[incIdx] == skFloat)):
+              # Raw inc on a tagged (or float) slot corrupts it; refuse.
+              jit.a.execBuf.destroy()
+              return nil
+            nincL(jit.a, incIdx)
+            while localTypes.len <= incIdx: localTypes.add(skUnknown)
+            localTypes[incIdx] = skInt
+            boxedKinds.del(incIdx)
+            if canUnguard:
+              if not provSlotEnc.hasKey(incIdx):
+                provSlotEnc[incIdx] = peInt
+              else:
+                provSlotEnc[incIdx] = encJoin(provSlotEnc[incIdx], peInt)
+          of opcDecL:
+            let decIdx = cached.getArg1Int(pc).int
+            if hasBackEdge and (boxedKinds.hasKey(decIdx) or
+                (decIdx < localTypes.len and localTypes[decIdx] == skFloat)):
+              jit.a.execBuf.destroy()
+              return nil
+            ndecL(jit.a, decIdx)
+            while localTypes.len <= decIdx: localTypes.add(skUnknown)
+            localTypes[decIdx] = skInt
+            boxedKinds.del(decIdx)
+            if canUnguard:
+              if not provSlotEnc.hasKey(decIdx):
+                provSlotEnc[decIdx] = peInt
+              else:
+                provSlotEnc[decIdx] = encJoin(provSlotEnc[decIdx], peInt)
+          of opcPushG:
+            npushG(jit.a,
+              jitImmortalStr(cached.getArg1Str(pc, theProc.chunk)),
+              cast[pointer](jitBridgePushG))
+            inc stackDepth
+            # Globals are untyped at compile time (they mutate): unknown is
+            # sound — inline guards still fire on the runtime value, only
+            # slow paths consult the kind.
+            typeStack.tpush(skUnknown)
+            provPushInv()
+          of opcPushS:
+            npushS(jit.a,
+              jitImmortalStr(cached.getArg1Str(pc, theProc.chunk)),
+              cast[pointer](jitBridgePushStr))
+            inc stackDepth
+            typeStack.tpush(skRef)
+            block provPushS:
+              # `opcPushS` pushes one of this proc's arguments (arg1 = the
+              # parameter index): raw exactly when the param is provably
+              # numeric at native entry (see `paramRaw`).
+              let psIdx = cached.getArg1Int(pc).int
+              let psEnc: ProvEnc =
+                if psIdx < paramEnc.len: paramEnc[psIdx] else: peInvalid
+              provPushE(psIdx < paramRaw.len and paramRaw[psIdx], psEnc, @[])
+          of opcPopG:
+            let popGK = typeStack.tpop()
+            if hasBackEdge and not forceBox and popGK == skUnknown:
               sawRiskyUnknown = true
-            if theProc.jitReturnString or theProc.jitReturnRef:
-              # Ref/string/`any` results are resolved by the caller with
-              # a trusted unroot. A raw int/bool/float returned here
-              # would be read as a ring index (garbage Value), so force
-              # the tagged convention; already-tagged slots pass through.
-              nboxSlot(jit.a, cast[pointer](jitBoxSlot),
-                retKind.kindToTypeId)
-            elif not (theProc.jitReturnBool or theProc.jitReturnFloat) and
-                retKind in {skBool, skFloat}:
-              # `any`-declared result holding a raw bool or raw float
-              # bits: an `unknown`-kind consumer cannot tell a raw 0/1
-              # bool from a raw int (or float bits from an int), so root
-              # it; raw ints stay raw. Already-tagged slots pass through.
-              nboxSlot(jit.a, cast[pointer](jitBoxSlot),
-                retKind.kindToTypeId)
-            elif theProc.jitReturnFloat and retKind != skFloat:
-              # The closure reinterprets the result as raw float bits. A
-              # loop-boxed (tagged) or int/bool result would read as
-              # garbage bits, so normalize to raw float first.
-              ntoFloatBits(jit.a, cast[pointer](jitToFloatBits),
-                retKind.kindToTypeId)
-            nreturnVal(jit.a)
+            let popGKind = popGK.kindToTypeId
+            npopG(jit.a,
+              jitImmortalStr(cached.getArg1Str(pc, theProc.chunk)),
+              cast[pointer](jitBridgePopG), popGKind)
             dec stackDepth
             discard provPop()
-        of opcReturnVoid, opcHalt:
-          nreturnVoid(jit.a)
-        of opcNoop:
-          discard
-        of opcCallD:
-          let targetProcId = cached.arg2[pc].int
-          let callee = resolveCallTarget(vm, theProc, cached, pc,
-            targetProcId)
-          var callArgKinds = newSeq[int32](callee.nArgs)
-          var callArgProv = newSeq[bool](callee.nArgs)
-          var callArgDeps = newSeq[seq[int]](callee.nArgs)
-          for k in 0 ..< callee.nArgs:
-            # Pops come off last-arg-first; the bridge reads flatArgs order
-            # (first arg at index 0), so fill back to front.
-            callArgKinds[callee.nArgs - 1 - k] = typeStack.tpop().kindToTypeId
-            # D2c: provenance for the same slot, in the same order.
-            let pv = provPop()
-            callArgProv[callee.nArgs - 1 - k] = pv.raw
-            callArgDeps[callee.nArgs - 1 - k] = pv.deps
-          let callTypes = jitImmortalTypes(callArgKinds)
-          if targetProcId == theProc.procId:
-            # Direct self-recursion: the buffer address is only final
-            # after finalize, so emit a hole and back-patch below.
-            # Void callees leave nothing behind (FinishVoid), matching the
-            # interpreter; anything else would leak a phantom slot.
-            # B2: self-call arg shuffling reads memory — flush the cache.
+          of opcAddI:
+            flagUnknownBinOp()
             if tosLive:
-              ntosFlush(jit.a)
-              tosLive = false
-            let selfParamKinds = getProcParamKinds(theProc)
-            let selfFrame = max(callee.nArgs, callerMaxLocal)
-            # Self-calls bypass the proc bridge and its argument
-            # normalization, so re-encode each operand to the parameter's
-            # declared kind here (e.g. raw float bits from `n - 1`
-            # feeding an `any` parameter must become a tagged Value).
-            # Checkpoint the ring first: arg conversions root new tags
-            # and the callee subtree churns more; without scoping, deep
-            # recursion wraps the ring and invalidates ancestor tags.
-            nringCheckpoint(jit.a, cast[pointer](jitRingCheckpoint))
-            for ai in 0 ..< callee.nArgs:
-              let want =
-                if ai < selfParamKinds.len: selfParamKinds[ai]
-                else: tyAny.int32
-              let have = callArgKinds[ai]
-              if want != have:
-                when jitArm64:
-                  nconvertArgAt(jit.a, (callee.nArgs - 1 - ai) * 16,
-                    cast[pointer](jitConvertSlot), want, have)
-                else:
-                  nconvertArgAt(jit.a, (callee.nArgs - 1 - ai) * 8,
-                    cast[pointer](jitConvertSlot), want, have)
-            if pc + 1 < opCount and cached.opcodes[pc + 1] == opcReturnVal and
-                pc notin labelForTarget and (pc + 1) notin labelForTarget and
-                stackDepth - callee.nArgs == 0:
-              # Self tail call (`return self(args)`): reuse the frame as a
-              # loop. Statically nothing sits below the args (the depth
-              # check), and nothing jumps here or to the return (the label
-              # checks), so the args are exactly the top slots: pop them
-              # into the param slots and jump to the proc top instead of
-              # recursing natively (which would grow the machine stack one
-              # frame per lap). The trailing ReturnVal is dead after the
-              # jump: skip it, leaving depth/types as the loop top expects.
-              skipReturnAt = pc + 1
-              for ai in countdown(callee.nArgs - 1, 0):
-                npopL(jit.a, ai)
-              stackDepth -= callee.nArgs
-              for ai in 0 ..< callee.nArgs:
-                while localTypes.len <= ai: localTypes.add(skUnknown)
-                localTypes[ai] = kindFromTypeId(
-                  if ai < selfParamKinds.len: selfParamKinds[ai]
-                  else: tyAny.int32)
-                # Tail args are converted to the declared convention, not
-                # boxed: drop any stale precise-boxed kind for the slot.
-                boxedKinds.del(ai)
-              # Tail loop reuses the frame: converted arg tags stay live
-              # as params, so drop (don't restore) the checkpoint.
-              nringCheckpoint(jit.a, cast[pointer](jitRingDropCheckpoint))
-              njumpBack(jit.a, labelForTarget[0])
-            elif callee.nArgs > 0:
-              emitCallArgsNim(jit.a, callee.nArgs, selfFrame)
-              selfHoles.add(ncallSelfHole(jit.a, callee.nArgs))
-              nringCommit(jit.a, cast[pointer](jitRingCommit))
-              if callee.hasResult:
-                ncallFinish(jit.a,
-                  jitCallFrameDropBytes(selfFrame, callee.nArgs))
-              else:
-                ncallFinishVoid(jit.a,
-                  jitCallFrameDropBytes(selfFrame, callee.nArgs))
-              # Native self-call consumes args and pushes result (if any).
-              # Declared kinds stay precise (loop-carried floats are
-              # boxed at their popL, as for foreign calls above).
-              stackDepth -= callee.nArgs
-              if callee.hasResult:
-                inc stackDepth
-                typeStack.tpush(theProc.procResultKind)
-                provPushInv()
+              ntosAdd(jit.a)
             else:
-              selfHoles.add(ncallSelfHole(jit.a, 0))
-              nringCommit(jit.a, cast[pointer](jitRingCommit))
-              if callee.hasResult:
-                ncallFinish(jit.a, 0)
-              else:
-                ncallFinishVoid(jit.a, 0)
-              # Native self-call consumes args and pushes result (if any);
-              # kinds stay precise (see above).
-              stackDepth -= callee.nArgs
-              if callee.hasResult:
-                inc stackDepth
-                typeStack.tpush(theProc.procResultKind)
-                provPushInv()
-          else:
-            # Non-self call: try inline expansion first for tiny
-            # straight-line leaf callees (e.g. a predicate called per loop
-            # iteration), bridge otherwise. Inlining removes the per-call
-            # frame/bridge round trip; locals remap above the caller's.
-            #
-            # Guarded raw lanes: int pairs for `+`/`==`/`!=`, float pairs
-            # for `+`/`-`/`*`/`/`/`<`/`>` and `Math.floor` skip even the
-            # intrinsic call (see the emitters for the exactness contracts).
-            # Placed before the intrinsics so covered sites never emit the
-            # call; everything else falls through unchanged. All lanes carry
-            # x64 and ARM64 backends (selected inside the emitters).
-            # `jsAdd` routes float-first (int+int must stay int per
-            # `jsPlusImpl`, so float-involved sites take the float lane and
-            # int-only sites the int lane); the float lane records `skFloat`
-            # (raw float bits never travel under `any` — see the invariant
-            # on `jitFloatArg`).
-            if callee.tp != nil and callee.tp.kind == pkForeign and
-                callee.hasResult and callee.nArgs == 2:
-              if callee.tp.name in ["jsAdd", "jsadd"] and
-                  dynFloatLaneKindOk(callArgKinds[0]) and
-                  dynFloatLaneKindOk(callArgKinds[1]) and
-                  (callArgKinds[0] == tyFloat.int32 or
-                    callArgKinds[1] == tyFloat.int32):
-                block provAddLane:
-                  # The lane keeps the runtime int-vs-bits discriminator
-                  # and its exact slow path, so no static-kind gate is
-                  # needed here — only the rawness proof.
-                  let untaggedSite = canUnguard and
-                    provAllRaw(callArgProv, 2)
-                  if untaggedSite:
-                    # Raw numeric pair (one side float): the fastAdd
-                    # numeric path exactly, without the tag resolution.
-                    if tosLive:
-                      ntosFlush(jit.a)
-                      tosLive = false
-                    emitDynFloatLane(jit.a, 5, cast[pointer](jitFloatAdd),
-                      callArgKinds[0] or (callArgKinds[1] shl 8), pc,
-                      untagged = true)
-                    let ud = provUnionDeps(callArgDeps, 2)
-                    provPush(true, ud)
-                    provRecord(ud)
-                  else:
-                    emitDynAddFloatLane(jit.a, callee.bridgeFn, callTypes,
-                      callee.procRef, targetProcId.int32,
-                      callArgKinds[0] or (callArgKinds[1] shl 8), pc,
-                      topInReg = tosLive)
-                    # fastAdd may return a tag (string concat, exotic).
-                    provPushInv()
-                # Variant leaves the result on the memory top.
-                tosLive = false
-                dec stackDepth
-                typeStack.tpush(skFloat)
-                continue
-              if callee.tp.name in ["jsAdd", "jsadd",
-                  "jsEq", "jseq", "==", "jsNe", "jsne", "!="] and
-                  dynIntLaneKindOk(callArgKinds[0]) and
-                  dynIntLaneKindOk(callArgKinds[1]):
-                let dlCmp = callee.tp.name in ["jsEq", "jseq", "==",
-                  "jsNe", "jsne", "!="]
-                let dlNe = callee.tp.name in ["jsNe", "jsne", "!="]
-                emitDynIntLane(jit.a, dlCmp, dlNe, targetProcId.int32,
-                  callee.bridgeFn, callTypes, callee.procRef,
-                  callArgKinds[0], callArgKinds[1], pc,
-                  topInReg = tosLive)
-                # Int lanes keep the generic/fast bridge on their slow
-                # path, which can tag: not a raw producer (D2c).
-                provPushInv()
-                # Variant leaves the result on the memory top.
-                tosLive = false
-                dec stackDepth
-                typeStack.tpush(callee.tp.procResultKind)
-                continue
-              if callee.tp.name in ["jsEq", "jseq", "==",
-                  "jsNe", "jsne", "!="] and
-                  dynFloatLaneKindOk(callArgKinds[0]) and
-                  dynFloatLaneKindOk(callArgKinds[1]) and
-                  (callArgKinds[0] == tyFloat.int32 or
-                    callArgKinds[1] == tyFloat.int32):
-                # Float-involved strict equality skips even the intrinsic:
-                # NaN pushes false/true directly, still exact.
-                let dlOp: int32 = if callee.tp.name in ["jsNe", "jsne",
-                    "!="]: 7 else: 6
-                let dlFn = if callee.tp.name in ["jsNe", "jsne", "!="]:
-                  cast[pointer](jitCmpNe)
-                else:
-                  cast[pointer](jitCmpEq)
-                block provEqLane:
-                  # The lane keeps the runtime int-vs-bits discriminator
-                  # and its exact slow path, so no static-kind gate is
-                  # needed here — only the rawness proof.
-                  let untaggedSite = canUnguard and
-                    provAllRaw(callArgProv, 2)
-                  if untaggedSite:
-                    if tosLive:
-                      ntosFlush(jit.a)
-                      tosLive = false
-                    emitDynFloatLane(jit.a, dlOp, dlFn,
-                      callArgKinds[0] or (callArgKinds[1] shl 8), pc,
-                      untagged = true)
-                    let ud = provUnionDeps(callArgDeps, 2)
-                    provPush(true, ud)
-                    provRecord(ud)
-                  else:
-                    emitDynFloatLane(jit.a, dlOp, dlFn,
-                      callArgKinds[0] or (callArgKinds[1] shl 8), pc,
-                      topInReg = tosLive)
-                    provPush(true, @[])
-                # Variant leaves the result on the memory top.
-                tosLive = false
-                dec stackDepth
-                typeStack.tpush(callee.tp.procResultKind)
-                continue
-              if callee.tp.name in ["jsSub", "jssub", "jsMul", "jsmul",
-                  "jsDiv", "jsdiv", "jsLt", "jslt", "jsGt", "jsgt"] and
-                  dynFloatLaneKindOk(callArgKinds[0]) and
-                  dynFloatLaneKindOk(callArgKinds[1]):
-                let dlOp: int32 = case callee.tp.name
-                  of "jsSub", "jssub": 0
-                  of "jsMul", "jsmul": 1
-                  of "jsDiv", "jsdiv": 2
-                  of "jsLt", "jslt": 3
-                  else: 4
-                let dlFn = case callee.tp.name
-                  of "jsSub", "jssub": cast[pointer](jitArithSub)
-                  of "jsMul", "jsmul": cast[pointer](jitArithMul)
-                  of "jsDiv", "jsdiv": cast[pointer](jitArithDiv)
-                  of "jsLt", "jslt": cast[pointer](jitCmpLt)
-                  else: cast[pointer](jitCmpGt)
-                block provFloatArith:
-                  # The lane keeps the runtime int-vs-bits discriminator
-                  # and its exact slow path, so no static-kind gate is
-                  # needed here — only the rawness proof.
-                  let untaggedSite = canUnguard and
-                    provAllRaw(callArgProv, 2)
-                  if untaggedSite:
-                    if tosLive:
-                      ntosFlush(jit.a)
-                      tosLive = false
-                    emitDynFloatLane(jit.a, dlOp, dlFn,
-                      callArgKinds[0] or (callArgKinds[1] shl 8), pc,
-                      untagged = true)
-                    let ud = provUnionDeps(callArgDeps, 2)
-                    provPush(true, ud)
-                    provRecord(ud)
-                  else:
-                    emitDynFloatLane(jit.a, dlOp, dlFn,
-                      callArgKinds[0] or (callArgKinds[1] shl 8), pc,
-                      topInReg = tosLive)
-                    # Guarded lanes resolve tags; their output is raw.
-                    provPush(true, @[])
-                # Variant leaves the result on the memory top.
-                tosLive = false
-                dec stackDepth
-                if callee.tp.name in ["jsLt", "jslt", "jsGt", "jsgt"]:
-                  typeStack.tpush(skBool)
-                else:
-                  typeStack.tpush(skFloat)
-                continue
-            #
-            # Float-declared host arithmetic (`jsSub/jsMul/jsDiv/jsMod`)
-            # over provably non-ref operands skips even the bridge: ints,
-            # bools and floats convert exactly like the host's jsToNum,
-            # and tagged loop-carried values resolve through the same
-            # unroot the bridges use (popL boxes loop-carried floats, so
-            # a raw-bits/unknown-kind mismatch cannot occur). Refs keep
-            # the generic bridge (string concatenation/coercion).
-            if callee.tp != nil and callee.tp.kind == pkForeign and
-                callee.hasResult and callee.nArgs == 2 and
-                callee.tp.name in ["jsSub", "jssub", "jsMul", "jsmul",
-                  "jsDiv", "jsdiv", "jsMod", "jsmod"]:
-              if callArgKinds[0] in {tyInt.int32, tyBool.int32,
-                  tyFloat.int32, tyAny.int32} and
-                  callArgKinds[1] in {tyInt.int32, tyBool.int32,
-                    tyFloat.int32, tyAny.int32}:
-                let arithFn: pointer = case callee.tp.name
-                  of "jsSub", "jssub": cast[pointer](jitArithSub)
-                  of "jsMul", "jsmul": cast[pointer](jitArithMul)
-                  of "jsDiv", "jsdiv": cast[pointer](jitArithDiv)
-                  else: cast[pointer](jitArithMod)
-                if hasBackEdge and not forceBox and
-                    (callArgKinds[0] == tyAny.int32 or
-                      callArgKinds[1] == tyAny.int32):
-                  # The coercion bridge boxes an unknown-kind slot via its
-                  # kind tag; stale raw float bits would box as int.
-                  sawRiskyUnknown = true
-                block provArithIntr:
-                  let opn: int32 = case callee.tp.name
-                    of "jsSub", "jssub": 0
-                    of "jsMul", "jsmul": 1
-                    of "jsDiv", "jsdiv": 2
-                    else: 5   # jsMod has no lane op; stays guarded
-                  let untaggedSite = canUnguard and
-                    provAllRaw(callArgProv, 2) and
-                    callee.tp.name != "jsMod" and callee.tp.name != "jsmod"
-                  if untaggedSite:
-                    if tosLive:
-                      ntosFlush(jit.a)
-                      tosLive = false
-                    emitDynFloatLane(jit.a, opn, arithFn,
-                      callArgKinds[0] or (callArgKinds[1] shl 8), pc,
-                      untagged = true)
-                    let ud = provUnionDeps(callArgDeps, 2)
-                    provPush(true, ud)
-                    provRecord(ud)
-                  else:
-                    nfloatBinop(jit.a, arithFn,
-                      callArgKinds[0] or (callArgKinds[1] shl 8),
-                      topInReg = tosLive)
-                    # jitNumCoerce returns raw bits on every path.
-                    provPush(true, @[])
-                # Variant leaves the result on the memory top.
-                tosLive = false
-                dec stackDepth
-                typeStack.tpush(skFloat)
-                continue
-            if callee.tp != nil and callee.tp.kind == pkForeign and
-                callee.hasResult and callee.nArgs == 1 and
-                callee.tp.name == "Math_floor" and
-                callArgKinds[0] in {tyInt.int32, tyFloat.int32,
-                  tyAny.int32}:
-              # Raw floor lane (`roundsd`/`frintm`, NaN/Inf/-0 exact in
-              # hardware); exotics fall back to the intrinsic below.
-              block provFloor:
-                let untaggedSite = canUnguard and
-                  provAllRaw(callArgProv, 1)
-                if untaggedSite:
-                  if tosLive:
-                    ntosFlush(jit.a)
-                    tosLive = false
-                  emitDynFloorLane(jit.a, cast[pointer](jitMathFloor),
-                    callArgKinds[0], pc, untagged = true)
-                  let ud = provUnionDeps(callArgDeps, 1)
-                  provPush(true, ud)
-                  provRecord(ud)
-                else:
-                  emitDynFloorLane(jit.a, cast[pointer](jitMathFloor),
-                    callArgKinds[0], pc, topInReg = tosLive)
-                  provPush(true, @[])
-              # Variant leaves the result on the memory top.
-              tosLive = false
-              typeStack.tpush(skFloat)
-              continue
-            if callee.tp != nil and callee.tp.kind == pkForeign and
-                callee.hasResult and callee.nArgs == 1 and
-                callee.tp.name in ["jsNeg", "jsneg"] and
-                callArgKinds[0] in {tyInt.int32, tyBool.int32,
-                  tyFloat.int32, tyAny.int32}:
-              # ToNumber unary minus through `jitNegNum` (exact like the
-              # host on every operand kind, float result always). Same
-              # pop/call/push shape as the math intrinsics below.
-              if hasBackEdge and not forceBox and
-                  callArgKinds[0] == tyAny.int32:
-                sawRiskyUnknown = true
-              block provNeg:
-                let untaggedSite = canUnguard and
-                  provAllRaw(callArgProv, 1)
-                discard untaggedSite
-                nfloatNeg(jit.a, cast[pointer](jitNegNum),
-                  callArgKinds[0], topInReg = tosLive)
-                # jitNegNum returns raw bits on every path.
-                provPush(true, @[])
-              # Variant leaves the result on the memory top.
-              tosLive = false
-              typeStack.tpush(skFloat)
-              continue
-            if callee.tp != nil and callee.tp.kind == pkForeign and
-                callee.hasResult and callee.nArgs == 1 and
-                callee.tp.name in ["Math_floor", "Math_ceil",
-                  "Math_trunc", "Math_abs", "Math_sqrt"] and
-                callArgKinds[0] in {tyInt.int32, tyBool.int32,
-                  tyFloat.int32, tyAny.int32}:
-              let mathFn: pointer = case callee.tp.name
-                of "Math_floor": cast[pointer](jitMathFloor)
-                of "Math_ceil": cast[pointer](jitMathCeil)
-                of "Math_trunc": cast[pointer](jitMathTrunc)
-                of "Math_abs": cast[pointer](jitMathAbs)
-                else: cast[pointer](jitMathSqrt)
-              # Unary float bridge: same pop/call/push shape as negation.
-              if hasBackEdge and not forceBox and
-                  callArgKinds[0] == tyAny.int32:
-                sawRiskyUnknown = true
-              nfloatNeg(jit.a, mathFn, callArgKinds[0],
-                topInReg = tosLive)
-              # Unary math intrinsics return raw bits on every path.
-              provPush(true, @[])
-              # Variant leaves the result on the memory top.
-              tosLive = false
-              typeStack.tpush(skFloat)
-              continue
-            if callee.tp != nil and callee.tp.kind == pkForeign and
-                callee.hasResult and callee.nArgs == 2 and
-                callee.tp.name in ["jsLt", "jslt", "jsLe", "jsle",
-                  "jsGt", "jsgt", "jsGe", "jsge"]:
-              # Relational hosts go through one allocation-free bridge
-              # that mirrors cmpValues exactly (lexicographic for
-              # string pairs, ToNumber otherwise, false on error).
-              let cmpFn: pointer = case callee.tp.name
-                of "jsLt", "jslt": cast[pointer](jitCmpLt)
-                of "jsLe", "jsle": cast[pointer](jitCmpLe)
-                of "jsGt", "jsgt": cast[pointer](jitCmpGt)
-                else: cast[pointer](jitCmpGe)
-              if hasBackEdge and not forceBox and
-                  (callArgKinds[0] == tyAny.int32 or
-                    callArgKinds[1] == tyAny.int32):
-                sawRiskyUnknown = true
-              block provCmpIntr:
-                let untaggedSite = canUnguard and
-                  provAllRaw(callArgProv, 2) and
-                  callee.tp.name in ["jsLt", "jslt", "jsGt", "jsgt"]
-                if untaggedSite:
-                  let cop: int32 =
-                    if callee.tp.name in ["jsLt", "jslt"]: 3 else: 4
-                  if tosLive:
-                    ntosFlush(jit.a)
-                    tosLive = false
-                  emitDynFloatLane(jit.a, cop, cmpFn,
-                    callArgKinds[0] or (callArgKinds[1] shl 8), pc,
-                    untagged = true)
-                  let ud = provUnionDeps(callArgDeps, 2)
-                  provPush(true, ud)
-                  provRecord(ud)
-                else:
-                  nfloatBinop(jit.a, cmpFn,
-                    callArgKinds[0] or (callArgKinds[1] shl 8),
-                    topInReg = tosLive)
-                  provPush(true, @[])
-              # Variant leaves the result on the memory top.
-              tosLive = false
-              dec stackDepth
-              typeStack.tpush(skBool)
-              continue
-            # B2: inline expansion and the generic bridge shuffle read
-            # memory — flush the cache once for both.
+              naddI(jit.a)
+            dec stackDepth
+            typeStack.tpopN(2)
+            typeStack.tpush(skInt)
+            discard provPop()
+            discard provPop()
+            provPushE(true, peInt, @[])
+          of opcSubI:
+            flagUnknownBinOp()
             if tosLive:
-              ntosFlush(jit.a)
-              tosLive = false
-            var didInline = false
-            if callee.tp != nil and callee.tp.kind == pkNative and
-                callee.tp.chunk != nil:
-              let cCached = vm.getCachedOps(callee.tp.chunk)
-              let cOps = cCached.opcodes
-              let cCount = cOps.len
-              if cCount >= 2 and cCount <= maxInlineOps:
-                # Inline range: stop at the first return (anything after
-                # is unreachable in branch-free code, so the dead epilogue
-                # never emits) and drop a leading dead store.
-                var cEnd = cCount
-                while cEnd > 0 and
-                    cOps[cEnd-1] in {opcDiscard, opcNoop}:
-                  dec cEnd
-                var cFirstRet = -1
-                for cpc in 0 ..< cEnd:
-                  if cOps[cpc] in {opcReturnVal, opcReturnVoid}:
-                    cFirstRet = cpc
-                    break
-                var cStart = 0
-                block inlineDeadInit:
-                  if cCount < 2 or cOps[0] notin {opcPushS, opcPushI,
-                      opcPushF, opcPushTrue, opcPushFalse, opcPushNil}:
-                    break inlineDeadInit
-                  if cOps[1] != opcPopL: break inlineDeadInit
-                  let initSlot = cCached.getArg1Int(1).int
-                  for cpc in 2 ..< (if cFirstRet < 0: cEnd else: cFirstRet):
-                    if cOps[cpc] == opcPushL and
-                        cCached.getArg1Int(cpc).int == initSlot:
-                      break inlineDeadInit
-                    if cOps[cpc] in {opcIncL, opcDecL} and
-                        cCached.getArg1Int(cpc).int == initSlot:
-                      break inlineDeadInit
-                  cStart = 2
-                # A body with no explicit return has no defined inline
-                # result (fall-off semantics differ); an empty inline
-                # range is likewise a no-inline.
-                var leafOk = cFirstRet >= 0 and cFirstRet > cStart
-                if leafOk:
-                  for cpc in cStart ..< cFirstRet:
-                    if cOps[cpc] in inlineLeafOps + {opcCallD}:
-                      if cOps[cpc] == opcCallD:
-                        # Intrinsic-eligible foreign calls inline like any
-                        # other pure op (resolved here; emitted below).
-                        # Anything else keeps the bridge: no inline.
-                        let ibTgt = cCached.arg2[cpc].int
-                        var ibCal = resolveCallTarget(vm, theProc, cCached,
-                          cpc, ibTgt)
-                        if ibCal.tp == nil or
-                            ibCal.tp.kind != pkForeign or
-                            not ibCal.hasResult or
-                            intrinsicBridgeFor(ibCal.tp.name).fn == nil:
-                          leafOk = false
-                          break
-                        if ibCal.tp.name in intrinsicArithNames or
-                            ibCal.tp.name in intrinsicCmpNames:
-                          if ibCal.nArgs != 2:
-                            leafOk = false
-                            break
-                        elif ibCal.tp.name in intrinsicMathNames:
-                          if ibCal.nArgs != 1:
-                            leafOk = false
-                            break
-                        else:
-                          # Not an intrinsic set (should not happen: the
-                          # bridge lookup above already failed it).
-                          leafOk = false
-                          break
-                      continue
-                    leafOk = false
-                    break
-                if leafOk:
-                  didInline = true
-                  let base = inlineHigh
-                  inlineHigh = base + maxLocalFor(cCached,
-                    callee.tp.paramCount)
-                  for ai in countdown(callee.nArgs - 1, 0):
-                    npopL(jit.a, base + ai)
-                  stackDepth -= callee.nArgs
-                  for ai in 0 ..< callee.nArgs:
-                    while localTypes.len <= base + ai:
-                      localTypes.add(skUnknown)
-                    localTypes[base + ai] = kindFromTypeId(callArgKinds[ai])
-                    # D2c: the inline param slot inherits the arg's
-                    # provenance (the arg was copied there by npopL).
-                    provSlotSet(base + ai, callArgProv[ai])
-                  for cpc in cStart ..< cFirstRet:
-                    case cOps[cpc]
-                    of opcPushI:
-                      npushI(jit.a, cCached.getArg1Int(cpc).int)
-                      inc stackDepth
-                      typeStack.tpush(skInt)
-                      provPush(true, @[])
-                    of opcPushS:
-                      npushS(jit.a, jitImmortalStr(cCached.getArg1Str(cpc,
-                        callee.tp.chunk)), cast[pointer](jitBridgePushStr))
-                      inc stackDepth
-                      typeStack.tpush(skRef)
-                      provPushInv()
-                    of opcCallD:
-                      # Intrinsic-eligible by the leaf check above; emit
-                      # the allocation-free form (same exactness contract
-                      # as the method compiler's intrinsic emission).
-                      var ibCal = resolveCallTarget(vm, theProc, cCached,
-                        cpc, cCached.arg2[cpc].int)
-                      if ibCal.tp == nil:
-                        jit.a.execBuf.destroy()
-                        return nil
-                      let ibN = ibCal.nArgs
-                      var ibKinds = newSeq[int32](ibN)
-                      for ibK in 0 ..< ibN:
-                        ibKinds[ibN - 1 - ibK] =
-                          typeStack.tpop().kindToTypeId
-                      var ibKindOk = true
-                      for ibK in ibKinds:
-                        if ibK != tyInt.int32 and ibK != tyBool.int32 and
-                            ibK != tyFloat.int32 and ibK != tyAny.int32:
-                          ibKindOk = false
-                      let ibFn = intrinsicBridgeFor(ibCal.tp.name)
-                      if not ibKindOk or ibFn.fn == nil:
-                        # Ref-typed operand or unknown callee: fall back
-                        # to the interpreter rather than miscompile.
-                        jit.a.execBuf.destroy()
-                        return nil
-                      if ibN == 2 and ibCal.tp.name in ["jsSub", "jssub",
-                          "jsMul", "jsmul", "jsDiv", "jsdiv",
-                          "jsLt", "jslt", "jsGt", "jsgt",
-                          "jsEq", "jseq", "==", "jsNe", "jsne", "!="] and
-                          dynFloatLaneKindOk(ibKinds[0]) and
-                          dynFloatLaneKindOk(ibKinds[1]):
-                        # Raw lane inside the inline (same contract as the
-                        # CallD lanes; label tagged with the inner index).
-                        # Eq/Ne use the NaN-exact float lane (op 6/7),
-                        # like direct sites — no intrinsic call per lap.
-                        let ibOp: int32 = case ibCal.tp.name
-                          of "jsSub", "jssub": 0
-                          of "jsMul", "jsmul": 1
-                          of "jsDiv", "jsdiv": 2
-                          of "jsLt", "jslt": 3
-                          of "jsEq", "jseq", "==": 6
-                          of "jsNe", "jsne", "!=": 7
-                          else: 4
-                        emitDynFloatLane(jit.a, ibOp, ibFn.fn,
-                          ibKinds[0] or (ibKinds[1] shl 8), pc, "i" & $cpc)
-                        dec stackDepth
-                      elif ibN == 2:
-                        if hasBackEdge and not forceBox and
-                            (ibKinds[0] == tyAny.int32 or
-                              ibKinds[1] == tyAny.int32):
-                          sawRiskyUnknown = true
-                        nfloatBinop(jit.a, ibFn.fn,
-                          ibKinds[0] or (ibKinds[1] shl 8))
-                        dec stackDepth
-                      elif ibCal.tp.name == "Math_floor" and ibKinds[0] in
-                          {tyInt.int32, tyFloat.int32, tyAny.int32}:
-                        emitDynFloorLane(jit.a, ibFn.fn, ibKinds[0], pc,
-                          "i" & $cpc)
-                      else:
-                        if hasBackEdge and not forceBox and
-                            ibKinds[0] == tyAny.int32:
-                          sawRiskyUnknown = true
-                        nfloatNeg(jit.a, ibFn.fn, ibKinds[0])
-                      typeStack.tpush(ibFn.resKind)
-                      # Guarded intrinsics inside the inline return raw
-                      # bits; lanes too. (No untagged emission in inline
-                      # bodies in D2c v1 — the args are validated, but
-                      # keeping the inner sites guarded bounds the proof
-                      # surface.)
-                      for ibK in 0 ..< ibN: discard provPop()
-                      provPush(true, @[])
-                    of opcPushTrue:
-                      npushTrue(jit.a)
-                      inc stackDepth
-                      typeStack.tpush(skBool)
-                      provPush(true, @[])
-                    of opcPushFalse:
-                      npushFalse(jit.a)
-                      inc stackDepth
-                      typeStack.tpush(skBool)
-                      provPush(true, @[])
-                    of opcPushNil:
-                      npushNil(jit.a, cast[pointer](jitNilTag))
-                      inc stackDepth
-                      typeStack.tpush(skRef)
-                      provPushInv()
-                    of opcPushL:
-                      let ibL = cCached.getArg1Int(cpc).int + base
-                      npushL(jit.a, ibL)
-                      inc stackDepth
-                      typeStack.tpush(if ibL in boxedKinds: boxedKinds[ibL]
-                        else: localTypes.localKind(ibL))
-                      provPush(provSlotGet(ibL), @[ibL])
-                    of opcPopL:
-                      let ibP = cCached.getArg1Int(cpc).int + base
-                      npopL(jit.a, ibP)
-                      dec stackDepth
-                      while localTypes.len <= ibP:
-                        localTypes.add(skUnknown)
-                      localTypes[ibP] = typeStack.tpop()
-                      block provIbPop:
-                        let pv = provPop()
-                        provSlotSet(ibP, pv.raw)
-                    of opcIncL:
-                      let ibI = cCached.getArg1Int(cpc).int + base
-                      nincL(jit.a, ibI)
-                      while localTypes.len <= ibI:
-                        localTypes.add(skUnknown)
-                      localTypes[ibI] = skInt
-                    of opcDecL:
-                      let ibD = cCached.getArg1Int(cpc).int + base
-                      ndecL(jit.a, ibD)
-                      while localTypes.len <= ibD:
-                        localTypes.add(skUnknown)
-                      localTypes[ibD] = skInt
-                    of opcPushG:
-                      npushG(jit.a,
-                        jitImmortalStr(cCached.getArg1Str(cpc,
-                          callee.tp.chunk)),
-                        cast[pointer](jitBridgePushG))
-                      inc stackDepth
-                      typeStack.tpush(skUnknown)
-                      provPushInv()
-                    of opcPopG:
-                      let ibGKind = typeStack.tpop().kindToTypeId
-                      npopG(jit.a,
-                        jitImmortalStr(cCached.getArg1Str(cpc,
-                          callee.tp.chunk)),
-                        cast[pointer](jitBridgePopG), ibGKind)
-                      dec stackDepth
-                      discard provPop()
-                    of opcAddI:
-                      naddI(jit.a)
-                      dec stackDepth
-                      typeStack.tpopN(2)
-                      typeStack.tpush(skInt)
-                      discard provPop()
-                      discard provPop()
-                      provPush(true, @[])
-                    of opcSubI:
-                      nsubI(jit.a)
-                      dec stackDepth
-                      typeStack.tpopN(2)
-                      typeStack.tpush(skInt)
-                      discard provPop()
-                      discard provPop()
-                      provPush(true, @[])
-                    of opcMultI:
-                      nmulI(jit.a)
-                      dec stackDepth
-                      typeStack.tpopN(2)
-                      typeStack.tpush(skInt)
-                      discard provPop()
-                      discard provPop()
-                      provPush(true, @[])
-                    of opcDivI:
-                      ndivI(jit.a)
-                      dec stackDepth
-                      typeStack.tpopN(2)
-                      typeStack.tpush(skInt)
-                      discard provPop()
-                      discard provPop()
-                      provPush(true, @[])
-                    of opcModI:
-                      nmodI(jit.a)
-                      dec stackDepth
-                      typeStack.tpopN(2)
-                      typeStack.tpush(skInt)
-                      discard provPop()
-                      discard provPop()
-                      provPush(true, @[])
-                    of opcNegI:
-                      nnegI(jit.a)
-                      discard typeStack.tpop()
-                      typeStack.tpush(skInt)
-                      discard provPop()
-                      provPush(true, @[])
-                    of opcEqI:
-                      neqI(jit.a)
-                      dec stackDepth
-                      typeStack.tpopN(2)
-                      typeStack.tpush(skBool)
-                      discard provPop()
-                      discard provPop()
-                      provPush(true, @[])
-                    of opcLessI:
-                      nlessI(jit.a)
-                      dec stackDepth
-                      typeStack.tpopN(2)
-                      typeStack.tpush(skBool)
-                      discard provPop()
-                      discard provPop()
-                      provPush(true, @[])
-                    of opcGreaterI:
-                      ngreaterI(jit.a)
-                      dec stackDepth
-                      typeStack.tpopN(2)
-                      typeStack.tpush(skBool)
-                      discard provPop()
-                      discard provPop()
-                      provPush(true, @[])
-                    of opcInvB:
-                      ninvB(jit.a)
-                      discard typeStack.tpop()
-                      typeStack.tpush(skBool)
-                      discard provPop()
-                      provPush(true, @[])
-                    of opcDiscard:
-                      let ibN = cCached.getArg1Int(cpc).int
-                      if stackDepth >= ibN and ibN > 0:
-                        ndiscard(jit.a, ibN)
-                        stackDepth -= ibN
-                        typeStack.tpopN(ibN)
-                        for pdi in 0 ..< ibN: discard provPop()
-                    of opcPushF:
-                      npushF(jit.a, cast[int64](cCached.getArg1Float(cpc)))
-                      inc stackDepth
-                      typeStack.tpush(skFloat)
-                      provPush(true, @[])
-                    of opcNegF:
-                      let ibFNK = typeStack.tpop()
-                      typeStack.tpush(skFloat)
-                      discard provPop()
-                      nfloatNeg(jit.a, jitFloatNeg, ibFNK.kindToTypeId)
-                      provPush(true, @[])
-                    of opcAddF, opcSubF, opcMultF, opcDivF,
-                        opcEqF, opcLessF, opcGreaterF:
-                      let ibFOp: int32 = case cOps[cpc]
-                        of opcAddF: 5
-                        of opcSubF: 0
-                        of opcMultF: 1
-                        of opcDivF: 2
-                        of opcEqF: 6
-                        of opcLessF: 3
-                        else: 4
-                      let ibFBFn = case cOps[cpc]
-                        of opcAddF: jitFloatAdd
-                        of opcSubF: jitFloatSub
-                        of opcMultF: jitFloatMul
-                        of opcDivF: jitFloatDiv
-                        of opcEqF: jitFloatEq
-                        of opcLessF: jitFloatLess
-                        else: jitFloatGreater
-                      let ibFBT = typeStack.tpop()
-                      let ibFAT = typeStack.tpop()
-                      if cOps[cpc] in {opcEqF, opcLessF, opcGreaterF}:
-                        typeStack.tpush(skBool)
-                      else:
-                        typeStack.tpush(skFloat)
-                      block provIbFOp:
-                        discard provPop()
-                        discard provPop()
-                        emitDynFloatLane(jit.a, ibFOp, ibFBFn,
-                          ibFAT.kindToTypeId or (ibFBT.kindToTypeId shl 8),
-                          pc, "i" & $cpc)
-                        provPush(true, @[])
-                      dec stackDepth
-                    of opcNoop:
-                      discard
-                    else:
-                      discard
-                  # Terminal ReturnVal/ReturnVoid: the result value (and its
-                  # kind) is already on top from the body ops — nothing to
-                  # emit, depth and types already account for it.
-            if not didInline:
-              if callee.tp == nil:
-                # Unresolvable callee (module not imported): the bridge
-                # would call with a fabricated arity. Bail to the exact
-                # interpreter instead of miscompiling the call.
-                jit.a.execBuf.destroy()
-                return nil
-              if hasBackEdge and not forceBox:
-                for k in callArgKinds:
-                  if k == tyAny.int32:
-                    # Generic bridge with an unknown-kind arg: with raw
-                    # loop floats in flight it could read stale bits at a
-                    # loop top (boxed as int). Retry boxed instead. (The
-                    # tyAny bucket also holds refs, which are always
-                    # tagged and safe — over-flagging just retries.)
-                    sawRiskyUnknown = true
-                    break
-              # C1 monomorphic direct bridge: when the callee is native
-              # and the baked kinds provably need no convention
-              # normalization (pure function of static kinds — the same
-              # verdict the runtime check would reach), link the direct
-              # entry and skip the per-call table lookup, string copy
-              # and norm-array zeroing. Everything else keeps the
-              # generic bridge, bit-identical.
-              var genBridge = callee.bridgeFn
-              if callee.tp != nil and callee.tp.kind == pkNative and
-                  not callNeedsNormalize(getProcParamKinds(callee.tp),
-                    callArgKinds):
-                genBridge = cast[pointer](jitCallDirectFlatProc)
-              if callee.nArgs > 0:
-                emitCallArgsNim(jit.a, callee.nArgs)
-                ncallInvokeTyped(jit.a, callee.nArgs, targetProcId,
-                  genBridge, callTypes, callee.procRef)
-                if callee.hasResult:
-                  ncallFinish(jit.a, jitCallDropBytes(callee.nArgs))
-                else:
-                  ncallFinishVoid(jit.a, jitCallDropBytes(callee.nArgs))
+              ntosSub(jit.a)
+            else:
+              nsubI(jit.a)
+            dec stackDepth
+            typeStack.tpopN(2)
+            typeStack.tpush(skInt)
+            discard provPop()
+            discard provPop()
+            provPushE(true, peInt, @[])
+          of opcMultI:
+            flagUnknownBinOp()
+            if tosLive:
+              ntosMul(jit.a)
+            else:
+              nmulI(jit.a)
+            dec stackDepth
+            typeStack.tpopN(2)
+            typeStack.tpush(skInt)
+            discard provPop()
+            discard provPop()
+            provPushE(true, peInt, @[])
+          of opcDivI:
+            flagUnknownBinOp()
+            if tosLive:
+              ntosDiv(jit.a)
+            else:
+              ndivI(jit.a)
+            dec stackDepth
+            typeStack.tpopN(2)
+            typeStack.tpush(skInt)
+            discard provPop()
+            discard provPop()
+            provPushE(true, peInt, @[])
+          of opcModI:
+            flagUnknownBinOp()
+            if tosLive:
+              ntosMod(jit.a)
+            else:
+              nmodI(jit.a)
+            dec stackDepth
+            typeStack.tpopN(2)
+            typeStack.tpush(skInt)
+            discard provPop()
+            discard provPop()
+            provPushE(true, peInt, @[])
+          of opcNegI:
+            flagUnknownUnOp()
+            if tosLive:
+              ntosNeg(jit.a)
+            else:
+              nnegI(jit.a)
+            discard typeStack.tpop()
+            typeStack.tpush(skInt)
+            discard provPop()
+            provPushE(true, peInt, @[])
+          of opcEqI:
+            flagUnknownBinOp()
+            if tosLive:
+              ntosEq(jit.a)
+            else:
+              neqI(jit.a)
+            dec stackDepth
+            typeStack.tpopN(2)
+            typeStack.tpush(skBool)
+            discard provPop()
+            discard provPop()
+            provPushE(true, peInt, @[])
+          of opcLessI:
+            flagUnknownBinOp()
+            if tosLive:
+              ntosLess(jit.a)
+            else:
+              nlessI(jit.a)
+            dec stackDepth
+            typeStack.tpopN(2)
+            typeStack.tpush(skBool)
+            discard provPop()
+            discard provPop()
+            provPushE(true, peInt, @[])
+          of opcGreaterI:
+            flagUnknownBinOp()
+            if tosLive:
+              ntosGreater(jit.a)
+            else:
+              ngreaterI(jit.a)
+            dec stackDepth
+            typeStack.tpopN(2)
+            typeStack.tpush(skBool)
+            discard provPop()
+            discard provPop()
+            provPushE(true, peInt, @[])
+          of opcInvB:
+            flagUnknownUnOp()
+            if tosLive:
+              ntosInv(jit.a)
+            else:
+              ninvB(jit.a)
+            discard typeStack.tpop()
+            typeStack.tpush(skBool)
+            discard provPop()
+            provPushE(true, peInt, @[])
+          of opcGetI:
+            let getIdxK = typeStack.tpop()
+            let getArrK = typeStack.tpop()
+            typeStack.tpush(skUnknown)
+            if hasBackEdge and not forceBox and
+                (getArrK == skUnknown or getIdxK == skUnknown):
+              # An unknown-kind operand may read stale raw float bits at a
+              # loop top through the resolve-first bridge (which would box
+              # bits as int) — retry boxed, where the slot is tagged.
+              sawRiskyUnknown = true
+            ngetI(jit.a, jitGetItemSlow,
+              getArrK.kindToTypeId or (getIdxK.kindToTypeId shl 8), pc)
+            dec stackDepth
+          of opcSetI:
+            let setValK = typeStack.tpop()
+            let setIdxK = typeStack.tpop()
+            let setArrK = typeStack.tpop()
+            if hasBackEdge and not forceBox and (setArrK == skUnknown or
+                setIdxK == skUnknown or setValK == skUnknown):
+              sawRiskyUnknown = true
+            nsetI(jit.a, jitSetItemSlow,
+              setArrK.kindToTypeId or (setIdxK.kindToTypeId shl 8) or
+              (setValK.kindToTypeId shl 16), pc)
+            stackDepth -= 3
+            discard provPop()
+            discard provPop()
+            discard provPop()
+          of opcGetF:
+            let getObjK = typeStack.tpop()
+            typeStack.tpush(skUnknown)
+            if hasBackEdge and not forceBox and getObjK == skUnknown:
+              sawRiskyUnknown = true
+            ngetF(jit.a, jitGetFieldSlow, getObjK.kindToTypeId,
+              cached.getArg1Int(pc).int, pc)
+            discard provPop()
+            provPushInv()
+          of opcSetF:
+            let setFValK = typeStack.tpop()
+            let setFObjK = typeStack.tpop()
+            if hasBackEdge and not forceBox and
+                (setFObjK == skUnknown or setFValK == skUnknown):
+              sawRiskyUnknown = true
+            nsetF(jit.a, jitSetFieldSlow,
+              setFObjK.kindToTypeId or (setFValK.kindToTypeId shl 8),
+              cached.getArg1Int(pc).int, pc)
+            stackDepth -= 2
+            discard provPop()
+            discard provPop()
+          of opcPushF:
+            npushF(jit.a, cast[int64](cached.getArg1Float(pc)))
+            inc stackDepth
+            typeStack.tpush(skFloat)
+            # Raw constant bits: untagged by construction. Denormal
+            # constants keep the lane's exact slow path (see the emitters).
+            provPushE(true, peFloat, @[])
+          of opcNegF:
+            let negFK = typeStack.tpop()
+            if hasBackEdge and negFK notin {skInt, skBool, skFloat}:
+              jit.a.execBuf.destroy()
+              return nil
+            typeStack.tpush(skFloat)
+            block provNegF:
+              let pv = provPop()
+              # Unary neg is a bridge call either way (jitFloatNeg's
+              # union read handles both raw encodings); output is raw.
+              discard pv
+              nfloatNeg(jit.a, jitFloatNeg, negFK.kindToTypeId)
+              provPushE(true, peFloat, @[])
+          of opcAddF:
+            let addFBK = typeStack.tpop()
+            let addFAK = typeStack.tpop()
+            if hasBackEdge and (addFAK notin {skInt, skBool, skFloat} or
+                addFBK notin {skInt, skBool, skFloat}):
+              jit.a.execBuf.destroy()
+              return nil
+            typeStack.tpush(skFloat)
+            # Raw add (resolve-first, same-intrinsic fallback): static float
+            # operands skip the bridge call. Tagged bools take the slow
+            # path; raw bools convert 0/1 exactly like `jitFloatArg`.
+            block provOpaddf:
+              let pvb = provPop()
+              let pva = provPop()
+              let bothFloatAddF = pva.enc in {peInt, peFloat} and pvb.enc in {peInt, peFloat}
+              if canUnguard and pva.raw and pvb.raw and bothFloatAddF:
+                emitDynFloatLane(jit.a, 5, cast[pointer](jitFloatAdd),
+                  addFAK.kindToTypeId or (addFBK.kindToTypeId shl 8), pc,
+                  untagged = true, floatDirect = true, aEnc = (if pva.enc == peFloat: 1 else: 0).int32, bEnc = (if pvb.enc == peFloat: 1 else: 0).int32)
+                var pdeps = pva.deps
+                for pd in pvb.deps:
+                  if pd notin pdeps: pdeps.add(pd)
+                provPushE(true, peFloat, pdeps)
+                provRecordFloat(pdeps)
+              elif canUnguard and pva.raw and pvb.raw:
+                emitDynFloatLane(jit.a, 5, cast[pointer](jitFloatAdd),
+                  addFAK.kindToTypeId or (addFBK.kindToTypeId shl 8), pc,
+                  untagged = true)
+                var pdeps = pva.deps
+                for pd in pvb.deps:
+                  if pd notin pdeps: pdeps.add(pd)
+                provPushE(true, peFloat, pdeps)
+                provRecord(pdeps)
               else:
-                ncallAlloc(jit.a, 0)
-                ncallInvokeTyped(jit.a, 0, targetProcId, genBridge,
-                  callTypes, callee.procRef)
+                emitDynFloatLane(jit.a, 5, cast[pointer](jitFloatAdd),
+                  addFAK.kindToTypeId or (addFBK.kindToTypeId shl 8), pc)
+                provPushE(true, peFloat, @[])
+            dec stackDepth
+          of opcSubF:
+            let subFBK = typeStack.tpop()
+            let subFAK = typeStack.tpop()
+            if hasBackEdge and (subFAK notin {skInt, skBool, skFloat} or
+                subFBK notin {skInt, skBool, skFloat}):
+              jit.a.execBuf.destroy()
+              return nil
+            typeStack.tpush(skFloat)
+            block provOpsubf:
+              let pvb = provPop()
+              let pva = provPop()
+              let bothFloatSubF = pva.enc in {peInt, peFloat} and pvb.enc in {peInt, peFloat}
+              if canUnguard and pva.raw and pvb.raw and bothFloatSubF:
+                emitDynFloatLane(jit.a, 0, cast[pointer](jitFloatSub),
+                  subFAK.kindToTypeId or (subFBK.kindToTypeId shl 8), pc,
+                  untagged = true, floatDirect = true, aEnc = (if pva.enc == peFloat: 1 else: 0).int32, bEnc = (if pvb.enc == peFloat: 1 else: 0).int32)
+                var pdeps = pva.deps
+                for pd in pvb.deps:
+                  if pd notin pdeps: pdeps.add(pd)
+                provPushE(true, peFloat, pdeps)
+                provRecordFloat(pdeps)
+              elif canUnguard and pva.raw and pvb.raw:
+                emitDynFloatLane(jit.a, 0, cast[pointer](jitFloatSub),
+                  subFAK.kindToTypeId or (subFBK.kindToTypeId shl 8), pc,
+                  untagged = true)
+                var pdeps = pva.deps
+                for pd in pvb.deps:
+                  if pd notin pdeps: pdeps.add(pd)
+                provPushE(true, peFloat, pdeps)
+                provRecord(pdeps)
+              else:
+                emitDynFloatLane(jit.a, 0, cast[pointer](jitFloatSub),
+                  subFAK.kindToTypeId or (subFBK.kindToTypeId shl 8), pc)
+                provPushE(true, peFloat, @[])
+            dec stackDepth
+          of opcMultF:
+            let mulFBK = typeStack.tpop()
+            let mulFAK = typeStack.tpop()
+            if hasBackEdge and (mulFAK notin {skInt, skBool, skFloat} or
+                mulFBK notin {skInt, skBool, skFloat}):
+              jit.a.execBuf.destroy()
+              return nil
+            typeStack.tpush(skFloat)
+            block provOpmulf:
+              let pvb = provPop()
+              let pva = provPop()
+              let bothFloatMulF = pva.enc in {peInt, peFloat} and pvb.enc in {peInt, peFloat}
+              if canUnguard and pva.raw and pvb.raw and bothFloatMulF:
+                emitDynFloatLane(jit.a, 1, cast[pointer](jitFloatMul),
+                  mulFAK.kindToTypeId or (mulFBK.kindToTypeId shl 8), pc,
+                  untagged = true, floatDirect = true, aEnc = (if pva.enc == peFloat: 1 else: 0).int32, bEnc = (if pvb.enc == peFloat: 1 else: 0).int32)
+                var pdeps = pva.deps
+                for pd in pvb.deps:
+                  if pd notin pdeps: pdeps.add(pd)
+                provPushE(true, peFloat, pdeps)
+                provRecordFloat(pdeps)
+              elif canUnguard and pva.raw and pvb.raw:
+                emitDynFloatLane(jit.a, 1, cast[pointer](jitFloatMul),
+                  mulFAK.kindToTypeId or (mulFBK.kindToTypeId shl 8), pc,
+                  untagged = true)
+                var pdeps = pva.deps
+                for pd in pvb.deps:
+                  if pd notin pdeps: pdeps.add(pd)
+                provPushE(true, peFloat, pdeps)
+                provRecord(pdeps)
+              else:
+                emitDynFloatLane(jit.a, 1, cast[pointer](jitFloatMul),
+                  mulFAK.kindToTypeId or (mulFBK.kindToTypeId shl 8), pc)
+                provPushE(true, peFloat, @[])
+            dec stackDepth
+          of opcDivF:
+            let divFBK = typeStack.tpop()
+            let divFAK = typeStack.tpop()
+            if hasBackEdge and (divFAK notin {skInt, skBool, skFloat} or
+                divFBK notin {skInt, skBool, skFloat}):
+              jit.a.execBuf.destroy()
+              return nil
+            typeStack.tpush(skFloat)
+            block provOpdivf:
+              let pvb = provPop()
+              let pva = provPop()
+              let bothFloatDivF = pva.enc in {peInt, peFloat} and pvb.enc in {peInt, peFloat}
+              if canUnguard and pva.raw and pvb.raw and bothFloatDivF:
+                emitDynFloatLane(jit.a, 2, cast[pointer](jitFloatDiv),
+                  divFAK.kindToTypeId or (divFBK.kindToTypeId shl 8), pc,
+                  untagged = true, floatDirect = true, aEnc = (if pva.enc == peFloat: 1 else: 0).int32, bEnc = (if pvb.enc == peFloat: 1 else: 0).int32)
+                var pdeps = pva.deps
+                for pd in pvb.deps:
+                  if pd notin pdeps: pdeps.add(pd)
+                provPushE(true, peFloat, pdeps)
+                provRecordFloat(pdeps)
+              elif canUnguard and pva.raw and pvb.raw:
+                emitDynFloatLane(jit.a, 2, cast[pointer](jitFloatDiv),
+                  divFAK.kindToTypeId or (divFBK.kindToTypeId shl 8), pc,
+                  untagged = true)
+                var pdeps = pva.deps
+                for pd in pvb.deps:
+                  if pd notin pdeps: pdeps.add(pd)
+                provPushE(true, peFloat, pdeps)
+                provRecord(pdeps)
+              else:
+                emitDynFloatLane(jit.a, 2, cast[pointer](jitFloatDiv),
+                  divFAK.kindToTypeId or (divFBK.kindToTypeId shl 8), pc)
+                provPushE(true, peFloat, @[])
+            dec stackDepth
+          of opcEqF:
+            let eqFBK = typeStack.tpop()
+            let eqFAK = typeStack.tpop()
+            if hasBackEdge and (eqFAK notin {skInt, skBool, skFloat} or
+                eqFBK notin {skInt, skBool, skFloat}):
+              jit.a.execBuf.destroy()
+              return nil
+            typeStack.tpush(skBool)
+            # Raw strict `==` (NaN pushes false directly, no call).
+            block provOpeqf:
+              let pvb = provPop()
+              let pva = provPop()
+              let bothFloatEqF = pva.enc in {peInt, peFloat} and pvb.enc in {peInt, peFloat}
+              if canUnguard and pva.raw and pvb.raw and bothFloatEqF:
+                emitDynFloatLane(jit.a, 6, cast[pointer](jitFloatEq),
+                  eqFAK.kindToTypeId or (eqFBK.kindToTypeId shl 8), pc,
+                  untagged = true, floatDirect = true, aEnc = (if pva.enc == peFloat: 1 else: 0).int32, bEnc = (if pvb.enc == peFloat: 1 else: 0).int32)
+                var pdeps = pva.deps
+                for pd in pvb.deps:
+                  if pd notin pdeps: pdeps.add(pd)
+                provPushE(true, peInt, pdeps)
+                provRecordFloat(pdeps)
+              elif canUnguard and pva.raw and pvb.raw:
+                emitDynFloatLane(jit.a, 6, cast[pointer](jitFloatEq),
+                  eqFAK.kindToTypeId or (eqFBK.kindToTypeId shl 8), pc,
+                  untagged = true)
+                var pdeps = pva.deps
+                for pd in pvb.deps:
+                  if pd notin pdeps: pdeps.add(pd)
+                provPushE(true, peInt, pdeps)
+                provRecord(pdeps)
+              else:
+                emitDynFloatLane(jit.a, 6, cast[pointer](jitFloatEq),
+                  eqFAK.kindToTypeId or (eqFBK.kindToTypeId shl 8), pc)
+                provPushE(true, peInt, @[])
+            dec stackDepth
+          of opcLessF:
+            let lessFBK = typeStack.tpop()
+            let lessFAK = typeStack.tpop()
+            if hasBackEdge and (lessFAK notin {skInt, skBool, skFloat} or
+                lessFBK notin {skInt, skBool, skFloat}):
+              jit.a.execBuf.destroy()
+              return nil
+            typeStack.tpush(skBool)
+            block provOplessf:
+              let pvb = provPop()
+              let pva = provPop()
+              let bothFloatLessF = pva.enc in {peInt, peFloat} and pvb.enc in {peInt, peFloat}
+              if canUnguard and pva.raw and pvb.raw and bothFloatLessF:
+                emitDynFloatLane(jit.a, 3, cast[pointer](jitFloatLess),
+                  lessFAK.kindToTypeId or (lessFBK.kindToTypeId shl 8), pc,
+                  untagged = true, floatDirect = true, aEnc = (if pva.enc == peFloat: 1 else: 0).int32, bEnc = (if pvb.enc == peFloat: 1 else: 0).int32)
+                var pdeps = pva.deps
+                for pd in pvb.deps:
+                  if pd notin pdeps: pdeps.add(pd)
+                provPushE(true, peInt, pdeps)
+                provRecordFloat(pdeps)
+              elif canUnguard and pva.raw and pvb.raw:
+                emitDynFloatLane(jit.a, 3, cast[pointer](jitFloatLess),
+                  lessFAK.kindToTypeId or (lessFBK.kindToTypeId shl 8), pc,
+                  untagged = true)
+                var pdeps = pva.deps
+                for pd in pvb.deps:
+                  if pd notin pdeps: pdeps.add(pd)
+                provPushE(true, peInt, pdeps)
+                provRecord(pdeps)
+              else:
+                emitDynFloatLane(jit.a, 3, cast[pointer](jitFloatLess),
+                  lessFAK.kindToTypeId or (lessFBK.kindToTypeId shl 8), pc)
+                provPushE(true, peInt, @[])
+            dec stackDepth
+          of opcGreaterF:
+            let greaterFBK = typeStack.tpop()
+            let greaterFAK = typeStack.tpop()
+            if hasBackEdge and (greaterFAK notin {skInt, skBool, skFloat} or
+                greaterFBK notin {skInt, skBool, skFloat}):
+              jit.a.execBuf.destroy()
+              return nil
+            typeStack.tpush(skBool)
+            block provOpgreaterf:
+              let pvb = provPop()
+              let pva = provPop()
+              let bothFloatGreaterF = pva.enc in {peInt, peFloat} and pvb.enc in {peInt, peFloat}
+              if canUnguard and pva.raw and pvb.raw and bothFloatGreaterF:
+                emitDynFloatLane(jit.a, 4, cast[pointer](jitFloatGreater),
+                  greaterFAK.kindToTypeId or (greaterFBK.kindToTypeId shl 8), pc,
+                  untagged = true, floatDirect = true, aEnc = (if pva.enc == peFloat: 1 else: 0).int32, bEnc = (if pvb.enc == peFloat: 1 else: 0).int32)
+                var pdeps = pva.deps
+                for pd in pvb.deps:
+                  if pd notin pdeps: pdeps.add(pd)
+                provPushE(true, peInt, pdeps)
+                provRecordFloat(pdeps)
+              elif canUnguard and pva.raw and pvb.raw:
+                emitDynFloatLane(jit.a, 4, cast[pointer](jitFloatGreater),
+                  greaterFAK.kindToTypeId or (greaterFBK.kindToTypeId shl 8), pc,
+                  untagged = true)
+                var pdeps = pva.deps
+                for pd in pvb.deps:
+                  if pd notin pdeps: pdeps.add(pd)
+                provPushE(true, peInt, pdeps)
+                provRecord(pdeps)
+              else:
+                emitDynFloatLane(jit.a, 4, cast[pointer](jitFloatGreater),
+                  greaterFAK.kindToTypeId or (greaterFBK.kindToTypeId shl 8), pc)
+                provPushE(true, peInt, @[])
+            dec stackDepth
+          of opcDiscard:
+            let n = cached.getArg1Int(pc).int
+            if hasLbl(pc):
+              # Jump target: condition already popped by jump_fwd_f/t. The
+              # interpreter's trailing Discard would pop it, but native already
+              # did. Skip to keep stack balanced. Depth already accounts for
+              # the pop at the jump, so no change here. Taken and fallthrough
+              # paths both arrive flushed, so the cache is dead either way.
+              discard typeStack.tpop()
+              tosLive = false
+              discard provPop()
+            elif stackDepth >= n and n > 0:
+              if tosLive:
+                # Drop the cached top without emitting, spill the rest, then
+                # re-cache the new top so the chain stays in the register.
+                tosLive = false
+                if n > 1:
+                  ndiscard(jit.a, n - 1)
+                stackDepth -= n
+                typeStack.tpopN(n)
+                for pdi in 0 ..< n: discard provPop()
+                if stackDepth > 0:
+                  ntosRefill(jit.a)
+                  tosLive = true
+              else:
+                ndiscard(jit.a, n)
+                stackDepth -= n
+                typeStack.tpopN(n)
+                for pdi in 0 ..< n: discard provPop()
+            else:
+              # No-op in interpreter (`if stack.len >= n`), skip to avoid
+              # corrupting saved regs / return address.
+              discard
+          of opcJumpFwd:
+            njumpFwd(jit.a, getTgt(jtTargets[pc]))
+            if canUnguard and hasTgt(jtTargets[pc]):
+              joinProv[jtTargets[pc]] = provStack
+          of opcJumpBack:
+            if verMode in {1, 2}:
+              # Version back-edge: always to the shared dispatch (base H),
+              # never to the versioned header.
+              njumpBack(jit.a, labelForTarget.getOrDefault(jtTargets[pc], 0))
+            else:
+              njumpBack(jit.a, getTgt(jtTargets[pc]))
+          of opcJumpFwdF:
+            # Raw ints/bools branch natively; tagged refs/any (and raw
+            # floats, which the interpreter treats as non-bool) go through
+            # the truthiness bridge. Fall-through keeps the condition slot
+            # (pop then push back) for the trailing Discard; the taken path
+            # leaves it popped.
+            #
+            # Chained re-test (`&&`/`||` taken jump landing on another
+            # conditional jump) cannot use pop semantics: the target tests
+            # the same condition value, so popping feeds it an underflow
+            # slot and corrupts the native stack. Fail the proc to the
+            # interpreter instead (simple chains already bail via the
+            # diamond check above; this covers nested shapes).
+            if chainTakeKind(cached, jtTargets, methodPcs, pc) != ctkPop:
+              jit.a.execBuf.destroy()
+              return nil
+            let condK = typeStack.tpop()
+            if hasBackEdge and not forceBox and condK == skUnknown:
+              # An unknown-kind condition may read stale raw float bits at
+              # a loop top through the truthiness bridge (which would box
+              # bits as int) — retry boxed, where the slot is tagged.
+              sawRiskyUnknown = true
+            let jfLbl = getTgt(jtTargets[pc])
+            if condK in {skInt, skBool}:
+              njumpFwdF(jit.a, jfLbl)
+            else:
+              njumpFwdF(jit.a, jfLbl, cast[pointer](jitJumpCond),
+                condK.kindToTypeId)
+            typeStack.tpush(condK)
+            if canUnguard and hasTgt(jtTargets[pc]):
+              joinProv[jtTargets[pc]] = provStack
+          of opcJumpFwdT:
+            # Same chained re-test guard as JumpFwdF above (`||` idiom).
+            if chainTakeKind(cached, jtTargets, methodPcs, pc) != ctkPop:
+              jit.a.execBuf.destroy()
+              return nil
+            let condKT = typeStack.tpop()
+            if hasBackEdge and not forceBox and condKT == skUnknown:
+              sawRiskyUnknown = true
+            let jtLbl = getTgt(jtTargets[pc])
+            if condKT in {skInt, skBool}:
+              njumpFwdT(jit.a, jtLbl)
+            else:
+              njumpFwdT(jit.a, jtLbl, cast[pointer](jitJumpCond),
+                condKT.kindToTypeId)
+            typeStack.tpush(condKT)
+            if canUnguard and hasTgt(jtTargets[pc]):
+              joinProv[jtTargets[pc]] = provStack
+          of opcReturnVal:
+            if pc == skipReturnAt:
+              # Consumed by a self-tail back-edge above (dead after the
+              # jump): emit nothing, depth/types already match loop top.
+              skipReturnAt = -1
+            else:
+              let retKind = typeStack.tpop()
+              if hasBackEdge and not forceBox and retKind == skUnknown:
+                # A loop-top early return could read stale raw float bits
+                # through the unboxed return path — retry boxed instead.
+                sawRiskyUnknown = true
+              if theProc.jitReturnString or theProc.jitReturnRef:
+                # Ref/string/`any` results are resolved by the caller with
+                # a trusted unroot. A raw int/bool/float returned here
+                # would be read as a ring index (garbage Value), so force
+                # the tagged convention; already-tagged slots pass through.
+                nboxSlot(jit.a, cast[pointer](jitBoxSlot),
+                  retKind.kindToTypeId)
+              elif not (theProc.jitReturnBool or theProc.jitReturnFloat) and
+                  retKind in {skBool, skFloat}:
+                # `any`-declared result holding a raw bool or raw float
+                # bits: an `unknown`-kind consumer cannot tell a raw 0/1
+                # bool from a raw int (or float bits from an int), so root
+                # it; raw ints stay raw. Already-tagged slots pass through.
+                nboxSlot(jit.a, cast[pointer](jitBoxSlot),
+                  retKind.kindToTypeId)
+              elif theProc.jitReturnFloat and retKind != skFloat:
+                # The closure reinterprets the result as raw float bits. A
+                # loop-boxed (tagged) or int/bool result would read as
+                # garbage bits, so normalize to raw float first.
+                ntoFloatBits(jit.a, cast[pointer](jitToFloatBits),
+                  retKind.kindToTypeId)
+              nreturnVal(jit.a)
+              dec stackDepth
+              discard provPop()
+          of opcReturnVoid, opcHalt:
+            nreturnVoid(jit.a)
+          of opcNoop:
+            discard
+          of opcCallD:
+            let targetProcId = cached.arg2[pc].int
+            let callee = resolveCallTarget(vm, theProc, cached, pc,
+              targetProcId)
+            var callArgKinds = newSeq[int32](callee.nArgs)
+            var callArgProv = newSeq[bool](callee.nArgs)
+            var callArgDeps = newSeq[seq[int]](callee.nArgs)
+            var callArgEnc = newSeq[ProvEnc](callee.nArgs)
+            for k in 0 ..< callee.nArgs:
+              # Pops come off last-arg-first; the bridge reads flatArgs order
+              # (first arg at index 0), so fill back to front.
+              callArgKinds[callee.nArgs - 1 - k] = typeStack.tpop().kindToTypeId
+              # D2c: provenance for the same slot, in the same order.
+              # D2d P0: also capture the encoding lattice value.
+              let pv = provPop()
+              callArgProv[callee.nArgs - 1 - k] = pv.raw
+              callArgDeps[callee.nArgs - 1 - k] = pv.deps
+              callArgEnc[callee.nArgs - 1 - k] = pv.enc
+            let callTypes = jitImmortalTypes(callArgKinds)
+            if targetProcId == theProc.procId:
+              # Direct self-recursion: the buffer address is only final
+              # after finalize, so emit a hole and back-patch below.
+              # Void callees leave nothing behind (FinishVoid), matching the
+              # interpreter; anything else would leak a phantom slot.
+              # B2: self-call arg shuffling reads memory — flush the cache.
+              if tosLive:
+                ntosFlush(jit.a)
+                tosLive = false
+              let selfParamKinds = getProcParamKinds(theProc)
+              let selfFrame = max(callee.nArgs, callerMaxLocal)
+              # Self-calls bypass the proc bridge and its argument
+              # normalization, so re-encode each operand to the parameter's
+              # declared kind here (e.g. raw float bits from `n - 1`
+              # feeding an `any` parameter must become a tagged Value).
+              # Checkpoint the ring first: arg conversions root new tags
+              # and the callee subtree churns more; without scoping, deep
+              # recursion wraps the ring and invalidates ancestor tags.
+              nringCheckpoint(jit.a, cast[pointer](jitRingCheckpoint))
+              for ai in 0 ..< callee.nArgs:
+                let want =
+                  if ai < selfParamKinds.len: selfParamKinds[ai]
+                  else: tyAny.int32
+                let have = callArgKinds[ai]
+                if want != have:
+                  when jitArm64:
+                    nconvertArgAt(jit.a, (callee.nArgs - 1 - ai) * 16,
+                      cast[pointer](jitConvertSlot), want, have)
+                  else:
+                    nconvertArgAt(jit.a, (callee.nArgs - 1 - ai) * 8,
+                      cast[pointer](jitConvertSlot), want, have)
+              if pc + 1 < opCount and cached.opcodes[pc + 1] == opcReturnVal and
+                  not hasLbl(pc) and not hasLbl(pc + 1) and
+                  stackDepth - callee.nArgs == 0:
+                # Self tail call (`return self(args)`): reuse the frame as a
+                # loop. Statically nothing sits below the args (the depth
+                # check), and nothing jumps here or to the return (the label
+                # checks), so the args are exactly the top slots: pop them
+                # into the param slots and jump to the proc top instead of
+                # recursing natively (which would grow the machine stack one
+                # frame per lap). The trailing ReturnVal is dead after the
+                # jump: skip it, leaving depth/types as the loop top expects.
+                skipReturnAt = pc + 1
+                for ai in countdown(callee.nArgs - 1, 0):
+                  npopL(jit.a, ai)
+                stackDepth -= callee.nArgs
+                for ai in 0 ..< callee.nArgs:
+                  while localTypes.len <= ai: localTypes.add(skUnknown)
+                  localTypes[ai] = kindFromTypeId(
+                    if ai < selfParamKinds.len: selfParamKinds[ai]
+                    else: tyAny.int32)
+                  # Tail args are converted to the declared convention, not
+                  # boxed: drop any stale precise-boxed kind for the slot.
+                  boxedKinds.del(ai)
+                # Tail loop reuses the frame: converted arg tags stay live
+                # as params, so drop (don't restore) the checkpoint.
+                nringCheckpoint(jit.a, cast[pointer](jitRingDropCheckpoint))
+                njumpBack(jit.a, getLbl(0))
+              elif callee.nArgs > 0:
+                emitCallArgsNim(jit.a, callee.nArgs, selfFrame)
+                selfHoles.add(ncallSelfHole(jit.a, callee.nArgs))
+                nringCommit(jit.a, cast[pointer](jitRingCommit))
+                if callee.hasResult:
+                  ncallFinish(jit.a,
+                    jitCallFrameDropBytes(selfFrame, callee.nArgs))
+                else:
+                  ncallFinishVoid(jit.a,
+                    jitCallFrameDropBytes(selfFrame, callee.nArgs))
+                # Native self-call consumes args and pushes result (if any).
+                # Declared kinds stay precise (loop-carried floats are
+                # boxed at their popL, as for foreign calls above).
+                stackDepth -= callee.nArgs
+                if callee.hasResult:
+                  inc stackDepth
+                  typeStack.tpush(theProc.procResultKind)
+                  provPushInv()
+              else:
+                selfHoles.add(ncallSelfHole(jit.a, 0))
+                nringCommit(jit.a, cast[pointer](jitRingCommit))
                 if callee.hasResult:
                   ncallFinish(jit.a, 0)
                 else:
                   ncallFinishVoid(jit.a, 0)
-              # Native call sequence consumes args and pushes result.
-              # Declared float results stay raw-bit precise (skFloat):
-              # loop-carried floats travel raw this attempt (tagged in the
-              # boxed retry), so direct consumers here are always exact
-              # and no per-call boxing is needed.
-              stackDepth -= callee.nArgs
-              if callee.hasResult:
-                inc stackDepth
-                if callee.tp != nil:
-                  typeStack.tpush(callee.tp.procResultKind)
-                else:
-                  typeStack.tpush(skUnknown)
+                # Native self-call consumes args and pushes result (if any);
+                # kinds stay precise (see above).
+                stackDepth -= callee.nArgs
+                if callee.hasResult:
+                  inc stackDepth
+                  typeStack.tpush(theProc.procResultKind)
+                  provPushInv()
             else:
-              # Inlined body done: its result sits on top with its precise
-              # kind. Like call results above, loop-carried floats travel
-              # raw this attempt (tagged in the boxed retry), so no eager
-              # boxing here.
-              discard
-        else:
-          discard
+              # Non-self call: try inline expansion first for tiny
+              # straight-line leaf callees (e.g. a predicate called per loop
+              # iteration), bridge otherwise. Inlining removes the per-call
+              # frame/bridge round trip; locals remap above the caller's.
+              #
+              # Guarded raw lanes: int pairs for `+`/`==`/`!=`, float pairs
+              # for `+`/`-`/`*`/`/`/`<`/`>` and `Math.floor` skip even the
+              # intrinsic call (see the emitters for the exactness contracts).
+              # Placed before the intrinsics so covered sites never emit the
+              # call; everything else falls through unchanged. All lanes carry
+              # x64 and ARM64 backends (selected inside the emitters).
+              # `jsAdd` routes float-first (int+int must stay int per
+              # `jsPlusImpl`, so float-involved sites take the float lane and
+              # int-only sites the int lane); the float lane records `skFloat`
+              # (raw float bits never travel under `any` — see the invariant
+              # on `jitFloatArg`).
+              if callee.tp != nil and callee.tp.kind == pkForeign and
+                  callee.hasResult and callee.nArgs == 2:
+                if callee.tp.name in ["jsAdd", "jsadd"] and
+                    dynFloatLaneKindOk(callArgKinds[0]) and
+                    dynFloatLaneKindOk(callArgKinds[1]) and
+                    (callArgKinds[0] == tyFloat.int32 or
+                      callArgKinds[1] == tyFloat.int32):
+                  block provAddLane:
+                    # The lane keeps the runtime int-vs-bits discriminator
+                    # and its exact slow path, so no static-kind gate is
+                    # needed here — only the rawness proof.
+                    let untaggedSite = canUnguard and
+                      provAllRaw(callArgProv, 2)
+                    let bothFloatAdd = canUnguard and
+                      provAllProven(callArgEnc, 2)
+                    if untaggedSite and bothFloatAdd:
+                      if tosLive:
+                        ntosFlush(jit.a)
+                        tosLive = false
+                      emitDynFloatLane(jit.a, 5, cast[pointer](jitFloatAdd),
+                        callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                        untagged = true, floatDirect = true, aEnc = (if callArgEnc[0] == peFloat: 1 else: 0).int32, bEnc = (if callArgEnc[1] == peFloat: 1 else: 0).int32)
+                      let ud = provUnionDeps(callArgDeps, 2)
+                      provPushE(true, peFloat, ud)
+                      provRecordFloat(ud)
+                    elif untaggedSite:
+                      # Raw numeric pair (one side float): the fastAdd
+                      # numeric path exactly, without the tag resolution.
+                      if tosLive:
+                        ntosFlush(jit.a)
+                        tosLive = false
+                      emitDynFloatLane(jit.a, 5, cast[pointer](jitFloatAdd),
+                        callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                        untagged = true)
+                      let ud = provUnionDeps(callArgDeps, 2)
+                      provPushE(true, peFloat, ud)
+                      provRecord(ud)
+                    else:
+                      emitDynAddFloatLane(jit.a, callee.bridgeFn, callTypes,
+                        callee.procRef, targetProcId.int32,
+                        callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                        topInReg = tosLive)
+                      # fastAdd may return a tag (string concat, exotic).
+                      provPushInv()
+                  # Variant leaves the result on the memory top.
+                  tosLive = false
+                  dec stackDepth
+                  typeStack.tpush(skFloat)
+                  continue
+                if callee.tp.name in ["jsAdd", "jsadd",
+                    "jsEq", "jseq", "==", "jsNe", "jsne", "!="] and
+                    dynIntLaneKindOk(callArgKinds[0]) and
+                    dynIntLaneKindOk(callArgKinds[1]):
+                  let dlCmp = callee.tp.name in ["jsEq", "jseq", "==",
+                    "jsNe", "jsne", "!="]
+                  let dlNe = callee.tp.name in ["jsNe", "jsne", "!="]
+                  emitDynIntLane(jit.a, dlCmp, dlNe, targetProcId.int32,
+                    callee.bridgeFn, callTypes, callee.procRef,
+                    callArgKinds[0], callArgKinds[1], pc,
+                    topInReg = tosLive)
+                  # Int lanes keep the generic/fast bridge on their slow
+                  # path, which can tag: not a raw producer (D2c).
+                  provPushInv()
+                  # Variant leaves the result on the memory top.
+                  tosLive = false
+                  dec stackDepth
+                  typeStack.tpush(callee.tp.procResultKind)
+                  continue
+                if callee.tp.name in ["jsEq", "jseq", "==",
+                    "jsNe", "jsne", "!="] and
+                    dynFloatLaneKindOk(callArgKinds[0]) and
+                    dynFloatLaneKindOk(callArgKinds[1]) and
+                    (callArgKinds[0] == tyFloat.int32 or
+                      callArgKinds[1] == tyFloat.int32):
+                  # Float-involved strict equality skips even the intrinsic:
+                  # NaN pushes false/true directly, still exact.
+                  let dlOp: int32 = if callee.tp.name in ["jsNe", "jsne",
+                      "!="]: 7 else: 6
+                  let dlFn = if callee.tp.name in ["jsNe", "jsne", "!="]:
+                    cast[pointer](jitCmpNe)
+                  else:
+                    cast[pointer](jitCmpEq)
+                  block provEqLane:
+                    # The lane keeps the runtime int-vs-bits discriminator
+                    # and its exact slow path, so no static-kind gate is
+                    # needed here — only the rawness proof.
+                    let untaggedSite = canUnguard and
+                      provAllRaw(callArgProv, 2)
+                    let bothFloatEq = canUnguard and
+                      provAllProven(callArgEnc, 2)
+                    if untaggedSite and bothFloatEq:
+                      if tosLive:
+                        ntosFlush(jit.a)
+                        tosLive = false
+                      emitDynFloatLane(jit.a, dlOp, dlFn,
+                        callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                        untagged = true, floatDirect = true, aEnc = (if callArgEnc[0] == peFloat: 1 else: 0).int32, bEnc = (if callArgEnc[1] == peFloat: 1 else: 0).int32)
+                      let ud = provUnionDeps(callArgDeps, 2)
+                      provPushE(true, peInt, ud)
+                      provRecordFloat(ud)
+                    elif untaggedSite:
+                      if tosLive:
+                        ntosFlush(jit.a)
+                        tosLive = false
+                      emitDynFloatLane(jit.a, dlOp, dlFn,
+                        callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                        untagged = true)
+                      let ud = provUnionDeps(callArgDeps, 2)
+                      provPushE(true, peInt, ud)
+                      provRecord(ud)
+                    else:
+                      emitDynFloatLane(jit.a, dlOp, dlFn,
+                        callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                        topInReg = tosLive)
+                      provPushE(true, peInt, @[])
+                  # Variant leaves the result on the memory top.
+                  tosLive = false
+                  dec stackDepth
+                  typeStack.tpush(callee.tp.procResultKind)
+                  continue
+                if callee.tp.name in ["jsSub", "jssub", "jsMul", "jsmul",
+                    "jsDiv", "jsdiv", "jsLt", "jslt", "jsGt", "jsgt"] and
+                    dynFloatLaneKindOk(callArgKinds[0]) and
+                    dynFloatLaneKindOk(callArgKinds[1]):
+                  let dlOp: int32 = case callee.tp.name
+                    of "jsSub", "jssub": 0
+                    of "jsMul", "jsmul": 1
+                    of "jsDiv", "jsdiv": 2
+                    of "jsLt", "jslt": 3
+                    else: 4
+                  let dlFn = case callee.tp.name
+                    of "jsSub", "jssub": cast[pointer](jitArithSub)
+                    of "jsMul", "jsmul": cast[pointer](jitArithMul)
+                    of "jsDiv", "jsdiv": cast[pointer](jitArithDiv)
+                    of "jsLt", "jslt": cast[pointer](jitCmpLt)
+                    else: cast[pointer](jitCmpGt)
+                  block provFloatArith:
+                    # The lane keeps the runtime int-vs-bits discriminator
+                    # and its exact slow path, so no static-kind gate is
+                    # needed here — only the rawness proof.
+                    let untaggedSite = canUnguard and
+                      provAllRaw(callArgProv, 2)
+                    let bothFloatArith = canUnguard and
+                      provAllProven(callArgEnc, 2)
+                    let isCmpArith = callee.tp.name in ["jsLt", "jslt",
+                      "jsGt", "jsgt"]
+                    let outEncArith: ProvEnc =
+                      if isCmpArith: peInt else: peFloat
+                    if untaggedSite and bothFloatArith:
+                      if tosLive:
+                        ntosFlush(jit.a)
+                        tosLive = false
+                      emitDynFloatLane(jit.a, dlOp, dlFn,
+                        callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                        untagged = true, floatDirect = true, aEnc = (if callArgEnc[0] == peFloat: 1 else: 0).int32, bEnc = (if callArgEnc[1] == peFloat: 1 else: 0).int32)
+                      let ud = provUnionDeps(callArgDeps, 2)
+                      provPushE(true, outEncArith, ud)
+                      provRecordFloat(ud)
+                    elif untaggedSite:
+                      if tosLive:
+                        ntosFlush(jit.a)
+                        tosLive = false
+                      emitDynFloatLane(jit.a, dlOp, dlFn,
+                        callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                        untagged = true)
+                      let ud = provUnionDeps(callArgDeps, 2)
+                      provPushE(true, outEncArith, ud)
+                      provRecord(ud)
+                    else:
+                      emitDynFloatLane(jit.a, dlOp, dlFn,
+                        callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                        topInReg = tosLive)
+                      # Guarded lanes resolve tags; their output is raw.
+                      provPushE(true, outEncArith, @[])
+                  # Variant leaves the result on the memory top.
+                  tosLive = false
+                  dec stackDepth
+                  if callee.tp.name in ["jsLt", "jslt", "jsGt", "jsgt"]:
+                    typeStack.tpush(skBool)
+                  else:
+                    typeStack.tpush(skFloat)
+                  continue
+              #
+              # Float-declared host arithmetic (`jsSub/jsMul/jsDiv/jsMod`)
+              # over provably non-ref operands skips even the bridge: ints,
+              # bools and floats convert exactly like the host's jsToNum,
+              # and tagged loop-carried values resolve through the same
+              # unroot the bridges use (popL boxes loop-carried floats, so
+              # a raw-bits/unknown-kind mismatch cannot occur). Refs keep
+              # the generic bridge (string concatenation/coercion).
+              if callee.tp != nil and callee.tp.kind == pkForeign and
+                  callee.hasResult and callee.nArgs == 2 and
+                  callee.tp.name in ["jsSub", "jssub", "jsMul", "jsmul",
+                    "jsDiv", "jsdiv", "jsMod", "jsmod"]:
+                if callArgKinds[0] in {tyInt.int32, tyBool.int32,
+                    tyFloat.int32, tyAny.int32} and
+                    callArgKinds[1] in {tyInt.int32, tyBool.int32,
+                      tyFloat.int32, tyAny.int32}:
+                  let arithFn: pointer = case callee.tp.name
+                    of "jsSub", "jssub": cast[pointer](jitArithSub)
+                    of "jsMul", "jsmul": cast[pointer](jitArithMul)
+                    of "jsDiv", "jsdiv": cast[pointer](jitArithDiv)
+                    else: cast[pointer](jitArithMod)
+                  if hasBackEdge and not forceBox and
+                      (callArgKinds[0] == tyAny.int32 or
+                        callArgKinds[1] == tyAny.int32):
+                    # The coercion bridge boxes an unknown-kind slot via its
+                    # kind tag; stale raw float bits would box as int.
+                    sawRiskyUnknown = true
+                  block provArithIntr:
+                    let opn: int32 = case callee.tp.name
+                      of "jsSub", "jssub": 0
+                      of "jsMul", "jsmul": 1
+                      of "jsDiv", "jsdiv": 2
+                      else: 5   # jsMod has no lane op; stays guarded
+                    let untaggedSite = canUnguard and
+                      provAllRaw(callArgProv, 2) and
+                      callee.tp.name != "jsMod" and callee.tp.name != "jsmod"
+                    let bothFloatIntr = canUnguard and
+                      provAllProven(callArgEnc, 2)
+                    if untaggedSite and bothFloatIntr:
+                      if tosLive:
+                        ntosFlush(jit.a)
+                        tosLive = false
+                      emitDynFloatLane(jit.a, opn, arithFn,
+                        callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                        untagged = true, floatDirect = true, aEnc = (if callArgEnc[0] == peFloat: 1 else: 0).int32, bEnc = (if callArgEnc[1] == peFloat: 1 else: 0).int32)
+                      let ud = provUnionDeps(callArgDeps, 2)
+                      provPushE(true, peFloat, ud)
+                      provRecordFloat(ud)
+                    elif untaggedSite:
+                      if tosLive:
+                        ntosFlush(jit.a)
+                        tosLive = false
+                      emitDynFloatLane(jit.a, opn, arithFn,
+                        callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                        untagged = true)
+                      let ud = provUnionDeps(callArgDeps, 2)
+                      provPushE(true, peFloat, ud)
+                      provRecord(ud)
+                    else:
+                      nfloatBinop(jit.a, arithFn,
+                        callArgKinds[0] or (callArgKinds[1] shl 8),
+                        topInReg = tosLive)
+                      # jitNumCoerce returns raw bits on every path.
+                      provPushE(true, peFloat, @[])
+                  # Variant leaves the result on the memory top.
+                  tosLive = false
+                  dec stackDepth
+                  typeStack.tpush(skFloat)
+                  continue
+              if callee.tp != nil and callee.tp.kind == pkForeign and
+                  callee.hasResult and callee.nArgs == 1 and
+                  callee.tp.name == "Math_floor" and
+                  callArgKinds[0] in {tyInt.int32, tyFloat.int32,
+                    tyAny.int32}:
+                # Raw floor lane (`roundsd`/`frintm`, NaN/Inf/-0 exact in
+                # hardware); exotics fall back to the intrinsic below.
+                block provFloor:
+                  let untaggedSite = canUnguard and
+                    provAllRaw(callArgProv, 1)
+                  if untaggedSite:
+                    if tosLive:
+                      ntosFlush(jit.a)
+                      tosLive = false
+                    emitDynFloorLane(jit.a, cast[pointer](jitMathFloor),
+                      callArgKinds[0], pc, untagged = true)
+                    let ud = provUnionDeps(callArgDeps, 1)
+                    provPushE(true, peFloat, ud)
+                    provRecord(ud)
+                  else:
+                    emitDynFloorLane(jit.a, cast[pointer](jitMathFloor),
+                      callArgKinds[0], pc, topInReg = tosLive)
+                    provPushE(true, peFloat, @[])
+                # Variant leaves the result on the memory top.
+                tosLive = false
+                typeStack.tpush(skFloat)
+                continue
+              if callee.tp != nil and callee.tp.kind == pkForeign and
+                  callee.hasResult and callee.nArgs == 1 and
+                  callee.tp.name in ["jsNeg", "jsneg"] and
+                  callArgKinds[0] in {tyInt.int32, tyBool.int32,
+                    tyFloat.int32, tyAny.int32}:
+                # ToNumber unary minus through `jitNegNum` (exact like the
+                # host on every operand kind, float result always). Same
+                # pop/call/push shape as the math intrinsics below.
+                if hasBackEdge and not forceBox and
+                    callArgKinds[0] == tyAny.int32:
+                  sawRiskyUnknown = true
+                block provNeg:
+                  let untaggedSite = canUnguard and
+                    provAllRaw(callArgProv, 1)
+                  discard untaggedSite
+                  nfloatNeg(jit.a, cast[pointer](jitNegNum),
+                    callArgKinds[0], topInReg = tosLive)
+                  # jitNegNum returns raw bits on every path.
+                  provPushE(true, peFloat, @[])
+                # Variant leaves the result on the memory top.
+                tosLive = false
+                typeStack.tpush(skFloat)
+                continue
+              if callee.tp != nil and callee.tp.kind == pkForeign and
+                  callee.hasResult and callee.nArgs == 1 and
+                  callee.tp.name in ["Math_floor", "Math_ceil",
+                    "Math_trunc", "Math_abs", "Math_sqrt"] and
+                  callArgKinds[0] in {tyInt.int32, tyBool.int32,
+                    tyFloat.int32, tyAny.int32}:
+                let mathFn: pointer = case callee.tp.name
+                  of "Math_floor": cast[pointer](jitMathFloor)
+                  of "Math_ceil": cast[pointer](jitMathCeil)
+                  of "Math_trunc": cast[pointer](jitMathTrunc)
+                  of "Math_abs": cast[pointer](jitMathAbs)
+                  else: cast[pointer](jitMathSqrt)
+                # Unary float bridge: same pop/call/push shape as negation.
+                if hasBackEdge and not forceBox and
+                    callArgKinds[0] == tyAny.int32:
+                  sawRiskyUnknown = true
+                nfloatNeg(jit.a, mathFn, callArgKinds[0],
+                  topInReg = tosLive)
+                # Unary math intrinsics return raw bits on every path.
+                provPushE(true, peFloat, @[])
+                # Variant leaves the result on the memory top.
+                tosLive = false
+                typeStack.tpush(skFloat)
+                continue
+              if callee.tp != nil and callee.tp.kind == pkForeign and
+                  callee.hasResult and callee.nArgs == 2 and
+                  callee.tp.name in ["jsLt", "jslt", "jsLe", "jsle",
+                    "jsGt", "jsgt", "jsGe", "jsge"]:
+                # Relational hosts go through one allocation-free bridge
+                # that mirrors cmpValues exactly (lexicographic for
+                # string pairs, ToNumber otherwise, false on error).
+                let cmpFn: pointer = case callee.tp.name
+                  of "jsLt", "jslt": cast[pointer](jitCmpLt)
+                  of "jsLe", "jsle": cast[pointer](jitCmpLe)
+                  of "jsGt", "jsgt": cast[pointer](jitCmpGt)
+                  else: cast[pointer](jitCmpGe)
+                if hasBackEdge and not forceBox and
+                    (callArgKinds[0] == tyAny.int32 or
+                      callArgKinds[1] == tyAny.int32):
+                  sawRiskyUnknown = true
+                block provCmpIntr:
+                  let untaggedSite = canUnguard and
+                    provAllRaw(callArgProv, 2) and
+                    callee.tp.name in ["jsLt", "jslt", "jsGt", "jsgt"]
+                  let bothFloatCmp = canUnguard and
+                    provAllProven(callArgEnc, 2)
+                  if untaggedSite and bothFloatCmp:
+                    let cop: int32 =
+                      if callee.tp.name in ["jsLt", "jslt"]: 3 else: 4
+                    if tosLive:
+                      ntosFlush(jit.a)
+                      tosLive = false
+                    emitDynFloatLane(jit.a, cop, cmpFn,
+                      callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                      untagged = true, floatDirect = true, aEnc = (if callArgEnc[0] == peFloat: 1 else: 0).int32, bEnc = (if callArgEnc[1] == peFloat: 1 else: 0).int32)
+                    let ud = provUnionDeps(callArgDeps, 2)
+                    provPushE(true, peInt, ud)
+                    provRecordFloat(ud)
+                  elif untaggedSite:
+                    let cop: int32 =
+                      if callee.tp.name in ["jsLt", "jslt"]: 3 else: 4
+                    if tosLive:
+                      ntosFlush(jit.a)
+                      tosLive = false
+                    emitDynFloatLane(jit.a, cop, cmpFn,
+                      callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                      untagged = true)
+                    let ud = provUnionDeps(callArgDeps, 2)
+                    provPushE(true, peInt, ud)
+                    provRecord(ud)
+                  else:
+                    nfloatBinop(jit.a, cmpFn,
+                      callArgKinds[0] or (callArgKinds[1] shl 8),
+                      topInReg = tosLive)
+                    provPushE(true, peInt, @[])
+                # Variant leaves the result on the memory top.
+                tosLive = false
+                dec stackDepth
+                typeStack.tpush(skBool)
+                continue
+              # B2: inline expansion and the generic bridge shuffle read
+              # memory — flush the cache once for both.
+              if tosLive:
+                ntosFlush(jit.a)
+                tosLive = false
+              var didInline = false
+              if callee.tp != nil and callee.tp.kind == pkNative and
+                  callee.tp.chunk != nil:
+                let cCached = vm.getCachedOps(callee.tp.chunk)
+                let cOps = cCached.opcodes
+                let cCount = cOps.len
+                if cCount >= 2 and cCount <= maxInlineOps:
+                  # Inline range: stop at the first return (anything after
+                  # is unreachable in branch-free code, so the dead epilogue
+                  # never emits) and drop a leading dead store.
+                  var cEnd = cCount
+                  while cEnd > 0 and
+                      cOps[cEnd-1] in {opcDiscard, opcNoop}:
+                    dec cEnd
+                  var cFirstRet = -1
+                  for cpc in 0 ..< cEnd:
+                    if cOps[cpc] in {opcReturnVal, opcReturnVoid}:
+                      cFirstRet = cpc
+                      break
+                  var cStart = 0
+                  block inlineDeadInit:
+                    if cCount < 2 or cOps[0] notin {opcPushS, opcPushI,
+                        opcPushF, opcPushTrue, opcPushFalse, opcPushNil}:
+                      break inlineDeadInit
+                    if cOps[1] != opcPopL: break inlineDeadInit
+                    let initSlot = cCached.getArg1Int(1).int
+                    for cpc in 2 ..< (if cFirstRet < 0: cEnd else: cFirstRet):
+                      if cOps[cpc] == opcPushL and
+                          cCached.getArg1Int(cpc).int == initSlot:
+                        break inlineDeadInit
+                      if cOps[cpc] in {opcIncL, opcDecL} and
+                          cCached.getArg1Int(cpc).int == initSlot:
+                        break inlineDeadInit
+                    cStart = 2
+                  # A body with no explicit return has no defined inline
+                  # result (fall-off semantics differ); an empty inline
+                  # range is likewise a no-inline.
+                  var leafOk = cFirstRet >= 0 and cFirstRet > cStart
+                  if leafOk:
+                    for cpc in cStart ..< cFirstRet:
+                      if cOps[cpc] in inlineLeafOps + {opcCallD}:
+                        if cOps[cpc] == opcCallD:
+                          # Intrinsic-eligible foreign calls inline like any
+                          # other pure op (resolved here; emitted below).
+                          # Anything else keeps the bridge: no inline.
+                          let ibTgt = cCached.arg2[cpc].int
+                          var ibCal = resolveCallTarget(vm, theProc, cCached,
+                            cpc, ibTgt)
+                          if ibCal.tp == nil or
+                              ibCal.tp.kind != pkForeign or
+                              not ibCal.hasResult or
+                              intrinsicBridgeFor(ibCal.tp.name).fn == nil:
+                            leafOk = false
+                            break
+                          if ibCal.tp.name in intrinsicArithNames or
+                              ibCal.tp.name in intrinsicCmpNames:
+                            if ibCal.nArgs != 2:
+                              leafOk = false
+                              break
+                          elif ibCal.tp.name in intrinsicMathNames:
+                            if ibCal.nArgs != 1:
+                              leafOk = false
+                              break
+                          else:
+                            # Not an intrinsic set (should not happen: the
+                            # bridge lookup above already failed it).
+                            leafOk = false
+                            break
+                        continue
+                      leafOk = false
+                      break
+                  if leafOk:
+                    didInline = true
+                    let base = inlineHigh
+                    inlineHigh = base + maxLocalFor(cCached,
+                      callee.tp.paramCount)
+                    for ai in countdown(callee.nArgs - 1, 0):
+                      npopL(jit.a, base + ai)
+                    stackDepth -= callee.nArgs
+                    for ai in 0 ..< callee.nArgs:
+                      while localTypes.len <= base + ai:
+                        localTypes.add(skUnknown)
+                      localTypes[base + ai] = kindFromTypeId(callArgKinds[ai])
+                      # D2c: the inline param slot inherits the arg's
+                      # provenance (the arg was copied there by npopL).
+                      # D2d P0: also inherit the encoding lattice value.
+                      provSlotSetE(base + ai, callArgProv[ai], callArgEnc[ai])
+                    for cpc in cStart ..< cFirstRet:
+                      case cOps[cpc]
+                      of opcPushI:
+                        npushI(jit.a, cCached.getArg1Int(cpc).int)
+                        inc stackDepth
+                        typeStack.tpush(skInt)
+                        provPush(true, @[])
+                      of opcPushS:
+                        npushS(jit.a, jitImmortalStr(cCached.getArg1Str(cpc,
+                          callee.tp.chunk)), cast[pointer](jitBridgePushStr))
+                        inc stackDepth
+                        typeStack.tpush(skRef)
+                        provPushInv()
+                      of opcCallD:
+                        # Intrinsic-eligible by the leaf check above; emit
+                        # the allocation-free form (same exactness contract
+                        # as the method compiler's intrinsic emission).
+                        var ibCal = resolveCallTarget(vm, theProc, cCached,
+                          cpc, cCached.arg2[cpc].int)
+                        if ibCal.tp == nil:
+                          jit.a.execBuf.destroy()
+                          return nil
+                        let ibN = ibCal.nArgs
+                        var ibKinds = newSeq[int32](ibN)
+                        for ibK in 0 ..< ibN:
+                          ibKinds[ibN - 1 - ibK] =
+                            typeStack.tpop().kindToTypeId
+                        var ibKindOk = true
+                        for ibK in ibKinds:
+                          if ibK != tyInt.int32 and ibK != tyBool.int32 and
+                              ibK != tyFloat.int32 and ibK != tyAny.int32:
+                            ibKindOk = false
+                        let ibFn = intrinsicBridgeFor(ibCal.tp.name)
+                        if not ibKindOk or ibFn.fn == nil:
+                          # Ref-typed operand or unknown callee: fall back
+                          # to the interpreter rather than miscompile.
+                          jit.a.execBuf.destroy()
+                          return nil
+                        if ibN == 2 and ibCal.tp.name in ["jsSub", "jssub",
+                            "jsMul", "jsmul", "jsDiv", "jsdiv",
+                            "jsLt", "jslt", "jsGt", "jsgt",
+                            "jsEq", "jseq", "==", "jsNe", "jsne", "!="] and
+                            dynFloatLaneKindOk(ibKinds[0]) and
+                            dynFloatLaneKindOk(ibKinds[1]):
+                          # Raw lane inside the inline (same contract as the
+                          # CallD lanes; label tagged with the inner index).
+                          # Eq/Ne use the NaN-exact float lane (op 6/7),
+                          # like direct sites — no intrinsic call per lap.
+                          let ibOp: int32 = case ibCal.tp.name
+                            of "jsSub", "jssub": 0
+                            of "jsMul", "jsmul": 1
+                            of "jsDiv", "jsdiv": 2
+                            of "jsLt", "jslt": 3
+                            of "jsEq", "jseq", "==": 6
+                            of "jsNe", "jsne", "!=": 7
+                            else: 4
+                          emitDynFloatLane(jit.a, ibOp, ibFn.fn,
+                            ibKinds[0] or (ibKinds[1] shl 8), pc, "i" & $cpc)
+                          dec stackDepth
+                        elif ibN == 2:
+                          if hasBackEdge and not forceBox and
+                              (ibKinds[0] == tyAny.int32 or
+                                ibKinds[1] == tyAny.int32):
+                            sawRiskyUnknown = true
+                          nfloatBinop(jit.a, ibFn.fn,
+                            ibKinds[0] or (ibKinds[1] shl 8))
+                          dec stackDepth
+                        elif ibCal.tp.name == "Math_floor" and ibKinds[0] in
+                            {tyInt.int32, tyFloat.int32, tyAny.int32}:
+                          emitDynFloorLane(jit.a, ibFn.fn, ibKinds[0], pc,
+                            "i" & $cpc)
+                        else:
+                          if hasBackEdge and not forceBox and
+                              ibKinds[0] == tyAny.int32:
+                            sawRiskyUnknown = true
+                          nfloatNeg(jit.a, ibFn.fn, ibKinds[0])
+                        typeStack.tpush(ibFn.resKind)
+                        # Guarded intrinsics inside the inline return raw
+                        # bits; lanes too. (No untagged emission in inline
+                        # bodies in D2c v1 — the args are validated, but
+                        # keeping the inner sites guarded bounds the proof
+                        # surface.)
+                        for ibK in 0 ..< ibN: discard provPop()
+                        provPush(true, @[])
+                      of opcPushTrue:
+                        npushTrue(jit.a)
+                        inc stackDepth
+                        typeStack.tpush(skBool)
+                        provPush(true, @[])
+                      of opcPushFalse:
+                        npushFalse(jit.a)
+                        inc stackDepth
+                        typeStack.tpush(skBool)
+                        provPush(true, @[])
+                      of opcPushNil:
+                        npushNil(jit.a, cast[pointer](jitNilTag))
+                        inc stackDepth
+                        typeStack.tpush(skRef)
+                        provPushInv()
+                      of opcPushL:
+                        let ibL = cCached.getArg1Int(cpc).int + base
+                        npushL(jit.a, ibL)
+                        inc stackDepth
+                        typeStack.tpush(if ibL in boxedKinds: boxedKinds[ibL]
+                          else: localTypes.localKind(ibL))
+                        provPushE(provSlotGet(ibL), provSlotGetEnc(ibL), @[ibL])
+                      of opcPopL:
+                        let ibP = cCached.getArg1Int(cpc).int + base
+                        npopL(jit.a, ibP)
+                        dec stackDepth
+                        while localTypes.len <= ibP:
+                          localTypes.add(skUnknown)
+                        localTypes[ibP] = typeStack.tpop()
+                        block provIbPop:
+                          let pv = provPop()
+                          provSlotSetE(ibP, pv.raw, pv.enc)
+                      of opcIncL:
+                        let ibI = cCached.getArg1Int(cpc).int + base
+                        nincL(jit.a, ibI)
+                        while localTypes.len <= ibI:
+                          localTypes.add(skUnknown)
+                        localTypes[ibI] = skInt
+                        if canUnguard:
+                          if not provSlotEnc.hasKey(ibI):
+                            provSlotEnc[ibI] = peInt
+                          else:
+                            provSlotEnc[ibI] = encJoin(provSlotEnc[ibI], peInt)
+                      of opcDecL:
+                        let ibD = cCached.getArg1Int(cpc).int + base
+                        ndecL(jit.a, ibD)
+                        while localTypes.len <= ibD:
+                          localTypes.add(skUnknown)
+                        localTypes[ibD] = skInt
+                        if canUnguard:
+                          if not provSlotEnc.hasKey(ibD):
+                            provSlotEnc[ibD] = peInt
+                          else:
+                            provSlotEnc[ibD] = encJoin(provSlotEnc[ibD], peInt)
+                      of opcPushG:
+                        npushG(jit.a,
+                          jitImmortalStr(cCached.getArg1Str(cpc,
+                            callee.tp.chunk)),
+                          cast[pointer](jitBridgePushG))
+                        inc stackDepth
+                        typeStack.tpush(skUnknown)
+                        provPushInv()
+                      of opcPopG:
+                        let ibGKind = typeStack.tpop().kindToTypeId
+                        npopG(jit.a,
+                          jitImmortalStr(cCached.getArg1Str(cpc,
+                            callee.tp.chunk)),
+                          cast[pointer](jitBridgePopG), ibGKind)
+                        dec stackDepth
+                        discard provPop()
+                      of opcAddI:
+                        naddI(jit.a)
+                        dec stackDepth
+                        typeStack.tpopN(2)
+                        typeStack.tpush(skInt)
+                        discard provPop()
+                        discard provPop()
+                        provPush(true, @[])
+                      of opcSubI:
+                        nsubI(jit.a)
+                        dec stackDepth
+                        typeStack.tpopN(2)
+                        typeStack.tpush(skInt)
+                        discard provPop()
+                        discard provPop()
+                        provPush(true, @[])
+                      of opcMultI:
+                        nmulI(jit.a)
+                        dec stackDepth
+                        typeStack.tpopN(2)
+                        typeStack.tpush(skInt)
+                        discard provPop()
+                        discard provPop()
+                        provPush(true, @[])
+                      of opcDivI:
+                        ndivI(jit.a)
+                        dec stackDepth
+                        typeStack.tpopN(2)
+                        typeStack.tpush(skInt)
+                        discard provPop()
+                        discard provPop()
+                        provPush(true, @[])
+                      of opcModI:
+                        nmodI(jit.a)
+                        dec stackDepth
+                        typeStack.tpopN(2)
+                        typeStack.tpush(skInt)
+                        discard provPop()
+                        discard provPop()
+                        provPush(true, @[])
+                      of opcNegI:
+                        nnegI(jit.a)
+                        discard typeStack.tpop()
+                        typeStack.tpush(skInt)
+                        discard provPop()
+                        provPush(true, @[])
+                      of opcEqI:
+                        neqI(jit.a)
+                        dec stackDepth
+                        typeStack.tpopN(2)
+                        typeStack.tpush(skBool)
+                        discard provPop()
+                        discard provPop()
+                        provPush(true, @[])
+                      of opcLessI:
+                        nlessI(jit.a)
+                        dec stackDepth
+                        typeStack.tpopN(2)
+                        typeStack.tpush(skBool)
+                        discard provPop()
+                        discard provPop()
+                        provPush(true, @[])
+                      of opcGreaterI:
+                        ngreaterI(jit.a)
+                        dec stackDepth
+                        typeStack.tpopN(2)
+                        typeStack.tpush(skBool)
+                        discard provPop()
+                        discard provPop()
+                        provPush(true, @[])
+                      of opcInvB:
+                        ninvB(jit.a)
+                        discard typeStack.tpop()
+                        typeStack.tpush(skBool)
+                        discard provPop()
+                        provPush(true, @[])
+                      of opcDiscard:
+                        let ibN = cCached.getArg1Int(cpc).int
+                        if stackDepth >= ibN and ibN > 0:
+                          ndiscard(jit.a, ibN)
+                          stackDepth -= ibN
+                          typeStack.tpopN(ibN)
+                          for pdi in 0 ..< ibN: discard provPop()
+                      of opcPushF:
+                        npushF(jit.a, cast[int64](cCached.getArg1Float(cpc)))
+                        inc stackDepth
+                        typeStack.tpush(skFloat)
+                        provPush(true, @[])
+                      of opcNegF:
+                        let ibFNK = typeStack.tpop()
+                        typeStack.tpush(skFloat)
+                        discard provPop()
+                        nfloatNeg(jit.a, jitFloatNeg, ibFNK.kindToTypeId)
+                        provPush(true, @[])
+                      of opcAddF, opcSubF, opcMultF, opcDivF,
+                          opcEqF, opcLessF, opcGreaterF:
+                        let ibFOp: int32 = case cOps[cpc]
+                          of opcAddF: 5
+                          of opcSubF: 0
+                          of opcMultF: 1
+                          of opcDivF: 2
+                          of opcEqF: 6
+                          of opcLessF: 3
+                          else: 4
+                        let ibFBFn = case cOps[cpc]
+                          of opcAddF: jitFloatAdd
+                          of opcSubF: jitFloatSub
+                          of opcMultF: jitFloatMul
+                          of opcDivF: jitFloatDiv
+                          of opcEqF: jitFloatEq
+                          of opcLessF: jitFloatLess
+                          else: jitFloatGreater
+                        let ibFBT = typeStack.tpop()
+                        let ibFAT = typeStack.tpop()
+                        if cOps[cpc] in {opcEqF, opcLessF, opcGreaterF}:
+                          typeStack.tpush(skBool)
+                        else:
+                          typeStack.tpush(skFloat)
+                        block provIbFOp:
+                          discard provPop()
+                          discard provPop()
+                          emitDynFloatLane(jit.a, ibFOp, ibFBFn,
+                            ibFAT.kindToTypeId or (ibFBT.kindToTypeId shl 8),
+                            pc, "i" & $cpc)
+                          provPush(true, @[])
+                        dec stackDepth
+                      of opcNoop:
+                        discard
+                      else:
+                        discard
+                    # Terminal ReturnVal/ReturnVoid: the result value (and its
+                    # kind) is already on top from the body ops — nothing to
+                    # emit, depth and types already account for it.
+              if not didInline:
+                if callee.tp == nil:
+                  # Unresolvable callee (module not imported): the bridge
+                  # would call with a fabricated arity. Bail to the exact
+                  # interpreter instead of miscompiling the call.
+                  jit.a.execBuf.destroy()
+                  return nil
+                if hasBackEdge and not forceBox:
+                  for k in callArgKinds:
+                    if k == tyAny.int32:
+                      # Generic bridge with an unknown-kind arg: with raw
+                      # loop floats in flight it could read stale bits at a
+                      # loop top (boxed as int). Retry boxed instead. (The
+                      # tyAny bucket also holds refs, which are always
+                      # tagged and safe — over-flagging just retries.)
+                      sawRiskyUnknown = true
+                      break
+                # C1 monomorphic direct bridge: when the callee is native
+                # and the baked kinds provably need no convention
+                # normalization (pure function of static kinds — the same
+                # verdict the runtime check would reach), link the direct
+                # entry and skip the per-call table lookup, string copy
+                # and norm-array zeroing. Everything else keeps the
+                # generic bridge, bit-identical.
+                var genBridge = callee.bridgeFn
+                if callee.tp != nil and callee.tp.kind == pkNative and
+                    not callNeedsNormalize(getProcParamKinds(callee.tp),
+                      callArgKinds):
+                  genBridge = cast[pointer](jitCallDirectFlatProc)
+                if callee.nArgs > 0:
+                  emitCallArgsNim(jit.a, callee.nArgs)
+                  ncallInvokeTyped(jit.a, callee.nArgs, targetProcId,
+                    genBridge, callTypes, callee.procRef)
+                  if callee.hasResult:
+                    ncallFinish(jit.a, jitCallDropBytes(callee.nArgs))
+                  else:
+                    ncallFinishVoid(jit.a, jitCallDropBytes(callee.nArgs))
+                else:
+                  ncallAlloc(jit.a, 0)
+                  ncallInvokeTyped(jit.a, 0, targetProcId, genBridge,
+                    callTypes, callee.procRef)
+                  if callee.hasResult:
+                    ncallFinish(jit.a, 0)
+                  else:
+                    ncallFinishVoid(jit.a, 0)
+                # Native call sequence consumes args and pushes result.
+                # Declared float results stay raw-bit precise (skFloat):
+                # loop-carried floats travel raw this attempt (tagged in the
+                # boxed retry), so direct consumers here are always exact
+                # and no per-call boxing is needed.
+                stackDepth -= callee.nArgs
+                if callee.hasResult:
+                  inc stackDepth
+                  if callee.tp != nil:
+                    typeStack.tpush(callee.tp.procResultKind)
+                  else:
+                    typeStack.tpush(skUnknown)
+              else:
+                # Inlined body done: its result sits on top with its precise
+                # kind. Like call results above, loop-carried floats travel
+                # raw this attempt (tagged in the boxed retry), so no eager
+                # boxing here.
+                discard
+          else:
+            discard
+      # D2d P1: after the preheader pass, snapshot the header state,
+      # per-pass validate the preheader, then decide versioning (one
+      # mixed slot). Single-version fast path keeps today's continuous
+      # state; versioning resets per version pass (see the pass prologue
+      # above) with Int/Float seeds and a runtime dispatch.
+      if verH >= 0 and verPassIx == 0 and verPasses.len == 2 and
+          verPasses[0].hi == verH:
+        if canUnguard and hadUnguarded:
+          var preOk = true
+          for pd in ungDeps:
+            if provFalseWrite.hasKey(pd):
+              preOk = false; break
+          if preOk and hadFloatDirect:
+            for pd in ungFloatDeps:
+              if provSlotEnc.getOrDefault(pd, peInvalid) != peFloat:
+                preOk = false; break
+          if not preOk:
+            jit.a.execBuf.destroy()
+            raise newException(RetryGuarded, "preheader provenance failed")
+        if hasBackEdge and not forceBox and rawFloatSlots.len > 0 and
+            sawRiskyUnknown:
+          jit.a.execBuf.destroy()
+          raise newException(RetryBoxed, "preheader risky unknown")
+        hdrTypeStack = typeStack
+        hdrLocalTypes = localTypes
+        hdrBoxedKinds.clear()
+        for k, v in boxedKinds: hdrBoxedKinds[k] = v
+        hdrRawFloats.clear()
+        for k, v in rawFloatSlots: hdrRawFloats[k] = v
+        hdrStackDepth = stackDepth
+        hdrTosLive = tosLive
+        hdrProvStack = provStack
+        hdrProvSlot.clear()
+        for k, v in provSlot: hdrProvSlot[k] = v
+        hdrProvSlotEnc.clear()
+        for k, v in provSlotEnc: hdrProvSlotEnc[k] = v
+        when defined(vancodeJitLog):
+          var hdrDbg = ""
+          for k, v in hdrProvSlotEnc: hdrDbg.add " " & $k & ":" & $v
+          stderr.writeLine("[jit] version preheader ", theProc.name,
+            " H=", verH, " B=", verB, " hdrEnc:", hdrDbg,
+            " stackDepth=", hdrStackDepth, " tosLive=", hdrTosLive)
+        block verDecide:
+          if hdrStackDepth != 0 or hdrTosLive: break verDecide
+          var writers = initTable[int, bool]()
+          var readers = initTable[int, bool]()
+          for pc in verH .. verB:
+            case cached.opcodes[pc]
+            of opcPopL, opcIncL, opcDecL:
+              writers[cached.getArg1Int(pc).int] = true
+            else: discard
+            if cached.opcodes[pc] == opcPushL:
+              readers[cached.getArg1Int(pc).int] = true
+          var loopSlots: seq[int] = @[]
+          for s in writers.keys:
+            if readers.hasKey(s): loopSlots.add(s)
+          if loopSlots.len == 0: break verDecide
+          for s in loopSlots:
+            let he = hdrProvSlotEnc.getOrDefault(s, peInvalid)
+            if he != peInt and he != peFloat: break verDecide
+          var slotKinds = initTable[int, seq[ProvEnc]]()
+          for s in loopSlots:
+            slotKinds[s] = @[hdrProvSlotEnc.getOrDefault(s, peInvalid)]
+          var bodyOk = true
+          for pc in verH .. verB:
+            if cached.opcodes[pc] != opcPopL: continue
+            let s = cached.getArg1Int(pc).int
+            if s notin slotKinds: continue
+            var q = pc - 1
+            while q >= verH and cached.opcodes[q] in {opcNoop, opcDiscard}:
+              dec q
+            if q < verH:
+              slotKinds[s].add(peInvalid); continue
+            var handledDiamond = false
+            for (dbr, dbnd, drjn) in dmTriples:
+              if drjn == q and dbr >= verH and drjn <= verB:
+                var armKinds: seq[ProvEnc] = @[]
+                var joinJmp = -1
+                var pA = dbr + 1
+                while pA < dbnd:
+                  if cached.opcodes[pA] == opcJumpFwd:
+                    joinJmp = pA; break
+                  inc pA
+                var ranges: seq[(int, int)] = @[]
+                if joinJmp >= 0:
+                  if joinJmp > dbr + 1: ranges.add((dbr + 1, joinJmp - 1))
+                  if drjn > dbnd: ranges.add((dbnd, drjn - 1))
+                else:
+                  armKinds.add(peInvalid)
+                  break
+                for (alo, ahi) in ranges:
+                  var ap = ahi
+                  while ap >= alo and cached.opcodes[ap] in {opcNoop, opcDiscard}:
+                    dec ap
+                  if ap < alo:
+                    armKinds.add(peInvalid); continue
+                  let aoc = cached.opcodes[ap]
+                  var ak = peInvalid
+                  if aoc in {opcPushI, opcPushTrue, opcPushFalse, opcAddI,
+                      opcSubI, opcMultI, opcDivI, opcModI, opcNegI, opcEqI,
+                      opcLessI, opcGreaterI, opcInvB}:
+                    ak = peInt
+                  elif aoc in {opcPushF, opcAddF, opcSubF, opcMultF, opcDivF,
+                      opcNegF}:
+                    ak = peFloat
+                  elif aoc in {opcEqF, opcLessF, opcGreaterF}:
+                    ak = peInt
+                  elif aoc == opcCallD:
+                    if not versionCallAllowed(vm, theProc, cached, ap):
+                      ak = peInvalid
+                    else:
+                      let tgt = cached.arg2[ap].int
+                      let cal = resolveCallTarget(vm, theProc, cached, ap, tgt)
+                      if cal.tp != nil and cal.tp.kind == pkForeign:
+                        let nm = cal.tp.name
+                        if nm in ["jsSub", "jssub", "jsMul", "jsmul",
+                            "jsDiv", "jsdiv", "Math_floor", "Math_ceil",
+                            "Math_trunc", "Math_abs", "Math_sqrt", "jsNeg",
+                            "jsneg"]:
+                          ak = peFloat
+                        elif nm in ["jsEq", "jseq", "==", "jsNe", "jsne",
+                            "!=", "jsLt", "jslt", "jsLe", "jsle", "jsGt",
+                            "jsgt", "jsGe", "jsge"]:
+                          ak = peInt
+                        elif nm in ["jsAdd", "jsadd"]:
+                          ak = peFloat
+                        else:
+                          ak = peInvalid
+                      else:
+                        ak = peInvalid
+                  else:
+                    ak = peInvalid
+                  armKinds.add(ak)
+                var wk = peInvalid
+                if armKinds.len == 2:
+                  if armKinds[0] == peInvalid or armKinds[1] == peInvalid:
+                    wk = peInvalid
+                  elif armKinds[0] == armKinds[1]:
+                    wk = armKinds[0]
+                  else:
+                    wk = peEither
+                else:
+                  wk = peInvalid
+                slotKinds[s].add(wk)
+                handledDiamond = true
+                break
+            if handledDiamond: continue
+            if q < verH:
+              slotKinds[s].add(peInvalid); continue
+            let poc = cached.opcodes[q]
+            var pk = peInvalid
+            if poc in {opcPushI, opcPushTrue, opcPushFalse, opcAddI, opcSubI,
+                opcMultI, opcDivI, opcModI, opcNegI, opcEqI, opcLessI,
+                opcGreaterI, opcInvB, opcIncL, opcDecL}:
+              pk = peInt
+            elif poc in {opcPushF, opcAddF, opcSubF, opcMultF, opcDivF,
+                opcNegF}:
+              pk = peFloat
+            elif poc in {opcEqF, opcLessF, opcGreaterF}:
+              pk = peInt
+            elif poc == opcCallD:
+              if not versionCallAllowed(vm, theProc, cached, q):
+                pk = peInvalid
+              else:
+                let tgt = cached.arg2[q].int
+                let cal = resolveCallTarget(vm, theProc, cached, q, tgt)
+                if cal.tp != nil and cal.tp.kind == pkForeign:
+                  let nm = cal.tp.name
+                  if nm in ["jsSub", "jssub", "jsMul", "jsmul", "jsDiv",
+                      "jsdiv", "Math_floor", "Math_ceil", "Math_trunc",
+                      "Math_abs", "Math_sqrt", "jsNeg", "jsneg"]:
+                    pk = peFloat
+                  elif nm in ["jsEq", "jseq", "==", "jsNe", "jsne", "!=",
+                      "jsLt", "jslt", "jsLe", "jsle", "jsGt", "jsgt",
+                      "jsGe", "jsge"]:
+                    pk = peInt
+                  elif nm in ["jsAdd", "jsadd"]:
+                    pk = peFloat
+                  else:
+                    pk = peInvalid
+                else:
+                  pk = peInvalid
+            elif poc in {opcIncL, opcDecL}:
+              pk = peInt
+            else:
+              pk = peInvalid
+            slotKinds[s].add(pk)
+          for pc in verH .. verB:
+            if cached.opcodes[pc] in {opcIncL, opcDecL}:
+              let s = cached.getArg1Int(pc).int
+              if s in slotKinds: slotKinds[s].add(peInt)
+          var mixed: seq[int] = @[]
+          for s in loopSlots:
+            var hasInt = false
+            var hasFloat = false
+            var hasInvalid = false
+            for k in slotKinds[s]:
+              if k == peInt: hasInt = true
+              elif k == peFloat: hasFloat = true
+              elif k == peEither: hasInt = true; hasFloat = true
+              else: hasInvalid = true
+            if hasInvalid: bodyOk = false; break
+            if hasInt and hasFloat: mixed.add(s)
+          if not bodyOk: break verDecide
+          if mixed.len != 1: break verDecide
+          let ms = mixed[0]
+          let mhe = hdrProvSlotEnc.getOrDefault(ms, peInvalid)
+          if mhe != peInt and mhe != peFloat: break verDecide
+          var mHasInt = false
+          var mHasFloat = false
+          for k in slotKinds[ms]:
+            if k == peInt or k == peEither: mHasInt = true
+            if k == peFloat or k == peEither: mHasFloat = true
+          if not (mHasInt and mHasFloat): break verDecide
+          var hasFloatOp = false
+          for pc in verH .. verB:
+            let ocb = cached.opcodes[pc]
+            if ocb in {opcPushF, opcAddF, opcSubF, opcMultF, opcDivF,
+                opcNegF, opcEqF, opcLessF, opcGreaterF}:
+              hasFloatOp = true; break
+            if ocb == opcCallD:
+              let tgt = cached.arg2[pc].int
+              let cal = resolveCallTarget(vm, theProc, cached, pc, tgt)
+              if cal.tp != nil and cal.tp.kind == pkForeign:
+                let nm = cal.tp.name
+                if nm in ["jsAdd", "jsadd", "jsSub", "jssub", "jsMul",
+                    "jsmul", "jsDiv", "jsdiv", "jsLt", "jslt", "jsGt",
+                    "jsgt", "jsEq", "jseq", "==", "jsNe", "jsne", "!=",
+                    "Math_floor", "Math_ceil", "Math_trunc", "Math_abs",
+                    "Math_sqrt", "jsNeg", "jsneg"]:
+                  hasFloatOp = true; break
+          if not hasFloatOp: break verDecide
+          verMixedSlot = ms
+          when defined(vancodeJitLog):
+            stderr.writeLine("[jit] version approved ", theProc.name,
+              " H=", verH, " B=", verB, " mixed=", ms)
+          ndefLabel(jit.a, labelForTarget[verH])
+          let vIntL = "L" & $labelVInt[verH]
+          let vFloatL = "L" & $labelVFloat[verH]
+          let bailL = "L" & $bailLblNum
+          nmethodDispatchOneSlot(jit.a, verMixedSlot, vIntL, vFloatL, bailL)
+          verPasses = @[(verH, verB + 1, 1), (verH, verB + 1, 2),
+            (verB + 1, emitEnd, 0)]
+          # Restart at VInt (index 0): the outer inc below moves -1 -> 0.
+          verPassIx = -1
+        discard
+      # D2d P1 per-pass validation for versioned bodies (isolated poison).
+      # Single-version passes (verMixedSlot < 0) use the global validation
+      # below (continuous state, today's behavior).
+      if verMixedSlot >= 0 and verPassIx >= 0:
+        # Note: preheader already validated in the decision block above
+        # (when verPassIx was 0 and verMixedSlot was still -1); version
+        # passes (VInt/VFloat/postloop) validate here with their isolated
+        # tables. Postloop index after replacement is 2, VInt 0, VFloat 1.
+        # verPassIx here is the just-finished pass index (before inc below
+        # moves to the next; for the decision passIx==0 case above with
+        # verMixedSlot just set, verPassIx was reset to -1, so this block
+        # sees verPassIx==-1 and skips (preheader already validated).
+        if verPassIx >= 0 and verPasses[verPassIx].mode in {1, 2} or
+            (verPassIx < verPasses.len and verPasses[verPassIx].mode == 0 and
+              verPasses[verPassIx].lo == verB + 1):
+          if canUnguard and hadUnguarded:
+            var passOk = true
+            for pd in ungDeps:
+              if provFalseWrite.hasKey(pd):
+                passOk = false; break
+            if passOk and hadFloatDirect:
+              for pd in ungFloatDeps:
+                if provSlotEnc.getOrDefault(pd, peInvalid) != peFloat:
+                  passOk = false; break
+            if not passOk:
+              jit.a.execBuf.destroy()
+              raise newException(RetryGuarded, "version pass provenance failed")
+          if hasBackEdge and not forceBox and rawFloatSlots.len > 0 and
+              sawRiskyUnknown:
+            jit.a.execBuf.destroy()
+            raise newException(RetryBoxed, "version pass risky unknown")
+      inc verPassIx
 
     # D2c end-of-walk validation (the authority; the forward pass only
     # nominates sites): every slot any unguarded site depends on must
@@ -2557,12 +3349,22 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
     # point), this proves the value cannot be a ring index on any lap or
     # path. Any doubt recompiles with guarded lanes; the guarded attempt
     # never emits unguarded sites, so it always validates.
-    if canUnguard and hadUnguarded:
+    # D2d P0: float-direct sites additionally require every dep slot's
+    # final encoding join to be peFloat (only-float writes, never int or
+    # tag-capable). Mixed (Either) or Invalid fails to guarded.
+    # D2d P1 versioned loops validate per pass above (isolated poison);
+    # the global below runs only for the single-version fast path.
+    if verMixedSlot < 0 and canUnguard and hadUnguarded:
       var provOk = true
       for pd in ungDeps:
         if provFalseWrite.hasKey(pd):
           provOk = false
           break
+      if provOk and hadFloatDirect:
+        for pd in ungFloatDeps:
+          if provSlotEnc.getOrDefault(pd, peInvalid) != peFloat:
+            provOk = false
+            break
       if not provOk:
         when defined(vancodeJitLog):
           stderr.writeLine("[jit] proc ", theProc.name,
@@ -2570,8 +3372,8 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
         jit.a.execBuf.destroy()
         raise newException(RetryGuarded, "provenance validation failed")
 
-    if hasBackEdge and not forceBox and rawFloatSlots.len > 0 and
-        sawRiskyUnknown:
+    if verMixedSlot < 0 and hasBackEdge and not forceBox and
+        rawFloatSlots.len > 0 and sawRiskyUnknown:
       # An unknown-kind generic consumer was emitted while raw floats are
       # in flight: it could observe stale bits at a loop top. Retry with
       # today's boxing (the boxed attempt never sets the flag, so this
