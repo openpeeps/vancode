@@ -3617,23 +3617,25 @@ proc genYield*(node: Node) {.codegen.} =
 
 proc genArray*(node: Node, isInstantiation = false): Sym {.codegen.} =
   ## Generate code for an array literal, instantiating array[T] for the element type.
+  ## The first element evaluates exactly once: its value stays on the
+  ## stack for construction (re-evaluating it for inference would run
+  ## side effects twice).
   let elemTy =
     if node.children.len > 0:
       gen.genExpr(node[0])
     else:
       gen.module.sym"any"
 
-  if node.children.len > 0:
-    gen.chunk.emit(opcDiscard)
-    gen.chunk.emit(1'u8)
-
   # Instantiate array[T] with the element type
   let arrayTypeSym = gen.typeLookup("array")
   let instArrayType = gen.instantiate(arrayTypeSym, @[elemTy], node)
-  
+
   # Store all items and check their type
   let firstItemTy = unwrapType(elemTy)
-  for n in node.children:
+  if node.children.len > 0:
+    instArrayType.arrayItems.add(elemTy)
+  for i in 1 ..< node.children.len:
+    let n = node.children[i]
     let itemTy = gen.genExpr(n)
     let itemTyUnwrap = unwrapType(itemTy)
     if gen.checkTypes and not itemTyUnwrap.sameType(firstItemTy):
