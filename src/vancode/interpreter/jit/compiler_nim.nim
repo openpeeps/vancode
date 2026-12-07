@@ -17,6 +17,14 @@ import ./compiler_bridge, ./emit_nim, ./host_emit
 import ./trace_types, ./trace_cache, ./jit_layout
 import ../[vm, value, chunk]
 
+type RetryGuarded* = object of CatchableError
+  ## Control flow for the method compiler's D2c provenance retry: the
+  ## walk emitted unguarded lanes optimistically, but the end-of-walk
+  ## validation could not prove every writer of a depended-on slot raw
+  ## (or the proof hit a shape it does not cover). The dispatcher
+  ## recompiles with guarded lanes — strictly more conservative, so the
+  ## retry never raises this again.
+
 type RetryBoxed* = object of CatchableError
   ## Control flow for the method compiler's raw-float retry: loop-carried
   ## floats compile unboxed (raw bits, no per-lap root) when every pop to
@@ -283,7 +291,7 @@ proc maxLocalFor*(cached: CachedOps, paramCount: int): int =
 
 proc publishNimCode(theProc: Proc, codeBuf: ExecutableBuffer,
     opcodes: seq[Opcode], cached: CachedOps, opCount: int,
-    vm: Vm, isMain: bool): ForeignProc =
+    vm: Vm, isMain: bool, guardMask: uint64 = 0'u64): ForeignProc =
   ## Publish a finished buffer: track it, expose the entry point,
   ## and build the interpreter-facing closure (backend-agnostic,
   ## identical contract to the Lua backend's closure).
@@ -307,6 +315,14 @@ proc publishNimCode(theProc: Proc, codeBuf: ExecutableBuffer,
     jitProcTable[theProc.procId] = cast[pointer](theProc)
     jitParamCount[theProc.procId] = theProc.paramCount
 
+  # D2c entry guard: publish the guarded-int param mask for this proc so
+  # every host-side entry point (this closure and both proc bridges) can
+  # check it before native code runs. Guards only when a self-call cannot
+  # bypass them (`hasSelfCall` is passed through publishNimCode's caller
+  # via guardMask; 0 there means none).
+  if guardMask != 0'u64:
+    jitIntGuardMask[cast[pointer](theProc)] = guardMask
+
   # Capture raw pointers, not refs: this closure is stored back into the
   # proc (`p.jitForeign`) and reachable from the VM, so capturing refs
   # would close a cycle ARC never collects (`Vm`/`Proc` are `{.acyclic.}`),
@@ -314,11 +330,23 @@ proc publishNimCode(theProc: Proc, codeBuf: ExecutableBuffer,
   # closure dies with its owning proc, the buffer with `resetJitState`.
   let theProcPtr = cast[pointer](theProc)
   let vmPtr = cast[pointer](vm)
+  let guardBits = guardMask
   result = proc (args: StackView, argc: int): Value {.closure.} =
     let tp = cast[Proc](theProcPtr)
     let localFn = atomicLoadN(addr tp.jitCodePtr, AtomicAcquire)
     if localFn == nil:
       return Value(typeId: tyNil)
+    # Entry guard (see the mask note above): a guarded int param must be
+    # an int Value, else the packed slot could be a ring index and the
+    # baked native code would misread it. Interpret instead — no native
+    # frame has run, so nothing needs unwinding.
+    if guardBits != 0'u64:
+      for i in 0 ..< min(argc, 64):
+        if (guardBits and (1'u64 shl i)) == 0'u64: continue
+        if args[i] == nil or args[i].typeId != tyInt:
+          var gargs = newSeq[Value](argc)
+          for gq in 0 ..< argc: gargs[gq] = args[gq]
+          return interpretProcChunk(tp, gargs)
     let localMaxLocal = tp.jitMaxLocal
     let pkinds = getProcParamKinds(tp)
     # Hot tiny procs (1-2 int args) must not heap-alloc per call: a stack
@@ -468,8 +496,39 @@ proc resolveCallTargetTrace(vm: Vm, trace: TraceBuffer, cached: CachedOps,
       result.bridgeFn = cast[pointer](jitCallProcBridgeFlatProc)
       result.procRef = cast[pointer](tp)
 
+type ProvVal* = tuple[raw: bool, deps: seq[int]]
+  ## D2c: one operand's provenance — provably untagged, and the frame
+  ## slots it transitively came from.
+
+proc mkProv(rawv: bool, deps: seq[int]): ProvVal {.inline.} =
+  (raw: rawv, deps: deps)
+
+proc provStackEq(a, b: openArray[ProvVal]): bool =
+  ## D2c: two provenance stacks describe the same operand contract (same
+  ## length, same per-operand rawness and same dependency sets). Deps
+  ## compare as sets: the contract is "these slots are globally raw".
+  if a.len != b.len: return false
+  for i in 0 ..< a.len:
+    if a[i].raw != b[i].raw: return false
+    if a[i].deps.len != b[i].deps.len: return false
+    for d in a[i].deps:
+      if d notin b[i].deps: return false
+  true
+
+proc provAllRaw(prov: openArray[bool], n: int): bool {.inline.} =
+  ## D2c: true when the first `n` operands are all proven untagged.
+  for i in 0 ..< min(n, prov.len):
+    if not prov[i]: return false
+  min(n, prov.len) == n
+
+proc provUnionDeps(deps: openArray[seq[int]], n: int): seq[int] =
+  ## D2c: union of the slot dependencies of the first `n` operands.
+  for i in 0 ..< min(n, deps.len):
+    for d in deps[i]:
+      if d notin result: result.add(d)
+
 proc compileProcNim*(vm: Vm, theProc: Proc,
-    isMain = false, forceBox = false): ForeignProc =
+    isMain = false, forceBox = false, forceGuarded = false): ForeignProc =
   ## Method-at-a-time compile. With `forceBox = false` (first attempt)
   ## loop-carried floats stay unboxed (raw bits, no per-lap root); shapes
   ## the raw form cannot prove exact raise `RetryBoxed` and the caller
@@ -675,6 +734,27 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           pc notin labelForTarget and (pc + 1) notin labelForTarget:
         hasSelfTail = true
         break
+    # Direct self-calls bypass the proc bridges and their arg
+    # normalization, and the JIT's own self-call sequence is baked, so
+    # entry guards cannot be enforced there: disable them entirely for
+    # self-calling procs (D2c; guards are a Phase-3 host-entry check).
+    var hasSelfCall = false
+    for pc in 0 ..< opCount:
+      if cached.opcodes[pc] == opcCallD and
+          cached.arg2[pc].int == theProc.procId:
+        hasSelfCall = true
+        break
+    # D2c/Phase-3 entry-guard mask: bits for params the host entry
+    # points will check as raw ints. Declared-int params plus declared-
+    # `any` params with a stable int sample; none for mains, self-calling
+    # procs, or the boxed retry.
+    var guardMask = 0'u64
+    if not isMain and not hasSelfCall and not forceBox and
+        theProc.paramCount > 0:
+      let gk = procGuardKinds(vm, theProc)
+      for i in 0 ..< min(gk.len, 64):
+        if gk[i] == tyInt.int32:
+          guardMask = guardMask or (1'u64 shl i)
     if hasSelfTail:
       hasBackEdge = true
       if 0 notin labelForTarget:
@@ -739,6 +819,88 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
     # proc to the exact interpreter here instead of miscompiling.
     var methodPcs: seq[int] = @[]
     for i in emitStart ..< emitEnd: methodPcs.add(i)
+
+    # ------------------------------------------------------------------
+    # D2c provenance: a shadow stack tracking, per operand, whether it is
+    # provably *untagged* (raw int64 or raw float bits — never a ring
+    # index) and which frame slots it transitively came from. An untagged
+    # lane may then skip tag/epoch resolution (it keeps the int-vs-bits
+    # discriminator, which is what makes mixed int/float values sound).
+    #
+    # The forward pass only *nominates* sites; the authority is the
+    # end-of-walk validation: every slot any unguarded site depends on
+    # must never receive a non-raw write anywhere in the proc (loop
+    # induction included: all writers raw + a raw seed keeps it raw on
+    # every lap). Any doubt recompiles with guarded lanes (RetryGuarded).
+    #
+    # Rawness grants are conservative and explicit: constants, guarded
+    # int/float params (see procGuardKinds + the host entry guards),
+    # static int ALU (no tag path exists), guarded float lanes /
+    # intrinsics / neg / floor (their slow paths return raw), and
+    # untagged lanes themselves (dependent on their inputs' deps).
+    # Everything else — globals, strings, nil, item/field reads, int
+    # lanes and add lanes (slow paths can tag), bridged calls, and
+    # self-calls — is non-raw. `provSync` pads anything a branch forgot,
+    # so a missed update can only lose an opportunity, never invent one.
+    var provStack: seq[ProvVal] = @[]
+    var provSlot = initTable[int, bool]()
+    var provFalseWrite = initTable[int, bool]()
+    var ungDeps: seq[int] = @[]
+    var hadUnguarded = false
+    var paramRaw: seq[bool] = @[]
+      ## Per-parameter raw-ness at native entry (D2c): declared numeric
+      ## kinds pack raw by convention, and a guarded-int param is checked
+      ## by the host entry guards. Used by `PushS` (the param push).
+    var joinProv = initTable[int, seq[ProvVal]]()
+      ## Operand-stack provenance arriving at each forward-jump target,
+      ## recorded when the jump is emitted. A label keeps the current
+      ## provenance only when it matches every recorded arrival (same
+      ## rawness and the same dependency sets — a path-independent
+      ## contract, since the end validation checks each dep against every
+      ## write in the proc); otherwise it invalidates, which is always
+      ## sound. Loop back-edges target an already-bound label, so they
+      ## never feed this table.
+    # Self-calling procs are excluded: their native recursion bypasses
+    # the host entry guards and reuses frames through paths this proof
+    # does not model (see `hasSelfCall`).
+    let canUnguard = not forceBox and not forceGuarded and not hasSelfCall
+    template provInvalid(): ProvVal = mkProv(false, @[])
+    template provInvalidateAll() =
+      if canUnguard:
+        for pi in 0 ..< provStack.len: provStack[pi] = mkProv(false, @[])
+    template provSync() =
+      if canUnguard:
+        while provStack.len < typeStack.len: provStack.add(provInvalid())
+        if provStack.len > typeStack.len: provStack.setLen(typeStack.len)
+    template provPush(raw: bool, deps: seq[int]) =
+      if canUnguard: provStack.add(mkProv(raw, deps))
+    template provPushInv() =
+      if canUnguard: provStack.add(provInvalid())
+    template provPop(): ProvVal =
+      if canUnguard and provStack.len > 0: provStack.pop()
+      else: provInvalid()
+    template provSlotGet(s: int): bool =
+      canUnguard and provSlot.getOrDefault(s, true)
+    template provSlotSet(s: int, raw: bool) =
+      if canUnguard:
+        provSlot[s] = raw
+        if not raw: provFalseWrite[s] = true
+    template provRecord(deps: seq[int]) =
+      if canUnguard:
+        hadUnguarded = true
+        for pd in deps:
+          if pd notin ungDeps: ungDeps.add(pd)
+    if canUnguard:
+      # Params: declared numeric kinds are raw by the packer convention;
+      # guarded ints are raw by the host entry guards; everything else
+      # (declared `any`, refs, missing kinds) is not provable.
+      let gk = if isMain: @[] else: procGuardKinds(vm, theProc)
+      for i in 0 ..< theProc.paramCount:
+        let k = if i < gk.len: gk[i] else: tyAny.int32
+        let prow = k in {tyInt.int32, tyFloat.int32, tyBool.int32}
+        paramRaw.add(prow)
+        provSlot[i] = prow
+        if not prow: provFalseWrite[i] = true
 
     for pc in emitStart ..< emitEnd:
       let oc = cached.opcodes[pc]
@@ -816,7 +978,22 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           # spill the cached top before binding the label.
           ntosFlush(jit.a)
           tosLive = false
+        # D2c: keep operand provenance across a merge only when it is
+        # identical to every recorded arrival at this label; otherwise
+        # invalidate (conservative). Slot provenance always survives —
+        # that is the loop induction base.
+        if canUnguard and joinProv.hasKey(pc) and
+            provStackEq(joinProv[pc], provStack):
+          discard
+        else:
+          provInvalidateAll()
         ndefLabel(jit.a, labelForTarget[pc])
+
+      # D2c safety net: keep the shadow provenance stack sized to the
+      # type stack. Any branch that changes depth without updating
+      # provenance gets invalid (non-raw) padding — conservative, never
+      # stale-true.
+      provSync()
 
       # Flush at every observable stack point (bridges, calls, jumps,
       # guards, returns, item/field ops, float lanes). Pure TOS ops below
@@ -840,6 +1017,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           tosLive = true
           inc stackDepth
           typeStack.tpush(skInt)
+          provPush(true, @[])
         of opcPushTrue:
           if tosLive:
             ntosFlush(jit.a)
@@ -847,6 +1025,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           tosLive = true
           inc stackDepth
           typeStack.tpush(skBool)
+          provPush(true, @[])
         of opcPushFalse:
           if tosLive:
             ntosFlush(jit.a)
@@ -854,10 +1033,12 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           tosLive = true
           inc stackDepth
           typeStack.tpush(skBool)
+          provPush(true, @[])
         of opcPushNil:
           npushNil(jit.a, cast[pointer](jitNilTag))
           inc stackDepth
           typeStack.tpush(skRef)
+          provPushInv()
         of opcPushL:
           let pushIdx = cached.getArg1Int(pc).int
           if tosLive:
@@ -870,6 +1051,9 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           # uses the first-pass local kind as before.
           typeStack.tpush(if pushIdx in boxedKinds: boxedKinds[pushIdx]
             else: localTypes.localKind(pushIdx))
+          # Boxed floats are tagged by construction; the slot flag
+          # already says so (PopL sets it from the popped value).
+          provPush(provSlotGet(pushIdx), @[pushIdx])
         of opcPopL:
           let popIdx = cached.getArg1Int(pc).int
           let popKind = typeStack.tpop()
@@ -900,6 +1084,10 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             while localTypes.len <= popIdx: localTypes.add(skUnknown)
             localTypes[popIdx] = skFloat
             rawFloatSlots[popIdx] = true
+            # D2c: the slot now holds exactly what was popped.
+            block provPopFloat:
+              let pv = provPop()
+              provSlotSet(popIdx, pv.raw)
           elif hasBackEdge and popKind == skFloat:
             # Boxed fallback (first-attempt shapes that retry, or
             # `forceBox`): loop-carried floats travel tagged so every
@@ -915,6 +1103,9 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             while localTypes.len <= popIdx: localTypes.add(skUnknown)
             localTypes[popIdx] = skUnknown
             boxedKinds[popIdx] = skFloat
+            # D2c: boxed by construction → tagged.
+            discard provPop()
+            provSlotSet(popIdx, false)
           else:
             if hasBackEdge and popKind in {skInt, skBool}:
               while localTypes.len <= popIdx: localTypes.add(skUnknown)
@@ -940,6 +1131,11 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
               dec stackDepth
             while localTypes.len <= popIdx: localTypes.add(skUnknown)
             localTypes[popIdx] = popKind
+            # D2c: the slot now holds exactly what was popped. IncL/DecL
+            # below keep the flag (in-place raw int arithmetic).
+            block provPopPlain:
+              let pv = provPop()
+              provSlotSet(popIdx, pv.raw)
         of opcIncL:
           let incIdx = cached.getArg1Int(pc).int
           if hasBackEdge and (boxedKinds.hasKey(incIdx) or
@@ -970,12 +1166,19 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           # sound — inline guards still fire on the runtime value, only
           # slow paths consult the kind.
           typeStack.tpush(skUnknown)
+          provPushInv()
         of opcPushS:
           npushS(jit.a,
             jitImmortalStr(cached.getArg1Str(pc, theProc.chunk)),
             cast[pointer](jitBridgePushStr))
           inc stackDepth
           typeStack.tpush(skRef)
+          block provPushS:
+            # `opcPushS` pushes one of this proc's arguments (arg1 = the
+            # parameter index): raw exactly when the param is provably
+            # numeric at native entry (see `paramRaw`).
+            let psIdx = cached.getArg1Int(pc).int
+            provPush(psIdx < paramRaw.len and paramRaw[psIdx], @[])
         of opcPopG:
           let popGK = typeStack.tpop()
           if hasBackEdge and not forceBox and popGK == skUnknown:
@@ -985,6 +1188,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             jitImmortalStr(cached.getArg1Str(pc, theProc.chunk)),
             cast[pointer](jitBridgePopG), popGKind)
           dec stackDepth
+          discard provPop()
         of opcAddI:
           flagUnknownBinOp()
           if tosLive:
@@ -994,6 +1198,9 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skInt)
+          discard provPop()
+          discard provPop()
+          provPush(true, @[])
         of opcSubI:
           flagUnknownBinOp()
           if tosLive:
@@ -1003,6 +1210,9 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skInt)
+          discard provPop()
+          discard provPop()
+          provPush(true, @[])
         of opcMultI:
           flagUnknownBinOp()
           if tosLive:
@@ -1012,6 +1222,9 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skInt)
+          discard provPop()
+          discard provPop()
+          provPush(true, @[])
         of opcDivI:
           flagUnknownBinOp()
           if tosLive:
@@ -1021,6 +1234,9 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skInt)
+          discard provPop()
+          discard provPop()
+          provPush(true, @[])
         of opcModI:
           flagUnknownBinOp()
           if tosLive:
@@ -1030,6 +1246,9 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skInt)
+          discard provPop()
+          discard provPop()
+          provPush(true, @[])
         of opcNegI:
           flagUnknownUnOp()
           if tosLive:
@@ -1038,6 +1257,8 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             nnegI(jit.a)
           discard typeStack.tpop()
           typeStack.tpush(skInt)
+          discard provPop()
+          provPush(true, @[])
         of opcEqI:
           flagUnknownBinOp()
           if tosLive:
@@ -1047,6 +1268,9 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skBool)
+          discard provPop()
+          discard provPop()
+          provPush(true, @[])
         of opcLessI:
           flagUnknownBinOp()
           if tosLive:
@@ -1056,6 +1280,9 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skBool)
+          discard provPop()
+          discard provPop()
+          provPush(true, @[])
         of opcGreaterI:
           flagUnknownBinOp()
           if tosLive:
@@ -1065,6 +1292,9 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           dec stackDepth
           typeStack.tpopN(2)
           typeStack.tpush(skBool)
+          discard provPop()
+          discard provPop()
+          provPush(true, @[])
         of opcInvB:
           flagUnknownUnOp()
           if tosLive:
@@ -1073,6 +1303,8 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             ninvB(jit.a)
           discard typeStack.tpop()
           typeStack.tpush(skBool)
+          discard provPop()
+          provPush(true, @[])
         of opcGetI:
           let getIdxK = typeStack.tpop()
           let getArrK = typeStack.tpop()
@@ -1097,6 +1329,9 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             setArrK.kindToTypeId or (setIdxK.kindToTypeId shl 8) or
             (setValK.kindToTypeId shl 16), pc)
           stackDepth -= 3
+          discard provPop()
+          discard provPop()
+          discard provPop()
         of opcGetF:
           let getObjK = typeStack.tpop()
           typeStack.tpush(skUnknown)
@@ -1104,6 +1339,8 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             sawRiskyUnknown = true
           ngetF(jit.a, jitGetFieldSlow, getObjK.kindToTypeId,
             cached.getArg1Int(pc).int, pc)
+          discard provPop()
+          provPushInv()
         of opcSetF:
           let setFValK = typeStack.tpop()
           let setFObjK = typeStack.tpop()
@@ -1114,17 +1351,28 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             setFObjK.kindToTypeId or (setFValK.kindToTypeId shl 8),
             cached.getArg1Int(pc).int, pc)
           stackDepth -= 2
+          discard provPop()
+          discard provPop()
         of opcPushF:
           npushF(jit.a, cast[int64](cached.getArg1Float(pc)))
           inc stackDepth
           typeStack.tpush(skFloat)
+          # Raw constant bits: untagged by construction. Denormal
+          # constants keep the lane's exact slow path (see the emitters).
+          provPush(true, @[])
         of opcNegF:
           let negFK = typeStack.tpop()
           if hasBackEdge and negFK notin {skInt, skBool, skFloat}:
             jit.a.execBuf.destroy()
             return nil
           typeStack.tpush(skFloat)
-          nfloatNeg(jit.a, jitFloatNeg, negFK.kindToTypeId)
+          block provNegF:
+            let pv = provPop()
+            # Unary neg is a bridge call either way (jitFloatNeg's
+            # union read handles both raw encodings); output is raw.
+            discard pv
+            nfloatNeg(jit.a, jitFloatNeg, negFK.kindToTypeId)
+            provPush(true, @[])
         of opcAddF:
           let addFBK = typeStack.tpop()
           let addFAK = typeStack.tpop()
@@ -1136,8 +1384,22 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           # Raw add (resolve-first, same-intrinsic fallback): static float
           # operands skip the bridge call. Tagged bools take the slow
           # path; raw bools convert 0/1 exactly like `jitFloatArg`.
-          emitDynFloatLane(jit.a, 5, cast[pointer](jitFloatAdd),
-            addFAK.kindToTypeId or (addFBK.kindToTypeId shl 8), pc)
+          block provOpaddf:
+            let pvb = provPop()
+            let pva = provPop()
+            if canUnguard and pva.raw and pvb.raw:
+              emitDynFloatLane(jit.a, 5, cast[pointer](jitFloatAdd),
+                addFAK.kindToTypeId or (addFBK.kindToTypeId shl 8), pc,
+                untagged = true)
+              var pdeps = pva.deps
+              for pd in pvb.deps:
+                if pd notin pdeps: pdeps.add(pd)
+              provPush(true, pdeps)
+              provRecord(pdeps)
+            else:
+              emitDynFloatLane(jit.a, 5, cast[pointer](jitFloatAdd),
+                addFAK.kindToTypeId or (addFBK.kindToTypeId shl 8), pc)
+              provPush(true, @[])
           dec stackDepth
         of opcSubF:
           let subFBK = typeStack.tpop()
@@ -1147,8 +1409,22 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             jit.a.execBuf.destroy()
             return nil
           typeStack.tpush(skFloat)
-          emitDynFloatLane(jit.a, 0, cast[pointer](jitFloatSub),
-            subFAK.kindToTypeId or (subFBK.kindToTypeId shl 8), pc)
+          block provOpsubf:
+            let pvb = provPop()
+            let pva = provPop()
+            if canUnguard and pva.raw and pvb.raw:
+              emitDynFloatLane(jit.a, 0, cast[pointer](jitFloatSub),
+                subFAK.kindToTypeId or (subFBK.kindToTypeId shl 8), pc,
+                untagged = true)
+              var pdeps = pva.deps
+              for pd in pvb.deps:
+                if pd notin pdeps: pdeps.add(pd)
+              provPush(true, pdeps)
+              provRecord(pdeps)
+            else:
+              emitDynFloatLane(jit.a, 0, cast[pointer](jitFloatSub),
+                subFAK.kindToTypeId or (subFBK.kindToTypeId shl 8), pc)
+              provPush(true, @[])
           dec stackDepth
         of opcMultF:
           let mulFBK = typeStack.tpop()
@@ -1158,8 +1434,22 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             jit.a.execBuf.destroy()
             return nil
           typeStack.tpush(skFloat)
-          emitDynFloatLane(jit.a, 1, cast[pointer](jitFloatMul),
-            mulFAK.kindToTypeId or (mulFBK.kindToTypeId shl 8), pc)
+          block provOpmulf:
+            let pvb = provPop()
+            let pva = provPop()
+            if canUnguard and pva.raw and pvb.raw:
+              emitDynFloatLane(jit.a, 1, cast[pointer](jitFloatMul),
+                mulFAK.kindToTypeId or (mulFBK.kindToTypeId shl 8), pc,
+                untagged = true)
+              var pdeps = pva.deps
+              for pd in pvb.deps:
+                if pd notin pdeps: pdeps.add(pd)
+              provPush(true, pdeps)
+              provRecord(pdeps)
+            else:
+              emitDynFloatLane(jit.a, 1, cast[pointer](jitFloatMul),
+                mulFAK.kindToTypeId or (mulFBK.kindToTypeId shl 8), pc)
+              provPush(true, @[])
           dec stackDepth
         of opcDivF:
           let divFBK = typeStack.tpop()
@@ -1169,8 +1459,22 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             jit.a.execBuf.destroy()
             return nil
           typeStack.tpush(skFloat)
-          emitDynFloatLane(jit.a, 2, cast[pointer](jitFloatDiv),
-            divFAK.kindToTypeId or (divFBK.kindToTypeId shl 8), pc)
+          block provOpdivf:
+            let pvb = provPop()
+            let pva = provPop()
+            if canUnguard and pva.raw and pvb.raw:
+              emitDynFloatLane(jit.a, 2, cast[pointer](jitFloatDiv),
+                divFAK.kindToTypeId or (divFBK.kindToTypeId shl 8), pc,
+                untagged = true)
+              var pdeps = pva.deps
+              for pd in pvb.deps:
+                if pd notin pdeps: pdeps.add(pd)
+              provPush(true, pdeps)
+              provRecord(pdeps)
+            else:
+              emitDynFloatLane(jit.a, 2, cast[pointer](jitFloatDiv),
+                divFAK.kindToTypeId or (divFBK.kindToTypeId shl 8), pc)
+              provPush(true, @[])
           dec stackDepth
         of opcEqF:
           let eqFBK = typeStack.tpop()
@@ -1181,8 +1485,22 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             return nil
           typeStack.tpush(skBool)
           # Raw strict `==` (NaN pushes false directly, no call).
-          emitDynFloatLane(jit.a, 6, cast[pointer](jitFloatEq),
-            eqFAK.kindToTypeId or (eqFBK.kindToTypeId shl 8), pc)
+          block provOpeqf:
+            let pvb = provPop()
+            let pva = provPop()
+            if canUnguard and pva.raw and pvb.raw:
+              emitDynFloatLane(jit.a, 6, cast[pointer](jitFloatEq),
+                eqFAK.kindToTypeId or (eqFBK.kindToTypeId shl 8), pc,
+                untagged = true)
+              var pdeps = pva.deps
+              for pd in pvb.deps:
+                if pd notin pdeps: pdeps.add(pd)
+              provPush(true, pdeps)
+              provRecord(pdeps)
+            else:
+              emitDynFloatLane(jit.a, 6, cast[pointer](jitFloatEq),
+                eqFAK.kindToTypeId or (eqFBK.kindToTypeId shl 8), pc)
+              provPush(true, @[])
           dec stackDepth
         of opcLessF:
           let lessFBK = typeStack.tpop()
@@ -1192,8 +1510,22 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             jit.a.execBuf.destroy()
             return nil
           typeStack.tpush(skBool)
-          emitDynFloatLane(jit.a, 3, cast[pointer](jitFloatLess),
-            lessFAK.kindToTypeId or (lessFBK.kindToTypeId shl 8), pc)
+          block provOplessf:
+            let pvb = provPop()
+            let pva = provPop()
+            if canUnguard and pva.raw and pvb.raw:
+              emitDynFloatLane(jit.a, 3, cast[pointer](jitFloatLess),
+                lessFAK.kindToTypeId or (lessFBK.kindToTypeId shl 8), pc,
+                untagged = true)
+              var pdeps = pva.deps
+              for pd in pvb.deps:
+                if pd notin pdeps: pdeps.add(pd)
+              provPush(true, pdeps)
+              provRecord(pdeps)
+            else:
+              emitDynFloatLane(jit.a, 3, cast[pointer](jitFloatLess),
+                lessFAK.kindToTypeId or (lessFBK.kindToTypeId shl 8), pc)
+              provPush(true, @[])
           dec stackDepth
         of opcGreaterF:
           let greaterFBK = typeStack.tpop()
@@ -1203,8 +1535,22 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             jit.a.execBuf.destroy()
             return nil
           typeStack.tpush(skBool)
-          emitDynFloatLane(jit.a, 4, cast[pointer](jitFloatGreater),
-            greaterFAK.kindToTypeId or (greaterFBK.kindToTypeId shl 8), pc)
+          block provOpgreaterf:
+            let pvb = provPop()
+            let pva = provPop()
+            if canUnguard and pva.raw and pvb.raw:
+              emitDynFloatLane(jit.a, 4, cast[pointer](jitFloatGreater),
+                greaterFAK.kindToTypeId or (greaterFBK.kindToTypeId shl 8), pc,
+                untagged = true)
+              var pdeps = pva.deps
+              for pd in pvb.deps:
+                if pd notin pdeps: pdeps.add(pd)
+              provPush(true, pdeps)
+              provRecord(pdeps)
+            else:
+              emitDynFloatLane(jit.a, 4, cast[pointer](jitFloatGreater),
+                greaterFAK.kindToTypeId or (greaterFBK.kindToTypeId shl 8), pc)
+              provPush(true, @[])
           dec stackDepth
         of opcDiscard:
           let n = cached.getArg1Int(pc).int
@@ -1216,6 +1562,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             # paths both arrive flushed, so the cache is dead either way.
             discard typeStack.tpop()
             tosLive = false
+            discard provPop()
           elif stackDepth >= n and n > 0:
             if tosLive:
               # Drop the cached top without emitting, spill the rest, then
@@ -1225,6 +1572,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 ndiscard(jit.a, n - 1)
               stackDepth -= n
               typeStack.tpopN(n)
+              for pdi in 0 ..< n: discard provPop()
               if stackDepth > 0:
                 ntosRefill(jit.a)
                 tosLive = true
@@ -1232,12 +1580,15 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
               ndiscard(jit.a, n)
               stackDepth -= n
               typeStack.tpopN(n)
+              for pdi in 0 ..< n: discard provPop()
           else:
             # No-op in interpreter (`if stack.len >= n`), skip to avoid
             # corrupting saved regs / return address.
             discard
         of opcJumpFwd:
           njumpFwd(jit.a, labelForTarget.getOrDefault(jtTargets[pc], 0))
+          if canUnguard and jtTargets[pc] in labelForTarget:
+            joinProv[jtTargets[pc]] = provStack
         of opcJumpBack:
           njumpBack(jit.a, labelForTarget.getOrDefault(jtTargets[pc], 0))
         of opcJumpFwdF:
@@ -1269,6 +1620,8 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             njumpFwdF(jit.a, jfLbl, cast[pointer](jitJumpCond),
               condK.kindToTypeId)
           typeStack.tpush(condK)
+          if canUnguard and jtTargets[pc] in labelForTarget:
+            joinProv[jtTargets[pc]] = provStack
         of opcJumpFwdT:
           # Same chained re-test guard as JumpFwdF above (`||` idiom).
           if chainTakeKind(cached, jtTargets, methodPcs, pc) != ctkPop:
@@ -1284,6 +1637,8 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             njumpFwdT(jit.a, jtLbl, cast[pointer](jitJumpCond),
               condKT.kindToTypeId)
           typeStack.tpush(condKT)
+          if canUnguard and jtTargets[pc] in labelForTarget:
+            joinProv[jtTargets[pc]] = provStack
         of opcReturnVal:
           if pc == skipReturnAt:
             # Consumed by a self-tail back-edge above (dead after the
@@ -1318,6 +1673,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 retKind.kindToTypeId)
             nreturnVal(jit.a)
             dec stackDepth
+            discard provPop()
         of opcReturnVoid, opcHalt:
           nreturnVoid(jit.a)
         of opcNoop:
@@ -1327,10 +1683,16 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           let callee = resolveCallTarget(vm, theProc, cached, pc,
             targetProcId)
           var callArgKinds = newSeq[int32](callee.nArgs)
+          var callArgProv = newSeq[bool](callee.nArgs)
+          var callArgDeps = newSeq[seq[int]](callee.nArgs)
           for k in 0 ..< callee.nArgs:
             # Pops come off last-arg-first; the bridge reads flatArgs order
             # (first arg at index 0), so fill back to front.
             callArgKinds[callee.nArgs - 1 - k] = typeStack.tpop().kindToTypeId
+            # D2c: provenance for the same slot, in the same order.
+            let pv = provPop()
+            callArgProv[callee.nArgs - 1 - k] = pv.raw
+            callArgDeps[callee.nArgs - 1 - k] = pv.deps
           let callTypes = jitImmortalTypes(callArgKinds)
           if targetProcId == theProc.procId:
             # Direct self-recursion: the buffer address is only final
@@ -1407,6 +1769,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
               if callee.hasResult:
                 inc stackDepth
                 typeStack.tpush(theProc.procResultKind)
+                provPushInv()
             else:
               selfHoles.add(ncallSelfHole(jit.a, 0))
               nringCommit(jit.a, cast[pointer](jitRingCommit))
@@ -1420,6 +1783,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
               if callee.hasResult:
                 inc stackDepth
                 typeStack.tpush(theProc.procResultKind)
+                provPushInv()
           else:
             # Non-self call: try inline expansion first for tiny
             # straight-line leaf callees (e.g. a predicate called per loop
@@ -1444,10 +1808,31 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                   dynFloatLaneKindOk(callArgKinds[1]) and
                   (callArgKinds[0] == tyFloat.int32 or
                     callArgKinds[1] == tyFloat.int32):
-                emitDynAddFloatLane(jit.a, callee.bridgeFn, callTypes,
-                  callee.procRef, targetProcId.int32,
-                  callArgKinds[0] or (callArgKinds[1] shl 8), pc,
-                  topInReg = tosLive)
+                block provAddLane:
+                  # The lane keeps the runtime int-vs-bits discriminator
+                  # and its exact slow path, so no static-kind gate is
+                  # needed here — only the rawness proof.
+                  let untaggedSite = canUnguard and
+                    provAllRaw(callArgProv, 2)
+                  if untaggedSite:
+                    # Raw numeric pair (one side float): the fastAdd
+                    # numeric path exactly, without the tag resolution.
+                    if tosLive:
+                      ntosFlush(jit.a)
+                      tosLive = false
+                    emitDynFloatLane(jit.a, 5, cast[pointer](jitFloatAdd),
+                      callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                      untagged = true)
+                    let ud = provUnionDeps(callArgDeps, 2)
+                    provPush(true, ud)
+                    provRecord(ud)
+                  else:
+                    emitDynAddFloatLane(jit.a, callee.bridgeFn, callTypes,
+                      callee.procRef, targetProcId.int32,
+                      callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                      topInReg = tosLive)
+                    # fastAdd may return a tag (string concat, exotic).
+                    provPushInv()
                 # Variant leaves the result on the memory top.
                 tosLive = false
                 dec stackDepth
@@ -1464,6 +1849,9 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                   callee.bridgeFn, callTypes, callee.procRef,
                   callArgKinds[0], callArgKinds[1], pc,
                   topInReg = tosLive)
+                # Int lanes keep the generic/fast bridge on their slow
+                # path, which can tag: not a raw producer (D2c).
+                provPushInv()
                 # Variant leaves the result on the memory top.
                 tosLive = false
                 dec stackDepth
@@ -1483,9 +1871,27 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                   cast[pointer](jitCmpNe)
                 else:
                   cast[pointer](jitCmpEq)
-                emitDynFloatLane(jit.a, dlOp, dlFn,
-                  callArgKinds[0] or (callArgKinds[1] shl 8), pc,
-                  topInReg = tosLive)
+                block provEqLane:
+                  # The lane keeps the runtime int-vs-bits discriminator
+                  # and its exact slow path, so no static-kind gate is
+                  # needed here — only the rawness proof.
+                  let untaggedSite = canUnguard and
+                    provAllRaw(callArgProv, 2)
+                  if untaggedSite:
+                    if tosLive:
+                      ntosFlush(jit.a)
+                      tosLive = false
+                    emitDynFloatLane(jit.a, dlOp, dlFn,
+                      callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                      untagged = true)
+                    let ud = provUnionDeps(callArgDeps, 2)
+                    provPush(true, ud)
+                    provRecord(ud)
+                  else:
+                    emitDynFloatLane(jit.a, dlOp, dlFn,
+                      callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                      topInReg = tosLive)
+                    provPush(true, @[])
                 # Variant leaves the result on the memory top.
                 tosLive = false
                 dec stackDepth
@@ -1507,9 +1913,28 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                   of "jsDiv", "jsdiv": cast[pointer](jitArithDiv)
                   of "jsLt", "jslt": cast[pointer](jitCmpLt)
                   else: cast[pointer](jitCmpGt)
-                emitDynFloatLane(jit.a, dlOp, dlFn,
-                  callArgKinds[0] or (callArgKinds[1] shl 8), pc,
-                  topInReg = tosLive)
+                block provFloatArith:
+                  # The lane keeps the runtime int-vs-bits discriminator
+                  # and its exact slow path, so no static-kind gate is
+                  # needed here — only the rawness proof.
+                  let untaggedSite = canUnguard and
+                    provAllRaw(callArgProv, 2)
+                  if untaggedSite:
+                    if tosLive:
+                      ntosFlush(jit.a)
+                      tosLive = false
+                    emitDynFloatLane(jit.a, dlOp, dlFn,
+                      callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                      untagged = true)
+                    let ud = provUnionDeps(callArgDeps, 2)
+                    provPush(true, ud)
+                    provRecord(ud)
+                  else:
+                    emitDynFloatLane(jit.a, dlOp, dlFn,
+                      callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                      topInReg = tosLive)
+                    # Guarded lanes resolve tags; their output is raw.
+                    provPush(true, @[])
                 # Variant leaves the result on the memory top.
                 tosLive = false
                 dec stackDepth
@@ -1545,9 +1970,31 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                   # The coercion bridge boxes an unknown-kind slot via its
                   # kind tag; stale raw float bits would box as int.
                   sawRiskyUnknown = true
-                nfloatBinop(jit.a, arithFn,
-                  callArgKinds[0] or (callArgKinds[1] shl 8),
-                  topInReg = tosLive)
+                block provArithIntr:
+                  let opn: int32 = case callee.tp.name
+                    of "jsSub", "jssub": 0
+                    of "jsMul", "jsmul": 1
+                    of "jsDiv", "jsdiv": 2
+                    else: 5   # jsMod has no lane op; stays guarded
+                  let untaggedSite = canUnguard and
+                    provAllRaw(callArgProv, 2) and
+                    callee.tp.name != "jsMod" and callee.tp.name != "jsmod"
+                  if untaggedSite:
+                    if tosLive:
+                      ntosFlush(jit.a)
+                      tosLive = false
+                    emitDynFloatLane(jit.a, opn, arithFn,
+                      callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                      untagged = true)
+                    let ud = provUnionDeps(callArgDeps, 2)
+                    provPush(true, ud)
+                    provRecord(ud)
+                  else:
+                    nfloatBinop(jit.a, arithFn,
+                      callArgKinds[0] or (callArgKinds[1] shl 8),
+                      topInReg = tosLive)
+                    # jitNumCoerce returns raw bits on every path.
+                    provPush(true, @[])
                 # Variant leaves the result on the memory top.
                 tosLive = false
                 dec stackDepth
@@ -1560,8 +2007,22 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                   tyAny.int32}:
               # Raw floor lane (`roundsd`/`frintm`, NaN/Inf/-0 exact in
               # hardware); exotics fall back to the intrinsic below.
-              emitDynFloorLane(jit.a, cast[pointer](jitMathFloor),
-                callArgKinds[0], pc, topInReg = tosLive)
+              block provFloor:
+                let untaggedSite = canUnguard and
+                  provAllRaw(callArgProv, 1)
+                if untaggedSite:
+                  if tosLive:
+                    ntosFlush(jit.a)
+                    tosLive = false
+                  emitDynFloorLane(jit.a, cast[pointer](jitMathFloor),
+                    callArgKinds[0], pc, untagged = true)
+                  let ud = provUnionDeps(callArgDeps, 1)
+                  provPush(true, ud)
+                  provRecord(ud)
+                else:
+                  emitDynFloorLane(jit.a, cast[pointer](jitMathFloor),
+                    callArgKinds[0], pc, topInReg = tosLive)
+                  provPush(true, @[])
               # Variant leaves the result on the memory top.
               tosLive = false
               typeStack.tpush(skFloat)
@@ -1577,8 +2038,14 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
               if hasBackEdge and not forceBox and
                   callArgKinds[0] == tyAny.int32:
                 sawRiskyUnknown = true
-              nfloatNeg(jit.a, cast[pointer](jitNegNum),
-                callArgKinds[0], topInReg = tosLive)
+              block provNeg:
+                let untaggedSite = canUnguard and
+                  provAllRaw(callArgProv, 1)
+                discard untaggedSite
+                nfloatNeg(jit.a, cast[pointer](jitNegNum),
+                  callArgKinds[0], topInReg = tosLive)
+                # jitNegNum returns raw bits on every path.
+                provPush(true, @[])
               # Variant leaves the result on the memory top.
               tosLive = false
               typeStack.tpush(skFloat)
@@ -1601,6 +2068,8 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 sawRiskyUnknown = true
               nfloatNeg(jit.a, mathFn, callArgKinds[0],
                 topInReg = tosLive)
+              # Unary math intrinsics return raw bits on every path.
+              provPush(true, @[])
               # Variant leaves the result on the memory top.
               tosLive = false
               typeStack.tpush(skFloat)
@@ -1621,9 +2090,27 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                   (callArgKinds[0] == tyAny.int32 or
                     callArgKinds[1] == tyAny.int32):
                 sawRiskyUnknown = true
-              nfloatBinop(jit.a, cmpFn,
-                callArgKinds[0] or (callArgKinds[1] shl 8),
-                topInReg = tosLive)
+              block provCmpIntr:
+                let untaggedSite = canUnguard and
+                  provAllRaw(callArgProv, 2) and
+                  callee.tp.name in ["jsLt", "jslt", "jsGt", "jsgt"]
+                if untaggedSite:
+                  let cop: int32 =
+                    if callee.tp.name in ["jsLt", "jslt"]: 3 else: 4
+                  if tosLive:
+                    ntosFlush(jit.a)
+                    tosLive = false
+                  emitDynFloatLane(jit.a, cop, cmpFn,
+                    callArgKinds[0] or (callArgKinds[1] shl 8), pc,
+                    untagged = true)
+                  let ud = provUnionDeps(callArgDeps, 2)
+                  provPush(true, ud)
+                  provRecord(ud)
+                else:
+                  nfloatBinop(jit.a, cmpFn,
+                    callArgKinds[0] or (callArgKinds[1] shl 8),
+                    topInReg = tosLive)
+                  provPush(true, @[])
               # Variant leaves the result on the memory top.
               tosLive = false
               dec stackDepth
@@ -1717,17 +2204,22 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                     while localTypes.len <= base + ai:
                       localTypes.add(skUnknown)
                     localTypes[base + ai] = kindFromTypeId(callArgKinds[ai])
+                    # D2c: the inline param slot inherits the arg's
+                    # provenance (the arg was copied there by npopL).
+                    provSlotSet(base + ai, callArgProv[ai])
                   for cpc in cStart ..< cFirstRet:
                     case cOps[cpc]
                     of opcPushI:
                       npushI(jit.a, cCached.getArg1Int(cpc).int)
                       inc stackDepth
                       typeStack.tpush(skInt)
+                      provPush(true, @[])
                     of opcPushS:
                       npushS(jit.a, jitImmortalStr(cCached.getArg1Str(cpc,
                         callee.tp.chunk)), cast[pointer](jitBridgePushStr))
                       inc stackDepth
                       typeStack.tpush(skRef)
+                      provPushInv()
                     of opcCallD:
                       # Intrinsic-eligible by the leaf check above; emit
                       # the allocation-free form (same exactness contract
@@ -1792,24 +2284,35 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                           sawRiskyUnknown = true
                         nfloatNeg(jit.a, ibFn.fn, ibKinds[0])
                       typeStack.tpush(ibFn.resKind)
+                      # Guarded intrinsics inside the inline return raw
+                      # bits; lanes too. (No untagged emission in inline
+                      # bodies in D2c v1 — the args are validated, but
+                      # keeping the inner sites guarded bounds the proof
+                      # surface.)
+                      for ibK in 0 ..< ibN: discard provPop()
+                      provPush(true, @[])
                     of opcPushTrue:
                       npushTrue(jit.a)
                       inc stackDepth
                       typeStack.tpush(skBool)
+                      provPush(true, @[])
                     of opcPushFalse:
                       npushFalse(jit.a)
                       inc stackDepth
                       typeStack.tpush(skBool)
+                      provPush(true, @[])
                     of opcPushNil:
                       npushNil(jit.a, cast[pointer](jitNilTag))
                       inc stackDepth
                       typeStack.tpush(skRef)
+                      provPushInv()
                     of opcPushL:
                       let ibL = cCached.getArg1Int(cpc).int + base
                       npushL(jit.a, ibL)
                       inc stackDepth
                       typeStack.tpush(if ibL in boxedKinds: boxedKinds[ibL]
                         else: localTypes.localKind(ibL))
+                      provPush(provSlotGet(ibL), @[ibL])
                     of opcPopL:
                       let ibP = cCached.getArg1Int(cpc).int + base
                       npopL(jit.a, ibP)
@@ -1817,6 +2320,9 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                       while localTypes.len <= ibP:
                         localTypes.add(skUnknown)
                       localTypes[ibP] = typeStack.tpop()
+                      block provIbPop:
+                        let pv = provPop()
+                        provSlotSet(ibP, pv.raw)
                     of opcIncL:
                       let ibI = cCached.getArg1Int(cpc).int + base
                       nincL(jit.a, ibI)
@@ -1836,6 +2342,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                         cast[pointer](jitBridgePushG))
                       inc stackDepth
                       typeStack.tpush(skUnknown)
+                      provPushInv()
                     of opcPopG:
                       let ibGKind = typeStack.tpop().kindToTypeId
                       npopG(jit.a,
@@ -1843,68 +2350,101 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                           callee.tp.chunk)),
                         cast[pointer](jitBridgePopG), ibGKind)
                       dec stackDepth
+                      discard provPop()
                     of opcAddI:
                       naddI(jit.a)
                       dec stackDepth
                       typeStack.tpopN(2)
                       typeStack.tpush(skInt)
+                      discard provPop()
+                      discard provPop()
+                      provPush(true, @[])
                     of opcSubI:
                       nsubI(jit.a)
                       dec stackDepth
                       typeStack.tpopN(2)
                       typeStack.tpush(skInt)
+                      discard provPop()
+                      discard provPop()
+                      provPush(true, @[])
                     of opcMultI:
                       nmulI(jit.a)
                       dec stackDepth
                       typeStack.tpopN(2)
                       typeStack.tpush(skInt)
+                      discard provPop()
+                      discard provPop()
+                      provPush(true, @[])
                     of opcDivI:
                       ndivI(jit.a)
                       dec stackDepth
                       typeStack.tpopN(2)
                       typeStack.tpush(skInt)
+                      discard provPop()
+                      discard provPop()
+                      provPush(true, @[])
                     of opcModI:
                       nmodI(jit.a)
                       dec stackDepth
                       typeStack.tpopN(2)
                       typeStack.tpush(skInt)
+                      discard provPop()
+                      discard provPop()
+                      provPush(true, @[])
                     of opcNegI:
                       nnegI(jit.a)
                       discard typeStack.tpop()
                       typeStack.tpush(skInt)
+                      discard provPop()
+                      provPush(true, @[])
                     of opcEqI:
                       neqI(jit.a)
                       dec stackDepth
                       typeStack.tpopN(2)
                       typeStack.tpush(skBool)
+                      discard provPop()
+                      discard provPop()
+                      provPush(true, @[])
                     of opcLessI:
                       nlessI(jit.a)
                       dec stackDepth
                       typeStack.tpopN(2)
                       typeStack.tpush(skBool)
+                      discard provPop()
+                      discard provPop()
+                      provPush(true, @[])
                     of opcGreaterI:
                       ngreaterI(jit.a)
                       dec stackDepth
                       typeStack.tpopN(2)
                       typeStack.tpush(skBool)
+                      discard provPop()
+                      discard provPop()
+                      provPush(true, @[])
                     of opcInvB:
                       ninvB(jit.a)
                       discard typeStack.tpop()
                       typeStack.tpush(skBool)
+                      discard provPop()
+                      provPush(true, @[])
                     of opcDiscard:
                       let ibN = cCached.getArg1Int(cpc).int
                       if stackDepth >= ibN and ibN > 0:
                         ndiscard(jit.a, ibN)
                         stackDepth -= ibN
                         typeStack.tpopN(ibN)
+                        for pdi in 0 ..< ibN: discard provPop()
                     of opcPushF:
                       npushF(jit.a, cast[int64](cCached.getArg1Float(cpc)))
                       inc stackDepth
                       typeStack.tpush(skFloat)
+                      provPush(true, @[])
                     of opcNegF:
                       let ibFNK = typeStack.tpop()
                       typeStack.tpush(skFloat)
+                      discard provPop()
                       nfloatNeg(jit.a, jitFloatNeg, ibFNK.kindToTypeId)
+                      provPush(true, @[])
                     of opcAddF, opcSubF, opcMultF, opcDivF,
                         opcEqF, opcLessF, opcGreaterF:
                       let ibFOp: int32 = case cOps[cpc]
@@ -1929,9 +2469,13 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                         typeStack.tpush(skBool)
                       else:
                         typeStack.tpush(skFloat)
-                      emitDynFloatLane(jit.a, ibFOp, ibFBFn,
-                        ibFAT.kindToTypeId or (ibFBT.kindToTypeId shl 8),
-                        pc, "i" & $cpc)
+                      block provIbFOp:
+                        discard provPop()
+                        discard provPop()
+                        emitDynFloatLane(jit.a, ibFOp, ibFBFn,
+                          ibFAT.kindToTypeId or (ibFBT.kindToTypeId shl 8),
+                          pc, "i" & $cpc)
+                        provPush(true, @[])
                       dec stackDepth
                     of opcNoop:
                       discard
@@ -2006,6 +2550,26 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
         else:
           discard
 
+    # D2c end-of-walk validation (the authority; the forward pass only
+    # nominates sites): every slot any unguarded site depends on must
+    # never have received a non-raw write anywhere in the emitted region.
+    # Combined with the emission-time grant (the operand was raw at that
+    # point), this proves the value cannot be a ring index on any lap or
+    # path. Any doubt recompiles with guarded lanes; the guarded attempt
+    # never emits unguarded sites, so it always validates.
+    if canUnguard and hadUnguarded:
+      var provOk = true
+      for pd in ungDeps:
+        if provFalseWrite.hasKey(pd):
+          provOk = false
+          break
+      if not provOk:
+        when defined(vancodeJitLog):
+          stderr.writeLine("[jit] proc ", theProc.name,
+            " provenance validation failed")
+        jit.a.execBuf.destroy()
+        raise newException(RetryGuarded, "provenance validation failed")
+
     if hasBackEdge and not forceBox and rawFloatSlots.len > 0 and
         sawRiskyUnknown:
       # An unknown-kind generic consumer was emitted while raw floats are
@@ -2026,7 +2590,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
     when defined(vancodeJitLog):
       stderr.writeLine("[jit] proc compile ", theProc.name, " ok=true")
     result = publishNimCode(theProc, codeBuf, cached.opcodes, cached,
-      opCount, vm, isMain)
+      opCount, vm, isMain, guardMask)
     # Inlined bodies address remapped locals above the caller's frame:
     # widen the published frame when inlining reserved more.
     if inlineHigh > theProc.jitMaxLocal:

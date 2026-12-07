@@ -565,6 +565,38 @@ proc parseChunk(currentChunk: Chunk): CachedOps =
 #
 # Cache layer uses new parse
 #
+proc getStableProcArgKinds*(vm: Vm, p: Proc): seq[int32] =
+  ## Phase-1 observed argument kinds for `p`, but only once the sample is
+  ## stable (>= `profileStableThreshold` consecutive identical calls) and
+  ## the (procId, name, paramCount) triple still matches — the same
+  ## validation as `procParamKinds`, since ids are not unique across
+  ## modules or VM generations. Empty = no trustworthy sample.
+  if vm == nil or p == nil: return @[]
+  let e = vm.procArgProfiles.getOrDefault(cast[pointer](p))
+  if e.kinds.len == p.paramCount and e.procId == p.procId and
+      e.name == p.name and e.stable >= profileStableThreshold:
+    result = e.kinds
+  else:
+    result = @[]
+
+proc procGuardKinds*(vm: Vm, p: Proc): seq[int32] =
+  ## Entry-guard kinds for a method-compiled proc (Phase 3, used by the
+  ## D2c provenance proof): declared numeric kinds as-is, plus `tyInt`
+  ## for a declared-`any` parameter whose Phase-1 sample is a stable
+  ## int. Everything else stays `tyAny` (unguarded: the callee sees the
+  ## open convention). Guards are enforced before any native code runs
+  ## (bridge slot check / closure Value check), so a guarded param is
+  ## always raw at native entry — the fact provenance relies on.
+  result = newSeq[int32](max(p.paramCount, 0))
+  if p == nil: return
+  let declared = getProcParamKinds(p)
+  for i in 0 ..< p.paramCount:
+    result[i] = if i < declared.len: declared[i] else: tyAny.int32
+  let obs = getStableProcArgKinds(vm, p)
+  for i in 0 ..< min(obs.len, p.paramCount):
+    if obs[i] == tyInt.int32 and result[i] == tyAny.int32:
+      result[i] = tyInt.int32
+
 proc getCachedOps*(vm: Vm, currentChunk: Chunk): CachedOps =
   # let key = cast[pointer](currentChunk)
   let hashed = hash(currentChunk)

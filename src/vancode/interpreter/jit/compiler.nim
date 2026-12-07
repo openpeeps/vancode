@@ -15,14 +15,27 @@ import ./compiler_nim
 proc compileProc*(vm: Vm, theProc: Proc,
     isMain = false): ForeignProc =
   if theProc == nil or theProc.kind != pkNative or theProc.chunk == nil: return nil
-  # Raw-float first attempt, boxed retry on shape violation (see
-  # `RetryBoxed`): the retry reproduces today's compile exactly, and it
-  # never raises, so this terminates after at most two attempts.
+  # Attempt ladder, each step strictly more conservative:
+  #   1. raw floats + unguarded lanes (D2c candidates),
+  #   2. raw floats + guarded lanes (`RetryGuarded`: the provenance
+  #      proof could not establish that every writer of a depended-on
+  #      slot is raw),
+  #   3. boxed floats (`RetryBoxed`: today's exact compile).
+  # A boxed attempt is always guarded, and neither retry raises again,
+  # so this terminates after at most three attempts.
   try:
     result = compiler_nim.compileProcNim(vm, theProc, isMain, false)
+  except RetryGuarded:
+    try:
+      result = compiler_nim.compileProcNim(vm, theProc, isMain, false, true)
+    except RetryBoxed:
+      try:
+        result = compiler_nim.compileProcNim(vm, theProc, isMain, true, true)
+      except RetryBoxed:
+        result = nil
   except RetryBoxed:
     try:
-      result = compiler_nim.compileProcNim(vm, theProc, isMain, true)
+      result = compiler_nim.compileProcNim(vm, theProc, isMain, true, true)
     except RetryBoxed:
       result = nil
 

@@ -86,6 +86,13 @@ proc emitCallArgsNim*(a: var Assembler, nArgs: int, frameSlots = -1) =
 var jitFnTable*: array[65536, pointer]
 var jitProcTable*: array[65536, pointer]
 var jitParamCount*: array[65536, int]
+var jitIntGuardMask* = initTable[pointer, uint64]()
+  ## Per method-compiled proc: bit i set means parameter i is an
+  ## entry-guarded int (Phase 3, D2c). Every host-side entry point
+  ## (the `jitForeign` closure and both proc bridges) checks it before
+  ## running native code; a mismatch falls back to interpreting the
+  ## chunk, so guarded params are always untagged raw ints at native
+  ## entry. Set by `publishNimCode`; a lookup miss means no guards.
 var jitOptLevel*: cint = 2
 const hotRecompileThreshold* = 100
 
@@ -1847,6 +1854,44 @@ proc jitBridgePopG*(namePtr: pointer, val: int64, typeId: int32) {.cdecl, export
   else:
     jitGlobalVm.globals[name] = jitSlotToValue(val, typeId)
 
+proc interpretProcChunk*(theProc: Proc,
+    args: openArray[Value]): Value {.inline.} =
+  ## Guard-failure fallback (D2c): run the proc's bytecode exactly like
+  ## the interpreter would. No native frame was entered, so there are no
+  ## side effects to double-apply; this mirrors the "uncompiled proc"
+  ## fallback the bridges already have. Total (nil on missing context).
+  if jitGlobalVm == nil or theProc == nil or theProc.chunk == nil:
+    return nil
+  var owner: Script = nil
+  for _, s in jitGlobalVm.importedModules:
+    for q in s.procs:
+      if q == theProc:
+        owner = s
+        break
+    if owner != nil: break
+  if owner == nil: return nil
+  result = interpret(jitGlobalVm, owner, theProc.chunk, args)
+
+proc guardSlotMismatch(theProc: Proc, flatArgs: ptr int64, argc: int32,
+    argTypes: ptr int32): bool =
+  ## Bridge-side entry-guard check (D2c): true when a guarded int
+  ## parameter cannot be proven an untagged raw int from the caller's
+  ## slot + baked kind. A tagged slot (any Value) or a float/bool slot
+  ## fails; nil kinds fail (conservative).
+  let mask = jitIntGuardMask.getOrDefault(cast[pointer](theProc), 0'u64)
+  if mask == 0'u64 or argc <= 0: return false
+  let arr = cast[ptr UncheckedArray[int64]](flatArgs)
+  let tys = if argTypes != nil: cast[ptr UncheckedArray[int32]](argTypes)
+            else: nil
+  for i in 0 ..< min(argc.int, 64):
+    if (mask and (1'u64 shl i)) == 0'u64: continue
+    let k = if tys != nil: tys[i] else: tyAny.int32
+    if k != tyInt.int32 and k != tyAny.int32:
+      return true   # float/bool/ref slot can never be the guarded int
+    if jitTryUnroot(arr[i]).ok:
+      return true   # live tag: the callee would read a ring index
+  false
+
 proc findProcById*(procId: int): Proc =
   ## Find a Proc by its procId across all imported modules
   if jitGlobalVm == nil: return nil
@@ -2933,6 +2978,16 @@ proc jitCallProcBridgeFlatProc*(theProcPtr: pointer, flatArgs: ptr int64, argc: 
       theProc.jitCallCount += 1
       if theProc.jitCallCount >= hotRecompileThreshold:
         if jitRecompileHook != nil: jitRecompileHook(theProc)
+    if guardSlotMismatch(theProc, flatArgs, argc, argTypes):
+      # D2c entry guard: a guarded int param is not a provably raw int.
+      # Interpret the chunk instead — exact, and no native frame ran.
+      if argc > 256: return 0
+      let arr = cast[ptr UncheckedArray[int64]](flatArgs)
+      jitFillTmpBuf(arr, argc, argTypes)
+      let gv = interpretProcChunk(theProc, jitBridgeTmpBuf[0..<argc])
+      for i in 0..<argc: jitBridgeTmpBuf[i] = nil
+      return jitPackResult(gv,
+        theProc.jitReturnString or theProc.jitReturnRef)
     var norm: array[256, int64]
     let useNorm = normalizeProcArgs(theProc,
       cast[ptr UncheckedArray[int64]](flatArgs), argc, argTypes,
@@ -3052,6 +3107,14 @@ proc jitCallProcBridgeFlat*(procId: int32, flatArgs: ptr int64, argc: int32, arg
       theProc.jitCallCount += 1
       if theProc.jitCallCount >= hotRecompileThreshold:
         if jitRecompileHook != nil: jitRecompileHook(theProc)
+    if guardSlotMismatch(theProc, flatArgs, argc, argTypes):
+      if argc > 256: return 0
+      let garr = cast[ptr UncheckedArray[int64]](flatArgs)
+      jitFillTmpBuf(garr, argc, argTypes)
+      let gv2 = interpretProcChunk(theProc, jitBridgeTmpBuf[0..<argc])
+      for i in 0..<argc: jitBridgeTmpBuf[i] = nil
+      return jitPackResult(gv2,
+        theProc.jitReturnString or theProc.jitReturnRef)
     if argc >= 0 and argc <= 256 and argTypes != nil:
       var norm2: array[256, int64]
       if normalizeProcArgs(theProc,
