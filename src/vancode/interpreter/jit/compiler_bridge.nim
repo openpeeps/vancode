@@ -449,7 +449,8 @@ proc dynFloatLaneKindOk*(k: int32): bool {.inline.} =
   k == tyInt.int32 or k == tyFloat.int32 or k == tyAny.int32
 
 proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
-    kinds: int32, pc: int, pcTag = "", topInReg = false) =
+    kinds: int32, pc: int, pcTag = "", topInReg = false,
+    untagged = false) =
   ## Guarded float lane for dynamic `jsSub`/`jsMul`/`jsDiv`/`jsLt`/`jsGt`
   ## (x64): both operands resolve to doubles exactly like the intrinsic
   ## bridges (`tyInt` converts via `cvtsi2sd`, `tyFloat` passes bits;
@@ -467,6 +468,14 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
   ## 6=eq, 7=ne (strict; unordered pushes false/true directly, no call).
   ## Dynamic `jsAdd` uses `emitDynAddFloatLane` with the `fastAdd` fallback.
   ## ARM64 mirrors the x64 lane (same guards, same fallback).
+  ## `untagged` (D2c): the operands are PROVEN never to be ring indices
+  ## (see the method compiler's forward proof), so the tag/epoch
+  ## resolution is skipped and the lane goes straight to the raw
+  ## encoding check (small int converts, genuine bits move, denormals
+  ## and 0xFFFFFFFF keep the exact slow bridge). Bit-identical to the
+  ## guarded lane on untagged inputs; the mixed int/float discriminator
+  ## is KEPT deliberately — dropping it is what made the session-2
+  ## unguarded attempt miscompile.
   let slowLbl = "dfS" & $pc & pcTag
   let doneLbl = "dfD" & $pc & pcTag
   let bExpL = "dfbE" & $pc & pcTag
@@ -502,31 +511,40 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
       `shr` rax, 32
       test eax, eax
       jz fwd(bRawL)
-      mov ecx, r12d
-      `and` ecx, jitRingMask
-      `shl` rcx, 3
-      movabs r8, ringBase
-      add r8, rcx
-      mov r9, [r8]
-      `shr` rcx, 1
-      movabs r8, epochBase
-      add r8, rcx
-      cmp [r8], eax
-      jne fwd(bExpL)
-      test r9, r9
-      jz fwd(slowLbl)
-      mov rax, [r9]
-      cmp rax, tyInt
-      jne fwd(bFlL)
-      mov r12, [r9 + offValObj]
-      jmp fwd(bConvL)
-    a.localLabel(bFlL)
-    dynasm a:
-      arch x64
-      cmp rax, tyFloat
-      jne fwd(slowLbl)
-      movsd xmm1, [r9 + offValObj]
-      jmp fwd(bOkL)
+    if untagged:
+      dynasm a:
+        arch x64
+        # Proven untagged (D2c): skip ring/epoch resolution entirely and
+        # go straight to the raw-encoding check at bExpL.
+        jmp fwd(bExpL)
+    else:
+      dynasm a:
+        arch x64
+        mov ecx, r12d
+        `and` ecx, jitRingMask
+        `shl` rcx, 3
+        movabs r8, ringBase
+        add r8, rcx
+        mov r9, [r8]
+        `shr` rcx, 1
+        movabs r8, epochBase
+        add r8, rcx
+        cmp [r8], eax
+        jne fwd(bExpL)
+        test r9, r9
+        jz fwd(slowLbl)
+        mov rax, [r9]
+        cmp rax, tyInt
+        jne fwd(bFlL)
+        mov r12, [r9 + offValObj]
+        jmp fwd(bConvL)
+      a.localLabel(bFlL)
+      dynasm a:
+        arch x64
+        cmp rax, tyFloat
+        jne fwd(slowLbl)
+        movsd xmm1, [r9 + offValObj]
+        jmp fwd(bOkL)
     a.localLabel(bExpL)
     # Epoch mismatch: not a live tag. A nonzero exponent means genuine
     # float bits (tags carry small epochs); move them directly instead
@@ -575,31 +593,39 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
       `shr` rax, 32
       test eax, eax
       jz fwd(aRawL)
-      mov ecx, r11d
-      `and` ecx, jitRingMask
-      `shl` rcx, 3
-      movabs r8, ringBase
-      add r8, rcx
-      mov r9, [r8]
-      `shr` rcx, 1
-      movabs r8, epochBase
-      add r8, rcx
-      cmp [r8], eax
-      jne fwd(aExpL)
-      test r9, r9
-      jz fwd(slowLbl)
-      mov rax, [r9]
-      cmp rax, tyInt
-      jne fwd(aFlL)
-      mov r11, [r9 + offValObj]
-      jmp fwd(aConvL)
-    a.localLabel(aFlL)
-    dynasm a:
-      arch x64
-      cmp rax, tyFloat
-      jne fwd(slowLbl)
-      movsd xmm0, [r9 + offValObj]
-      jmp fwd(aOkL)
+    if untagged:
+      dynasm a:
+        arch x64
+        # Proven untagged (D2c): straight to the raw-encoding check.
+        jmp fwd(aExpL)
+    else:
+      dynasm a:
+        arch x64
+        mov ecx, r11d
+        `and` ecx, jitRingMask
+        `shl` rcx, 3
+        movabs r8, ringBase
+        add r8, rcx
+        mov r9, [r8]
+        `shr` rcx, 1
+        movabs r8, epochBase
+        add r8, rcx
+        cmp [r8], eax
+        jne fwd(aExpL)
+        test r9, r9
+        jz fwd(slowLbl)
+        mov rax, [r9]
+        cmp rax, tyInt
+        jne fwd(aFlL)
+        mov r11, [r9 + offValObj]
+        jmp fwd(aConvL)
+      a.localLabel(aFlL)
+      dynasm a:
+        arch x64
+        cmp rax, tyFloat
+        jne fwd(slowLbl)
+        movsd xmm0, [r9 + offValObj]
+        jmp fwd(aOkL)
     a.localLabel(aExpL)
     # Epoch mismatch with nonzero exponent that is not 0xFFFFFFFF:
     # genuine float bits (see bExpL above).
@@ -777,37 +803,45 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
       arch aarch64
       lsr x11, x9, 32
       cbz x11, fwd(bRawL)
-      `and` x12, x9, jitRingMask
-      lsl x12, x12, 3
-      movz x13, rb0
-      movk x13, rb1, lsl, 16
-      movk x13, rb2, lsl, 32
-      movk x13, rb3, lsl, 48
-      add x13, x13, x12
-      ldr x14, [x13]
-      lsr x12, x12, 1
-      movz x13, eb0
-      movk x13, eb1, lsl, 16
-      movk x13, eb2, lsl, 32
-      movk x13, eb3, lsl, 48
-      add x13, x13, x12
-      ldr w15, [x13]
-      cmp w15, w11
-      b.ne fwd(bExpL)
-      cbz x14, fwd(slowLbl)
-      ldr x13, [x14]
-      cmp x13, tyInt
-      b.ne fwd(bFlL)
-      ldr x9, [x14, offValObj]
-      scvtf d1, x9
-      b fwd(bOkL)
-    a.localLabel(bFlL)
-    dynasm a:
-      arch aarch64
-      cmp x13, tyFloat
-      b.ne fwd(slowLbl)
-      ldr d1, [x14, offValObj]
-      b fwd(bOkL)
+    if untagged:
+      dynasm a:
+        arch aarch64
+        # Proven untagged (D2c): straight to the raw-encoding check.
+        b fwd(bExpL)
+    else:
+      dynasm a:
+        arch aarch64
+        `and` x12, x9, jitRingMask
+        lsl x12, x12, 3
+        movz x13, rb0
+        movk x13, rb1, lsl, 16
+        movk x13, rb2, lsl, 32
+        movk x13, rb3, lsl, 48
+        add x13, x13, x12
+        ldr x14, [x13]
+        lsr x12, x12, 1
+        movz x13, eb0
+        movk x13, eb1, lsl, 16
+        movk x13, eb2, lsl, 32
+        movk x13, eb3, lsl, 48
+        add x13, x13, x12
+        ldr w15, [x13]
+        cmp w15, w11
+        b.ne fwd(bExpL)
+        cbz x14, fwd(slowLbl)
+        ldr x13, [x14]
+        cmp x13, tyInt
+        b.ne fwd(bFlL)
+        ldr x9, [x14, offValObj]
+        scvtf d1, x9
+        b fwd(bOkL)
+      a.localLabel(bFlL)
+      dynasm a:
+        arch aarch64
+        cmp x13, tyFloat
+        b.ne fwd(slowLbl)
+        ldr d1, [x14, offValObj]
+        b fwd(bOkL)
     a.localLabel(bExpL)
     # Epoch mismatch with nonzero, non-0xFFFFFFFF exponent: genuine
     # float bits (see the x64 lane note); move them directly.
@@ -844,37 +878,45 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
       arch aarch64
       lsr x11, x10, 32
       cbz x11, fwd(aRawL)
-      `and` x12, x10, jitRingMask
-      lsl x12, x12, 3
-      movz x13, rb0
-      movk x13, rb1, lsl, 16
-      movk x13, rb2, lsl, 32
-      movk x13, rb3, lsl, 48
-      add x13, x13, x12
-      ldr x14, [x13]
-      lsr x12, x12, 1
-      movz x13, eb0
-      movk x13, eb1, lsl, 16
-      movk x13, eb2, lsl, 32
-      movk x13, eb3, lsl, 48
-      add x13, x13, x12
-      ldr w15, [x13]
-      cmp w15, w11
-      b.ne fwd(aExpL)
-      cbz x14, fwd(slowLbl)
-      ldr x13, [x14]
-      cmp x13, tyInt
-      b.ne fwd(aFlL)
-      ldr x10, [x14, offValObj]
-      scvtf d0, x10
-      b fwd(aOkL)
-    a.localLabel(aFlL)
-    dynasm a:
-      arch aarch64
-      cmp x13, tyFloat
-      b.ne fwd(slowLbl)
-      ldr d0, [x14, offValObj]
-      b fwd(aOkL)
+    if untagged:
+      dynasm a:
+        arch aarch64
+        # Proven untagged (D2c): straight to the raw-encoding check.
+        b fwd(aExpL)
+    else:
+      dynasm a:
+        arch aarch64
+        `and` x12, x10, jitRingMask
+        lsl x12, x12, 3
+        movz x13, rb0
+        movk x13, rb1, lsl, 16
+        movk x13, rb2, lsl, 32
+        movk x13, rb3, lsl, 48
+        add x13, x13, x12
+        ldr x14, [x13]
+        lsr x12, x12, 1
+        movz x13, eb0
+        movk x13, eb1, lsl, 16
+        movk x13, eb2, lsl, 32
+        movk x13, eb3, lsl, 48
+        add x13, x13, x12
+        ldr w15, [x13]
+        cmp w15, w11
+        b.ne fwd(aExpL)
+        cbz x14, fwd(slowLbl)
+        ldr x13, [x14]
+        cmp x13, tyInt
+        b.ne fwd(aFlL)
+        ldr x10, [x14, offValObj]
+        scvtf d0, x10
+        b fwd(aOkL)
+      a.localLabel(aFlL)
+      dynasm a:
+        arch aarch64
+        cmp x13, tyFloat
+        b.ne fwd(slowLbl)
+        ldr d0, [x14, offValObj]
+        b fwd(aOkL)
     a.localLabel(aExpL)
     # Epoch mismatch with nonzero, non-0xFFFFFFFF exponent: genuine
     # float bits (see bExpL above).
@@ -1380,7 +1422,7 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
     a.localLabel(doneLbl)
 
 proc emitDynFloorLane*(a: var Assembler, mathFn: pointer, kind: int32,
-    pc: int, pcTag = "", topInReg = false) =
+    pc: int, pcTag = "", topInReg = false, untagged = false) =
   ## Guarded raw lane for `Math.floor` (x64+ARM64): the operand resolves
   ## exactly like the `jitMathFloor` intrinsic (tagged `tyInt` converts,
   ## `tyFloat` passes; untagged small ints always convert regardless of
@@ -1421,33 +1463,41 @@ proc emitDynFloorLane*(a: var Assembler, mathFn: pointer, kind: int32,
       `shr` rax, 32
       test eax, eax
       jz fwd(rawLbl)
-      mov ecx, r11d
-      `and` ecx, jitRingMask
-      `shl` rcx, 3
-      movabs r8, ringBase
-      add r8, rcx
-      mov r9, [r8]
-      `shr` rcx, 1
-      movabs r8, epochBase
-      add r8, rcx
-      cmp [r8], eax
-      jne fwd(flExpL)
-      test r9, r9
-      jz fwd(slowLbl)
-      mov rax, [r9]
-      cmp rax, tyInt
-      jne fwd(fltLbl)
-      mov r11, [r9 + offValObj]
-      cvtsi2sd xmm0, r11
-      jmp fwd(pushLbl)
-    a.localLabel(fltLbl)
-    dynasm a:
-      arch x64
-      cmp rax, tyFloat
-      jne fwd(slowLbl)
-      movsd xmm0, [r9 + offValObj]
-      roundsd xmm0, xmm0, 1
-      jmp fwd(pushLbl)
+    if untagged:
+      dynasm a:
+        arch x64
+        # Proven untagged (D2c): straight to the raw-encoding check.
+        jmp fwd(flExpL)
+    else:
+      dynasm a:
+        arch x64
+        mov ecx, r11d
+        `and` ecx, jitRingMask
+        `shl` rcx, 3
+        movabs r8, ringBase
+        add r8, rcx
+        mov r9, [r8]
+        `shr` rcx, 1
+        movabs r8, epochBase
+        add r8, rcx
+        cmp [r8], eax
+        jne fwd(flExpL)
+        test r9, r9
+        jz fwd(slowLbl)
+        mov rax, [r9]
+        cmp rax, tyInt
+        jne fwd(fltLbl)
+        mov r11, [r9 + offValObj]
+        cvtsi2sd xmm0, r11
+        jmp fwd(pushLbl)
+      a.localLabel(fltLbl)
+      dynasm a:
+        arch x64
+        cmp rax, tyFloat
+        jne fwd(slowLbl)
+        movsd xmm0, [r9 + offValObj]
+        roundsd xmm0, xmm0, 1
+        jmp fwd(pushLbl)
     a.localLabel(flExpL)
     # Epoch mismatch with nonzero, non-0xFFFFFFFF exponent: genuine
     # float bits; round them directly (see the float lane note).
@@ -1531,38 +1581,46 @@ proc emitDynFloorLane*(a: var Assembler, mathFn: pointer, kind: int32,
       arch aarch64
       lsr x11, x9, 32
       cbz x11, fwd(rawLbl)
-      `and` x12, x9, jitRingMask
-      lsl x12, x12, 3
-      movz x13, rb0
-      movk x13, rb1, lsl, 16
-      movk x13, rb2, lsl, 32
-      movk x13, rb3, lsl, 48
-      add x13, x13, x12
-      ldr x14, [x13]
-      lsr x12, x12, 1
-      movz x13, eb0
-      movk x13, eb1, lsl, 16
-      movk x13, eb2, lsl, 32
-      movk x13, eb3, lsl, 48
-      add x13, x13, x12
-      ldr w15, [x13]
-      cmp w15, w11
-      b.ne fwd(flExpL)
-      cbz x14, fwd(slowLbl)
-      ldr x13, [x14]
-      cmp x13, tyInt
-      b.ne fwd(fltLbl)
-      ldr x9, [x14, offValObj]
-      scvtf d0, x9
-      b fwd(pushLbl)
-    a.localLabel(fltLbl)
-    dynasm a:
-      arch aarch64
-      cmp x13, tyFloat
-      b.ne fwd(slowLbl)
-      ldr d0, [x14, offValObj]
-      frintm d0, d0
-      b fwd(pushLbl)
+    if untagged:
+      dynasm a:
+        arch aarch64
+        # Proven untagged (D2c): straight to the raw-encoding check.
+        b fwd(flExpL)
+    else:
+      dynasm a:
+        arch aarch64
+        `and` x12, x9, jitRingMask
+        lsl x12, x12, 3
+        movz x13, rb0
+        movk x13, rb1, lsl, 16
+        movk x13, rb2, lsl, 32
+        movk x13, rb3, lsl, 48
+        add x13, x13, x12
+        ldr x14, [x13]
+        lsr x12, x12, 1
+        movz x13, eb0
+        movk x13, eb1, lsl, 16
+        movk x13, eb2, lsl, 32
+        movk x13, eb3, lsl, 48
+        add x13, x13, x12
+        ldr w15, [x13]
+        cmp w15, w11
+        b.ne fwd(flExpL)
+        cbz x14, fwd(slowLbl)
+        ldr x13, [x14]
+        cmp x13, tyInt
+        b.ne fwd(fltLbl)
+        ldr x9, [x14, offValObj]
+        scvtf d0, x9
+        b fwd(pushLbl)
+      a.localLabel(fltLbl)
+      dynasm a:
+        arch aarch64
+        cmp x13, tyFloat
+        b.ne fwd(slowLbl)
+        ldr d0, [x14, offValObj]
+        frintm d0, d0
+        b fwd(pushLbl)
     a.localLabel(flExpL)
     # Epoch mismatch with nonzero, non-0xFFFFFFFF exponent: genuine
     # float bits; round them directly (see the x64 lane note).
