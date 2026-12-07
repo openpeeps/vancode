@@ -112,6 +112,14 @@ type
     opcCoroResume = "coroResume"  ## resume a coroutine
     opcCoroYield = "coroYield"    ## yield from a coroutine
 
+    # exception handling (generic engine: any language frontend can emit
+    # these; `opcThrow` unwinds to the top handler, `opcThrow` with an
+    # empty handler stack and uncaught engine defects raise Nim errors
+    # that hosts map to language errors)
+    opcTryBegin = "tryBegin"  ## push handler (u16 catch-entry distance)
+    opcTryEnd = "tryEnd"      ## pop one handler
+    opcThrow = "throw"        ## pop value, unwind to top handler
+
   Script* {.acyclic.} = ref object
     stdpos*: int
     when not defined(wasm):
@@ -360,6 +368,12 @@ proc getLineInfoTable*(chunk: Chunk): seq[LineInfo] =
   ## Get the line info table for this chunk,
   ## expanding the run-length encoding.
   chunk.lineInfo
+
+proc lineAt*(chunk: Chunk, byteOff: int): tuple[file: string, ln: int, col: int] =
+  ## Source position for a bytecode offset (for stack traces and error
+  ## messages). Linear walk — error paths only. Misses yield ("", 0, 0).
+  let li = chunk.getLineInfo(byteOff)
+  (li.file, li.ln, li.col)
 
 proc setLineInfoTable*(chunk: var Chunk, info: seq[LineInfo]) =
   ## Set the line info table for this chunk,

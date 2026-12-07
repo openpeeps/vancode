@@ -580,6 +580,28 @@ suite "codegen: declarations – proc / iterator / object / array":
     expect(CodeGenError):
       discard e2.run(@[mkVar("b","", arr2)])
 
+  test "array literal evaluates each element exactly once":
+    # genArray used to emit element 0 twice (once discarded for the
+    # element-type instantiation, once in the build loop), running
+    # side effects twice.
+    let e = newEnv()
+    var calls = 0
+    e.script.addProc(e.module, "next", @[], ttyInt,
+      proc(a: StackView, c: int): Value =
+        inc calls
+        initValue(calls.int64))
+    let arr = newTree(nkArray,
+      newTree(nkCall, newIdent("next")),
+      newIntLit(2),
+      newIntLit(3))
+    var cap:int64=0
+    e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid, proc(a:StackView,c:int):Value = cap=a[0].intVal)
+    let idx = newTree(nkBracket, newIdent("a"), newIntLit(0))
+    discard e.run(@[mkVar("a","", arr),
+      newTree(nkCall, newIdent("cap"), idx)])
+    check calls == 1
+    check cap == 1
+
   test "annotated array[int] supports indexed reads":
     let e = newEnv()
     let arr = newTree(nkArray, newIntLit(10), newIntLit(20), newIntLit(30))

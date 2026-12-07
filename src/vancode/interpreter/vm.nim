@@ -19,7 +19,7 @@
 ## the VanCode framework.
 
 import std/[strutils, tables, critbits, algorithm,
-          json, options, hashes, sysatomics]
+          json, options, hashes, sysatomics, math]
 when not defined(wasm):
   import std/dynlib
 
@@ -49,6 +49,35 @@ type
     hotProcThreshold*: int = 10
     hotChunkThreshold*: int = 100
     hotLoopThreshold*: int = 500
+    captureStackTraces*: bool = false
+      ## Opt-in stack traces: when true, error routing (explicit
+      ## `opcThrow` and converted engine defects) snapshots the call
+      ## stack into `Vm.lastTrace`, and uncaught errors carry a
+      ## formatted trace suffix. Zero cost when false.
+
+  VmControlError* = object of CatchableError
+    ## Control-flow exceptions: never converted to handler values, even
+    ## with an active `try` region (re-raised by the dispatch guard).
+    ## Languages mark their own control flow (early exit, coroutines)
+    ## by inheriting this; JIT-internal retries (`RetryBoxed`,
+    ## `RetryGuarded`) already do.
+
+  TryHandler* = tuple
+    ## One active `try` region: catch-entry op, value-stack depth,
+    ## call-stack depth, frame base, and the chunk+script to restore.
+    catchOp: int
+    stackLen: int
+    callDepth: int
+    stackBottom: int
+    chunk: Chunk
+    script: Script
+
+  VmTraceFrame* = tuple
+    ## One snapshotted call-stack frame: proc name, source file+position.
+    procName: string
+    file: string
+    ln: int
+    col: int
 
   CallFrame* = tuple
     ## Represents a call frame for function/procedure calls.
@@ -177,6 +206,20 @@ type
     jit*: JitHooks
     pendingCallback*: Value
     traceCache*: TraceCache
+    lastTrace*: seq[VmTraceFrame]
+      ## Most recent routed-error call-stack snapshot (only when
+      ## `captureStackTraces` is on; cleared at each `interpret` entry).
+    onDefectValue*: proc (name, msg: string): Value {.closure.}
+      ## Optional language hook: synthesize the handler value for a
+      ## converted engine defect (`name` is a suggested error kind like
+      ## "Error", `msg` the Nim message). Nil (default) yields the
+      ## message as a plain string.
+    onRoutedError*: proc (v: Value) {.closure.}
+      ## Optional language hook: invoked with the handler value each
+      ## time an error routes to a `try` handler (after the `lastTrace`
+      ## snapshot, which the hook may read off the Vm). Languages use
+      ## it to attach surface (e.g. an Error `stack` property). Must be
+      ## total: raising inside the dispatch guard corrupts routing.
 
 # Host-injected helper procs (registered via voodoo `extendProc
 # "interpreter/vm.nim"`). Types above are visible to them; they must be
@@ -480,6 +523,11 @@ proc parseChunk(currentChunk: Chunk): CachedOps =
       of opcJumpFwd, opcJumpFwdT, opcJumpFwdF, opcJumpBack:
         let dist = readArg[uint16](pc).int
         addOp(oc, dist.int64, 0, akInt)
+      of opcTryBegin:
+        let dist = readArg[uint16](pc).int
+        addOp(oc, dist.int64, 0, akInt)
+      of opcTryEnd, opcThrow:
+        addOp(oc)
       of opcCallD:
         let filePathIdx = readArg[uint16](pc)
         let pid = readArg[uint16](pc).int
@@ -665,6 +713,60 @@ proc prewarmScriptOps*(vm: Vm, s: Script) =
   var seen = initTable[Hash, bool]()
   vm.prewarmScriptOpsRec(s, seen)
 
+proc throwDisplay*(v: Value): string =
+  ## Display for uncaught thrown values (JS-style): nil -> "undefined",
+  ## integral floats without decimals, error-like objects (`message`,
+  ## optional `name`) as `Name: message`, anything else a generic tag.
+  if v == nil:
+    return "undefined"
+  case v.typeId
+  of tyNil: "undefined"
+  of tyBool: $v.boolVal
+  of tyInt: $v.intVal
+  of tyFloat:
+    if v.floatVal != v.floatVal: "NaN"
+    elif v.floatVal == Inf: "Infinity"
+    elif v.floatVal == -Inf: "-Infinity"
+    elif v.floatVal == trunc(v.floatVal) and
+        abs(v.floatVal) < 9007199254740991.0: $v.floatVal.int64
+    else: $v.floatVal
+  of tyString:
+    if v.stringVal == nil: "" else: v.stringVal[]
+  of tyObjectStorage:
+    if v.objectVal == nil:
+      "[object Object]"
+    else:
+      var em = ""
+      var en = ""
+      for i, k in v.objectVal.keys.pairs:
+        if i < v.objectVal.fields.len:
+          let f = v.objectVal.fields[i].toValue()
+          let s =
+            if f != nil and f.typeId == tyString and f.stringVal != nil:
+              f.stringVal[]
+            else: ""
+          if k == "message": em = s
+          elif k == "name": en = s
+      if em.len > 0 and en.len > 0: en & ": " & em
+      elif em.len > 0: em
+      else: "[object Object]"
+  else: "[object Object]"
+
+proc formatVmTrace*(frames: seq[VmTraceFrame]): string =
+  ## "  at name (file:ln:col)" lines for a captured trace (position
+  ## omitted when the chunk carries no line info). Shared by the
+  ## uncaught-error suffix and language `Error.stack` surfaces.
+  var s = ""
+  for f in frames:
+    if f.file.len == 0 and f.ln == 0:
+      s.add("\n  at " & f.procName)
+    elif f.ln == 0:
+      s.add("\n  at " & f.procName & " (" & f.file & ")")
+    else:
+      s.add("\n  at " & f.procName & " (" & f.file & ":" &
+        $f.ln & ":" & $f.col & ")")
+  s
+
 proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         args: openArray[Value] = [],
         staticString: Option[string] = none(string),
@@ -692,8 +794,12 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
     traceNumLocals: int = 0
     traceFlatLocals: seq[int64] = @[]
     traceCurrentProc: int = -1  # procId of current function (-1 = main/unknown)
+    tryHandlers: seq[TryHandler] = @[]
+      ## Active `try` regions (generic exception engine), innermost last.
   for a in args:
     stack.add(a)
+  if stepping == nil:
+    vm.lastTrace = @[]
 
   # If stepping a coroutine, override state from the coroutine
   if stepping != nil:
@@ -918,8 +1024,91 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           traceState = tsIdle
           break
 
-  # Main execution loop
-  while true:
+  template captureVmTrace() =
+    ## Snapshot the call stack into `vm.lastTrace` (only when
+    ## `captureStackTraces` is on; error paths only, so the walk and
+    ## reverse proc lookup cost nothing otherwise). Innermost frame
+    ## first, capped for pathological depth.
+    if vm.preferences.captureStackTraces:
+      var frames: seq[VmTraceFrame] = @[]
+      var nm0 = ""
+      for pr in script.procs:
+        if pr.kind == pkNative and pr.chunk == currentChunk:
+          nm0 = pr.name
+          break
+      if nm0.len == 0:
+        nm0 = "main"
+      let pos0 = currentChunk.lineAt(co.byteOffsets[pcIdx])
+      let fr0: VmTraceFrame = (nm0, pos0.file, pos0.ln, pos0.col)
+      frames.add(fr0)
+      for i in countdown(callStack.len - 1, 0):
+        if frames.len >= 128:
+          break
+        let f = callStack[i]
+        var nm = ""
+        for pr in f.script.procs:
+          if pr.kind == pkNative and pr.chunk == f.currentChunk:
+            nm = pr.name
+            break
+        if nm.len == 0:
+          nm = "main"
+        let pos = f.currentChunk.lineAt(f.cachedOps.byteOffsets[f.pcIdx])
+        let fr: VmTraceFrame = (nm, pos.file, pos.ln, pos.col)
+        frames.add(fr)
+      vm.lastTrace = frames
+
+  template defectValue(excName, msg: string): Value =
+    ## Handler value for a converted engine defect: the language hook
+    ## when set, else the message as a plain string.
+    if vm.onDefectValue != nil:
+      vm.onDefectValue(excName, msg)
+    else:
+      initValue(msg)
+
+  template unwindToHandler(v: Value): bool =
+    ## Pop the top handler, unwind frames and stack to it, push `v`
+    ## and jump to its catch entry. Returns false when no handler is
+    ## active (callers re-raise). The trace snapshots BEFORE truncation
+    ## so caught values keep the full error-site frames; trace state
+    ## resets so JIT recording never spans an unwind. `onRoutedError`
+    ## lets languages attach surface (e.g. an Error `stack`) to the
+    ## caught value; hooks must be total (never raise).
+    ## NOTE: `v` binds once — the template mentions it twice (`push`
+    ## plus hook), so an expression argument (like `defectValue(...)`)
+    ## must not evaluate per mention (two objects: one pushed, one
+    ## attached).
+    if tryHandlers.len == 0:
+      false
+    else:
+      let h = tryHandlers.pop()
+      captureVmTrace()
+      while callStack.len > h.callDepth:
+        discard callStack.pop()
+      stack.setLen(h.stackLen)
+      stackBottom = h.stackBottom
+      if h.chunk != currentChunk:
+        reloadChunk(h.chunk, h.script)
+      else:
+        script = h.script
+      let routed = v
+      stack.push(routed)
+      if vm.onRoutedError != nil:
+        vm.onRoutedError(routed)
+      pcIdx = h.catchOp - 1
+      traceState = tsIdle
+      true
+
+  template vmTraceSuffix(): string =
+    ## "  at name (file:ln:col)" lines for the last captured trace
+    ## (position omitted when the chunk carries no line info).
+    formatVmTrace(vm.lastTrace)
+
+  template interpretStep() {.dirty.} =
+    # Dirty (verbatim injection): the body keeps the exact name bindings
+    # it had inline (`result` inside nested closures still binds to the
+    # closure, `break`/`continue`/`return` hit the loop/proc). A
+    # hygienic template would rebind `result` to the enclosing proc and
+    # break the JIT closure below.
     # {.computedGoto.}
     frameChanged = false
     if pcIdx < 0 or pcIdx >= co.opcodes.len: break
@@ -1691,6 +1880,44 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
             pcIdx = tgt - 1
         when defined(hayaVmWriteStackOps):
           stderr.writeLine "jumpBack: pc=", pcIdx, " stack.len=", stack.len
+      of opcTryBegin:
+        # Push a handler: resolve the u16 catch distance to an op index
+        # (binary search over ascending byte offsets; computed once per
+        # entry — try bodies are not hot paths).
+        let dist = co.arg1[pcIdx].int
+        let targetByte = co.byteOffsets[pcIdx] + 1 + (dist - 1)
+        var targetOp = -1
+        var loB = 0
+        var hiB = co.byteOffsets.len - 1
+        while loB <= hiB:
+          let midB = (loB + hiB) shr 1
+          if co.byteOffsets[midB] == targetByte:
+            targetOp = midB
+            break
+          elif co.byteOffsets[midB] < targetByte:
+            loB = midB + 1
+          else:
+            hiB = midB - 1
+        if targetOp < 0:
+          raise newException(ValueError, "opcTryBegin: bad catch target")
+        tryHandlers.add((catchOp: targetOp, stackLen: stack.len,
+          callDepth: callStack.len, stackBottom: stackBottom,
+          chunk: currentChunk, script: script))
+      of opcTryEnd:
+        # Codegen balances every begin; tolerate strays (abrupt paths
+        # pop through their own wrapped ends, never double-pop here).
+        if tryHandlers.len > 0:
+          discard tryHandlers.pop()
+      of opcThrow:
+        let thrownVal =
+          if stack.len > 0: stack.pop()
+          else: nil
+        if not unwindToHandler(thrownVal):
+          # Uncaught: surface like a JS uncaught exception (with a trace
+          # suffix when stack tracing is on).
+          captureVmTrace()
+          raise newException(CatchableError,
+            throwDisplay(thrownVal) & vmTraceSuffix())
       of opcCallD:
         # The `opcCallD` calls a procedure defined
         # in the current or another chunk. Resolution (string interning,
@@ -2169,6 +2396,33 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
       of opcNoop: discard
       else: discard # unhandled opcode (should not happen if parser is correct)
     inc(pcIdx)
+
+  # Main execution loop. Dispatch lives in `interpretStep` so the
+  # guarded path can wrap one iteration: with an active `try` region,
+  # Nim errors convert to handler jumps; otherwise the bare step runs
+  # (one predictable branch — negligible next to dispatch).
+  # NOTE: `inc(pcIdx)` lives at the end of `interpretStep`. A step that
+  # raises skips it, so the guarded path re-applies it after a
+  # successful unwind (the `opcThrow` path needs none: its step
+  # completes and falls through to the in-step increment).
+  while true:
+    if tryHandlers.len == 0:
+      interpretStep()
+    else:
+      try:
+        interpretStep()
+      except VmControlError:
+        raise
+      except CatchableError as e:
+        if unwindToHandler(defectValue("Error", e.msg)):
+          inc(pcIdx)
+        else:
+          raise
+      except FieldDefect as e:
+        if unwindToHandler(defectValue("TypeError", e.msg)):
+          inc(pcIdx)
+        else:
+          raise
   
   if stepping != nil and stepping.state == csRunning:
     stepping.state = csCompleted
