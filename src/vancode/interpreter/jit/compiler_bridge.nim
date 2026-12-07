@@ -1345,9 +1345,7 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
     a.localLabel(zeroLbl)
     dynasm a:
       arch aarch64
-      dynasm a:
-        arch aarch64
-        movz x9, 0
+      movz x9, 0
     nlaneDropPush(a, not topInReg)
     dynasm a:
       arch aarch64
@@ -1355,9 +1353,7 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
     a.localLabel(oneLbl)
     dynasm a:
       arch aarch64
-      dynasm a:
-        arch aarch64
-        movz x9, 1
+      movz x9, 1
     nlaneDropPush(a, not topInReg)
     dynasm a:
       arch aarch64
