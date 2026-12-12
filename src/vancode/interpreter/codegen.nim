@@ -4294,9 +4294,24 @@ proc genStmt*(node: Node) {.codegen.} =
     else:                                         # expression statement
       let ty = gen.genExpr(node)
       # if ty != gen.module.sym"void":
-      if not ty.sameType(gen.module.sym"void"):
+      var needsDiscard = not ty.sameType(gen.module.sym"void")
+      var anyDiscard = false
+      when defined(features.vancode.discardAny):
+        # JS discardable completions: an `any`-typed statement drops its
+        # value like any other non-void one. Without this, `any` matches
+        # `void` in `sameType` (any matches anything), so dynamic calls,
+        # subscripts, and other `any` expressions leak one stack slot per
+        # statement in file mode — and whatever lands on top at halt
+        # surfaces as the program's completion. `any` statements never
+        # raised the strict unused-value error, so their discards bypass
+        # `checkTypes` too.
+        if not needsDiscard and ty != nil and ty.kind == skType and
+            ty.tyKind == ttyAny:
+          anyDiscard = true
+          needsDiscard = true
+      if needsDiscard:
         if not gen.allowExprResult:
-          if not gen.checkTypes:
+          if anyDiscard or not gen.checkTypes:
             # gradual mode: JS allows value-dropping expression
             # statements (`'use strict';`, `a + b;`).
             gen.chunk.emit(opcDiscard)

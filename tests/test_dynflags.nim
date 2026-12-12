@@ -7,7 +7,8 @@ when defined(vancodeJitNim):
   import ../src/vancode/interpreter/jit/jit as jitmod
 
 # Regression tests for the compile-time feature flags
-# `features.vancode.dynGetField` and `features.vancode.disableUFCS`.
+# `features.vancode.dynGetField`, `features.vancode.disableUFCS` and
+# `features.vancode.discardAny`.
 # `clue test` cannot pass `--features`, so these assert both sides:
 # legacy behavior by default, flag behavior when compiled with
 # `-d:features.vancode.<flag>` (plus `-d:vancodeGradualTypes`) via
@@ -46,6 +47,17 @@ proc runMain(nodes: seq[Node]): Value =
   when defined(vancodeJitNim):
     vm.installJit()
   vm.prewarmScriptOps(e.script)
+  vm.interpret(e.script, e.chunk)
+
+proc runFileMode(nodes: seq[Node]): Value =
+  ## File-mode runner (`carne run` shape, completions discarded): the
+  ## only mode where a leaked statement value surfaces as the result.
+  let e = newEnv("dynflags")
+  e.gen.allowExprResult = false
+  let ast = Ast(sourcePath: "dynflags", nodes: nodes)
+  e.gen.genScript(ast, none(string))
+  let prefs = VMPreferences(enableHotCodeDetection: false)
+  let vm = newVirtualMachine(prefs)
   vm.interpret(e.script, e.chunk)
 
 suite "compile-time feature flags (dynGetField / disableUFCS)":
@@ -103,3 +115,20 @@ suite "compile-time feature flags (dynGetField / disableUFCS)":
         check resBare.stringVal[] == "hi"
         check resCall.typeId == tyString
         check resCall.stringVal[] == "hi"
+
+  test "bare any-typed statements discard with discardAny, leak without":
+    when not defined(vancodeGradualTypes):
+      skip()
+    else:
+      let obj = newTree(nkObjectStorage, newTree(nkColon, newIdent("a"), newIntLit(1)))
+      # A direct call to an `any`-returning proc as a bare statement (the
+      # same shape as dynamic dispatch: statically `any`, value pushed).
+      let res = runFileMode(@[
+        mkVar("o", "any", obj),
+        newTree(nkCall, newIdent("sysGetField"), newIdent("o"),
+          newStringLit("a"))])
+      when defined(features.vancode.discardAny):
+        check res.typeId == tyNil
+      else:
+        check res.typeId == tyInt
+        check res.intVal == 1
