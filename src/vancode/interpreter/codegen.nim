@@ -1404,9 +1404,21 @@ proc infix*(node: Node): Sym {.codegen.} =
     let numOp = [gen.module.sym"float", gen.module.sym"int"]
     if node[0].kind == nkIdent and node[0].ident == ",":
       # sequence expression `(A, B)`: the left side was evaluated for
-      # effects above; drop its value. The value (and static type) is
-      # the right side (`any` when it degraded).
-      if aTy == nil or not aTy.sameType(gen.module.sym"void"):
+      # effects above; drop its value unless it is statically `void`
+      # (which pushes nothing). `any` always pushes a runtime value,
+      # so it must discard: do NOT use `sameType` here (`any` matches
+      # `void`, which leaked one slot per any-typed left side).
+      # `aWasAny` covers the borrowed-type path above (the borrowed
+      # type may be `void` when the right side is).
+      var dropLeft = aWasAny
+      if not dropLeft:
+        if aTy == nil:
+          dropLeft = true
+        else:
+          let u = unwrapType(aTy)
+          dropLeft = u == nil or
+            not (u.kind == skType and u.tyKind == ttyVoid)
+      if dropLeft:
         gen.chunk.emit(opcDiscard)
         gen.chunk.emit(1'u8)
       if bWasAny or bTy == nil:

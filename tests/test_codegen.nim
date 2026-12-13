@@ -165,6 +165,28 @@ suite "codegen: control flow – if":
     discard e.run(@[varB])
     check hasOpcode(e.chunk, opcJumpFwdT)
 
+  test "comma with any-typed left discards left (no leak)":
+    # `sameType` matches `any` against `void`, so the old comma check
+    # skipped the left discard for any-typed sides and leaked one slot
+    # per comma (Carne papered over this with the `seq2` host helper).
+    # A foreign call returning `any` is the minimal genuine any-typed
+    # left side (an `any`-annotated var reads back as its value type).
+    let e = newEnv()
+    e.script.addProc(e.module, "anyVal", @[], ttyAny,
+      impl = proc (args: StackView, argc: int): Value = initValue(7))
+    let comma = newTree(nkInfix, newIdent(","),
+      newTree(nkCall, newIdent("anyVal")), newIntLit(3))
+    discard e.run(@[mkVar("b","int", comma)])
+    check hasOpcode(e.chunk, opcDiscard)
+    # the leaked left must not surface as the completion.
+    let e2 = newEnv("commaAnyFile")
+    e2.script.addProc(e2.module, "anyVal", @[], ttyAny,
+      impl = proc (args: StackView, argc: int): Value = initValue(7))
+    let tcomma = newTree(nkInfix, newIdent(","),
+      newTree(nkCall, newIdent("anyVal")), newIntLit(3))
+    let v = e2.run(@[mkVar("b","int", tcomma)])
+    check v == nil or v.typeId == tyNil
+
   test "break outside loop raises CodeGenError":
     let e = newEnv()
     expect(CodeGenError):
