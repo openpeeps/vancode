@@ -19,7 +19,7 @@
 ## the VanCode framework.
 
 import std/[strutils, tables, critbits, algorithm,
-          json, options, hashes, sysatomics, math]
+          json, options, hashes, sysatomics, math, unicode]
 when not defined(wasm):
   import std/dynlib
 
@@ -938,6 +938,131 @@ proc formatVmTrace*(frames: seq[VmTraceFrame]): string =
         $f.ln & ":" & $f.col & ")")
   s
 
+proc dynArrayPos(idx: Value): tuple[ok: bool, n: int64] =
+  ## Normalize a subscript to an array position: ints directly,
+  ## integral floats that fit, and canonical numeric strings
+  ## (`a["0"]`). Anything else is not a position.
+  if idx == nil:
+    return (false, 0)
+  case idx.typeId
+  of tyInt:
+    result = (true, idx.intVal)
+  of tyFloat:
+    if idx.floatVal == trunc(idx.floatVal) and
+        abs(idx.floatVal) < 9223372036854775807.0:
+      result = (true, idx.floatVal.int64)
+    else:
+      result = (false, 0)
+  of tyString:
+    result = (false, 0)
+    if idx.stringVal != nil:
+      let s = idx.stringVal[]
+      if s.len > 0 and s.len <= 18:
+        try:
+          let n = parseBiggestInt(s)
+          if $n == s:
+            result = (true, n)
+        except ValueError:
+          discard
+  else:
+    result = (false, 0)
+
+proc dynObjectKey(idx: Value): tuple[ok: bool, key: string] =
+  ## Normalize a subscript to an object key: ints stringify, integral
+  ## floats stringify as ints, strings pass through.
+  if idx == nil:
+    return (false, "")
+  case idx.typeId
+  of tyInt:
+    result = (true, $idx.intVal)
+  of tyFloat:
+    if idx.floatVal == trunc(idx.floatVal) and
+        abs(idx.floatVal) < 9223372036854775807.0:
+      result = (true, $idx.floatVal.int64)
+    else:
+      result = (false, "")
+  of tyString:
+    if idx.stringVal == nil: result = (false, "")
+    else: result = (true, idx.stringVal[])
+  else:
+    result = (false, "")
+
+proc dynGetProp(recv, key: Value): Value =
+  ## Dynamic nil-safe property read (`opcGetDyn`): nil base or miss
+  ## yields nil, never raises. Arrays take int/integral-float/
+  ## canonical-numeric-string positions (out of range -> nil);
+  ## objects take int/stringified keys; strings index by rune;
+  ## parsed JSON reads either shape. `length` synthesizes the rune or
+  ## element count on arrays, strings, and JSON arrays (stored fields
+  ## otherwise win, so expandos keep working).
+  if recv == nil:
+    return nil
+  case recv.typeId
+  of tyArrayObject:
+    if recv.objectVal == nil:
+      return nil
+    if key != nil and key.typeId == tyString and key.stringVal != nil and
+        key.stringVal[] == "length":
+      return initValue(recv.objectVal.fields.len.int64)
+    let (ok, n) = dynArrayPos(key)
+    if ok and n >= 0 and n < recv.objectVal.fields.len.int64:
+      return recv.objectVal.fields[n.int].toValue()
+    return nil
+  of tyObjectStorage:
+    if recv.objectVal == nil:
+      return nil
+    let (ok, k) = dynObjectKey(key)
+    if not ok:
+      return nil
+    for i, kk in recv.objectVal.keys.pairs:
+      if kk == k and i < recv.objectVal.fields.len:
+        return recv.objectVal.fields[i].toValue()
+    return nil
+  of tyString:
+    if recv.stringVal == nil:
+      return nil
+    if key != nil and key.typeId == tyString and key.stringVal != nil and
+        key.stringVal[] == "length":
+      return initValue(strRuneLen(recv))
+    let (ok, n) = dynArrayPos(key)
+    if not ok or n < 0:
+      return nil
+    let meta = strMeta(recv)
+    if meta.ascii:
+      if n < recv.stringVal[].len.int64:
+        return initValue($recv.stringVal[][n.int])
+      return nil
+    var pos = 0'i64
+    for r in recv.stringVal[].runes():
+      if pos == n:
+        return initValue($r)
+      inc pos
+    return nil
+  of tyJsonStorage:
+    if recv.jsonVal == nil:
+      return nil
+    if recv.jsonVal.kind == JArray:
+      if key != nil and key.typeId == tyString and key.stringVal != nil and
+          key.stringVal[] == "length":
+        return initValue(recv.jsonVal.len.int64)
+      let (ok, n) = dynArrayPos(key)
+      if ok and n >= 0 and n < recv.jsonVal.len:
+        let jv = recv.jsonVal[n.int]
+        return if jv == nil: nil else: initValue(jv)
+      return nil
+    elif recv.jsonVal.kind == JObject:
+      let (ok, k) = dynObjectKey(key)
+      if not ok:
+        return nil
+      for kk, vv in recv.jsonVal.pairs:
+        if kk == k:
+          return if vv == nil: nil else: initValue(vv)
+      return nil
+    else:
+      return nil
+  else:
+    return nil
+
 proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         args: openArray[Value] = [],
         staticString: Option[string] = none(string),
@@ -1499,7 +1624,43 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         else: discard
         stack.push(initValue(jsonValue))
       of opcSetJ:
-        discard # TODO
+        # JSON element/field store: pops value, key, receiver (mirrors
+        # `opcGetJ`'s pop/pop/push shape, minus the push). Objects add
+        # or replace string keys; arrays set in-bounds integer
+        # positions. Anything else (non-JSON receiver, out-of-range,
+        # invalid key) raises, like the unchecked SetI/SetF lanes.
+        if stack.len < 3:
+          raise newException(IndexDefect, "stack underflow in opcSetJ")
+        let valS = stack.pop()
+        let keyS = stack.pop()
+        let recvS = stack.pop()
+        if recvS == nil or recvS.typeId != tyJsonStorage or
+            recvS.jsonVal == nil:
+          raise newException(FieldDefect, "opcSetJ on non-JSON value")
+        let jv = recvS.jsonVal
+        if jv.kind == JObject:
+          let (ok, k) = dynObjectKey(keyS)
+          if not ok:
+            raise newException(FieldDefect, "opcSetJ: invalid object key")
+          jv[k] = jsonOfValue(valS)
+        elif jv.kind == JArray:
+          let (ok, n) = dynArrayPos(keyS)
+          if not ok or n < 0 or n >= jv.len:
+            raise newException(IndexDefect,
+              "opcSetJ: array index out of range")
+          jv.elems[n.int] = jsonOfValue(valS)
+        else:
+          raise newException(FieldDefect, "opcSetJ on non-container JSON")
+      of opcGetDyn:
+        # Dynamic nil-safe property read: pops key + receiver, pushes
+        # the value or nil on miss (nil base, unknown key, out of
+        # range). Stack-imbalanced callers cannot occur: codegen always
+        # evaluates exactly two operands before emitting this.
+        if stack.len < 2:
+          raise newException(IndexDefect, "stack underflow in opcGetDyn")
+        let keyD = stack.pop()
+        let recvD = stack.pop()
+        stack.push(dynGetProp(recvD, keyD))
       #
       # Discard
       #

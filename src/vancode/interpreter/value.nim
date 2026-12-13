@@ -329,6 +329,39 @@ proc initValue*(v: JsonNode): Value =
   result = Value(typeId: tyJsonStorage)
   result.jsonVal = v
 
+proc jsonOfValue*(v: Value): JsonNode =
+  ## Converts a runtime value to a JSON node (for `opcSetJ` stores):
+  ## nil/unknown shapes become null; containers convert recursively;
+  ## a stored JSON node is shared, not copied.
+  if v == nil:
+    return newJNull()
+  case v.typeId
+  of tyNil:
+    result = newJNull()
+  of tyBool:
+    result = newJBool(v.boolVal)
+  of tyInt:
+    result = newJInt(v.intVal)
+  of tyFloat:
+    result = newJFloat(v.floatVal)
+  of tyString:
+    result = newJString(if v.stringVal == nil: "" else: v.stringVal[])
+  of tyJsonStorage:
+    result = if v.jsonVal == nil: newJNull() else: v.jsonVal
+  of tyArrayObject:
+    result = newJArray()
+    if v.objectVal != nil:
+      for i in 0 ..< v.objectVal.fields.len:
+        result.add(jsonOfValue(v.objectVal.fields[i].toValue()))
+  of tyObjectStorage:
+    result = newJObject()
+    if v.objectVal != nil:
+      for i, k in v.objectVal.keys.pairs:
+        if i < v.objectVal.fields.len:
+          result[k] = jsonOfValue(v.objectVal.fields[i].toValue())
+  else:
+    result = newJNull()
+
 proc initValue*(nptr: pointer, tag: string): Value =
   ## Initializes a pointer value.
   result = Value(typeId: tyPointer)

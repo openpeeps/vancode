@@ -2022,24 +2022,15 @@ proc call*(node: Node): Sym {.codegen.} =
 proc genDynGetField(fieldName: string, recvTy: Sym, node: Node): Sym {.codegen.} =
   ## Gradual-mode unknown-field read. With
   ## `-d:features.vancode.dynGetField`, resolve the field by name at
-  ## runtime through the `sysGetField` builtin (the receiver is already
-  ## on the stack; the key is pushed here). Without the flag — or when
-  ## the builtin is unavailable — keep the legacy positional GetF 0.
-  ## Returns the `any` type either way.
+  ## runtime through the `opcGetDyn` opcode (the receiver is already
+  ## on the stack; the key is pushed here). Misses and nil bases yield
+  ## nil instead of reading a stale slot. Returns the `any` type
+  ## either way. Without the flag, keep the legacy positional GetF 0.
   when defined(features.vancode.dynGetField):
-    var dynSym: Sym = nil
-    try:
-      dynSym = gen.lookup(newIdent("sysGetField"), quiet = true)
-    except CatchableError:
-      discard
-    if dynSym != nil and dynSym.kind in {skProc, skChoice}:
-      # `recvTy` may be a non-type (e.g. `any` value or proc value);
-      # `callProc` needs type syms, so normalize to `any` there.
-      let rt = if recvTy != nil and recvTy.kind == skType: recvTy
-               else: gen.module.sym"any"
-      gen.chunk.emit(opcPushS)
-      gen.chunk.emit(gen.chunk.getString(fieldName))
-      return gen.callProc(dynSym, @[rt, gen.module.sym"string"], node)
+    gen.chunk.emit(opcPushS)
+    gen.chunk.emit(gen.chunk.getString(fieldName))
+    gen.chunk.emit(opcGetDyn)
+    return gen.module.sym"any"
   gen.chunk.emit(opcGetF)
   gen.chunk.emit(0'u8)
   result = gen.module.sym"any"
@@ -2223,6 +2214,10 @@ proc genGetField*(node: Node): Sym {.codegen.} =
 
   # Direct object field access
   if valTy.tyKind == ttyObject and valTy.objectFields.hasKey(fieldName):
+    if not gen.checkTypes:
+      # Gradual mode: later stores (`assign`, expando adds) change the
+      # layout, so resolve by name instead of the compile-time slot.
+      return gen.genDynGetField(fieldName, valTy, node)
     let field = valTy.objectFields[fieldName]
     result = field.ty
     gen.chunk.emit(opcGetF)
@@ -2274,6 +2269,19 @@ proc genArrayAccess*(node: Node): Sym {.codegen.} =
   # unwrap index type if it's a variable
   if indexTy.kind in skVars: indexTy = indexTy.varTy
 
+  # Dynamic shapes go through the nil-safe `opcGetDyn` opcode instead
+  # of the positional GetF / unchecked GetI (which miscompiled object
+  # shapes with dynamic keys and crashed on strings/out-of-range).
+  # Gradual mode always dispatches dynamically (unknown keys from
+  # later stores, out-of-range reads yield nil); typed mode keeps its
+  # static fast paths, except shapes that were corrupt or crashing
+  # before (`any` receivers, strings, dynamic object keys), which
+  # dispatch dynamically in both modes.
+  if not gen.checkTypes or valTy.tyKind in {ttyAny, ttyString} or
+      (valTy.tyKind == ttyObject and node[1].kind != nkString):
+    gen.chunk.emit(opcGetDyn)
+    return gen.module.sym"any"
+
   case valTy.tyKind
   of ttyJson:
     # generate the code for accessing a JSON array
@@ -2297,9 +2305,9 @@ proc genArrayAccess*(node: Node): Sym {.codegen.} =
         return gen.genDynGetField(key, valTy, node)
       else:
         node[1].error(ErrNonExistentField % [key, $valTy])
-    # dynamic string keys not supported at codegen time yet
-    echo "not implemented yet: accessing object fields using dynamic string keys"
-    result = valTy
+    # Non-string keys route through `opcGetDyn` above; reaching here
+    # would leave the evaluated operands unconsumed, so fail loudly.
+    node[1].error(ErrTypeMismatch % [$indexTy.name, "string"])
   of ttyArray:
     if gen.checkTypes and indexTy.tyKind != ttyInt:
       node[1].error(ErrTypeMismatch % [$indexTy.name, "int"])

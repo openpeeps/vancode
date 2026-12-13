@@ -63,6 +63,12 @@ type
     opcGetJ = "getJ"              ## get JSON value
     opcSetJ = "setJ"              ## set JSON value
 
+    # dynamic property read (nil-safe): pops key + receiver, pushes
+    # the value or nil on miss (nil base, unknown key, out of range).
+    # Gradual frontends use this for dynamic shapes instead of the
+    # positional GetF / unchecked GetI.
+    opcGetDyn = "getDyn"          ## dynamic nil-safe property get
+
     # string operations
     opcConcatStr = "concatStr"    ## concatenate two strings
 
