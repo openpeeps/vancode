@@ -101,6 +101,15 @@ type
     nkThrow
     nkTryEnd
 
+    # sequence (generic engine: any language frontend can emit this).
+    # Flat children, each a plain expression (positional) or an
+    # `nkColon` pair (named slot, opt-in: keys are metadata and never
+    # evaluate, values do). Evaluates left to right exactly once and
+    # yields the last child. Appended last so existing ordinals (and
+    # the FBE encoding, which keys kinds by ordinal with a generic
+    # children fallback) stay stable.
+    nkTuple
+
   HtmlAttributeType* = enum
     htmlAttrClass, htmlAttrId, htmlAttrIdent, htmlAttr
 
@@ -274,6 +283,10 @@ proc render*(node: Node): string =
       else: "{\n" & node.children.join("\n").indent(2) & "\n}"
   of nkArray:
     discard # todo
+  of nkTuple:
+    # sequence: positional children render bare, named slots as `k: v`
+    # (via the `nkColon` case).
+    result = '(' & node.children.join(", ") & ')'
   of nkIdentDefs:
     result = node[0..^3].join(", ")
     if node[^2].kind != nkEmpty: result.add(": " & node[^2].render)

@@ -363,6 +363,7 @@ proc genIterator*(node: Node, isInstantiation = false): Sym {.codegen.}
 proc genObject*(node: Node, isInstantiation = false): Sym {.codegen.}
 proc genObjectStorage*(node: Node, isInstantiation = false): Sym {.codegen.}
 proc genArray*(node: Node, isInstantiation = false): Sym {.codegen.}
+proc genTuple*(node: Node): Sym {.codegen.}
 proc genGetField*(node: Node): Sym {.codegen.}
 proc genTypeDef*(node: Node): Sym {.codegen.}
 proc genFor*(node: Node) {.codegen.}
@@ -2935,6 +2936,8 @@ proc genExpr*(node: Node, varUnwrap = true): Sym {.codegen.} =
       result = gen.genIf(node, isStmt = false)
     of nkArray:
       result = gen.genArray(node)        # array declaration
+    of nkTuple:
+      result = gen.genTuple(node)        # tuple/sequence expression
     of nkObjectStorage:
       result = gen.genObjectStorage(node)
     of nkObject:
@@ -3626,6 +3629,47 @@ proc genYield*(node: Node) {.codegen.} =
   # go back to the iterator's context
   gen.popFlowBlock()
   gen.context = myCtx
+
+proc genTuple*(node: Node): Sym {.codegen.} =
+  ## Generate code for a tuple/sequence expression: flat children
+  ## evaluate left to right, exactly once. Every non-last child that
+  ## pushes a value is discarded (`void` pushes nothing, `any` always
+  ## pushes — the same rule as the `,` branch, never `sameType`
+  ## against `void`). Children may be plain expressions (positional)
+  ## or `nkColon` pairs (named slots, opt-in for other frontends: the
+  ## key is metadata and never evaluates, the value side does).
+  ## Yields the last child (or its value side). Heterogeneous by
+  ## design, so no element-type checking here (unlike `genArray`).
+  if node.children.len == 0:
+    return gen.module.sym"void"
+  for i in 0 ..< node.children.len - 1:
+    let c = node.children[i]
+    let vty =
+      if c.kind == nkColon:
+        if c.len < 2:
+          c.error("tuple slot needs `k: v`")
+          gen.module.sym"void"
+        else:
+          gen.genExpr(c[1])
+      else:
+        gen.genExpr(c)
+    if vty == nil:
+      gen.chunk.emit(opcDiscard)
+      gen.chunk.emit(1'u8)
+    else:
+      let u = unwrapType(vty)
+      if u == nil or
+          not (u.kind == skType and u.tyKind == ttyVoid):
+        gen.chunk.emit(opcDiscard)
+        gen.chunk.emit(1'u8)
+  let last = node.children[^1]
+  if last.kind == nkColon:
+    if last.len < 2:
+      last.error("tuple slot needs `k: v`")
+      return gen.module.sym"void"
+    result = gen.genExpr(last[1])
+  else:
+    result = gen.genExpr(last)
 
 proc genArray*(node: Node, isInstantiation = false): Sym {.codegen.} =
   ## Generate code for an array literal, instantiating array[T] for the element type.

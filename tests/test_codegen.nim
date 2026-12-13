@@ -187,6 +187,37 @@ suite "codegen: control flow – if":
     let v = e2.run(@[mkVar("b","int", tcomma)])
     check v == nil or v.typeId == tyNil
 
+  test "tuple evaluates left to right, yields last, drops any-typed left":
+    let e = newEnv()
+    e.script.addProc(e.module, "anyVal", @[], ttyAny,
+      impl = proc (args: StackView, argc: int): Value = initValue(7))
+    let tup = newTree(nkTuple, newTree(nkCall, newIdent("anyVal")),
+      newIntLit(3))
+    discard e.run(@[mkVar("b","int", tup)])
+    check hasOpcode(e.chunk, opcDiscard)
+    let e2 = newEnv("tupleFile")
+    e2.script.addProc(e2.module, "anyVal", @[], ttyAny,
+      impl = proc (args: StackView, argc: int): Value = initValue(7))
+    let ttup = newTree(nkTuple, newTree(nkCall, newIdent("anyVal")),
+      newIntLit(3))
+    let v = e2.run(@[mkVar("b","int", ttup)])
+    check v == nil or v.typeId == tyNil
+
+  test "tuple named slots evaluate only the value side":
+    let e = newEnv()
+    e.script.addProc(e.module, "anyVal", @[], ttyAny,
+      impl = proc (args: StackView, argc: int): Value = initValue(7))
+    e.gen.allowExprResult = true
+    # the key `k` is metadata: never resolved as a variable, the
+    # any-typed value side still discards exactly once.
+    let tup = newTree(nkTuple,
+      newTree(nkColon, newIdent("k"),
+        newTree(nkCall, newIdent("anyVal"))),
+      newIntLit(3))
+    let v = e.run(@[tup])
+    check v != nil and v.typeId == tyInt and v.intVal == 3
+    check hasOpcode(e.chunk, opcDiscard)
+
   test "break outside loop raises CodeGenError":
     let e = newEnv()
     expect(CodeGenError):
