@@ -1314,6 +1314,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                        opcInvB, opcDiscard,
                        opcGetI, opcSetI,
                        opcGetF, opcSetF,
+                       opcGetDyn,
                        opcJumpFwd, opcJumpFwdF, opcJumpFwdT, opcJumpBack,
                        opcCallD, opcReturnVal, opcReturnVoid, opcHalt,
                        opcNoop}:
