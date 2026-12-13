@@ -1182,7 +1182,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
       for pc in sh .. sb:
         let ocb = cached.opcodes[pc]
         if ocb in {opcPushG, opcPopG, opcGetI, opcSetI, opcGetF, opcSetF,
-            opcPushS, opcPushNil, opcReturnVal, opcReturnVoid, opcHalt}:
+            opcGetDyn, opcPushS, opcPushNil, opcReturnVal, opcReturnVoid, opcHalt}:
           okStruct = false; break
         if ocb == opcCallD and not versionCallAllowed(vm, theProc, cached, pc):
           okStruct = false; break
@@ -1740,6 +1740,17 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
               sawRiskyUnknown = true
             ngetI(jit.a, jitGetItemSlow,
               getArrK.kindToTypeId or (getIdxK.kindToTypeId shl 8), pc)
+            dec stackDepth
+          of opcGetDyn:
+            let getDynKeyK = typeStack.tpop()
+            let getDynRecvK = typeStack.tpop()
+            typeStack.tpush(skUnknown)
+            if hasBackEdge and not forceBox and
+                (getDynRecvK == skUnknown or getDynKeyK == skUnknown):
+              # Same resolve-first hazard as `opcGetI` (see above).
+              sawRiskyUnknown = true
+            ngetDyn(jit.a, jitGetDynSlow,
+              getDynRecvK.kindToTypeId or (getDynKeyK.kindToTypeId shl 8), pc)
             dec stackDepth
           of opcSetI:
             let setValK = typeStack.tpop()
@@ -4131,7 +4142,8 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
             "jsGt", "jsgt", "jsGe", "jsge"]:
         traceMayRoot = true
         break
-    of opcPushS, opcGetF, opcSetF, opcGetI, opcSetI, opcGetJ:
+    of opcPushS, opcGetF, opcSetF, opcGetI, opcSetI, opcGetJ,
+        opcGetDyn:
       traceMayRoot = true
       break
     of opcPushG:
@@ -4315,7 +4327,7 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
               # pops plus entry re-check): no dependency recorded.
             for i in 0 ..< scanNeed.len: scanNeed[i] += 1
           of opcPushS, opcPushNil, opcGetI, opcSetI, opcGetF, opcSetF,
-              opcGetJ:
+              opcGetJ, opcGetDyn:
             scanOk = false
             break
           of opcPopL, opcPopG:
@@ -4758,6 +4770,12 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
               traceTypeStack.tpush(skUnknown)
               ngetI(jit.a, jitGetItemSlow,
                 tGetArrK.kindToTypeId or (tGetIdxK.kindToTypeId shl 8), pc)
+            of opcGetDyn:
+              let tGetDynKeyK = traceTypeStack.tpop()
+              let tGetDynRecvK = traceTypeStack.tpop()
+              traceTypeStack.tpush(skUnknown)
+              ngetDyn(jit.a, jitGetDynSlow,
+                tGetDynRecvK.kindToTypeId or (tGetDynKeyK.kindToTypeId shl 8), pc)
             of opcSetI:
               let tSetValK = traceTypeStack.tpop()
               let tSetIdxK = traceTypeStack.tpop()

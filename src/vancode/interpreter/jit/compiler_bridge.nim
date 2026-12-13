@@ -2378,6 +2378,27 @@ proc jitGetItemSlow*(arrSlot, idxSlot: int64, kinds: int32): int64 {.cdecl, expo
     else: jitSlotToValue(idxSlot, (kinds shr 8) and 0xFF)
   result = jitPackSlotValue(arr.objectVal.fields[idxV.intVal].toValue)
 
+proc jitGetDynSlow*(recvSlot, keySlot: int64, kinds: int32): int64 {.cdecl, exportc.} =
+  ## Slow path for JIT `GetDyn`: exactly the interpreter semantics
+  ## (`opcGetDyn` via `dynGetProp`), including nil on miss (nil base,
+  ## unknown key, out of range). The inline fast path handles plain
+  ## arrays with raw-int indices and homogeneous int elements;
+  ## everything else lands here. `kinds` packs compiler-baked slot
+  ## kinds (recv in bits 0-7, key in bits 8-15) so exotic slots
+  ## resolve exactly. Resolve-first, like the other slow bridges.
+  let (rv, rok) = jitTryUnroot(recvSlot)
+  let recv =
+    if rok: rv
+    else: jitSlotToValue(recvSlot, kinds and 0xFF)
+  let (kv, kok) = jitTryUnroot(keySlot)
+  let key =
+    if kok: kv
+    else: jitSlotToValue(keySlot, (kinds shr 8) and 0xFF)
+  let v = dynGetProp(recv, key)
+  if v == nil:
+    return jitRootValue(nil)
+  result = jitPackSlotValue(v)
+
 proc jitSetItemSlow*(arrSlot, idxSlot, valSlot: int64,
     kinds: int32): int64 {.cdecl, exportc.} =
   ## Slow path for JIT `SetI`: mirrors the `opcSetI` store switch exactly.

@@ -3,6 +3,8 @@ import std/[options, tables, strutils, json]
 import ../src/vancode/interpreter/[ast, codegen, chunk, value, vm, sym, policy]
 import ../src/vancode/interpreter/stdlib/syslib
 import ../src/vancode/interpreter/stdlib/utils
+when defined(vancodeJitNim):
+  import ../src/vancode/interpreter/jit/jit as jitmod
 
 # Dynamic nil-safe property reads (`opcGetDyn`): unconditionally
 # routed shapes (any receivers, strings, dynamic object keys) are
@@ -30,6 +32,20 @@ proc mkVar(name: string, typ: string, val: Node): Node =
   let ty = if typ.len==0: newEmpty() else: newIdent(typ)
   let defs = newIdentDefs([newIdent(name)], ty, val)
   newTree(nkVar, newTree(nkBlock, defs))
+
+when defined(vancodeJitNim):
+  proc runHot(nodes: seq[Node]): Value =
+    ## JIT-enabled runner mirroring test_jit_trace_repro's harness:
+    ## hot loops trace-compile exactly like an embedder hot loop.
+    let e = newEnv("dyngethot")
+    e.gen.allowExprResult = true
+    let ast = Ast(sourcePath: "dyngethot", nodes: nodes)
+    e.gen.genScript(ast, none(string))
+    let prefs = VMPreferences(enableHotCodeDetection: true)
+    let vm = newVirtualMachine(prefs)
+    vm.installJit()
+    vm.prewarmScriptOps(e.script)
+    vm.interpret(e.script, e.chunk)
 
 proc anyArrProc(a: Value): ForeignProc =
   result = proc (args: StackView, argc: int): Value = a
@@ -111,6 +127,56 @@ suite "dynamic get (opcGetDyn)":
       mkVar("o", "", obj),
       newTree(nkBracket, newIdent("o"), newIntLit(0))])
     check v != nil and v.typeId == tyInt and v.intVal == 42
+
+when defined(vancodeJitNim):
+  suite "dynamic get under JIT":
+    test "hot any-typed int-array reads stay exact":
+      var lit = newTree(nkArray)
+      for i in 0 ..< 500:
+        lit.add(newIntLit(i))
+      let loop = newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(500)),
+        newTree(nkBlock,
+          newTree(nkInfix, newIdent("="), newIdent("t"),
+            newTree(nkBracket, newIdent("a"), newIdent("i"))),
+          newTree(nkInfix, newIdent("="), newIdent("i"),
+            newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1)))))
+      let res = runHot(@[
+        mkVar("a", "any", lit),
+        mkVar("t", "int", newIntLit(0)),
+        mkVar("i", "int", newIntLit(0)),
+        loop, newIdent("t")])
+      check res != nil and res.typeId == tyInt and res.intVal == 499
+
+    test "hot mixed-array reads fall back to the slow bridge exactly":
+      let arr = initArray(101)
+      for i in 0 ..< 100:
+        arr.objectVal.fields[i] = initValue(i.int64).toStorage()
+      arr.objectVal.fields[100] = initValue("end").toStorage()
+      # No kind notes: stays generic, so every read takes the bridge.
+      var e = newEnv("dynmixhot")
+      e.script.addProc(e.module, "anyArr", @[], ttyAny,
+        impl = anyArrProc(arr))
+      e.gen.allowExprResult = true
+      let loop = newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(101)),
+        newTree(nkBlock,
+          newTree(nkInfix, newIdent("="), newIdent("t"),
+            newTree(nkBracket, newIdent("a"), newIdent("i"))),
+          newTree(nkInfix, newIdent("="), newIdent("i"),
+            newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1)))))
+      let ast = Ast(sourcePath: "dynmixhot", nodes: @[
+        mkVar("a", "any", newTree(nkCall, newIdent("anyArr"))),
+        mkVar("t", "any", newTree(nkCall, newIdent("anyArr"))),
+        mkVar("i", "int", newIntLit(0)),
+        loop, newIdent("t")])
+      e.gen.genScript(ast, none(string))
+      let prefs = VMPreferences(enableHotCodeDetection: true)
+      let vm = newVirtualMachine(prefs)
+      vm.installJit()
+      vm.prewarmScriptOps(e.script)
+      let res = vm.interpret(e.script, e.chunk)
+      check res != nil and res.typeId == tyString and res.stringVal[] == "end"
 
 suite "json set (opcSetJ)":
   test "object field set and add round-trip through getJ":

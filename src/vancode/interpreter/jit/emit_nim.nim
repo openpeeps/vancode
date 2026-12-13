@@ -2358,6 +2358,189 @@ proc ngetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
       str x0, [sp, -16], pre
     a.localLabel(doneLbl)
 
+proc ngetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
+  ## Dynamic get `recv[key]`: inline fast path for plain arrays with
+  ## raw-int indices, homogeneous int elements and in-bounds access;
+  ## everything else (misses, strings, objects, JSON, exotic keys)
+  ## falls through to the bridge, which returns nil like the
+  ## interpreter. Net stack effect -1. Labels are pc-suffixed.
+  let slowLbl = "gdS" & $pc
+  let doneLbl = "gdD" & $pc
+  let slowAddr = cast[int64](slowFn)
+  let ringBase = jitRingBase()
+  let epochBase = jitRingEpochBase()
+  let intOnlyK = arrIntOnly.int
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      # Pop key (r12) and container slot (rsi, kept for the slow path).
+      # Fast path needs a raw-int key (epoch 0 = untagged int payload).
+      pop r12
+      pop rsi
+      mov rax, r12
+      `shr` rax, 32
+      test eax, eax
+      jnz fwd(slowLbl)
+      # Container must be a live non-foreign array object (same resolve
+      # chain as `ngetI`).
+      mov rax, rsi
+      `shr` rax, 32
+      test eax, eax
+      jz fwd(slowLbl)
+      mov ecx, esi
+      `and` ecx, jitRingMask
+      `shl` rcx, 3
+      movabs r8, ringBase
+      add r8, rcx
+      mov r9, [r8]
+      `shr` rcx, 1
+      movabs r8, epochBase
+      add r8, rcx
+      cmp [r8], eax
+      jne fwd(slowLbl)
+      mov rax, [r9]
+      cmp rax, tyArrayObject
+      jne fwd(slowLbl)
+      mov r8, [r9 + offValObj]
+      test r8, r8
+      jz fwd(slowLbl)
+      cmp byte [r8], 0
+      jne fwd(slowLbl)
+      mov r10, [r8 + offObjFields]
+      cmp r12, 0
+      jl fwd(slowLbl)
+      cmp r12, r10
+      jge fwd(slowLbl)
+      # IntOnly kind lane: homogeneous int arrays load the int payload
+      # directly; anything else goes through the bridge (which also
+      # covers misses with nil, like the interpreter).
+      movzx eax, byte [r8 + offObjArrKind]
+      cmp al, intOnlyK
+      jne fwd(slowLbl)
+      mov r8, [r8 + offObjFieldsPtr]
+      test r8, r8
+      jz fwd(slowLbl)
+      mov r10, r12
+      `shl` r10, 4
+      add r10, r8
+      add r10, blockDataOff
+      mov rax, [r10 + offVsInt]
+      push rax
+      jmp fwd(doneLbl)
+    a.localLabel(slowLbl)
+    when defined(windows):
+      dynasm a:
+        arch x64
+        # Slow path: container in rcx, key in rdx, kinds in r8.
+        mov rcx, rsi
+        mov rdx, r12
+        mov r8d, kinds
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, slowAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
+    else:
+      dynasm a:
+        arch x64
+        # Slow path: container in rdi, key in rsi, kinds in rdx.
+        mov rdi, rsi
+        mov rsi, r12
+        mov edx, kinds
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, slowAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        push rax
+    a.localLabel(doneLbl)
+  else:
+    let rb0 = int(cast[uint64](ringBase) and 0xFFFF'u64)
+    let rb1 = int((cast[uint64](ringBase) shr 16) and 0xFFFF'u64)
+    let rb2 = int((cast[uint64](ringBase) shr 32) and 0xFFFF'u64)
+    let rb3 = int((cast[uint64](ringBase) shr 48) and 0xFFFF'u64)
+    let eb0 = int(cast[uint64](epochBase) and 0xFFFF'u64)
+    let eb1 = int((cast[uint64](epochBase) shr 16) and 0xFFFF'u64)
+    let eb2 = int((cast[uint64](epochBase) shr 32) and 0xFFFF'u64)
+    let eb3 = int((cast[uint64](epochBase) shr 48) and 0xFFFF'u64)
+    let sb0 = int(cast[uint64](slowAddr) and 0xFFFF'u64)
+    let sb1 = int((cast[uint64](slowAddr) shr 16) and 0xFFFF'u64)
+    let sb2 = int((cast[uint64](slowAddr) shr 32) and 0xFFFF'u64)
+    let sb3 = int((cast[uint64](slowAddr) shr 48) and 0xFFFF'u64)
+    let kk0 = int(kinds and 0xFFFF)
+    dynasm a:
+      arch aarch64
+      # Same shape as x64: pop key (x9) and slot (x10); the key must
+      # be a raw int, the container a live array object, then the
+      # IntOnly lane loads the payload directly.
+      ldr x9, [sp], 16
+      ldr x10, [sp], 16
+      lsr x11, x9, 32
+      cbnz x11, fwd(slowLbl)
+      `and` x12, x10, jitRingMask
+      lsl x12, x12, 3
+      movz x13, rb0
+      movk x13, rb1, lsl, 16
+      movk x13, rb2, lsl, 32
+      movk x13, rb3, lsl, 48
+      add x13, x13, x12
+      ldr x14, [x13]
+      lsr x12, x12, 1
+      movz x13, eb0
+      movk x13, eb1, lsl, 16
+      movk x13, eb2, lsl, 32
+      movk x13, eb3, lsl, 48
+      add x13, x13, x12
+      ldr w15, [x13]
+      lsr x11, x10, 32
+      cbz x11, fwd(slowLbl)
+      cmp w15, w11
+      b.ne fwd(slowLbl)
+      ldr x13, [x14]
+      cmp x13, tyArrayObject
+      b.ne fwd(slowLbl)
+      ldr x13, [x14, offValObj]
+      cbz x13, fwd(slowLbl)
+      ldr w14, [x13]
+      `and` w14, w14, 0xFF
+      cbnz w14, fwd(slowLbl)
+      ldr x14, [x13, offObjFields]
+      cmp x9, 0
+      b.lt fwd(slowLbl)
+      cmp x9, x14
+      b.ge fwd(slowLbl)
+      ldrb w11, [x13, offObjArrKind]
+      cmp w11, intOnlyK
+      b.ne fwd(slowLbl)
+      ldr x15, [x13, offObjFieldsPtr]
+      cbz x15, fwd(slowLbl)
+      lsl x14, x9, 4
+      add x14, x14, x15
+      add x14, x14, blockDataOff
+      ldr x11, [x14, offVsInt]
+      str x11, [sp, -16], pre
+      b fwd(doneLbl)
+    a.localLabel(slowLbl)
+    dynasm a:
+      arch aarch64
+      # Slow path: container in x0, key in x1, packed kinds in x2.
+      mov x0, x10
+      mov x1, x9
+      movz x2, kk0
+      movz x16, sb0
+      movk x16, sb1, lsl, 16
+      movk x16, sb2, lsl, 32
+      movk x16, sb3, lsl, 48
+      blr x16
+      str x0, [sp, -16], pre
+    a.localLabel(doneLbl)
+
 proc nsetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
   ## Indexed store `a[i] = v`: inline fast path when the compiler proves
   ## the stored value is int (raw slot stored with the int tag), slow
