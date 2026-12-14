@@ -2274,6 +2274,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
             inc(pcIdx)
             continue
           stackBottom = stack.len - p.paramCount
+          script = targetScript
           currentChunk = p.chunk
           let siteOpsTail = co.callSites[pcIdx].calleeOps
           cached = if siteOpsTail != nil: siteOpsTail
@@ -2332,6 +2333,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           # path below: keep the stored frame, switch chunks).
           if methodBailFlag:
             methodBailFlag = false
+            script = targetScript
             currentChunk = p.chunk
             let siteOpsB = co.callSites[pcIdx].calleeOps
             cached = if siteOpsB != nil: siteOpsB
@@ -2376,6 +2378,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
             span(" procId=" & $procId & " name=" & p.name & " paramCount=" & $p.paramCount)) 
         case p.kind
         of pkNative:
+          script = targetScript
           currentChunk = p.chunk
           let siteOps = co.callSites[pcIdx].calleeOps
           cached = if siteOps != nil: siteOps
@@ -2434,6 +2437,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         stackBottom = stack.len - p.paramCount
         case p.kind
         of pkNative:
+          script = targetScript
           currentChunk = p.chunk
           cached = vm.getCachedOps(currentChunk)
           co = cached
@@ -2462,6 +2466,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
               if cbProc.kind == pkNative:
                 storeFrame()
                 stackBottom = stack.len - cbProc.paramCount
+                script = cbScript
                 currentChunk = cbProc.chunk
                 cached = vm.getCachedOps(currentChunk)
                 co = cached
