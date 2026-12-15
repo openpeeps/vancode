@@ -25,18 +25,6 @@ import std/[macros, options, os, hashes,
 
 import ./[ast, chunk, errors, sym, value, resolver, policy, manager]
 import pkg/voodoo/extensibles
-when defined(wasm):
-  # No filesystem, child processes or network in the browser playground:
-  # the legacy Packager distribution layer is unavailable. A minimal
-  # shape keeps the legacy pkgr field compiling; lookups report missing.
-  type
-    Packager*[C] = ref object
-      disabled*: bool
-  proc hasPackage*[C](pkgr: Packager[C], pkgName: string): bool = false
-  proc getModulePath*[C](pkgr: Packager[C], pkgName, path: string): string = ""
-else:
-  import ../manager/packager
-import ../manager/configurator
 
 var globalTypeCounter* {.global.}: int = 0
 
@@ -121,8 +109,6 @@ type
       ## between codegen instances to maintain a consistent cache of resolved files.
     manager*: ModuleManager
       ## shared module manager (hash-keyed LRU + flysystem). Replaces Packager.
-    pkgr*: Packager[PackageConfig]
-      # deprecated shim — keep for tim compat, will be removed
     parserCallback*: ParserCallback
       ## a callback used to parse custom nodes
     stdlibs: StandardLibrary
@@ -293,14 +279,6 @@ when defined(vancodeGradualTypes):
     gen.caseSensitive = v
     gen
 
-proc initCodeGenLegacy*(script: Script, module: Module, chunk: Chunk,
-        kind = gkToplevel, ctxAllocator: ContextAllocator = nil,
-        pkgr: Packager[PackageConfig] = nil,
-        parserCallback: ParserCallback = nil,
-        policy: CompilationPolicy = CompilationPolicy()): CodeGen =
-  result = initCodeGen(script, module, chunk, kind, ctxAllocator, nil, parserCallback, policy)
-  result.pkgr = pkgr
-
 proc clone(gen: CodeGen, kind: GenKind): CodeGen =
   # Clone a code generator, using a different kind for the new one.
   result = CodeGen(
@@ -308,7 +286,7 @@ proc clone(gen: CodeGen, kind: GenKind): CodeGen =
     scopes: gen.scopes, flowBlocks: gen.flowBlocks,
     ctxAllocator: gen.ctxAllocator, context: gen.context,
     includeBasePath: gen.includeBasePath,
-    resolver: gen.resolver, manager: gen.manager, pkgr: gen.pkgr,
+    resolver: gen.resolver, manager: gen.manager,
     parserCallback: gen.parserCallback, stdlibs: gen.stdlibs,
     policy: gen.policy, counter: gen.counter,
     triggerFromPath: gen.triggerFromPath,
@@ -4426,17 +4404,6 @@ proc genImport*(node: Node) {.codegen.} =
           path = resolved.get()
         else:
           pathNode.error(ErrImportError % pathNode.stringVal)
-      elif gen.pkgr != nil:
-        # legacy Packager path
-        let pkgPath = pathNode.stringVal.split("/")
-        if gen.pkgr.hasPackage(pkgPath[1]):
-          let filePath = if pkgPath.len > 2:
-            pkgPath[2..^1].join("/")
-          else:
-            pkgPath[1..^1].join("/")
-          path = gen.pkgr.getModulePath(pkgPath[1], filePath)
-        else:
-          pathNode.error(ErrImportError % pkgPath[1])
       else:
         pathNode.error(ErrImportError % pathNode.stringVal & " (pkg resolver not configured)")
     elif pathNode.stringVal.startsWith("std/"):
@@ -4830,14 +4797,3 @@ proc initCompiler*(script: Script, module: Module,
   result.stdlibs = stdlibs
   result.parserCallback = parserCallback
   result.stdlibLoader = stdlibLoader
-
-proc initCompilerLegacy*(script: Script, module: Module,
-          chunk: Chunk, pkgr: Packager[PackageConfig] = nil,
-          stdlibs: StandardLibrary,
-          parserCallback: ParserCallback = nil,
-          triggerFromPath: Option[string] = none(string),
-          policy: CompilationPolicy = CompilationPolicy(),
-          stdlibLoader: StdlibLoader = nil
-  ): CodeGen =
-  result = initCompiler(script, module, chunk, nil, stdlibs, parserCallback, triggerFromPath, policy, stdlibLoader)
-  result.pkgr = pkgr
