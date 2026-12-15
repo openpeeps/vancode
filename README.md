@@ -94,6 +94,34 @@ discard vmInstance.interpret(script, mainChunk)
 
 👉 Check the [examples/calculator.nim](https://github.com/openpeeps/vancode/blob/main/examples/calculator.nim) for a more complete REPL implementation of the calculator example.
 
+### MiniScript example
+
+A tiny scripting language built on the same embedder pipeline: lex + parse a small language into VanCode AST nodes, generate bytecode, expose host builtins through `addProc` FFI, and run it in the VM.
+
+```text
+let name = "Ada"
+print "Hello, " & name   # & concatenates strings
+print len(name)          # host builtin -> 3
+let total = 0
+let i = 1
+while i <= 10 {
+  total = total + i
+  i = i + 1
+}
+if total == 55 {
+  print "1+...+10 = 55, math checks out"
+} else {
+  print "hmm, unexpected"
+}
+```
+
+```sh
+nim c -r examples/miniscript.nim                 # runs the embedded demo
+nim c -r examples/miniscript.nim examples/fizzbuzz.ms
+```
+
+👉 Check the [examples/miniscript.nim](https://github.com/openpeeps/vancode/blob/main/examples/miniscript.nim) for the lexer, parser, AST lowering, FFI builtins (`print`, `len`) and CLI, plus the [examples/fizzbuzz.ms](https://github.com/openpeeps/vancode/blob/main/examples/fizzbuzz.ms) sample script.
+
 ## What's included
 
 ### Codegen prebuilt operations
