@@ -10,7 +10,7 @@
 #          Made by Humans from OpenPeeps
 #          https://github.com/openpeeps/vancode
 
-import std/[strutils, unicode]
+import std/[strutils, unicode, math]
 import pkg/openparser/json
 
 ## This module defines the Value type, which represents a value in the
@@ -329,6 +329,39 @@ proc initValue*(v: JsonNode): Value =
   result = Value(typeId: tyJsonStorage)
   result.jsonVal = v
 
+proc jsonOfValue*(v: Value): JsonNode =
+  ## Converts a runtime value to a JSON node (for `opcSetJ` stores):
+  ## nil/unknown shapes become null; containers convert recursively;
+  ## a stored JSON node is shared, not copied.
+  if v == nil:
+    return newJNull()
+  case v.typeId
+  of tyNil:
+    result = newJNull()
+  of tyBool:
+    result = newJBool(v.boolVal)
+  of tyInt:
+    result = newJInt(v.intVal)
+  of tyFloat:
+    result = newJFloat(v.floatVal)
+  of tyString:
+    result = newJString(if v.stringVal == nil: "" else: v.stringVal[])
+  of tyJsonStorage:
+    result = if v.jsonVal == nil: newJNull() else: v.jsonVal
+  of tyArrayObject:
+    result = newJArray()
+    if v.objectVal != nil:
+      for i in 0 ..< v.objectVal.fields.len:
+        result.add(jsonOfValue(v.objectVal.fields[i].toValue()))
+  of tyObjectStorage:
+    result = newJObject()
+    if v.objectVal != nil:
+      for i, k in v.objectVal.keys.pairs:
+        if i < v.objectVal.fields.len:
+          result[k] = jsonOfValue(v.objectVal.fields[i].toValue())
+  else:
+    result = newJNull()
+
 proc initValue*(nptr: pointer, tag: string): Value =
   ## Initializes a pointer value.
   result = Value(typeId: tyPointer)
@@ -467,3 +500,186 @@ type
     getOutput*: proc (vmPtr: pointer): Value {.nimcall.}
       ## Host-provided main-chunk result accessor (the JIT cannot see
       ## interpret()'s `result` local). Nil = main-JIT stays disabled.
+
+proc dynArrayPos*(idx: Value): tuple[ok: bool, n: int64] =
+  ## Normalize a subscript to an array position: ints directly,
+  ## integral floats that fit, and canonical numeric strings
+  ## (`a["0"]`). Anything else is not a position.
+  if idx == nil:
+    return (false, 0)
+  case idx.typeId
+  of tyInt:
+    result = (true, idx.intVal)
+  of tyFloat:
+    if idx.floatVal == trunc(idx.floatVal) and
+        abs(idx.floatVal) < 9223372036854775807.0:
+      result = (true, idx.floatVal.int64)
+    else:
+      result = (false, 0)
+  of tyString:
+    result = (false, 0)
+    if idx.stringVal != nil:
+      let s = idx.stringVal[]
+      if s.len > 0 and s.len <= 18:
+        try:
+          let n = parseBiggestInt(s)
+          if $n == s:
+            result = (true, n)
+        except ValueError:
+          discard
+  else:
+    result = (false, 0)
+
+proc dynObjectKey*(idx: Value): tuple[ok: bool, key: string] =
+  ## Normalize a subscript to an object key: ints stringify, integral
+  ## floats stringify as ints, strings pass through.
+  if idx == nil:
+    return (false, "")
+  case idx.typeId
+  of tyInt:
+    result = (true, $idx.intVal)
+  of tyFloat:
+    if idx.floatVal == trunc(idx.floatVal) and
+        abs(idx.floatVal) < 9223372036854775807.0:
+      result = (true, $idx.floatVal.int64)
+    else:
+      result = (false, "")
+  of tyString:
+    if idx.stringVal == nil: result = (false, "")
+    else: result = (true, idx.stringVal[])
+  else:
+    result = (false, "")
+
+proc dynGetProp*(recv, key: Value): Value =
+  ## Dynamic nil-safe property read (`opcGetDyn`): nil base or miss
+  ## yields nil, never raises. Arrays take int/integral-float/
+  ## canonical-numeric-string positions (out of range -> nil);
+  ## objects take int/stringified keys; strings index by rune;
+  ## parsed JSON reads either shape. `length` synthesizes the rune or
+  ## element count on arrays, strings, and JSON arrays (stored fields
+  ## otherwise win, so expandos keep working).
+  if recv == nil:
+    return nil
+  case recv.typeId
+  of tyArrayObject:
+    if recv.objectVal == nil:
+      return nil
+    if key != nil and key.typeId == tyString and key.stringVal != nil and
+        key.stringVal[] == "length":
+      return initValue(recv.objectVal.fields.len.int64)
+    let (ok, n) = dynArrayPos(key)
+    if ok and n >= 0 and n < recv.objectVal.fields.len.int64:
+      return recv.objectVal.fields[n.int].toValue()
+    return nil
+  of tyObjectStorage:
+    if recv.objectVal == nil:
+      return nil
+    let (ok, k) = dynObjectKey(key)
+    if not ok:
+      return nil
+    for i, kk in recv.objectVal.keys.pairs:
+      if kk == k and i < recv.objectVal.fields.len:
+        return recv.objectVal.fields[i].toValue()
+    return nil
+  of tyString:
+    if recv.stringVal == nil:
+      return nil
+    if key != nil and key.typeId == tyString and key.stringVal != nil and
+        key.stringVal[] == "length":
+      return initValue(strRuneLen(recv))
+    let (ok, n) = dynArrayPos(key)
+    if not ok or n < 0:
+      return nil
+    let meta = strMeta(recv)
+    if meta.ascii:
+      if n < recv.stringVal[].len.int64:
+        return initValue($recv.stringVal[][n.int])
+      return nil
+    var pos = 0'i64
+    for r in recv.stringVal[].runes():
+      if pos == n:
+        return initValue($r)
+      inc pos
+    return nil
+  of tyJsonStorage:
+    if recv.jsonVal == nil:
+      return nil
+    if recv.jsonVal.kind == JArray:
+      if key != nil and key.typeId == tyString and key.stringVal != nil and
+          key.stringVal[] == "length":
+        return initValue(recv.jsonVal.len.int64)
+      let (ok, n) = dynArrayPos(key)
+      if ok and n >= 0 and n < recv.jsonVal.len:
+        let jv = recv.jsonVal[n.int]
+        return if jv == nil: nil else: initValue(jv)
+      return nil
+    elif recv.jsonVal.kind == JObject:
+      let (ok, k) = dynObjectKey(key)
+      if not ok:
+        return nil
+      for kk, vv in recv.jsonVal.pairs:
+        if kk == k:
+          return if vv == nil: nil else: initValue(vv)
+      return nil
+    else:
+      return nil
+  else:
+    return nil
+
+proc dynSetProp*(recv, key, val: Value): Value =
+  ## Dynamic property store (`opcSetDyn`): pops value + key + receiver,
+  ## pushes the stored value (JS assignment completes with it). Nil base
+  ## throws (JS TypeError); arrays grow with nil holes (4M cap, like the
+  ## old host `optSet`); objects add/replace by name; `length` on arrays
+  ## truncates/extends (invalid lengths throw); strings and parsed JSON
+  ## are immutable no-ops (like the old host path).
+  if recv == nil or recv.typeId == tyNil:
+    raise newException(FieldDefect, "opcSetDyn on nil base")
+  case recv.typeId
+  of tyArrayObject:
+    if recv.objectVal == nil:
+      raise newException(FieldDefect, "opcSetDyn on nil base")
+    if key != nil and key.typeId == tyString and key.stringVal != nil and
+        key.stringVal[] == "length":
+      let (ok, n) = dynArrayPos(val)
+      if not ok or n < 0:
+        raise newException(FieldDefect, "opcSetDyn: invalid array length")
+      if n > 4_000_000:
+        raise newException(CatchableError, "array index too large")
+      if n.int < recv.objectVal.fields.len:
+        recv.objectVal.fields.setLen(n.int)
+      elif n.int > recv.objectVal.fields.len:
+        while recv.objectVal.fields.len < n.int:
+          recv.objectVal.fields.add(ValueStorage(typeId: tyNil))
+        arrNoteStore(recv.objectVal, tyNil)
+      return val
+    let (ok, n) = dynArrayPos(key)
+    if not ok or n < 0:
+      return val
+    if n > 4_000_000:
+      raise newException(CatchableError, "array index too large")
+    let oldLen = recv.objectVal.fields.len
+    while recv.objectVal.fields.len <= n.int:
+      recv.objectVal.fields.add(ValueStorage(typeId: tyNil))
+    if n.int > oldLen:
+      arrNoteStore(recv.objectVal, tyNil)
+    recv.objectVal.fields[n.int] = val.toStorage()
+    arrNoteStore(recv.objectVal, if val == nil: tyNil else: val.typeId)
+    return val
+  of tyObjectStorage:
+    if recv.objectVal == nil or key == nil:
+      return val
+    let (ok, k) = dynObjectKey(key)
+    if not ok:
+      return val
+    for i, kk in recv.objectVal.keys.pairs:
+      if kk == k and i < recv.objectVal.fields.len:
+        recv.objectVal.fields[i] = val.toStorage()
+        arrNoteStore(recv.objectVal, if val == nil: tyNil else: val.typeId)
+        return val
+    recv.objectVal.keys.add(k)
+    recv.objectVal.fields.add(val.toStorage())
+    arrNoteStore(recv.objectVal, if val == nil: tyNil else: val.typeId)
+    return val
+  else:
+    return val

@@ -7,7 +7,8 @@ when defined(vancodeJitNim):
   import ../src/vancode/interpreter/jit/jit as jitmod
 
 # Regression tests for the compile-time feature flags
-# `features.vancode.dynGetField` and `features.vancode.disableUFCS`.
+# `features.vancode.dynGetField`, `features.vancode.disableUFCS` and
+# `features.vancode.discardAny`.
 # `clue test` cannot pass `--features`, so these assert both sides:
 # legacy behavior by default, flag behavior when compiled with
 # `-d:features.vancode.<flag>` (plus `-d:vancodeGradualTypes`) via
@@ -46,6 +47,17 @@ proc runMain(nodes: seq[Node]): Value =
   when defined(vancodeJitNim):
     vm.installJit()
   vm.prewarmScriptOps(e.script)
+  vm.interpret(e.script, e.chunk)
+
+proc runFileMode(nodes: seq[Node]): Value =
+  ## File-mode runner (`carne run` shape, completions discarded): the
+  ## only mode where a leaked statement value surfaces as the result.
+  let e = newEnv("dynflags")
+  e.gen.allowExprResult = false
+  let ast = Ast(sourcePath: "dynflags", nodes: nodes)
+  e.gen.genScript(ast, none(string))
+  let prefs = VMPreferences(enableHotCodeDetection: false)
+  let vm = newVirtualMachine(prefs)
   vm.interpret(e.script, e.chunk)
 
 suite "compile-time feature flags (dynGetField / disableUFCS)":
@@ -103,3 +115,69 @@ suite "compile-time feature flags (dynGetField / disableUFCS)":
         check resBare.stringVal[] == "hi"
         check resCall.typeId == tyString
         check resCall.stringVal[] == "hi"
+
+  test "bare any-typed statements discard with discardAny, leak without":
+    when not defined(vancodeGradualTypes):
+      skip()
+    else:
+      let obj = newTree(nkObjectStorage, newTree(nkColon, newIdent("a"), newIntLit(1)))
+      # A direct call to an `any`-returning proc as a bare statement (the
+      # same shape as dynamic dispatch: statically `any`, value pushed).
+      let res = runFileMode(@[
+        mkVar("o", "any", obj),
+        newTree(nkCall, newIdent("sysGetField"), newIdent("o"),
+          newStringLit("a"))])
+      when defined(features.vancode.discardAny):
+        check res.typeId == tyNil
+      else:
+        check res.typeId == tyInt
+        check res.intVal == 1
+
+  test "unknown field stores via SetDyn with dynSetField, dropped without":
+    when not defined(vancodeGradualTypes):
+      skip()
+    else:
+      let obj = newTree(nkObjectStorage, newTree(nkColon, newIdent("a"), newIntLit(1)))
+      # `o.b = 2` on a statically-known object with an unknown key, then
+      # read it back through a dynamic bracket (always `opcGetDyn` in
+      # gradual mode, with or without the flag).
+      let res = runMain(@[
+        mkVar("o", "", obj),
+        newTree(nkInfix, newIdent("="),
+          newTree(nkDot, newIdent("o"), newIdent("b")), newIntLit(2)),
+        newTree(nkBracket, newIdent("o"), newStringLit("b"))])
+      when defined(features.vancode.dynSetField):
+        check res != nil and res.typeId == tyInt and res.intVal == 2
+      else:
+        check res == nil or res.typeId == tyNil
+
+  test "array growth stores via SetDyn with dynSetField":
+    when not defined(vancodeGradualTypes):
+      skip()
+    else:
+      var lit = newTree(nkArray)
+      lit.add(newIntLit(10))
+      let res = runMain(@[
+        mkVar("a", "", lit),
+        newTree(nkInfix, newIdent("="),
+          newTree(nkBracket, newIdent("a"), newIntLit(2)), newIntLit(30)),
+        newTree(nkBracket, newIdent("a"), newStringLit("length"))])
+      when defined(features.vancode.dynSetField):
+        check res != nil and res.typeId == tyInt and res.intVal == 3
+      else:
+        # Legacy `opcSetI` cannot grow: the out-of-range store is a
+        # shape-dependent defect there, so only the flag side pins a
+        # value (the frontend suites pin it exactly).
+        check true
+
+  test "undeclared reads throw with strictUndeclared, degrade without":
+    when not defined(vancodeGradualTypes):
+      skip()
+    else:
+      when defined(features.vancode.strictUndeclared):
+        expect(CodeGenError):
+          discard runMain(@[newIdent("nope")])
+        expect(CodeGenError):
+          discard runMain(@[newTree(nkCall, newIdent("nope"))])
+      else:
+        check runMain(@[newIdent("nope")]) == nil

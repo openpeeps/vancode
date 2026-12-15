@@ -19,7 +19,7 @@
 ## the VanCode framework.
 
 import std/[strutils, tables, critbits, algorithm,
-          json, options, hashes, sysatomics, math]
+          json, options, hashes, sysatomics, math, unicode]
 when not defined(wasm):
   import std/dynlib
 
@@ -247,6 +247,177 @@ proc newVirtualMachine*(prefs: VMPreferences): Vm =
   ## Create a new VM instance with optional preferences. If preferences are not
   ## provided, defaults will be used.
   result = VM(preferences: prefs, traceCache: newTraceCache())
+
+when defined(vancodeP0Profile):
+  ## P0 value-range profiler (JSC-lite spec phase). Gated, zero effect
+  ## when off. Aggregates per-PC intermediate value ranges, safe-int
+  ## violations, -0/non-finite counts, and per-loop-header live sets +
+  ## body effect verdicts. Dumped via exit proc to /tmp/p0profile.txt
+  ## and /tmp/p0loops.txt. Temporary: removed before any P1 emitter.
+  import std/exitprocs
+  const P0SafeMax* = 9007199254740991.0
+    ## 2^53-1: float64 represents integers exactly only within +-this.
+  type P0Entry* = object
+    total*: int
+    intCount*: int
+    floatCount*: int
+    otherCount*: int
+    intMin*: int64
+    intMax*: int64
+    hasInt*: bool
+    floatMin*: float64
+    floatMax*: float64
+    hasFloat*: bool
+    safeViol*: int
+    negZero*: int
+    nonFinite*: int
+  type P0Loop* = object
+    hits*: int
+    maxDepth*: int
+    sigs*: seq[string]
+    sigExtra*: int
+    bodyVerdict*: string
+    bodyDone*: bool
+  var p0Table* {.global.}: Table[string, P0Entry]
+  var p0Loops* {.global.}: Table[string, P0Loop]
+  proc p0SafeF(x: float64): bool =
+    if x != x: return false
+    if x == Inf or x == -Inf: return false
+    if abs(x) > P0SafeMax: return false
+    if trunc(x) != x: return false
+    true
+  proc p0KindChar(v: Value): char =
+    if v == nil: return 'N'
+    case v.typeId
+    of tyInt: 'I'
+    of tyFloat: 'F'
+    of tyBool: 'B'
+    else: 'O'
+  proc p0RecordF(key: string, x: float64) =
+    try:
+      var e = p0Table.getOrDefault(key)
+      inc e.total
+      inc e.floatCount
+      if not e.hasFloat: e.floatMin = x; e.floatMax = x; e.hasFloat = true
+      else:
+        if x < e.floatMin: e.floatMin = x
+        if x > e.floatMax: e.floatMax = x
+      if x == 0.0 and (1.0 / x) == -Inf: inc e.negZero
+      if x != x or x == Inf or x == -Inf: inc e.nonFinite
+      elif not p0SafeF(x): inc e.safeViol
+      p0Table[key] = e
+    except CatchableError: discard
+  proc p0RecordI(key: string, v: int64) =
+    try:
+      var e = p0Table.getOrDefault(key)
+      inc e.total
+      inc e.intCount
+      if not e.hasInt: e.intMin = v; e.intMax = v; e.hasInt = true
+      else:
+        if v < e.intMin: e.intMin = v
+        if v > e.intMax: e.intMax = v
+      if abs(v.float) > P0SafeMax: inc e.safeViol
+      p0Table[key] = e
+    except CatchableError: discard
+  proc p0RecordO(key: string) =
+    try:
+      var e = p0Table.getOrDefault(key)
+      inc e.total
+      inc e.otherCount
+      p0Table[key] = e
+    except CatchableError: discard
+  proc p0ScanBody(co: CachedOps, tgt, jumpPc: int): string =
+    ## One-off body inventory for a loop [tgt..jumpPc]: opcode histogram
+    ## plus call targets and an effect verdict. Runs once per loop (on a
+    ## late hit, so call sites are resolved). Never raises.
+    try:
+      var hist = initTable[string, int]()
+      var calls: seq[string] = @[]
+      var effects: seq[string] = @[]
+      for pc in tgt .. jumpPc:
+        if pc < 0 or pc >= co.opcodes.len: continue
+        let oname = $co.opcodes[pc]
+        hist.mgetOrPut(oname, 0).inc
+        case co.opcodes[pc]
+        of opcSetF, opcSetI, opcSetJ, opcSetDyn, opcPopG, opcConstrObj, opcConstrArray,
+            opcThrow, opcImportModule, opcCreateCoro, opcCoroResume,
+            opcCoroYield:
+          if oname notin effects: effects.add(oname)
+        of opcCallD:
+          var cn = "unresolved"
+          if pc < co.callSites.len and co.callSites[pc].resolved and
+              co.callSites[pc].targetProc != nil:
+            cn = co.callSites[pc].targetProc.name
+          if cn notin calls: calls.add("D:" & cn)
+        of opcCallI:
+          if "I:indirect" notin calls: calls.add("I:indirect")
+        else: discard
+      var hs: seq[string] = @[]
+      for k in hist.keys: hs.add(k & "=" & $hist[k])
+      sort(hs)
+      result = "ops[" & hs.join(",") & "] calls[" & calls.join(",") & "]"
+      if effects.len > 0:
+        result &= " EFFECTS[" & effects.join(",") & "]"
+      else:
+        result &= " EFFECTFREE-otherwise"
+    except CatchableError:
+      result = "scan-failed"
+  proc p0RecordLoop(cid: int, tgt, jumpPc, depth: int, sig: string,
+      co: CachedOps): string =
+    ## Returns a body verdict string only on the scan hit (100th), else "".
+    ## Never raises; all failures yield "".
+    try:
+      let key = "c" & $cid & "@" & $tgt & "<-" & $jumpPc
+      var e = p0Loops.getOrDefault(key)
+      inc e.hits
+      if depth > e.maxDepth: e.maxDepth = depth
+      if e.sigs.len < 8:
+        if sig notin e.sigs: e.sigs.add(sig)
+      else:
+        if sig notin e.sigs: inc e.sigExtra
+      result = ""
+      if not e.bodyDone and e.hits >= 100:
+        result = p0ScanBody(co, tgt, jumpPc)
+        e.bodyVerdict = result
+        e.bodyDone = true
+      p0Loops[key] = e
+    except CatchableError:
+      result = ""
+  proc p0Dump() =
+    try:
+      if p0Table.len > 0:
+        var keys: seq[string] = @[]
+        for k in p0Table.keys: keys.add(k)
+        sort(keys)
+        var f = open("/tmp/p0profile.txt", fmWrite)
+        for k in keys:
+          let e = p0Table[k]
+          f.writeLine(k & " total=" & $e.total &
+            " int=" & $e.intCount &
+            (if e.hasInt: " [" & $e.intMin & ".." & $e.intMax & "]" else: "") &
+            " float=" & $e.floatCount &
+            (if e.hasFloat: " [" & $e.floatMin & ".." & $e.floatMax & "]"
+              else: "") &
+            " other=" & $e.otherCount &
+            " safeViol=" & $e.safeViol & " negZero=" & $e.negZero &
+            " nonFinite=" & $e.nonFinite)
+        f.close()
+      if p0Loops.len > 0:
+        var lkeys: seq[string] = @[]
+        for k in p0Loops.keys: lkeys.add(k)
+        sort(lkeys)
+        var g = open("/tmp/p0loops.txt", fmWrite)
+        for k in lkeys:
+          let e = p0Loops[k]
+          g.writeLine(k &
+            " hits=" & $e.hits & " maxDepth=" & $e.maxDepth &
+            " sigs=" & $e.sigs & " extra=" & $e.sigExtra &
+            " body=" & e.bodyVerdict)
+        g.close()
+      stderr.writeLine("[p0] dumped " & $p0Table.len & " value sites, " &
+        $p0Loops.len & " loops")
+    except CatchableError: discard
+  addExitProc(p0Dump)
 
 proc `{}`[T](x: seq[T], i: int): ptr UncheckedArray[T] =
   result = cast[ptr UncheckedArray[T]](x[i].unsafeAddr)
@@ -1143,6 +1314,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                        opcInvB, opcDiscard,
                        opcGetI, opcSetI,
                        opcGetF, opcSetF,
+                       opcGetDyn, opcSetDyn,
                        opcJumpFwd, opcJumpFwdF, opcJumpFwdT, opcJumpBack,
                        opcCallD, opcReturnVal, opcReturnVoid, opcHalt,
                        opcNoop}:
@@ -1328,7 +1500,54 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         else: discard
         stack.push(initValue(jsonValue))
       of opcSetJ:
-        discard # TODO
+        # JSON element/field store: pops value, key, receiver (mirrors
+        # `opcGetJ`'s pop/pop/push shape, minus the push). Objects add
+        # or replace string keys; arrays set in-bounds integer
+        # positions. Anything else (non-JSON receiver, out-of-range,
+        # invalid key) raises, like the unchecked SetI/SetF lanes.
+        if stack.len < 3:
+          raise newException(IndexDefect, "stack underflow in opcSetJ")
+        let valS = stack.pop()
+        let keyS = stack.pop()
+        let recvS = stack.pop()
+        if recvS == nil or recvS.typeId != tyJsonStorage or
+            recvS.jsonVal == nil:
+          raise newException(FieldDefect, "opcSetJ on non-JSON value")
+        let jv = recvS.jsonVal
+        if jv.kind == JObject:
+          let (ok, k) = dynObjectKey(keyS)
+          if not ok:
+            raise newException(FieldDefect, "opcSetJ: invalid object key")
+          jv[k] = jsonOfValue(valS)
+        elif jv.kind == JArray:
+          let (ok, n) = dynArrayPos(keyS)
+          if not ok or n < 0 or n >= jv.len:
+            raise newException(IndexDefect,
+              "opcSetJ: array index out of range")
+          jv.elems[n.int] = jsonOfValue(valS)
+        else:
+          raise newException(FieldDefect, "opcSetJ on non-container JSON")
+      of opcGetDyn:
+        # Dynamic nil-safe property read: pops key + receiver, pushes
+        # the value or nil on miss (nil base, unknown key, out of
+        # range). Stack-imbalanced callers cannot occur: codegen always
+        # evaluates exactly two operands before emitting this.
+        if stack.len < 2:
+          raise newException(IndexDefect, "stack underflow in opcGetDyn")
+        let keyD = stack.pop()
+        let recvD = stack.pop()
+        stack.push(dynGetProp(recvD, keyD))
+      of opcSetDyn:
+        # Dynamic property store (Carne-only, flag-gated at codegen):
+        # pops value + key + receiver, pushes the stored value (JS
+        # assignment completes with it). Nil base throws, like a
+        # TypeError; immutable shapes are silent no-ops.
+        if stack.len < 3:
+          raise newException(IndexDefect, "stack underflow in opcSetDyn")
+        let valS = stack.pop()
+        let keyS = stack.pop()
+        let recvS = stack.pop()
+        stack.push(dynSetProp(recvS, keyS, valS))
       #
       # Discard
       #
@@ -1350,6 +1569,9 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           raise newException(IndexDefect, "stack underflow in opcNegI")
         let sNegI = cast[ptr UncheckedArray[Value]](addr stack[0])
         stack[stack.len - 1] = initValue(-sNegI[stack.len - 1].intVal)
+        when defined(vancodeP0Profile):
+          p0RecordI("c" & $currentChunk.id & "@" & $pcIdx & ":" & $oc,
+            stack[stack.len - 1].intVal)
       of opcAddI, opcSubI, opcMultI, opcDivI, opcModI:
         if stack.len < 2:
           raise newException(IndexDefect, "stack underflow in int arithmetic")
@@ -1364,6 +1586,8 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           of opcDivI: aAI div bAI
           of opcModI: aAI mod bAI
           else: 0
+        when defined(vancodeP0Profile):
+          p0RecordI("c" & $currentChunk.id & "@" & $pcIdx & ":" & $oc, rAI)
         # Operands fully consumed into locals before any store, so
         # div-by-zero/overflow leave the stack untouched, as before.
         stack[nAI - 2] = initValue(rAI)
@@ -1373,6 +1597,9 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           raise newException(IndexDefect, "stack underflow in opcNegF")
         let sNegF = cast[ptr UncheckedArray[Value]](addr stack[0])
         stack[stack.len - 1] = initValue(-sNegF[stack.len - 1].floatVal)
+        when defined(vancodeP0Profile):
+          p0RecordF("c" & $currentChunk.id & "@" & $pcIdx & ":" & $oc,
+            stack[stack.len - 1].floatVal)
       of opcAddF, opcSubF, opcMultF, opcDivF:
         if stack.len < 2:
           raise newException(IndexDefect, "stack underflow in float arithmetic")
@@ -1388,6 +1615,9 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           of opcMultF: av * bv
           of opcDivF: av / bv
           else: 0.0
+        when defined(vancodeP0Profile):
+          p0RecordF("c" & $currentChunk.id & "@" & $pcIdx & ":" & $oc &
+            ":a" & $p0KindChar(aAF) & "b" & $p0KindChar(bAF), rAF)
         stack[nAF - 2] = initValue(rAF)
         stack.setLen(nAF - 1)
       #
@@ -1424,6 +1654,10 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           raise newException(IndexDefect, "stack underflow in opcEqI")
         let sEqI = cast[ptr UncheckedArray[Value]](addr stack[0])
         let nEqI = stack.len
+        when defined(vancodeP0Profile):
+          let p0kEqI = "c" & $currentChunk.id & "@" & $pcIdx & ":" & $oc
+          p0RecordI(p0kEqI & ":a", sEqI[nEqI - 2].intVal)
+          p0RecordI(p0kEqI & ":b", sEqI[nEqI - 1].intVal)
         let rEqI = sEqI[nEqI - 2].intVal == sEqI[nEqI - 1].intVal
         stack[nEqI - 2] = initValue(rEqI)
         stack.setLen(nEqI - 1)
@@ -1432,6 +1666,10 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           raise newException(IndexDefect, "stack underflow in opcLessI")
         let sLessI = cast[ptr UncheckedArray[Value]](addr stack[0])
         let nLessI = stack.len
+        when defined(vancodeP0Profile):
+          let p0kLessI = "c" & $currentChunk.id & "@" & $pcIdx & ":" & $oc
+          p0RecordI(p0kLessI & ":a", sLessI[nLessI - 2].intVal)
+          p0RecordI(p0kLessI & ":b", sLessI[nLessI - 1].intVal)
         let rLessI = sLessI[nLessI - 2].intVal < sLessI[nLessI - 1].intVal
         stack[nLessI - 2] = initValue(rLessI)
         stack.setLen(nLessI - 1)
@@ -1440,6 +1678,10 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           raise newException(IndexDefect, "stack underflow in opcGreaterI")
         let sGreaterI = cast[ptr UncheckedArray[Value]](addr stack[0])
         let nGreaterI = stack.len
+        when defined(vancodeP0Profile):
+          let p0kGreaterI = "c" & $currentChunk.id & "@" & $pcIdx & ":" & $oc
+          p0RecordI(p0kGreaterI & ":a", sGreaterI[nGreaterI - 2].intVal)
+          p0RecordI(p0kGreaterI & ":b", sGreaterI[nGreaterI - 1].intVal)
         let rGreaterI = sGreaterI[nGreaterI - 2].intVal > sGreaterI[nGreaterI - 1].intVal
         stack[nGreaterI - 2] = initValue(rGreaterI)
         stack.setLen(nGreaterI - 1)
@@ -1453,6 +1695,11 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         let
           av = if aCmpF.typeId == tyInt: aCmpF.intVal.float else: aCmpF.floatVal
           bv = if bCmpF.typeId == tyInt: bCmpF.intVal.float else: bCmpF.floatVal
+        when defined(vancodeP0Profile):
+          let p0kCmpF = "c" & $currentChunk.id & "@" & $pcIdx & ":" & $oc &
+            ":a" & $p0KindChar(aCmpF) & "b" & $p0KindChar(bCmpF)
+          p0RecordF(p0kCmpF & ":a", av)
+          p0RecordF(p0kCmpF & ":b", bv)
         let rCmpF = case oc
           of opcEqF: av == bv
           of opcLessF: av < bv
@@ -1534,6 +1781,13 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           # back-edge (bounded slice, zero effect on execution).
           vm.recordLoopKinds((hash(currentChunk), tgt), stack,
             stackBottom, stack.len - stackBottom)
+          when defined(vancodeP0Profile):
+            let p0depth = max(stack.len - stackBottom, 0)
+            var p0sig = ""
+            for i in 0 ..< min(p0depth, 16):
+              p0sig.add(p0KindChar(stack[stackBottom + i]))
+            discard p0RecordLoop(currentChunk.id, tgt, pcIdx, p0depth,
+              $p0depth & ":" & p0sig, co)
           when defined(vancodeJitNim):
             if traceState == tsIdle and vm.preferences.enableHotCodeDetection and vm.traceCache != nil and vm.traceCache.probe(tgt, cast[pointer](currentChunk)) == 1:
               let entry = vm.traceCache.get(tgt, cast[pointer](currentChunk))
@@ -2031,6 +2285,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
             inc(pcIdx)
             continue
           stackBottom = stack.len - p.paramCount
+          script = targetScript
           currentChunk = p.chunk
           let siteOpsTail = co.callSites[pcIdx].calleeOps
           cached = if siteOpsTail != nil: siteOpsTail
@@ -2084,6 +2339,19 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
             var flatArgs = newSeq[int64](needArgs)
             fillFlat(flatArgs)
             resultI = fn(addr flatArgs[0], p.paramCount)
+          # D2d P1 whole-proc bail: versioned dispatch saw a tagged seed.
+          # Fall back to interpreting the callee (same as the pkNative
+          # path below: keep the stored frame, switch chunks).
+          if methodBailFlag:
+            methodBailFlag = false
+            script = targetScript
+            currentChunk = p.chunk
+            let siteOpsB = co.callSites[pcIdx].calleeOps
+            cached = if siteOpsB != nil: siteOpsB
+                     else: vm.getCachedOps(currentChunk)
+            co = cached
+            pcIdx = 0
+            continue
           restoreFrame()
           if p.hasResult:
             if p.jitReturnBool:
@@ -2121,6 +2389,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
             span(" procId=" & $procId & " name=" & p.name & " paramCount=" & $p.paramCount)) 
         case p.kind
         of pkNative:
+          script = targetScript
           currentChunk = p.chunk
           let siteOps = co.callSites[pcIdx].calleeOps
           cached = if siteOps != nil: siteOps
@@ -2129,6 +2398,8 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           pcIdx = 0
           continue
         of pkForeign:
+          when defined(vancodeP0Profile):
+            let p0Fk = "c" & $currentChunk.id & "@" & $pcIdx & ":callD:" & p.name
           let callResult =
             if p.paramCount > 0:
               p.foreign(stack{^p.paramCount}, p.paramCount)
@@ -2137,6 +2408,13 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           restoreFrame() # after foreign call
           if p.hasResult:
             stack.push(callResult)
+            when defined(vancodeP0Profile):
+              if callResult != nil:
+                case callResult.typeId
+                of tyInt: p0RecordI(p0Fk, callResult.intVal)
+                of tyFloat: p0RecordF(p0Fk, callResult.floatVal)
+                else: p0RecordO(p0Fk)
+              else: p0RecordO(p0Fk)
           when defined(hayaVmWriteStackOps):
             if callResult != nil:
               echo "Foreign call result: ", callResult
@@ -2170,6 +2448,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         stackBottom = stack.len - p.paramCount
         case p.kind
         of pkNative:
+          script = targetScript
           currentChunk = p.chunk
           cached = vm.getCachedOps(currentChunk)
           co = cached
@@ -2198,6 +2477,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
               if cbProc.kind == pkNative:
                 storeFrame()
                 stackBottom = stack.len - cbProc.paramCount
+                script = cbScript
                 currentChunk = cbProc.chunk
                 cached = vm.getCachedOps(currentChunk)
                 co = cached
@@ -2270,6 +2550,10 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           let coro = vm.activeCoroutine
           coro.state = csCompleted
           restoreCoroActivation()
+        elif callStack.len == 0:
+          # Directly-interpreted proc chunk (nested interpret entry):
+          # no caller to restore, so complete with nil like opcReturnVal.
+          return Value(typeId: tyNil)
         else:
           restoreFrame()
         when defined(hayaVmWriteStackOps):

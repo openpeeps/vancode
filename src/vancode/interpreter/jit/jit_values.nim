@@ -333,6 +333,18 @@ proc jitTraceSideExitFlag*(): int64 {.cdecl, exportc.} =
   traceSideExitFlag = true
   result = 0
 
+var methodBailFlag* {.global.}: bool = false
+  ## D2d P1: set by versioned method loops when the dispatch probe sees a
+  ## tag-capable encoding (neither raw int nor genuine float bits). The
+  ## host entry points check and clear it after the native call and run
+  ## the whole proc via the interpreter instead — exact, whole-proc
+  ## fallback (no mid-frame resume).
+
+proc jitMethodBailFlag*(): int64 {.cdecl, exportc.} =
+  ## Niladic bridge for the method-loop bail stub. Never raises.
+  methodBailFlag = true
+  result = 0
+
 proc jitBoxSlot*(slot: int64, kind: int32): int64 {.cdecl, exportc.} =
   ## Force a slot to the tagged convention. Used by compiled procs whose
   ## declared return is `string`/`ref`/`any`: the interpreted caller and

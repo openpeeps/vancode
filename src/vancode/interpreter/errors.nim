@@ -43,7 +43,7 @@ const
   ErrShadowResult* = "variable shadows implicit 'result' variable"
   ErrLocalRedeclaration* = "'$1' is already declared in this scope"
   ErrGlobalRedeclaration* = "'$1' is already declared"
-  ErrUndefinedReference* = "undeclared identifier '$1'"
+  ErrUndefinedReference* = "undeclared identifier `$1`"
   ErrImmutableReassignment* = "immutable variable '$1' cannot be reassigned"
   ErrTypeMismatch* = "type mismatch: got <$1>, but expected <$2>"
   ErrTypeMismatchChoice* = "type mismatch: got <$1>, but expected one of:$2"

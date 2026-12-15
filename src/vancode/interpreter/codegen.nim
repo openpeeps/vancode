@@ -354,6 +354,7 @@ proc popVar(gen: CodeGen, name: Node)
 proc lookup(gen: CodeGen, symName: Node, quiet = false): Sym
 proc genScript*(program: Ast, includePath: Option[string], emitHalt: static bool = true) {.codegen.}
 proc genExpr*(node: Node, varUnwrap = true): Sym {.codegen.}
+proc genDynSetField(fieldName: string, value: Node): Sym {.codegen.}
 proc genBlock*(node: Node, isStmt: bool): Sym {.codegen.}
 proc genStmt*(node: Node) {.codegen.}
 proc genAwait*(node: Node): Sym {.codegen.}
@@ -363,6 +364,7 @@ proc genIterator*(node: Node, isInstantiation = false): Sym {.codegen.}
 proc genObject*(node: Node, isInstantiation = false): Sym {.codegen.}
 proc genObjectStorage*(node: Node, isInstantiation = false): Sym {.codegen.}
 proc genArray*(node: Node, isInstantiation = false): Sym {.codegen.}
+proc genTuple*(node: Node): Sym {.codegen.}
 proc genGetField*(node: Node): Sym {.codegen.}
 proc genTypeDef*(node: Node): Sym {.codegen.}
 proc genFor*(node: Node) {.codegen.}
@@ -781,6 +783,60 @@ proc lookupQualifiedType*(gen: CodeGen, symName: Node): Sym =
   gen.module.importedTypeByAlias(gen.normName(aliasNode.ident),
                                  gen.normName(nameNode.ident))
 
+proc lookupAliasModule*(gen: CodeGen, aliasNode: Node): Module =
+  ## The imported module bound to `import "x" as alias`, or nil.
+  ## A real variable with the same name shadows the alias, so callers
+  ## must check `varLookup` first and only use this when no value
+  ## binding exists.
+  if aliasNode == nil or aliasNode.kind != nkIdent: return nil
+  let alias = gen.normName(aliasNode.ident)
+  if not gen.module.importAlias(alias): return nil
+  var path = ""
+  for layer in gen.module.importedTypes:
+    if layer.alias == alias:
+      path = layer.path
+      break
+  if path.len == 0: return nil
+  if path in gen.module.modules:
+    return gen.module.modules[path]
+  nil
+
+proc lookupAliasProc*(gen: CodeGen, aliasNode, procNameNode: Node): Sym =
+  ## A proc exported by the module bound to `alias`, or nil.
+  ## Handles overload choices: returns the skChoice aggregating them,
+  ## so callers resolve via `findOverload` as usual.
+  if procNameNode == nil or procNameNode.kind != nkIdent: return nil
+  let imporMod = gen.lookupAliasModule(aliasNode)
+  if imporMod == nil: return nil
+  let pname = gen.normName(procNameNode.ident)
+  if pname in imporMod.functions:
+    return imporMod.functions[pname]
+  if pname in imporMod.exportFunctions:
+    return imporMod.exportFunctions[pname]
+  # Tables are keyed by canonical ident, but be lenient: linear scan
+  # covers any frontend that stored the raw spelling.
+  for k, v in imporMod.functions:
+    if gen.normName(k) == pname: return v
+  for k, v in imporMod.exportFunctions:
+    if gen.normName(k) == pname: return v
+  nil
+
+proc lookupAliasVar*(gen: CodeGen, aliasNode, varNameNode: Node): Sym =
+  ## A variable exported by the aliased module, or nil.
+  if varNameNode == nil or varNameNode.kind != nkIdent: return nil
+  let imporMod = gen.lookupAliasModule(aliasNode)
+  if imporMod == nil: return nil
+  let vname = gen.normName(varNameNode.ident)
+  if vname in imporMod.variables:
+    return imporMod.variables[vname]
+  if vname in imporMod.exportVariables:
+    return imporMod.exportVariables[vname]
+  for k, v in imporMod.variables:
+    if gen.normName(k) == vname: return v
+  for k, v in imporMod.exportVariables:
+    if gen.normName(k) == vname: return v
+  nil
+
 proc lookup(gen: CodeGen, symName: Node, quiet = false): Sym =
   # Look up the symbol with the given ``name``. If ``quiet`` is true,
   # an error will not be raised on undefined reference
@@ -858,12 +914,16 @@ proc lookup(gen: CodeGen, symName: Node, quiet = false): Sym =
 
   if result == nil:
     if not quiet:
-      if not gen.checkTypes:
-        # gradual mode: unknown names degrade to `any` so untyped
-        # languages can reference values the checker cannot see.
-        let anySym = gen.module.sym"any"
-        if anySym != nil:
-          return anySym
+      when not defined(features.vancode.strictUndeclared):
+        if not gen.checkTypes:
+          # gradual mode: unknown names degrade to `any` so untyped
+          # languages can reference values the checker cannot see.
+          # JS-like frontends opt out with
+          # `-d:features.vancode.strictUndeclared` (undeclared reads
+          # and calls throw instead, like a ReferenceError).
+          let anySym = gen.module.sym"any"
+          if anySym != nil:
+            return anySym
       name.error(ErrUndefinedReference % $name)
       return
 
@@ -907,7 +967,13 @@ proc pushVar(gen: CodeGen, sym: Sym) =
       gen.chunk.emit(gen.chunk.getString(sym.name.ident))
   of skProc:
     gen.chunk.emit(opcPushProc)
-    gen.chunk.emit(gen.chunk.getString(gen.chunk.file))
+    # Imported procs live in another script: use the defining file,
+    # not the current chunk's, or CallI resolves the procId in the
+    # wrong script. Locals fall back to the current file.
+    if sym.src.isSome():
+      gen.chunk.emit(gen.chunk.getString(sym.src.get()))
+    else:
+      gen.chunk.emit(gen.chunk.getString(gen.chunk.file))
     gen.chunk.emit(sym.procId.uint16)
   else: discard
 
@@ -1404,9 +1470,21 @@ proc infix*(node: Node): Sym {.codegen.} =
     let numOp = [gen.module.sym"float", gen.module.sym"int"]
     if node[0].kind == nkIdent and node[0].ident == ",":
       # sequence expression `(A, B)`: the left side was evaluated for
-      # effects above; drop its value. The value (and static type) is
-      # the right side (`any` when it degraded).
-      if aTy == nil or not aTy.sameType(gen.module.sym"void"):
+      # effects above; drop its value unless it is statically `void`
+      # (which pushes nothing). `any` always pushes a runtime value,
+      # so it must discard: do NOT use `sameType` here (`any` matches
+      # `void`, which leaked one slot per any-typed left side).
+      # `aWasAny` covers the borrowed-type path above (the borrowed
+      # type may be `void` when the right side is).
+      var dropLeft = aWasAny
+      if not dropLeft:
+        if aTy == nil:
+          dropLeft = true
+        else:
+          let u = unwrapType(aTy)
+          dropLeft = u == nil or
+            not (u.kind == skType and u.tyKind == ttyVoid)
+      if dropLeft:
         gen.chunk.emit(opcDiscard)
         gen.chunk.emit(1'u8)
       if bWasAny or bTy == nil:
@@ -1522,7 +1600,25 @@ proc infix*(node: Node): Sym {.codegen.} =
         value = node[2]
       case receiver.kind
       of nkIdent: # to a variable
-        var sym = gen.lookup(receiver) # look the variable up
+        # Quiet probe: an unresolvable name yields nil here (the
+        # strict-undeclared throw and the gradual degrade/declare live
+        # below, so bare stores keep their sloppy-JS implicit declare
+        # while reads and calls throw).
+        var sym = gen.lookup(receiver, quiet = true)
+        if sym == nil:
+          if not gen.checkTypes:
+            when defined(features.vancode.strictUndeclared):
+              let anySym = gen.module.sym"any"
+              if anySym != nil:
+                sym = gen.declareVar(receiver, skVar, anySym)
+              else:
+                receiver.error(ErrUndefinedReference % $receiver)
+            else:
+              # gradual mode: degrade to `any` (the branch below
+              # implicitly declares, like the old non-quiet probe).
+              sym = gen.module.sym"any"
+          else:
+            receiver.error(ErrUndefinedReference % $receiver)
         when defined(vancodeGradualTypes):
           if not gen.checkTypes and sym != nil and sym.kind == skType and
              sym.tyKind != ttyAny:
@@ -1572,7 +1668,6 @@ proc infix*(node: Node): Sym {.codegen.} =
         let
           typeSym = gen.genExpr(receiver[0]) # generate the receiver's code
           fieldName = receiver[1].ident
-          valTy = gen.genExpr(value) # generate the value's code
         # Normalize the receiver to a type when possible; anything
         # else (e.g. assigning a property on a proc value, `fn.x = …`,
         # common in JS) has no `tyKind` to inspect.
@@ -1581,33 +1676,38 @@ proc infix*(node: Node): Sym {.codegen.} =
           recvTy = recvTy.varTy
         if recvTy == nil or recvTy.kind != skType:
           if not gen.checkTypes:
-            # gradual mode: drop the pushed receiver+value.
-            gen.chunk.emit(opcDiscard)
-            gen.chunk.emit(2'u8)
-            result = gen.module.sym"any"
+            # gradual mode: dynamic store with the flag (nil base
+            # throws), legacy drop without it.
+            result = gen.genDynSetField(fieldName, value)
           else:
             receiver.error(ErrTypeIsNotAnObject % $typeSym.name)
         elif recvTy.tyKind == ttyObject and fieldName in recvTy.objectFields:
           # assign the field if it's valid, using popF
           let field = recvTy.objectFields[fieldName]
+          let valTy = gen.genExpr(value) # generate the value's code
           if gen.checkTypes and valTy != field.ty:
             node[2].error(ErrTypeMismatch % [$field.ty.name, $valTy.name])
           gen.chunk.emit(opcSetF)
           gen.chunk.emit(field.id.uint8)
         else:
-          # otherwise, try to find a matching setter
-          let setter = gen.lookup(newIdent(fieldName & '='))
+          # otherwise, try to find a matching setter (quiet probe: the
+          # synthetic `f=` name is never user-written, so a miss must
+          # yield nil even under `strictUndeclared`, not throw).
+          var setter: Sym = nil
+          try:
+            setter = gen.lookup(newIdent(fieldName & '='), quiet = true)
+          except CatchableError:
+            discard
           if not gen.checkTypes and (setter == nil or
              (typeSym != nil and typeSym.kind == skType and typeSym.tyKind == ttyAny)):
             # gradual mode: unknown setter or `any` receiver (JS-style
-            # expando/unknown field); drop the pushed receiver+value
-            # and degrade to `any`.
-            gen.chunk.emit(opcDiscard)
-            gen.chunk.emit(2'u8)
-            result = gen.module.sym"any"
+            # expando/unknown field): dynamic store with the flag,
+            # legacy drop without it.
+            result = gen.genDynSetField(fieldName, value)
           else:
             if setter == nil:
               receiver.error(ErrNonExistentField % [fieldName, $typeSym])
+            let valTy = gen.genExpr(value) # generate the value's code
             result = gen.callProc(setter, argTypes = @[typeSym, valTy],
                                   errorNode = node)
       of nkBracket: # to an array item: T[i] = v
@@ -1617,10 +1717,23 @@ proc infix*(node: Node): Sym {.codegen.} =
         var indexTy = gen.genExpr(receiver[1])
         if indexTy.kind in skVars: indexTy = indexTy.varTy
         discard gen.genExpr(value)
-        if gen.checkTypes and indexTy != nil and indexTy.kind == skType and indexTy.tyKind != ttyInt:
-          receiver[1].error(ErrTypeMismatch % [$indexTy.name, "int"])
-        gen.chunk.emit(opcSetI)
-        result = gen.module.sym"void"
+        when defined(features.vancode.dynSetField):
+          if not gen.checkTypes:
+            # Carne-only dynamic store (grows arrays, adds object keys,
+            # nil base throws, `length` truncates/extends); pushes the
+            # stored value, like JS assignment.
+            gen.chunk.emit(opcSetDyn)
+            result = gen.module.sym"any"
+          else:
+            if indexTy != nil and indexTy.kind == skType and indexTy.tyKind != ttyInt:
+              receiver[1].error(ErrTypeMismatch % [$indexTy.name, "int"])
+            gen.chunk.emit(opcSetI)
+            result = gen.module.sym"void"
+        else:
+          if gen.checkTypes and indexTy != nil and indexTy.kind == skType and indexTy.tyKind != ttyInt:
+            receiver[1].error(ErrTypeMismatch % [$indexTy.name, "int"])
+          gen.chunk.emit(opcSetI)
+          result = gen.module.sym"void"
       of nkArray: # destructuring assignment: [a, b] = v
         # validated element-wise as `a = v[0]`, `b = v[1]`, ... by
         # recursing into this same `=` logic (single evaluation in
@@ -1944,10 +2057,144 @@ proc call*(node: Node): Sym {.codegen.} =
       else:
         node.error(ErrTypeIsNotAnObject % $sym.name)
     else: # procedure call
+      # Indirect call through a variable holding a proc value
+      # (`let f = greet; f("bob")`, `let f = o.greet; f("bob")`).
+      # Direct calls use `opcCallD` with a procId; here the callee is
+      # only known at runtime, so push it and use `opcCallI`.
+      # Omitted optional params are filled with their defaults,
+      # mirroring `callProc`, or `faker.password()` would underflow
+      # the stack (CallI has no callee-side default handling).
+      if sym.kind in skVars and sym.varTy != nil and
+          sym.varTy.kind in {skProc, skChoice}:
+        discard gen.genExpr(node[0])
+        var argTypes: seq[Sym] = @[]
+        for arg in node[1..^1]:
+          argTypes.add(gen.genExpr(arg))
+        var varTarget: Sym = nil
+        if sym.varTy.kind == skProc:
+          varTarget = sym.varTy
+        else:
+          varTarget = gen.findOverload(sym.varTy, argTypes, nil,
+            quiet = true)
+        var totalArgc = argTypes.len
+        if varTarget != nil and varTarget.kind == skProc:
+          let params = varTarget.procParams
+          if totalArgc < params.len:
+            for i in totalArgc ..< params.len:
+              let p = params[i]
+              if not p.isOpt and gen.checkTypes:
+                node.error("missing required argument: " & p.name.ident)
+              if p.implSym != nil and p.implSym.impl != nil:
+                discard gen.genExpr(p.implSym.impl)
+              else:
+                let dty = unwrapType(p.ty)
+                if dty != nil and dty.kind == skType and
+                    dty.tyKind == ttyJson:
+                  gen.chunk.emit(opcPushJNil)
+                  gen.chunk.emit(uint16(tyJsonStorage))
+                else:
+                  gen.pushDefault(dty)
+            totalArgc = params.len
+        gen.chunk.emit(opcCallI)
+        gen.chunk.emit(totalArgc.uint8)
+        if varTarget != nil and varTarget.kind == skProc:
+          return varTarget.procReturnTy
+        return gen.module.sym"any"
+        return gen.module.sym"any"
       result = gen.procCall(node, sym)
   of nkDot:
     # the call is an indirect call or a method call
     let lhs = node[0]
+    # Qualified `alias.proc(...)`: `import "x" as alias` binds the module
+    # under a name. Unlike UFCS below, the receiver is a namespace, not
+    # an argument — `faker.username(a)` is `username(a)` from that
+    # module, not `username(faker, a)`. A real variable shadows the
+    # alias, so `let faker = {...}` keeps object-method semantics.
+    if lhs[0].kind == nkIdent and lhs[1].kind == nkIdent:
+      let aliasName = gen.normName(lhs[0].ident)
+      var shadowed = false
+      try:
+        shadowed = gen.varLookup(aliasName) != nil
+      except CatchableError:
+        discard
+      if not shadowed and gen.module.importAlias(aliasName):
+        let aliasProc = gen.lookupAliasProc(lhs[0], lhs[1])
+        if aliasProc != nil and aliasProc.kind in {skProc, skChoice}:
+          var argTypes: seq[Sym] = @[]
+          for arg in node[1..^1]:
+            argTypes.add(gen.genExpr(arg))
+          return gen.callProc(aliasProc, argTypes, errorNode = node)
+    # Object method `obj.fn(...)` where `fn` is a proc-valued field.
+    # The receiver is already evaluated below; when its type carries a
+    # proc-typed field with this name, call it directly (GetF + CallI)
+    # instead of falling into UFCS, which would misbind to an unrelated
+    # same-named global proc and crash overload resolution.
+    if lhs[0].kind != nkIdent or lhs[1].kind == nkIdent:
+      var recvTyProbe: Sym = nil
+      try:
+        if lhs[0].kind == nkIdent:
+          let rSym = gen.lookup(lhs[0], quiet = true)
+          if rSym != nil:
+            recvTyProbe = if rSym.kind in skVars and rSym.varTy != nil:
+              rSym.varTy else: rSym
+      except CatchableError:
+        discard
+      if recvTyProbe != nil and recvTyProbe.kind == skType and
+          recvTyProbe.tyKind == ttyObject and lhs[1].kind == nkIdent:
+        let mRaw = lhs[1].ident
+        let mProbe = gen.normName(mRaw)
+        var fProbeFound = false
+        var fProbe: ObjectField
+        if recvTyProbe.objectFields.hasKey(mRaw):
+          fProbe = recvTyProbe.objectFields[mRaw]
+          fProbeFound = true
+        elif recvTyProbe.objectFields.hasKey(mProbe):
+          fProbe = recvTyProbe.objectFields[mProbe]
+          fProbeFound = true
+        else:
+          for k, v in recvTyProbe.objectFields:
+            if gen.normName(k) == mProbe:
+              fProbe = v
+              fProbeFound = true
+              break
+        if fProbeFound:
+          if fProbe.ty != nil and fProbe.ty.kind in {skProc, skChoice}:
+            discard gen.genExpr(lhs[0])
+            gen.chunk.emit(opcGetF)
+            gen.chunk.emit(fProbe.id.uint8)
+            var argTypes: seq[Sym] = @[]
+            for arg in node[1..^1]:
+              argTypes.add(gen.genExpr(arg))
+            var probeTarget: Sym = nil
+            if fProbe.ty.kind == skProc:
+              probeTarget = fProbe.ty
+            else:
+              probeTarget = gen.findOverload(fProbe.ty, argTypes, nil,
+                quiet = true)
+            var totalArgc = argTypes.len
+            if probeTarget != nil and probeTarget.kind == skProc:
+              let params = probeTarget.procParams
+              if totalArgc < params.len:
+                for i in totalArgc ..< params.len:
+                  let p = params[i]
+                  if not p.isOpt and gen.checkTypes:
+                    node.error("missing required argument: " & p.name.ident)
+                  if p.implSym != nil and p.implSym.impl != nil:
+                    discard gen.genExpr(p.implSym.impl)
+                  else:
+                    let dty = unwrapType(p.ty)
+                    if dty != nil and dty.kind == skType and
+                        dty.tyKind == ttyJson:
+                      gen.chunk.emit(opcPushJNil)
+                      gen.chunk.emit(uint16(tyJsonStorage))
+                    else:
+                      gen.pushDefault(dty)
+                totalArgc = params.len
+            gen.chunk.emit(opcCallI)
+            gen.chunk.emit(totalArgc.uint8)
+            if probeTarget != nil and probeTarget.kind == skProc:
+              return probeTarget.procReturnTy
+            return gen.module.sym"any"
     var callee: Sym = nil
     when not defined(features.vancode.disableUFCS):
       # UFCS: `a.b(...)` resolves `b` as a proc taking the receiver
@@ -2009,32 +2256,99 @@ proc call*(node: Node): Sym {.codegen.} =
 proc genDynGetField(fieldName: string, recvTy: Sym, node: Node): Sym {.codegen.} =
   ## Gradual-mode unknown-field read. With
   ## `-d:features.vancode.dynGetField`, resolve the field by name at
-  ## runtime through the `sysGetField` builtin (the receiver is already
-  ## on the stack; the key is pushed here). Without the flag — or when
-  ## the builtin is unavailable — keep the legacy positional GetF 0.
-  ## Returns the `any` type either way.
+  ## runtime through the `opcGetDyn` opcode (the receiver is already
+  ## on the stack; the key is pushed here). Misses and nil bases yield
+  ## nil instead of reading a stale slot. Returns the `any` type
+  ## either way. Without the flag, keep the legacy positional GetF 0.
   when defined(features.vancode.dynGetField):
-    var dynSym: Sym = nil
-    try:
-      dynSym = gen.lookup(newIdent("sysGetField"), quiet = true)
-    except CatchableError:
-      discard
-    if dynSym != nil and dynSym.kind in {skProc, skChoice}:
-      # `recvTy` may be a non-type (e.g. `any` value or proc value);
-      # `callProc` needs type syms, so normalize to `any` there.
-      let rt = if recvTy != nil and recvTy.kind == skType: recvTy
-               else: gen.module.sym"any"
-      gen.chunk.emit(opcPushS)
-      gen.chunk.emit(gen.chunk.getString(fieldName))
-      return gen.callProc(dynSym, @[rt, gen.module.sym"string"], node)
+    gen.chunk.emit(opcPushS)
+    gen.chunk.emit(gen.chunk.getString(fieldName))
+    gen.chunk.emit(opcGetDyn)
+    return gen.module.sym"any"
   gen.chunk.emit(opcGetF)
   gen.chunk.emit(0'u8)
+  result = gen.module.sym"any"
+
+proc genDynSetField(fieldName: string, value: Node): Sym {.codegen.} =
+  ## Gradual-mode unknown-field store. With
+  ## `-d:features.vancode.dynSetField`, resolve the field by name at
+  ## runtime through the `opcSetDyn` opcode (the receiver is already
+  ## on the stack; the key is pushed here, then the value). The stored
+  ## value is pushed (JS assignment completes with it); nil base
+  ## throws. Without the flag, keep the legacy drop (Discard 2).
+  when defined(features.vancode.dynSetField):
+    gen.chunk.emit(opcPushS)
+    gen.chunk.emit(gen.chunk.getString(fieldName))
+    discard gen.genExpr(value)
+    gen.chunk.emit(opcSetDyn)
+    return gen.module.sym"any"
+  discard gen.genExpr(value)
+  gen.chunk.emit(opcDiscard)
+  gen.chunk.emit(2'u8)
   result = gen.module.sym"any"
 
 proc genGetField*(node: Node): Sym {.codegen.} =
   extendableCase "codegenGetField":
     case node.kind
     else: discard
+
+  # Qualified `alias.proc` / `alias.proc(...)`: `import "x" as alias`
+  # binds the module under a name. A real variable shadows the alias,
+  # so `let faker = {...}` keeps object semantics; otherwise the name
+  # is a namespace, not a value, and must resolve before the receiver
+  # is evaluated below (which would error as undeclared).
+  if node[0].kind == nkIdent:
+    let aliasProbe = gen.normName(node[0].ident)
+    var shadowed = false
+    try:
+      shadowed = gen.varLookup(aliasProbe) != nil
+    except CatchableError:
+      discard
+    if not shadowed:
+      try:
+        if gen.funcLookup(aliasProbe) != nil:
+          shadowed = true
+      except CatchableError:
+        discard
+    if not shadowed and gen.module.importAlias(aliasProbe):
+      if node[1].kind == nkCall and node[1][0].kind == nkIdent:
+        let aliasProc = gen.lookupAliasProc(node[0], node[1][0])
+        if aliasProc != nil and aliasProc.kind in {skProc, skChoice}:
+          var argTypes: seq[Sym] = @[]
+          for arg in node[1].children[1..^1]:
+            argTypes.add(gen.genExpr(arg))
+          return gen.callProc(aliasProc, argTypes, node)
+        let aliasVar = gen.lookupAliasVar(node[0], node[1][0])
+        if aliasVar != nil:
+          node[1].error(ErrNonExistentField % [
+            node[1][0].ident, "alias " & node[0].ident])
+      elif node[1].kind == nkIdent:
+        let aliasProc = gen.lookupAliasProc(node[0], node[1])
+        if aliasProc != nil and aliasProc.kind in {skProc, skChoice}:
+          # Push the proc value with its defining script's path, not
+          # the current chunk's: imported procs live in another script.
+          var srcPath = gen.chunk.file
+          var pid = -1
+          if aliasProc.kind == skProc:
+            if aliasProc.src.isSome(): srcPath = aliasProc.src.get()
+            pid = aliasProc.procId.int
+          elif aliasProc.choices.len > 0 and
+              aliasProc.choices[0].kind == skProc:
+            let c0 = aliasProc.choices[0]
+            if c0.src.isSome(): srcPath = c0.src.get()
+            pid = c0.procId.int
+          if pid >= 0:
+            gen.chunk.emit(opcPushProc)
+            gen.chunk.emit(gen.chunk.getString(srcPath))
+            gen.chunk.emit(pid.uint16)
+            return aliasProc
+        let aliasVar = gen.lookupAliasVar(node[0], node[1])
+        if aliasVar != nil:
+          # Exported variable: push its value. Globals live under the
+          # canonical name; locals cannot be exported, so PushG suffices.
+          gen.chunk.emit(opcPushG)
+          gen.chunk.emit(gen.chunk.getString(gen.normName(node[1].ident)))
+          return aliasVar.varTy
 
   # Evaluate the receiver (can be an ident, bracket access, etc.)
   var recvSym = gen.genExpr(node[0], varUnwrap = false)
@@ -2158,6 +2472,68 @@ proc genGetField*(node: Node): Sym {.codegen.} =
   if node[1].kind == nkCall:
     let callee = node[1][0]
     let mNameStrict = if callee.kind == nkIdent: callee.ident else: ""
+    # Object method `obj.fn(...)` where `fn` is a proc-valued field.
+    # The receiver is already on the stack (emitted at the top of this
+    # proc). When its type carries a proc-typed field with this name,
+    # call it directly (GetF + CallI) instead of UFCS, which would
+    # misbind to an unrelated same-named global and crash overload
+    # resolution. Checked before UFCS so `o.greet(x)` prefers the
+    # field over a global `greet`.
+    if valTy.kind == skType and valTy.tyKind == ttyObject and
+        callee.kind == nkIdent:
+      var mField: ObjectField
+      var mFound = false
+      if valTy.objectFields.hasKey(mNameStrict):
+        mField = valTy.objectFields[mNameStrict]
+        mFound = true
+      else:
+        let mNorm = gen.normName(mNameStrict)
+        if valTy.objectFields.hasKey(mNorm):
+          mField = valTy.objectFields[mNorm]
+          mFound = true
+        else:
+          for k, v in valTy.objectFields:
+            if gen.normName(k) == mNorm:
+              mField = v
+              mFound = true
+              break
+      if mFound and mField.ty != nil and
+          mField.ty.kind in {skProc, skChoice}:
+        gen.chunk.emit(opcGetF)
+        gen.chunk.emit(mField.id.uint8)
+        var argTypes: seq[Sym] = @[]
+        for arg in node[1].children[1..^1]:
+          argTypes.add(gen.genExpr(arg))
+        var mTarget: Sym = nil
+        if mField.ty.kind == skProc:
+          mTarget = mField.ty
+        else:
+          mTarget = gen.findOverload(mField.ty, argTypes, nil,
+            quiet = true)
+        var totalArgc = argTypes.len
+        if mTarget != nil and mTarget.kind == skProc:
+          let params = mTarget.procParams
+          if totalArgc < params.len:
+            for i in totalArgc ..< params.len:
+              let p = params[i]
+              if not p.isOpt and gen.checkTypes:
+                node.error("missing required argument: " & p.name.ident)
+              if p.implSym != nil and p.implSym.impl != nil:
+                discard gen.genExpr(p.implSym.impl)
+              else:
+                let dty = unwrapType(p.ty)
+                if dty != nil and dty.kind == skType and
+                    dty.tyKind == ttyJson:
+                  gen.chunk.emit(opcPushJNil)
+                  gen.chunk.emit(uint16(tyJsonStorage))
+                else:
+                  gen.pushDefault(dty)
+            totalArgc = params.len
+        gen.chunk.emit(opcCallI)
+        gen.chunk.emit(totalArgc.uint8)
+        if mTarget != nil and mTarget.kind == skProc:
+          return mTarget.procReturnTy
+        return gen.module.sym"any"
     if valTy.kind == skType and valTy.tyKind in {ttyClass, ttyInterface}:
       if hasMember(valTy.name.ident, mNameStrict):
         for arg in node[1].children[1..^1]: discard gen.genExpr(arg)
@@ -2210,6 +2586,10 @@ proc genGetField*(node: Node): Sym {.codegen.} =
 
   # Direct object field access
   if valTy.tyKind == ttyObject and valTy.objectFields.hasKey(fieldName):
+    if not gen.checkTypes:
+      # Gradual mode: later stores (`assign`, expando adds) change the
+      # layout, so resolve by name instead of the compile-time slot.
+      return gen.genDynGetField(fieldName, valTy, node)
     let field = valTy.objectFields[fieldName]
     result = field.ty
     gen.chunk.emit(opcGetF)
@@ -2261,6 +2641,19 @@ proc genArrayAccess*(node: Node): Sym {.codegen.} =
   # unwrap index type if it's a variable
   if indexTy.kind in skVars: indexTy = indexTy.varTy
 
+  # Dynamic shapes go through the nil-safe `opcGetDyn` opcode instead
+  # of the positional GetF / unchecked GetI (which miscompiled object
+  # shapes with dynamic keys and crashed on strings/out-of-range).
+  # Gradual mode always dispatches dynamically (unknown keys from
+  # later stores, out-of-range reads yield nil); typed mode keeps its
+  # static fast paths, except shapes that were corrupt or crashing
+  # before (`any` receivers, strings, dynamic object keys), which
+  # dispatch dynamically in both modes.
+  if not gen.checkTypes or valTy.tyKind in {ttyAny, ttyString} or
+      (valTy.tyKind == ttyObject and node[1].kind != nkString):
+    gen.chunk.emit(opcGetDyn)
+    return gen.module.sym"any"
+
   case valTy.tyKind
   of ttyJson:
     # generate the code for accessing a JSON array
@@ -2284,9 +2677,9 @@ proc genArrayAccess*(node: Node): Sym {.codegen.} =
         return gen.genDynGetField(key, valTy, node)
       else:
         node[1].error(ErrNonExistentField % [key, $valTy])
-    # dynamic string keys not supported at codegen time yet
-    echo "not implemented yet: accessing object fields using dynamic string keys"
-    result = valTy
+    # Non-string keys route through `opcGetDyn` above; reaching here
+    # would leave the evaluated operands unconsumed, so fail loudly.
+    node[1].error(ErrTypeMismatch % [$indexTy.name, "string"])
   of ttyArray:
     if gen.checkTypes and indexTy.tyKind != ttyInt:
       node[1].error(ErrTypeMismatch % [$indexTy.name, "int"])
@@ -2923,6 +3316,8 @@ proc genExpr*(node: Node, varUnwrap = true): Sym {.codegen.} =
       result = gen.genIf(node, isStmt = false)
     of nkArray:
       result = gen.genArray(node)        # array declaration
+    of nkTuple:
+      result = gen.genTuple(node)        # tuple/sequence expression
     of nkObjectStorage:
       result = gen.genObjectStorage(node)
     of nkObject:
@@ -3615,6 +4010,47 @@ proc genYield*(node: Node) {.codegen.} =
   gen.popFlowBlock()
   gen.context = myCtx
 
+proc genTuple*(node: Node): Sym {.codegen.} =
+  ## Generate code for a tuple/sequence expression: flat children
+  ## evaluate left to right, exactly once. Every non-last child that
+  ## pushes a value is discarded (`void` pushes nothing, `any` always
+  ## pushes — the same rule as the `,` branch, never `sameType`
+  ## against `void`). Children may be plain expressions (positional)
+  ## or `nkColon` pairs (named slots, opt-in for other frontends: the
+  ## key is metadata and never evaluates, the value side does).
+  ## Yields the last child (or its value side). Heterogeneous by
+  ## design, so no element-type checking here (unlike `genArray`).
+  if node.children.len == 0:
+    return gen.module.sym"void"
+  for i in 0 ..< node.children.len - 1:
+    let c = node.children[i]
+    let vty =
+      if c.kind == nkColon:
+        if c.len < 2:
+          c.error("tuple slot needs `k: v`")
+          gen.module.sym"void"
+        else:
+          gen.genExpr(c[1])
+      else:
+        gen.genExpr(c)
+    if vty == nil:
+      gen.chunk.emit(opcDiscard)
+      gen.chunk.emit(1'u8)
+    else:
+      let u = unwrapType(vty)
+      if u == nil or
+          not (u.kind == skType and u.tyKind == ttyVoid):
+        gen.chunk.emit(opcDiscard)
+        gen.chunk.emit(1'u8)
+  let last = node.children[^1]
+  if last.kind == nkColon:
+    if last.len < 2:
+      last.error("tuple slot needs `k: v`")
+      return gen.module.sym"void"
+    result = gen.genExpr(last[1])
+  else:
+    result = gen.genExpr(last)
+
 proc genArray*(node: Node, isInstantiation = false): Sym {.codegen.} =
   ## Generate code for an array literal, instantiating array[T] for the element type.
   ## The first element evaluates exactly once: its value stays on the
@@ -4294,9 +4730,24 @@ proc genStmt*(node: Node) {.codegen.} =
     else:                                         # expression statement
       let ty = gen.genExpr(node)
       # if ty != gen.module.sym"void":
-      if not ty.sameType(gen.module.sym"void"):
+      var needsDiscard = not ty.sameType(gen.module.sym"void")
+      var anyDiscard = false
+      when defined(features.vancode.discardAny):
+        # JS discardable completions: an `any`-typed statement drops its
+        # value like any other non-void one. Without this, `any` matches
+        # `void` in `sameType` (any matches anything), so dynamic calls,
+        # subscripts, and other `any` expressions leak one stack slot per
+        # statement in file mode — and whatever lands on top at halt
+        # surfaces as the program's completion. `any` statements never
+        # raised the strict unused-value error, so their discards bypass
+        # `checkTypes` too.
+        if not needsDiscard and ty != nil and ty.kind == skType and
+            ty.tyKind == ttyAny:
+          anyDiscard = true
+          needsDiscard = true
+      if needsDiscard:
         if not gen.allowExprResult:
-          if not gen.checkTypes:
+          if anyDiscard or not gen.checkTypes:
             # gradual mode: JS allows value-dropping expression
             # statements (`'use strict';`, `a + b;`).
             gen.chunk.emit(opcDiscard)

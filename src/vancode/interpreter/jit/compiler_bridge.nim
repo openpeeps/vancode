@@ -457,7 +457,8 @@ proc dynFloatLaneKindOk*(k: int32): bool {.inline.} =
 
 proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
     kinds: int32, pc: int, pcTag = "", topInReg = false,
-    untagged = false) =
+    untagged = false, floatDirect = false,
+    aEnc: int32 = 1, bEnc: int32 = 1) =
   ## Guarded float lane for dynamic `jsSub`/`jsMul`/`jsDiv`/`jsLt`/`jsGt`
   ## (x64): both operands resolve to doubles exactly like the intrinsic
   ## bridges (`tyInt` converts via `cvtsi2sd`, `tyFloat` passes bits;
@@ -483,12 +484,328 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
   ## guarded lane on untagged inputs; the mixed int/float discriminator
   ## is KEPT deliberately — dropping it is what made the session-2
   ## unguarded attempt miscompile.
+  ## `floatDirect` (D2d P0/P1): both operands are PROVEN raw Int/Float
+  ## (EncInt/EncFloat, validated end-of-walk), so even the int-vs-bits
+  ## discriminator is skipped: Float bits move, Ints convert, one IEEE op,
+  ## no slow path. Exact because NaN/Inf/-0/denormals all behave identically
+  ## in hardware to the host; unordered lt/gt push false directly (host
+  ## returns false). `aEnc/bEnc`: 1=float bits move, 0=int convert
+  ## (matches ProvEnc peFloat=1/peInt=0 in the method compiler; any other
+  ## value falls back to untagged behavior and never takes this path).
   let slowLbl = "dfS" & $pc & pcTag
   let doneLbl = "dfD" & $pc & pcTag
   let bExpL = "dfbE" & $pc & pcTag
   let aExpL = "dfaE" & $pc & pcTag
   let zeroLbl = "dfZ" & $pc & pcTag
   let oneLbl = "dfO" & $pc & pcTag
+  if floatDirect:
+    when defined(amd64):
+      let dfDrop = if topInReg: 8 else: 16
+      let aIsFloat = aEnc == 1
+      let bIsFloat = bEnc == 1
+      if topInReg:
+        if bIsFloat and aIsFloat:
+          dynasm a:
+            arch x64
+            push rax
+            movsd xmm1, [rsp]
+            add rsp, 8
+            movsd xmm0, [rsp]
+        elif bIsFloat and not aIsFloat:
+          dynasm a:
+            arch x64
+            push rax
+            movsd xmm1, [rsp]
+            add rsp, 8
+            cvtsi2sd xmm0, qword [rsp]
+        elif not bIsFloat and aIsFloat:
+          dynasm a:
+            arch x64
+            cvtsi2sd xmm1, rax
+            movsd xmm0, [rsp]
+        else:
+          dynasm a:
+            arch x64
+            cvtsi2sd xmm1, rax
+            cvtsi2sd xmm0, qword [rsp]
+      else:
+        if bIsFloat and aIsFloat:
+          dynasm a:
+            arch x64
+            movsd xmm1, [rsp]
+            movsd xmm0, [rsp + 8]
+        elif bIsFloat and not aIsFloat:
+          dynasm a:
+            arch x64
+            movsd xmm1, [rsp]
+            cvtsi2sd xmm0, qword [rsp + 8]
+        elif not bIsFloat and aIsFloat:
+          dynasm a:
+            arch x64
+            cvtsi2sd xmm1, qword [rsp]
+            movsd xmm0, [rsp + 8]
+        else:
+          dynasm a:
+            arch x64
+            cvtsi2sd xmm1, qword [rsp]
+            cvtsi2sd xmm0, qword [rsp + 8]
+      case op
+      of 0:
+        dynasm a:
+          arch x64
+          subsd xmm0, xmm1
+          sub rsp, 8
+          movsd [rsp], xmm0
+          pop rax
+          add rsp, dfDrop
+          push rax
+          jmp fwd(doneLbl)
+      of 1:
+        dynasm a:
+          arch x64
+          mulsd xmm0, xmm1
+          sub rsp, 8
+          movsd [rsp], xmm0
+          pop rax
+          add rsp, dfDrop
+          push rax
+          jmp fwd(doneLbl)
+      of 2:
+        dynasm a:
+          arch x64
+          divsd xmm0, xmm1
+          sub rsp, 8
+          movsd [rsp], xmm0
+          pop rax
+          add rsp, dfDrop
+          push rax
+          jmp fwd(doneLbl)
+      of 5:
+        dynasm a:
+          arch x64
+          addsd xmm0, xmm1
+          sub rsp, 8
+          movsd [rsp], xmm0
+          pop rax
+          add rsp, dfDrop
+          push rax
+          jmp fwd(doneLbl)
+      of 6:
+        dynasm a:
+          arch x64
+          ucomisd xmm0, xmm1
+          jp fwd(zeroLbl)
+          sete al
+          movzx eax, al
+          add rsp, dfDrop
+          push rax
+          jmp fwd(doneLbl)
+      of 7:
+        dynasm a:
+          arch x64
+          ucomisd xmm0, xmm1
+          jp fwd(oneLbl)
+          setne al
+          movzx eax, al
+          add rsp, dfDrop
+          push rax
+          jmp fwd(doneLbl)
+      of 3, 4:
+        # Unordered (NaN) pushes false directly — host returns false.
+        dynasm a:
+          arch x64
+          ucomisd xmm0, xmm1
+          jp fwd(zeroLbl)
+        if op == 3:
+          dynasm a:
+            arch x64
+            setb al
+        else:
+          dynasm a:
+            arch x64
+            seta al
+        dynasm a:
+          arch x64
+          movzx eax, al
+          add rsp, dfDrop
+          push rax
+          jmp fwd(doneLbl)
+      else:
+        dynasm a:
+          arch x64
+          ucomisd xmm0, xmm1
+          jp fwd(zeroLbl)
+          seta al
+          movzx eax, al
+          add rsp, dfDrop
+          push rax
+          jmp fwd(doneLbl)
+      a.localLabel(zeroLbl)
+      dynasm a:
+        arch x64
+        `xor` eax, eax
+        add rsp, dfDrop
+        push rax
+        jmp fwd(doneLbl)
+      a.localLabel(oneLbl)
+      dynasm a:
+        arch x64
+        mov eax, 1
+        add rsp, dfDrop
+        push rax
+        jmp fwd(doneLbl)
+      a.localLabel(doneLbl)
+      return
+    else:
+      let aIsFloatA = aEnc == 1
+      let bIsFloatA = bEnc == 1
+      if topInReg:
+        if bIsFloatA and aIsFloatA:
+          dynasm a:
+            arch aarch64
+            fmov d1, x9
+            ldr x10, [sp]
+            fmov d0, x10
+        elif bIsFloatA and not aIsFloatA:
+          dynasm a:
+            arch aarch64
+            fmov d1, x9
+            ldr x10, [sp]
+            scvtf d0, x10
+        elif not bIsFloatA and aIsFloatA:
+          dynasm a:
+            arch aarch64
+            scvtf d1, x9
+            ldr x10, [sp]
+            fmov d0, x10
+        else:
+          dynasm a:
+            arch aarch64
+            scvtf d1, x9
+            ldr x10, [sp]
+            scvtf d0, x10
+      else:
+        if bIsFloatA and aIsFloatA:
+          dynasm a:
+            arch aarch64
+            ldr x9, [sp]
+            ldr x10, [sp, 16]
+            fmov d1, x9
+            fmov d0, x10
+        elif bIsFloatA and not aIsFloatA:
+          dynasm a:
+            arch aarch64
+            ldr x9, [sp]
+            ldr x10, [sp, 16]
+            fmov d1, x9
+            scvtf d0, x10
+        elif not bIsFloatA and aIsFloatA:
+          dynasm a:
+            arch aarch64
+            ldr x9, [sp]
+            ldr x10, [sp, 16]
+            scvtf d1, x9
+            fmov d0, x10
+        else:
+          dynasm a:
+            arch aarch64
+            ldr x9, [sp]
+            ldr x10, [sp, 16]
+            scvtf d1, x9
+            scvtf d0, x10
+      case op
+      of 0:
+        dynasm a:
+          arch aarch64
+          fsub d0, d0, d1
+          fmov x9, d0
+        nlaneDropPush(a, not topInReg)
+        dynasm a:
+          arch aarch64
+          b fwd(doneLbl)
+      of 1:
+        dynasm a:
+          arch aarch64
+          fmul d0, d0, d1
+          fmov x9, d0
+        nlaneDropPush(a, not topInReg)
+        dynasm a:
+          arch aarch64
+          b fwd(doneLbl)
+      of 2:
+        dynasm a:
+          arch aarch64
+          fdiv d0, d0, d1
+          fmov x9, d0
+        nlaneDropPush(a, not topInReg)
+        dynasm a:
+          arch aarch64
+          b fwd(doneLbl)
+      of 5:
+        dynasm a:
+          arch aarch64
+          fadd d0, d0, d1
+          fmov x9, d0
+        nlaneDropPush(a, not topInReg)
+        dynasm a:
+          arch aarch64
+          b fwd(doneLbl)
+      of 6:
+        dynasm a:
+          arch aarch64
+          fcmp d0, d1
+          b.vs fwd(zeroLbl)
+          cset w9, eq
+        nlaneDropPush(a, not topInReg)
+        dynasm a:
+          arch aarch64
+          b fwd(doneLbl)
+      of 7:
+        dynasm a:
+          arch aarch64
+          fcmp d0, d1
+          b.vs fwd(oneLbl)
+          cset w9, ne
+        nlaneDropPush(a, not topInReg)
+        dynasm a:
+          arch aarch64
+          b fwd(doneLbl)
+      else:
+        # lt/gt/ge/le unordered -> false (host returns false).
+        dynasm a:
+          arch aarch64
+          fcmp d0, d1
+          b.vs fwd(zeroLbl)
+        if op == 3:
+          dynasm a:
+            arch aarch64
+            cset w9, lt
+        else:
+          dynasm a:
+            arch aarch64
+            cset w9, gt
+        nlaneDropPush(a, not topInReg)
+        dynasm a:
+          arch aarch64
+          b fwd(doneLbl)
+      a.localLabel(zeroLbl)
+      dynasm a:
+        arch aarch64
+        movz x9, 0
+      nlaneDropPush(a, not topInReg)
+      dynasm a:
+        arch aarch64
+        b fwd(doneLbl)
+      a.localLabel(oneLbl)
+      dynasm a:
+        arch aarch64
+        movz x9, 1
+      nlaneDropPush(a, not topInReg)
+      dynasm a:
+        arch aarch64
+        b fwd(doneLbl)
+      a.localLabel(doneLbl)
+      return
   when defined(amd64):
     let bRawL = "dfbR" & $pc & pcTag
     let bConvL = "dfbC" & $pc & pcTag
@@ -1028,9 +1345,7 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
     a.localLabel(zeroLbl)
     dynasm a:
       arch aarch64
-      dynasm a:
-        arch aarch64
-        movz x9, 0
+      movz x9, 0
     nlaneDropPush(a, not topInReg)
     dynasm a:
       arch aarch64
@@ -1038,9 +1353,7 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
     a.localLabel(oneLbl)
     dynasm a:
       arch aarch64
-      dynasm a:
-        arch aarch64
-        movz x9, 1
+      movz x9, 1
     nlaneDropPush(a, not topInReg)
     dynasm a:
       arch aarch64
@@ -2065,6 +2378,27 @@ proc jitGetItemSlow*(arrSlot, idxSlot: int64, kinds: int32): int64 {.cdecl, expo
     else: jitSlotToValue(idxSlot, (kinds shr 8) and 0xFF)
   result = jitPackSlotValue(arr.objectVal.fields[idxV.intVal].toValue)
 
+proc jitGetDynSlow*(recvSlot, keySlot: int64, kinds: int32): int64 {.cdecl, exportc.} =
+  ## Slow path for JIT `GetDyn`: exactly the interpreter semantics
+  ## (`opcGetDyn` via `dynGetProp`), including nil on miss (nil base,
+  ## unknown key, out of range). The inline fast path handles plain
+  ## arrays with raw-int indices and homogeneous int elements;
+  ## everything else lands here. `kinds` packs compiler-baked slot
+  ## kinds (recv in bits 0-7, key in bits 8-15) so exotic slots
+  ## resolve exactly. Resolve-first, like the other slow bridges.
+  let (rv, rok) = jitTryUnroot(recvSlot)
+  let recv =
+    if rok: rv
+    else: jitSlotToValue(recvSlot, kinds and 0xFF)
+  let (kv, kok) = jitTryUnroot(keySlot)
+  let key =
+    if kok: kv
+    else: jitSlotToValue(keySlot, (kinds shr 8) and 0xFF)
+  let v = dynGetProp(recv, key)
+  if v == nil:
+    return jitRootValue(nil)
+  result = jitPackSlotValue(v)
+
 proc jitSetItemSlow*(arrSlot, idxSlot, valSlot: int64,
     kinds: int32): int64 {.cdecl, exportc.} =
   ## Slow path for JIT `SetI`: mirrors the `opcSetI` store switch exactly.
@@ -2099,6 +2433,31 @@ proc jitSetItemSlow*(arrSlot, idxSlot, valSlot: int64,
     arr.objectVal.fields[idx] = ValueStorage(typeId: vv.typeId, refVal: vv)
     arrNoteStore(arr.objectVal, vv.typeId)
   result = 0
+
+proc jitSetDynSlow*(recvSlot, keySlot, valSlot: int64,
+    kinds: int32): int64 {.cdecl, exportc.} =
+  ## Slow path for JIT `SetDyn`: mirrors the `opcSetDyn` store switch
+  ## exactly (nil base throws, arrays grow, objects add/replace,
+  ## `length` truncates/extends, immutable shapes no-op). `kinds`
+  ## packs recv/key/val slot kinds (bits 0-7/8-15/16-23). Returns the
+  ## stored value packed for native-stack transit (raw ints stay raw,
+  ## like `jitGetDynSlow`).
+  let (rv, rok) = jitTryUnroot(recvSlot)
+  let recv =
+    if rok: rv
+    else: jitSlotToValue(recvSlot, kinds and 0xFF)
+  let (kv, kok) = jitTryUnroot(keySlot)
+  let key =
+    if kok: kv
+    else: jitSlotToValue(keySlot, (kinds shr 8) and 0xFF)
+  let (vv0, vok) = jitTryUnroot(valSlot)
+  let vv =
+    if vok: vv0
+    else: jitSlotToValue(valSlot, (kinds shr 16) and 0xFF)
+  let v = dynSetProp(recv, key, vv)
+  if v == nil:
+    return jitRootValue(nil)
+  result = jitPackSlotValue(v)
 
 proc jitGetFieldSlow*(objSlot: int64, fieldId: int32,
     objKind: int32): int64 {.cdecl, exportc.} =
@@ -2992,8 +3351,18 @@ proc jitCallProcBridgeFlatProc*(theProcPtr: pointer, flatArgs: ptr int64, argc: 
     let useNorm = normalizeProcArgs(theProc,
       cast[ptr UncheckedArray[int64]](flatArgs), argc, argTypes,
       cast[ptr UncheckedArray[int64]](addr norm[0]))
-    return callJitNative(fnPtr, theProc,
+    let nativeRes = callJitNative(fnPtr, theProc,
       (if useNorm: cast[ptr int64](addr norm[0]) else: flatArgs), argc)
+    # D2d P1 whole-proc bail: versioned dispatch saw a tagged seed.
+    if methodBailFlag:
+      methodBailFlag = false
+      let arr2 = cast[ptr UncheckedArray[int64]](flatArgs)
+      jitFillTmpBuf(arr2, argc, argTypes)
+      let gv = interpretProcChunk(theProc, jitBridgeTmpBuf[0..<argc])
+      for i in 0..<argc: jitBridgeTmpBuf[i] = nil
+      return jitPackResult(gv,
+        theProc.jitReturnString or theProc.jitReturnRef)
+    return nativeRes
   if argc > 256: return 0
   let arr = cast[ptr UncheckedArray[int64]](flatArgs)
   jitFillTmpBuf(arr, argc, argTypes)
@@ -3068,7 +3437,16 @@ proc jitCallDirectFlatProc*(theProcPtr: pointer, flatArgs: ptr int64,
     theProc.jitCallCount += 1
     if theProc.jitCallCount >= hotRecompileThreshold:
       if jitRecompileHook != nil: jitRecompileHook(theProc)
-  return callJitNative(fnPtr, theProc, flatArgs, argc)
+  let nativeRes2 = callJitNative(fnPtr, theProc, flatArgs, argc)
+  if methodBailFlag:
+    methodBailFlag = false
+    let arrB = cast[ptr UncheckedArray[int64]](flatArgs)
+    jitFillTmpBuf(arrB, argc, argTypes)
+    let gvB = interpretProcChunk(theProc, jitBridgeTmpBuf[0..<argc])
+    for i in 0..<argc: jitBridgeTmpBuf[i] = nil
+    return jitPackResult(gvB,
+      theProc.jitReturnString or theProc.jitReturnRef)
+  return nativeRes2
 
 proc jitCallProcBridgeFlat*(procId: int32, flatArgs: ptr int64, argc: int32, argTypes: ptr int32): int64 {.cdecl, exportc.} =
   ## JIT bridge: call a proc by procId with flat int64 args (used by opcCallD JIT codegen)
@@ -3087,8 +3465,26 @@ proc jitCallProcBridgeFlat*(procId: int32, flatArgs: ptr int64, argc: int32, arg
       if normalizeProcArgs(p, cast[ptr UncheckedArray[int64]](flatArgs),
           argc, argTypes,
           cast[ptr UncheckedArray[int64]](addr norm[0])):
-        return callJitNative(fnPtr, p, cast[ptr int64](addr norm[0]), argc)
-    return callJitNative(fnPtr, p, flatArgs, argc)
+        let nr = callJitNative(fnPtr, p, cast[ptr int64](addr norm[0]), argc)
+        if methodBailFlag:
+          methodBailFlag = false
+          let arrN = cast[ptr UncheckedArray[int64]](flatArgs)
+          jitFillTmpBuf(arrN, argc, argTypes)
+          let gvN = interpretProcChunk(p, jitBridgeTmpBuf[0..<argc])
+          for i in 0..<argc: jitBridgeTmpBuf[i] = nil
+          return jitPackResult(gvN,
+            p.jitReturnString or p.jitReturnRef)
+        return nr
+    let nr2 = callJitNative(fnPtr, p, flatArgs, argc)
+    if methodBailFlag:
+      methodBailFlag = false
+      let arrN2 = cast[ptr UncheckedArray[int64]](flatArgs)
+      jitFillTmpBuf(arrN2, argc, argTypes)
+      let gvN2 = interpretProcChunk(p, jitBridgeTmpBuf[0..<argc])
+      for i in 0..<argc: jitBridgeTmpBuf[i] = nil
+      return jitPackResult(gvN2,
+        p.jitReturnString or p.jitReturnRef)
+    return nr2
   let theProc =
     if jitProcCache[procId] != nil:
       cast[Proc](jitProcCache[procId])
@@ -3120,9 +3516,27 @@ proc jitCallProcBridgeFlat*(procId: int32, flatArgs: ptr int64, argc: int32, arg
       if normalizeProcArgs(theProc,
           cast[ptr UncheckedArray[int64]](flatArgs), argc, argTypes,
           cast[ptr UncheckedArray[int64]](addr norm2[0])):
-        return callJitNative(fnPtr2, theProc, cast[ptr int64](addr norm2[0]),
+        let nr3 = callJitNative(fnPtr2, theProc, cast[ptr int64](addr norm2[0]),
           argc)
-    return callJitNative(fnPtr2, theProc, flatArgs, argc)
+        if methodBailFlag:
+          methodBailFlag = false
+          let arrN3 = cast[ptr UncheckedArray[int64]](flatArgs)
+          jitFillTmpBuf(arrN3, argc, argTypes)
+          let gvN3 = interpretProcChunk(theProc, jitBridgeTmpBuf[0..<argc])
+          for i in 0..<argc: jitBridgeTmpBuf[i] = nil
+          return jitPackResult(gvN3,
+            theProc.jitReturnString or theProc.jitReturnRef)
+        return nr3
+    let nr4 = callJitNative(fnPtr2, theProc, flatArgs, argc)
+    if methodBailFlag:
+      methodBailFlag = false
+      let arrN4 = cast[ptr UncheckedArray[int64]](flatArgs)
+      jitFillTmpBuf(arrN4, argc, argTypes)
+      let gvN4 = interpretProcChunk(theProc, jitBridgeTmpBuf[0..<argc])
+      for i in 0..<argc: jitBridgeTmpBuf[i] = nil
+      return jitPackResult(gvN4,
+        theProc.jitReturnString or theProc.jitReturnRef)
+    return nr4
   if argc > 256: return 0
   let arr = cast[ptr UncheckedArray[int64]](flatArgs)
   jitFillTmpBuf(arr, argc, argTypes)
