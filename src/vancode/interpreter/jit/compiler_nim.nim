@@ -1182,7 +1182,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
       for pc in sh .. sb:
         let ocb = cached.opcodes[pc]
         if ocb in {opcPushG, opcPopG, opcGetI, opcSetI, opcGetF, opcSetF,
-            opcGetDyn, opcPushS, opcPushNil, opcReturnVal, opcReturnVoid, opcHalt}:
+            opcGetDyn, opcSetDyn, opcPushS, opcPushNil, opcReturnVal, opcReturnVoid, opcHalt}:
           okStruct = false; break
         if ocb == opcCallD and not versionCallAllowed(vm, theProc, cached, pc):
           okStruct = false; break
@@ -1752,6 +1752,24 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             ngetDyn(jit.a, jitGetDynSlow,
               getDynRecvK.kindToTypeId or (getDynKeyK.kindToTypeId shl 8), pc)
             dec stackDepth
+          of opcSetDyn:
+            let setDynValK = typeStack.tpop()
+            let setDynKeyK = typeStack.tpop()
+            let setDynRecvK = typeStack.tpop()
+            typeStack.tpush(skUnknown)
+            if hasBackEdge and not forceBox and
+                (setDynRecvK == skUnknown or setDynKeyK == skUnknown or
+                 setDynValK == skUnknown):
+              # Same resolve-first hazard as `opcSetI` (see above).
+              sawRiskyUnknown = true
+            nsetDyn(jit.a, jitSetDynSlow,
+              setDynRecvK.kindToTypeId or (setDynKeyK.kindToTypeId shl 8) or
+              (setDynValK.kindToTypeId shl 16), pc)
+            stackDepth -= 2
+            discard provPop()
+            discard provPop()
+            discard provPop()
+            provPushInv()
           of opcSetI:
             let setValK = typeStack.tpop()
             let setIdxK = typeStack.tpop()
@@ -4143,7 +4161,7 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
         traceMayRoot = true
         break
     of opcPushS, opcGetF, opcSetF, opcGetI, opcSetI, opcGetJ,
-        opcGetDyn:
+        opcGetDyn, opcSetDyn:
       traceMayRoot = true
       break
     of opcPushG:
@@ -4327,7 +4345,7 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
               # pops plus entry re-check): no dependency recorded.
             for i in 0 ..< scanNeed.len: scanNeed[i] += 1
           of opcPushS, opcPushNil, opcGetI, opcSetI, opcGetF, opcSetF,
-              opcGetJ, opcGetDyn:
+              opcGetJ, opcGetDyn, opcSetDyn:
             scanOk = false
             break
           of opcPopL, opcPopG:
@@ -4783,6 +4801,14 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
               nsetI(jit.a, jitSetItemSlow,
                 tSetArrK.kindToTypeId or (tSetIdxK.kindToTypeId shl 8) or
                 (tSetValK.kindToTypeId shl 16), pc)
+            of opcSetDyn:
+              let tSetDynValK = traceTypeStack.tpop()
+              let tSetDynKeyK = traceTypeStack.tpop()
+              let tSetDynRecvK = traceTypeStack.tpop()
+              traceTypeStack.tpush(skUnknown)
+              nsetDyn(jit.a, jitSetDynSlow,
+                tSetDynRecvK.kindToTypeId or (tSetDynKeyK.kindToTypeId shl 8) or
+                (tSetDynValK.kindToTypeId shl 16), pc)
             of opcGetF:
               let tGetFObjK = traceTypeStack.tpop()
               traceTypeStack.tpush(skUnknown)

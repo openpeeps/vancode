@@ -132,3 +132,52 @@ suite "compile-time feature flags (dynGetField / disableUFCS)":
       else:
         check res.typeId == tyInt
         check res.intVal == 1
+
+  test "unknown field stores via SetDyn with dynSetField, dropped without":
+    when not defined(vancodeGradualTypes):
+      skip()
+    else:
+      let obj = newTree(nkObjectStorage, newTree(nkColon, newIdent("a"), newIntLit(1)))
+      # `o.b = 2` on a statically-known object with an unknown key, then
+      # read it back through a dynamic bracket (always `opcGetDyn` in
+      # gradual mode, with or without the flag).
+      let res = runMain(@[
+        mkVar("o", "", obj),
+        newTree(nkInfix, newIdent("="),
+          newTree(nkDot, newIdent("o"), newIdent("b")), newIntLit(2)),
+        newTree(nkBracket, newIdent("o"), newStringLit("b"))])
+      when defined(features.vancode.dynSetField):
+        check res != nil and res.typeId == tyInt and res.intVal == 2
+      else:
+        check res == nil or res.typeId == tyNil
+
+  test "array growth stores via SetDyn with dynSetField":
+    when not defined(vancodeGradualTypes):
+      skip()
+    else:
+      var lit = newTree(nkArray)
+      lit.add(newIntLit(10))
+      let res = runMain(@[
+        mkVar("a", "", lit),
+        newTree(nkInfix, newIdent("="),
+          newTree(nkBracket, newIdent("a"), newIntLit(2)), newIntLit(30)),
+        newTree(nkBracket, newIdent("a"), newStringLit("length"))])
+      when defined(features.vancode.dynSetField):
+        check res != nil and res.typeId == tyInt and res.intVal == 3
+      else:
+        # Legacy `opcSetI` cannot grow: the out-of-range store is a
+        # shape-dependent defect there, so only the flag side pins a
+        # value (the frontend suites pin it exactly).
+        check true
+
+  test "undeclared reads throw with strictUndeclared, degrade without":
+    when not defined(vancodeGradualTypes):
+      skip()
+    else:
+      when defined(features.vancode.strictUndeclared):
+        expect(CodeGenError):
+          discard runMain(@[newIdent("nope")])
+        expect(CodeGenError):
+          discard runMain(@[newTree(nkCall, newIdent("nope"))])
+      else:
+        check runMain(@[newIdent("nope")]) == nil

@@ -2774,6 +2774,259 @@ proc nsetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
         movk x16, sb3, lsl, 48
         blr x16
 
+proc nsetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
+  ## Dynamic store `recv[key] = v`: inline fast path for plain arrays
+  ## with raw-int keys, in-bounds access and compiler-proven int values
+  ## (int into any array kind needs no kind update, like `nsetI`);
+  ## everything else (growth, objects, `length`, misses, exotic keys)
+  ## falls through to the bridge, which pushes the stored value like
+  ## the interpreter. Net stack effect -2. Labels are pc-suffixed.
+  let slowLbl = "sdS" & $pc
+  let doneLbl = "sdD" & $pc
+  let slowAddr = cast[int64](slowFn)
+  let valKind = ((kinds shr 16) and 0xFF).int32
+  let ringBase = jitRingBase()
+  let epochBase = jitRingEpochBase()
+  when defined(amd64):
+    if valKind == tyInt.int32:
+      dynasm a:
+        arch x64
+        # Pop value (r11), key (r12) and container slot (rsi, kept for
+        # the slow path). Fast path needs a raw-int key (epoch 0 =
+        # untagged int payload) and a raw-int value (compiler-proven).
+        pop r11
+        pop r12
+        pop rsi
+        mov rax, r12
+        `shr` rax, 32
+        test eax, eax
+        jnz fwd(slowLbl)
+        # Container must be a live non-foreign array object (same resolve
+        # chain as `nsetI`).
+        mov rax, rsi
+        `shr` rax, 32
+        test eax, eax
+        jz fwd(slowLbl)
+        mov ecx, esi
+        `and` ecx, jitRingMask
+        `shl` rcx, 3
+        movabs r8, ringBase
+        add r8, rcx
+        mov r9, [r8]
+        `shr` rcx, 1
+        movabs r8, epochBase
+        add r8, rcx
+        cmp [r8], eax
+        jne fwd(slowLbl)
+        mov rax, [r9]
+        cmp rax, tyArrayObject
+        jne fwd(slowLbl)
+        mov r8, [r9 + offValObj]
+        test r8, r8
+        jz fwd(slowLbl)
+        cmp byte [r8], 0
+        jne fwd(slowLbl)
+        mov r10, [r8 + offObjFields]
+        cmp r12, 0
+        jl fwd(slowLbl)
+        cmp r12, r10
+        jge fwd(slowLbl)
+        mov r8, [r8 + offObjFieldsPtr]
+        test r8, r8
+        jz fwd(slowLbl)
+        mov r10, r12
+        `shl` r10, 4
+        add r10, r8
+        add r10, blockDataOff
+        # Store the compiler-proven tag plus the raw payload, then push
+        # the raw value back (the stored value, like the interpreter).
+        mov rax, valKind
+        mov [r10], rax
+        mov [r10 + offVsInt], r11
+        push r11
+        jmp fwd(doneLbl)
+      a.localLabel(slowLbl)
+      when defined(windows):
+        dynasm a:
+          arch x64
+          # Slow path: container in rcx, key in rdx, value in r8, kinds
+          # in r9; the bridge returns the stored-value slot in rax.
+          mov rcx, rsi
+          mov rdx, r12
+          mov r8, r11
+          mov r9d, kinds
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          sub rsp, 32
+          movabs rax, slowAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+          push rax
+      else:
+        dynasm a:
+          arch x64
+          # Slow path: container in rdi, key in rsi, value in rdx, kinds
+          # in ecx; the bridge returns the stored-value slot in rax.
+          mov rdi, rsi
+          mov rsi, r12
+          mov rdx, r11
+          mov ecx, kinds
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          movabs rax, slowAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+          push rax
+      a.localLabel(doneLbl)
+    else:
+      when defined(windows):
+        dynasm a:
+          arch x64
+          # Non-int values always go through the bridge (needs rooting);
+          # the bridge returns the stored-value slot in rax.
+          pop r11
+          pop r12
+          pop rsi
+          mov rcx, rsi
+          mov rdx, r12
+          mov r8, r11
+          mov r9d, kinds
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          sub rsp, 32
+          movabs rax, slowAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+          push rax
+      else:
+        dynasm a:
+          arch x64
+          # Non-int values always go through the bridge (needs rooting).
+          pop r11
+          pop r12
+          pop rsi
+          mov rdi, rsi
+          mov rsi, r12
+          mov rdx, r11
+          mov ecx, kinds
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          movabs rax, slowAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+          push rax
+  else:
+    let rb0 = int(cast[uint64](ringBase) and 0xFFFF'u64)
+    let rb1 = int((cast[uint64](ringBase) shr 16) and 0xFFFF'u64)
+    let rb2 = int((cast[uint64](ringBase) shr 32) and 0xFFFF'u64)
+    let rb3 = int((cast[uint64](ringBase) shr 48) and 0xFFFF'u64)
+    let eb0 = int(cast[uint64](epochBase) and 0xFFFF'u64)
+    let eb1 = int((cast[uint64](epochBase) shr 16) and 0xFFFF'u64)
+    let eb2 = int((cast[uint64](epochBase) shr 32) and 0xFFFF'u64)
+    let eb3 = int((cast[uint64](epochBase) shr 48) and 0xFFFF'u64)
+    let sb0 = int(cast[uint64](slowAddr) and 0xFFFF'u64)
+    let sb1 = int((cast[uint64](slowAddr) shr 16) and 0xFFFF'u64)
+    let sb2 = int((cast[uint64](slowAddr) shr 32) and 0xFFFF'u64)
+    let sb3 = int((cast[uint64](slowAddr) shr 48) and 0xFFFF'u64)
+    let kk0 = int(kinds and 0xFFFF)
+    let kk1 = int((kinds shr 16) and 0xFFFF)
+    if valKind == tyInt.int32:
+      dynasm a:
+        arch aarch64
+        # Pops: value x9, key x10, container x11; then the nsetI-style
+        # resolve + bounds chain, ending with an inline tag + payload
+        # store plus pushing the raw value back (the stored value).
+        ldr x9, [sp], 16
+        ldr x10, [sp], 16
+        ldr x11, [sp], 16
+        lsr x12, x10, 32
+        cbnz x12, fwd(slowLbl)
+        lsr x12, x11, 32
+        cbz x12, fwd(slowLbl)
+        `and` x13, x11, jitRingMask
+        lsl x13, x13, 3
+        movz x14, rb0
+        movk x14, rb1, lsl, 16
+        movk x14, rb2, lsl, 32
+        movk x14, rb3, lsl, 48
+        add x14, x14, x13
+        ldr x15, [x14]
+        lsr x13, x13, 1
+        movz x14, eb0
+        movk x14, eb1, lsl, 16
+        movk x14, eb2, lsl, 32
+        movk x14, eb3, lsl, 48
+        add x14, x14, x13
+        ldr w14, [x14]
+        cmp w14, w12
+        b.ne fwd(slowLbl)
+        ldr x14, [x15]
+        cmp x14, tyArrayObject
+        b.ne fwd(slowLbl)
+        ldr x14, [x15, offValObj]
+        cbz x14, fwd(slowLbl)
+        ldr w15, [x14]
+        `and` w15, w15, 0xFF
+        cbnz w15, fwd(slowLbl)
+        ldr x15, [x14, offObjFields]
+        cmp x10, 0
+        b.lt fwd(slowLbl)
+        cmp x10, x15
+        b.ge fwd(slowLbl)
+        ldr x14, [x14, offObjFieldsPtr]
+        cbz x14, fwd(slowLbl)
+        lsl x15, x10, 4
+        add x15, x15, x14
+        add x15, x15, blockDataOff
+        mov x14, valKind
+        str x14, [x15]
+        str x9, [x15, offVsInt]
+        str x9, [sp, -16], pre
+        b fwd(doneLbl)
+      a.localLabel(slowLbl)
+      dynasm a:
+        arch aarch64
+        # Slow path: container x0, key x1, value x2, kinds x3; the
+        # bridge returns the stored-value slot in x0, pushed below.
+        mov x0, x11
+        mov x1, x10
+        mov x2, x9
+        movz x3, kk0
+        movk x3, kk1, lsl, 16
+        movz x16, sb0
+        movk x16, sb1, lsl, 16
+        movk x16, sb2, lsl, 32
+        movk x16, sb3, lsl, 48
+        blr x16
+        str x0, [sp, -16], pre
+      a.localLabel(doneLbl)
+    else:
+      dynasm a:
+        arch aarch64
+        # Non-int values always go through the bridge (needs rooting).
+        ldr x9, [sp], 16
+        ldr x10, [sp], 16
+        ldr x11, [sp], 16
+        mov x0, x11
+        mov x1, x10
+        mov x2, x9
+        movz x3, kk0
+        movk x3, kk1, lsl, 16
+        movz x16, sb0
+        movk x16, sb1, lsl, 16
+        movk x16, sb2, lsl, 32
+        movk x16, sb3, lsl, 48
+        blr x16
+        str x0, [sp, -16], pre
+
 proc ngetF*(a: var Assembler, slowFn: pointer, objKind: int32,
     fieldId: int, pc: int) =
   ## Field load `o.f`: inline tagged-object/int-element fast path, slow

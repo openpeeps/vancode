@@ -625,3 +625,61 @@ proc dynGetProp*(recv, key: Value): Value =
       return nil
   else:
     return nil
+
+proc dynSetProp*(recv, key, val: Value): Value =
+  ## Dynamic property store (`opcSetDyn`): pops value + key + receiver,
+  ## pushes the stored value (JS assignment completes with it). Nil base
+  ## throws (JS TypeError); arrays grow with nil holes (4M cap, like the
+  ## old host `optSet`); objects add/replace by name; `length` on arrays
+  ## truncates/extends (invalid lengths throw); strings and parsed JSON
+  ## are immutable no-ops (like the old host path).
+  if recv == nil or recv.typeId == tyNil:
+    raise newException(FieldDefect, "opcSetDyn on nil base")
+  case recv.typeId
+  of tyArrayObject:
+    if recv.objectVal == nil:
+      raise newException(FieldDefect, "opcSetDyn on nil base")
+    if key != nil and key.typeId == tyString and key.stringVal != nil and
+        key.stringVal[] == "length":
+      let (ok, n) = dynArrayPos(val)
+      if not ok or n < 0:
+        raise newException(FieldDefect, "opcSetDyn: invalid array length")
+      if n > 4_000_000:
+        raise newException(CatchableError, "array index too large")
+      if n.int < recv.objectVal.fields.len:
+        recv.objectVal.fields.setLen(n.int)
+      elif n.int > recv.objectVal.fields.len:
+        while recv.objectVal.fields.len < n.int:
+          recv.objectVal.fields.add(ValueStorage(typeId: tyNil))
+        arrNoteStore(recv.objectVal, tyNil)
+      return val
+    let (ok, n) = dynArrayPos(key)
+    if not ok or n < 0:
+      return val
+    if n > 4_000_000:
+      raise newException(CatchableError, "array index too large")
+    let oldLen = recv.objectVal.fields.len
+    while recv.objectVal.fields.len <= n.int:
+      recv.objectVal.fields.add(ValueStorage(typeId: tyNil))
+    if n.int > oldLen:
+      arrNoteStore(recv.objectVal, tyNil)
+    recv.objectVal.fields[n.int] = val.toStorage()
+    arrNoteStore(recv.objectVal, if val == nil: tyNil else: val.typeId)
+    return val
+  of tyObjectStorage:
+    if recv.objectVal == nil or key == nil:
+      return val
+    let (ok, k) = dynObjectKey(key)
+    if not ok:
+      return val
+    for i, kk in recv.objectVal.keys.pairs:
+      if kk == k and i < recv.objectVal.fields.len:
+        recv.objectVal.fields[i] = val.toStorage()
+        arrNoteStore(recv.objectVal, if val == nil: tyNil else: val.typeId)
+        return val
+    recv.objectVal.keys.add(k)
+    recv.objectVal.fields.add(val.toStorage())
+    arrNoteStore(recv.objectVal, if val == nil: tyNil else: val.typeId)
+    return val
+  else:
+    return val

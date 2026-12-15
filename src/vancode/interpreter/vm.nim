@@ -339,7 +339,7 @@ when defined(vancodeP0Profile):
         let oname = $co.opcodes[pc]
         hist.mgetOrPut(oname, 0).inc
         case co.opcodes[pc]
-        of opcSetF, opcSetI, opcSetJ, opcPopG, opcConstrObj, opcConstrArray,
+        of opcSetF, opcSetI, opcSetJ, opcSetDyn, opcPopG, opcConstrObj, opcConstrArray,
             opcThrow, opcImportModule, opcCreateCoro, opcCoroResume,
             opcCoroYield:
           if oname notin effects: effects.add(oname)
@@ -1314,7 +1314,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                        opcInvB, opcDiscard,
                        opcGetI, opcSetI,
                        opcGetF, opcSetF,
-                       opcGetDyn,
+                       opcGetDyn, opcSetDyn,
                        opcJumpFwd, opcJumpFwdF, opcJumpFwdT, opcJumpBack,
                        opcCallD, opcReturnVal, opcReturnVoid, opcHalt,
                        opcNoop}:
@@ -1537,6 +1537,17 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         let keyD = stack.pop()
         let recvD = stack.pop()
         stack.push(dynGetProp(recvD, keyD))
+      of opcSetDyn:
+        # Dynamic property store (Carne-only, flag-gated at codegen):
+        # pops value + key + receiver, pushes the stored value (JS
+        # assignment completes with it). Nil base throws, like a
+        # TypeError; immutable shapes are silent no-ops.
+        if stack.len < 3:
+          raise newException(IndexDefect, "stack underflow in opcSetDyn")
+        let valS = stack.pop()
+        let keyS = stack.pop()
+        let recvS = stack.pop()
+        stack.push(dynSetProp(recvS, keyS, valS))
       #
       # Discard
       #
@@ -2539,6 +2550,10 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           let coro = vm.activeCoroutine
           coro.state = csCompleted
           restoreCoroActivation()
+        elif callStack.len == 0:
+          # Directly-interpreted proc chunk (nested interpret entry):
+          # no caller to restore, so complete with nil like opcReturnVal.
+          return Value(typeId: tyNil)
         else:
           restoreFrame()
         when defined(hayaVmWriteStackOps):

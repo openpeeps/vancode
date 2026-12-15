@@ -2434,6 +2434,31 @@ proc jitSetItemSlow*(arrSlot, idxSlot, valSlot: int64,
     arrNoteStore(arr.objectVal, vv.typeId)
   result = 0
 
+proc jitSetDynSlow*(recvSlot, keySlot, valSlot: int64,
+    kinds: int32): int64 {.cdecl, exportc.} =
+  ## Slow path for JIT `SetDyn`: mirrors the `opcSetDyn` store switch
+  ## exactly (nil base throws, arrays grow, objects add/replace,
+  ## `length` truncates/extends, immutable shapes no-op). `kinds`
+  ## packs recv/key/val slot kinds (bits 0-7/8-15/16-23). Returns the
+  ## stored value packed for native-stack transit (raw ints stay raw,
+  ## like `jitGetDynSlow`).
+  let (rv, rok) = jitTryUnroot(recvSlot)
+  let recv =
+    if rok: rv
+    else: jitSlotToValue(recvSlot, kinds and 0xFF)
+  let (kv, kok) = jitTryUnroot(keySlot)
+  let key =
+    if kok: kv
+    else: jitSlotToValue(keySlot, (kinds shr 8) and 0xFF)
+  let (vv0, vok) = jitTryUnroot(valSlot)
+  let vv =
+    if vok: vv0
+    else: jitSlotToValue(valSlot, (kinds shr 16) and 0xFF)
+  let v = dynSetProp(recv, key, vv)
+  if v == nil:
+    return jitRootValue(nil)
+  result = jitPackSlotValue(v)
+
 proc jitGetFieldSlow*(objSlot: int64, fieldId: int32,
     objKind: int32): int64 {.cdecl, exportc.} =
   ## Slow path for JIT `GetF`: byte-for-byte interpreter semantics

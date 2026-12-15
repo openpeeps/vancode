@@ -69,6 +69,13 @@ type
     # positional GetF / unchecked GetI.
     opcGetDyn = "getDyn"          ## dynamic nil-safe property get
 
+    # dynamic property store (Carne-only, flag-gated): pops
+    # value + key + receiver, pushes the stored value. Nil base throws
+    # (JS TypeError); arrays grow with nil holes (4M cap); objects
+    # add/replace; `length` on arrays truncates/extends; strings/JSON
+    # are no-ops (immutable). Typed frontends keep SetF/SetI/SetJ.
+    opcSetDyn = "setDyn"          ## dynamic property set (Carne-only)
+
     # string operations
     opcConcatStr = "concatStr"    ## concatenate two strings
 
