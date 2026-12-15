@@ -122,6 +122,98 @@ nim c -r examples/miniscript.nim examples/fizzbuzz.ms
 
 👉 Check the [examples/miniscript.nim](https://github.com/openpeeps/vancode/blob/main/examples/miniscript.nim) for the lexer, parser, AST lowering, FFI builtins (`print`, `len`) and CLI, plus the [examples/fizzbuzz.ms](https://github.com/openpeeps/vancode/blob/main/examples/fizzbuzz.ms) sample script.
 
+### Extending VanCode with Voodoo
+
+VanCode's `ast`, `codegen` and `vm` are open for extension without forking:
+extension points are declared with `extendableCase "<anchor>"` (plus
+`injectExtendedModule()` sites for new procs), and hosts inject branches
+with `pkg/voodoo/extensibles` macros. This is how Tim adds HTML opcodes
+and how Dfkup adds `enum` declarations. Simplified example — a
+compile-time `unless cond { ... }` statement reusing the existing
+`if` lowering:
+
+```nim
+import pkg/voodoo/extensibles
+
+block extendVancode:
+  extendEnum NodeKind:
+    nkUnless                      # 1. new AST node kind
+
+  extendCase do:
+    type Node = ref object        # required by `extendCase`
+      case kind: NodeKind
+      of nkUnless:
+        unlessCond*: Node         # 2. its fields
+        unlessBody*: Node
+
+  extendCaseStmt "codeGenStmt":   # 3. lower it in codegen...
+    case node.kind
+    of nkUnless:
+      # ...by reusing vancode's own builders (or emit custom opcodes)
+      discard gen.genIf(newTree(nkIf, node.unlessCond, node.unlessBody), true)
+```
+
+Custom opcodes follow the same shape (Tim's HTML backend does this):
+`extendEnum Opcode` declares `opcMyOp`, then `extendCaseStmt "vmParseChunkCase"`
+decodes its operands and `extendCaseStmt "vmInterpretCase"` executes it.
+`injectSnippet "VanCodeVMBeforeMainLoop"` runs setup code when the VM starts,
+and `extendModule "vancode/interpreter/codegen.nim"` injects helper procs
+(Dfkup registers per-enum builtins this way).
+
+Available anchors: `astHashCase` (ast); `codeGenStmt`, `codeGenExpr`,
+`codegenInfixExpr`, `codegenGetField`, `codeGenTypeDef` (codegen);
+`vmParseChunkCase`, `vmInterpretCase` (vm); `vmJitNimAllowCase`,
+`vmJitNimEmitCase`, `vmJitNimTraceEmitCase` (JIT).
+
+### Standard library: adding a `std/` module
+
+A stdlib module is an `initX(script, module)` proc that registers foreign
+procs with `addProc` (`p` is vancode's shorthand for `paramDef`).
+From Dfkup's `libstrings.nim`:
+
+```nim
+import pkg/vancode/interpreter/[chunk, sym, value]
+import pkg/vancode/interpreter/stdlib/[syslib, utils]
+
+proc initStrings*(script: Script, module: Module) =
+  script.addProc(module, "contains",
+    @[p("s", ttyString), p("sub", ttyString)], ttyBool,
+    proc (args: StackView, argc: int): Value =
+      result = initValue(args[0].stringVal[].contains(args[1].stringVal[])))
+
+  script.addProc(module, "find",
+    @[p("s", ttyString), p("sub", ttyString),
+      p("start", ttyInt, initValue(0.int64))], ttyInt,
+    proc (args: StackView, argc: int): Value =
+      result = initValue(args[0].stringVal[].find(
+        args[1].stringVal[], args[2].intVal.int).int64)
+```
+
+Register each module once at startup, then hand VanCode a lazy loader so
+`import "std/strings"` resolves (and initializes) on first use —
+Dfkup's `stdlib_loader.nim` pattern:
+
+```nim
+var stdlibInits = initTable[string, StdlibInit]()
+proc registerStdlib*(name: string, init: StdlibInit) =
+  stdlibInits[name] = init                                  # called once per module
+
+proc loadStdlibFactory*(name: string): ModuleLibrary =
+  if name notin stdlibInits: return nil                     # unknown -> ErrImportError
+  var cached: Module = nil
+  var done = false
+  result = proc(scr: Script, sysMod: Module): Module =
+    if not done:                                            # init once, reuse after
+      cached = newModule(name, some(name))
+      cached.importModule(sysMod, "system")
+      stdlibInits[name](scr, cached)
+      done = true
+    return cached
+
+# when building the compiler:
+let gen = initCompiler(..., stdlibLoader = loadStdlibFactory, ...)
+# scripts then simply do:  import "std/strings"
+
 ## What's included
 
 ### Codegen prebuilt operations
