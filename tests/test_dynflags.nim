@@ -1,5 +1,5 @@
 import unittest
-import std/[options, tables]
+import std/[options, tables, strutils]
 import ../src/vancode/interpreter/[ast, codegen, chunk, value, vm, sym]
 import ../src/vancode/interpreter/stdlib/syslib
 import ../src/vancode/interpreter/stdlib/utils
@@ -220,3 +220,56 @@ suite "compile-time feature flags (dynGetField / disableUFCS)":
           discard runMain(@[root])
       expect(CodeGenError):
         discard runMain(@[newTree(nkPatOp, newIdent("nope"), newIntLit(1))])
+
+  test "gradual object field reads use static GetF, decay on reshape":
+    # Known-field reads on a literal-shaped local take the static
+    # slot in gradual mode too (writes always did); assigning a
+    # differently-shaped object decays the variable to `any` so
+    # later reads resolve by name instead of the baked slot.
+    when not defined(vancodeGradualTypes) or
+        not defined(features.vancode.dynGetField):
+      skip()
+    else:
+      proc runProc(name: string, body: Node): tuple[v: Value, ops: seq[Opcode]] =
+        let e = newEnv("dynobj")
+        e.gen.allowExprResult = true
+        let formal = mkFormal("any", [])
+        let p = mkProcNode(name, "any", formal, body)
+        let ast = Ast(sourcePath: "dynobj", nodes: @[
+          p, newTree(nkCall, newIdent(name))])
+        e.gen.genScript(ast, none(string))
+        let vm = newVm()
+        let v = vm.interpret(e.script, e.chunk)
+        var theProc: Proc = nil
+        for pr in e.script.procs:
+          if pr.name.toLowerAscii() == name.toLowerAscii():
+            theProc = pr
+        check theProc != nil
+        (v, vm.getCachedOps(theProc.chunk).opcodes)
+      let litXY = newTree(nkObjectStorage,
+        newTree(nkColon, newIdent("x"), newIntLit(1)),
+        newTree(nkColon, newIdent("y"), newIntLit(2)))
+      let litYX = newTree(nkObjectStorage,
+        newTree(nkColon, newIdent("y"), newIntLit(5)),
+        newTree(nkColon, newIdent("x"), newIntLit(7)))
+      let dotX = newTree(nkDot, newIdent("p"), newIdent("x"))
+      # f(): read-modify-write a known field: static slots both ways.
+      let (fv, fops) = runProc("ff", newTree(nkBlock,
+        newTree(nkVar, newTree(nkBlock,
+          newIdentDefs([newIdent("p")], newEmpty(), litXY))),
+        newTree(nkInfix, newIdent("="),
+          newTree(nkDot, newIdent("p"), newIdent("x")),
+          newTree(nkInfix, newIdent("+"),
+            newTree(nkDot, newIdent("p"), newIdent("x")), newIntLit(1))),
+        newTree(nkReturn, newTree(nkDot, newIdent("p"), newIdent("x")))))
+      check fv != nil and fv.typeId == tyInt and fv.intVal == 2
+      check opcGetF in fops and opcSetF in fops
+      check opcGetDyn notin fops
+      # g(): reshape reassignment decays to dynamic reads.
+      let (gv, gops) = runProc("gg", newTree(nkBlock,
+        newTree(nkVar, newTree(nkBlock,
+          newIdentDefs([newIdent("p")], newEmpty(), litXY))),
+        newTree(nkInfix, newIdent("="), newIdent("p"), litYX),
+        newTree(nkReturn, newTree(nkDot, newIdent("p"), newIdent("x")))))
+      check gv != nil and gv.typeId == tyInt and gv.intVal == 7
+      check opcGetDyn in gops

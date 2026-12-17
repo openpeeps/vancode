@@ -1639,6 +1639,30 @@ proc infix*(node: Node): Sym {.codegen.} =
               gen.chunk.emit(opcDecL); gen.chunk.emit(sym.varStackPos.uint8)
             return gen.module.sym"void"
         let valTy = gen.genExpr(value)
+        if not gen.checkTypes and sym.varTy != nil and
+            sym.varTy.kind == skType and sym.varTy.tyKind == ttyObject:
+          # Gradual shape decay: static field access (GetF/SetF) is
+          # baked from this variable's object type, so assigning a
+          # differently-shaped object (or a non-object) must stop
+          # later reads/writes from using those ids. Append-only
+          # mutation (expando adds, by-name stores, deletes) keeps
+          # ids valid and does not decay. Same-shape literals
+          # (same field names, ids, and types) keep the fast path.
+          var rhsTy = valTy
+          if rhsTy != nil and rhsTy.kind in skVars:
+            rhsTy = rhsTy.varTy
+          var sameShape = rhsTy != nil and rhsTy.kind == skType and
+            rhsTy.tyKind == ttyObject and
+            rhsTy.objectFields.len == sym.varTy.objectFields.len
+          if sameShape:
+            for fname, f in sym.varTy.objectFields:
+              if not rhsTy.objectFields.hasKey(fname) or
+                  rhsTy.objectFields[fname].id != f.id or
+                  rhsTy.objectFields[fname].ty != f.ty:
+                sameShape = false
+                break
+          if not sameShape:
+            sym.varTy = gen.module.sym"any"
         if not gen.checkTypes or valTy == sym.varTy:
           if sym.kind == skVar or (not gen.checkTypes and sym.kind == skLet):
             # gradual mode additionally allows reassigning let-locals
@@ -2698,12 +2722,15 @@ proc genGetField*(node: Node): Sym {.codegen.} =
   elif node[1].kind == nkBracket and node[1][0].kind == nkIdent:
     fieldName = node[1][0].ident
 
-  # Direct object field access
+  # Direct object field access. Gradual mode takes the same static
+  # slot as strict mode: expando adds append (existing ids stay
+  # valid), deletes nil in place, and stores by name land in the
+  # same slot. The one layout hazard is reassignment to a
+  # differently-shaped object, handled by decaying the variable's
+  # type at assignment time (see the ident-assignment branch), so
+  # reads here only ever see the shape the ids were baked from.
+  # This mirrors the store side, which never had the bypass.
   if valTy.tyKind == ttyObject and valTy.objectFields.hasKey(fieldName):
-    if not gen.checkTypes:
-      # Gradual mode: later stores (`assign`, expando adds) change the
-      # layout, so resolve by name instead of the compile-time slot.
-      return gen.genDynGetField(fieldName, valTy, node)
     let field = valTy.objectFields[fieldName]
     result = field.ty
     gen.chunk.emit(opcGetF)
