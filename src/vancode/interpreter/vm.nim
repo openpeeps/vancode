@@ -723,6 +723,9 @@ proc parseChunk(currentChunk: Chunk): CachedOps =
       of opcDiscard:
         let n = readArg[uint8](pc).int
         addOp(oc, n.int64, 0, akInt)
+      of opcDynOp:
+        let op = readArg[uint8](pc).int
+        addOp(oc, op.int64, 0, akInt)
       of opcGetF, opcSetF:
         let f = readArg[uint8](pc).int
         addOp(oc, f.int64, 0, akInt)
@@ -1314,7 +1317,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                        opcInvB, opcDiscard,
                        opcGetI, opcSetI,
                        opcGetF, opcSetF,
-                       opcGetDyn, opcSetDyn,
+                       opcGetDyn, opcSetDyn, opcDynOp,
                        opcJumpFwd, opcJumpFwdF, opcJumpFwdT, opcJumpBack,
                        opcCallD, opcReturnVal, opcReturnVoid, opcHalt,
                        opcNoop}:
@@ -1548,6 +1551,22 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         let keyS = stack.pop()
         let recvS = stack.pop()
         stack.push(dynSetProp(recvS, keyS, valS))
+      of opcDynOp:
+        # Dynamic operator (Carne-only, flag-gated at codegen): the
+        # u8 arg selects the operation (`DynOpId`); binary ids pop
+        # two operands, unary ids one. Semantics live in `value.nim`
+        # (`dynBinaryOp`/`dynUnaryOp`), shared with the JIT bridge.
+        let opId = DynOpId(co.getArg1Int(pcIdx))
+        if opId.int < dopNeg.int:
+          if stack.len < 2:
+            raise newException(IndexDefect, "stack underflow in opcDynOp")
+          let bO = stack.pop()
+          let aO = stack.pop()
+          stack.push(dynBinaryOp(opId, aO, bO))
+        else:
+          if stack.len < 1:
+            raise newException(IndexDefect, "stack underflow in opcDynOp")
+          stack.push(dynUnaryOp(opId, stack.pop()))
       #
       # Discard
       #

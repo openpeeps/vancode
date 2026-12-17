@@ -181,3 +181,23 @@ suite "compile-time feature flags (dynGetField / disableUFCS)":
           discard runMain(@[newTree(nkCall, newIdent("nope"))])
       else:
         check runMain(@[newIdent("nope")]) == nil
+
+  test "dynop emits opcDynOp with dynOps, errors without host fallback":
+    when not defined(vancodeGradualTypes):
+      skip()
+    else:
+      let mul = newTree(nkDynOp, newIdent("*"), newIntLit(3), newIntLit(4))
+      when defined(features.vancode.dynOps):
+        let res = runMain(@[mul])
+        check res != nil and res.typeId == tyFloat and res.floatVal == 12.0
+        let tof = runMain(@[newTree(nkDynOp, newIdent("typeof"), newIntLit(1))])
+        check tof != nil and tof.typeId == tyString and tof.stringVal[] == "number"
+      else:
+        # No `jsMul` host proc in this bare env: clear error, not a
+        # silently stranded operand.
+        expect(CodeGenError):
+          discard runMain(@[mul])
+      # Unknown operator names error in both modes.
+      expect(CodeGenError):
+        discard runMain(@[newTree(nkDynOp, newIdent("??"),
+          newIntLit(1), newIntLit(2))])

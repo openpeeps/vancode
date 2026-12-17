@@ -1182,7 +1182,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
       for pc in sh .. sb:
         let ocb = cached.opcodes[pc]
         if ocb in {opcPushG, opcPopG, opcGetI, opcSetI, opcGetF, opcSetF,
-            opcGetDyn, opcSetDyn, opcPushS, opcPushNil, opcReturnVal, opcReturnVoid, opcHalt}:
+            opcGetDyn, opcSetDyn, opcDynOp, opcPushS, opcPushNil, opcReturnVal, opcReturnVoid, opcHalt}:
           okStruct = false; break
         if ocb == opcCallD and not versionCallAllowed(vm, theProc, cached, pc):
           okStruct = false; break
@@ -1768,6 +1768,25 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             stackDepth -= 2
             discard provPop()
             discard provPop()
+            discard provPop()
+            provPushInv()
+          of opcDynOp:
+            let dynOpId = cached.getArg1Int(pc).int32
+            let dynIsBin = dynOpId < dopNeg.int32
+            var dynBK = skInt
+            if dynIsBin:
+              dynBK = typeStack.tpop()
+            let dynAK = typeStack.tpop()
+            typeStack.tpush(skUnknown)
+            if hasBackEdge and not forceBox and
+                (dynAK == skUnknown or (dynIsBin and dynBK == skUnknown)):
+              # Same resolve-first hazard as `opcGetDyn` (see above).
+              sawRiskyUnknown = true
+            nDynOp(jit.a, jitDynOpSlow, dynOpId,
+              dynAK.kindToTypeId or (dynBK.kindToTypeId shl 8), pc)
+            if dynIsBin:
+              dec stackDepth
+              discard provPop()
             discard provPop()
             provPushInv()
           of opcSetI:
@@ -4161,7 +4180,7 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
         traceMayRoot = true
         break
     of opcPushS, opcGetF, opcSetF, opcGetI, opcSetI, opcGetJ,
-        opcGetDyn, opcSetDyn:
+        opcGetDyn, opcSetDyn, opcDynOp:
       traceMayRoot = true
       break
     of opcPushG:
@@ -4345,7 +4364,7 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
               # pops plus entry re-check): no dependency recorded.
             for i in 0 ..< scanNeed.len: scanNeed[i] += 1
           of opcPushS, opcPushNil, opcGetI, opcSetI, opcGetF, opcSetF,
-              opcGetJ, opcGetDyn, opcSetDyn:
+              opcGetJ, opcGetDyn, opcSetDyn, opcDynOp:
             scanOk = false
             break
           of opcPopL, opcPopG:
@@ -4809,6 +4828,15 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
               nsetDyn(jit.a, jitSetDynSlow,
                 tSetDynRecvK.kindToTypeId or (tSetDynKeyK.kindToTypeId shl 8) or
                 (tSetDynValK.kindToTypeId shl 16), pc)
+            of opcDynOp:
+              let tDynOpId = cached.getArg1Int(pc).int32
+              var tDynBK = skInt
+              if tDynOpId < dopNeg.int32:
+                tDynBK = traceTypeStack.tpop()
+              let tDynAK = traceTypeStack.tpop()
+              traceTypeStack.tpush(skUnknown)
+              nDynOp(jit.a, jitDynOpSlow, tDynOpId,
+                tDynAK.kindToTypeId or (tDynBK.kindToTypeId shl 8), pc)
             of opcGetF:
               let tGetFObjK = traceTypeStack.tpop()
               traceTypeStack.tpush(skUnknown)

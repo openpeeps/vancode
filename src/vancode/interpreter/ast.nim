@@ -110,6 +110,13 @@ type
     # children fallback) stay stable.
     nkTuple
 
+    # dynamic operator (generic engine: gradual frontends emit this for
+    # statically-unknown operands instead of the static operator
+    # families). Children: [opIdent, operand...] - the ident names the
+    # operator (`+`, `<`, `typeof`, ...), arity (1 or 2) selects
+    # unary/binary. Appended last like `nkTuple` (FBE ordinals).
+    nkDynOp
+
   HtmlAttributeType* = enum
     htmlAttrClass, htmlAttrId, htmlAttrIdent, htmlAttr
 
@@ -287,6 +294,12 @@ proc render*(node: Node): string =
     # sequence: positional children render bare, named slots as `k: v`
     # (via the `nkColon` case).
     result = '(' & node.children.join(", ") & ')'
+  of nkDynOp:
+    # `op(a)` / `op(a, b)`; unary `-`/`+`/`!`/`~` render prefix-style.
+    if node.len == 2 and node[0].ident in ["-", "+", "!", "~", "typeof"]:
+      result = node[0].render & node[1].render
+    else:
+      result = node[0].render & '(' & node[1..^1].join(", ") & ')'
   of nkIdentDefs:
     result = node[0..^3].join(", ")
     if node[^2].kind != nkEmpty: result.add(": " & node[^2].render)

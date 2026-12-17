@@ -333,6 +333,7 @@ proc lookup(gen: CodeGen, symName: Node, quiet = false): Sym
 proc genScript*(program: Ast, includePath: Option[string], emitHalt: static bool = true) {.codegen.}
 proc genExpr*(node: Node, varUnwrap = true): Sym {.codegen.}
 proc genDynSetField(fieldName: string, value: Node): Sym {.codegen.}
+proc genDynOp*(node: Node): Sym {.codegen.}
 proc genBlock*(node: Node, isStmt: bool): Sym {.codegen.}
 proc genStmt*(node: Node) {.codegen.}
 proc genAwait*(node: Node): Sym {.codegen.}
@@ -2265,6 +2266,70 @@ proc genDynSetField(fieldName: string, value: Node): Sym {.codegen.} =
   gen.chunk.emit(2'u8)
   result = gen.module.sym"any"
 
+proc genDynOp*(node: Node): Sym {.codegen.} =
+  ## Dynamic operator node (`nkDynOp`): `[opIdent, operand...]`. With
+  ## `-d:features.vancode.dynOps`, emit `opcDynOp` (operands evaluate
+  ## left to right, exactly once) and return the operator's result
+  ## type. Without the flag, fall back to the legacy host call by
+  ## name (`jsAdd`, `jsSub`, ...); a missing host proc is a clear
+  ## compile error rather than a silent stranded operand.
+  let opName = if node.len > 0 and node[0].kind == nkIdent: node[0].ident else: ""
+  let arity = node.len - 1
+  var opId: DynOpId
+  var hostName = ""
+  var resultTy = "any"
+  if arity == 2:
+    case opName
+    of "+": opId = dopAdd; hostName = "jsAdd"
+    of "-": opId = dopSub; hostName = "jsSub"; resultTy = "float"
+    of "*": opId = dopMul; hostName = "jsMul"; resultTy = "float"
+    of "/": opId = dopDiv; hostName = "jsDiv"; resultTy = "float"
+    of "%": opId = dopMod; hostName = "jsMod"; resultTy = "float"
+    of "**": opId = dopPow; hostName = "**"; resultTy = "float"
+    of "==": opId = dopEq; hostName = "jsEq"; resultTy = "bool"
+    of "!=": opId = dopNe; hostName = "jsNe"; resultTy = "bool"
+    of "<": opId = dopLt; hostName = "jsLt"; resultTy = "bool"
+    of "<=": opId = dopLe; hostName = "jsLe"; resultTy = "bool"
+    of ">": opId = dopGt; hostName = "jsGt"; resultTy = "bool"
+    of ">=": opId = dopGe; hostName = "jsGe"; resultTy = "bool"
+    of "&": opId = dopBitAnd; hostName = "jsBitAnd"; resultTy = "int"
+    of "|": opId = dopBitOr; hostName = "jsBitOr"; resultTy = "int"
+    of "^": opId = dopBitXor; hostName = "jsBitXor"; resultTy = "int"
+    of "<<": opId = dopShl; hostName = "jsShl"; resultTy = "int"
+    of ">>": opId = dopShr; hostName = "jsShr"; resultTy = "int"
+    of ">>>": opId = dopUshr; hostName = "jsUShr"; resultTy = "int"
+    else:
+      node.error("unknown dynamic operator '$1'" % opName)
+  elif arity == 1:
+    case opName
+    of "-": opId = dopNeg; hostName = "jsNeg"; resultTy = "float"
+    of "+": opId = dopPos; hostName = "jsPos"; resultTy = "float"
+    of "!", "not": opId = dopNot; hostName = "jsNot"; resultTy = "bool"
+    of "~": opId = dopBitNot; hostName = "jsBitNot"; resultTy = "int"
+    of "typeof": opId = dopTypeof; hostName = "jsTypeof"; resultTy = "string"
+    else:
+      node.error("unknown dynamic unary operator '$1'" % opName)
+  else:
+    node.error("dynamic operator '$1' takes 1 or 2 operands" % opName)
+  when defined(features.vancode.dynOps):
+    for i in 1 ..< node.len:
+      discard gen.genExpr(node[i])
+    gen.chunk.emit(opcDynOp)
+    gen.chunk.emit(opId.uint8)
+    return gen.module.sym(resultTy)
+  let procSym = gen.lookup(ast.newIdent(hostName), quiet = true)
+  if procSym == nil:
+    let msg = "dynamic operator '" & opName &
+      "' needs -d:features.vancode.dynOps or a host proc named '" &
+      hostName & "'"
+    node.error(msg)
+  var callN = ast.newTree(nkCall, ast.newIdent(hostName))
+  callN.ln = node.ln
+  callN.col = node.col
+  for i in 1 ..< node.len:
+    callN.add(node[i])
+  result = gen.call(callN)
+
 proc genGetField*(node: Node): Sym {.codegen.} =
   extendableCase "codegenGetField":
     case node.kind
@@ -3296,6 +3361,8 @@ proc genExpr*(node: Node, varUnwrap = true): Sym {.codegen.} =
       result = gen.genArray(node)        # array declaration
     of nkTuple:
       result = gen.genTuple(node)        # tuple/sequence expression
+    of nkDynOp:
+      result = gen.genDynOp(node)        # dynamic operator expression
     of nkObjectStorage:
       result = gen.genObjectStorage(node)
     of nkObject:

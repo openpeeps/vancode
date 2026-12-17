@@ -683,3 +683,244 @@ proc dynSetProp*(recv, key, val: Value): Value =
     return val
   else:
     return val
+
+# ---------------------------------------------------------------------------
+# Dynamic operators (`opcDynOp`): JS-shaped semantics for gradual
+# frontends. These are the exact semantics Carne's host operator
+# procs (`jsAdd`, `jsSub`, ...) implemented before Family 4 moved them
+# to the core; the host registrations that remain (generic `(any,any)`
+# fallbacks for the operator names) delegate here so both paths stay
+# bit-identical. Nil (null/undefined conflated) coerces to NaN, so
+# misuse stays visible instead of silently becoming 0.
+
+type DynOpId* = enum
+  dopAdd, dopSub, dopMul, dopDiv, dopMod, dopPow,
+  dopEq, dopNe, dopLt, dopLe, dopGt, dopGe,
+  dopBitAnd, dopBitOr, dopBitXor, dopShl, dopShr, dopUshr,
+  dopNeg, dopPos, dopNot, dopBitNot, dopTypeof
+
+proc dynToNumber*(v: Value): float =
+  ## JS ToNumber coercion for arithmetic.
+  if v == nil:
+    return 0.0/0.0
+  case v.typeId
+  of tyInt: float(v.intVal)
+  of tyFloat: v.floatVal
+  of tyBool:
+    if v.boolVal: 1.0 else: 0.0
+  of tyNil: 0.0/0.0
+  of tyString:
+    if v.stringVal == nil:
+      return 0.0/0.0
+    let s = v.stringVal[].strip()
+    if s.len == 0:
+      return 0.0
+    try: parseFloat(s)
+    except ValueError: 0.0/0.0
+  else: 0.0/0.0
+
+proc dynDisplayString*(v: Value): string =
+  ## JS ToString for the dynamic `+` concat path.
+  if v == nil:
+    return "undefined"
+  case v.typeId
+  of tyNil: "undefined"
+  of tyBool: $v.boolVal
+  of tyInt: $v.intVal
+  of tyFloat:
+    # JS prints integral floats without decimals (3, not 3.0),
+    # NaN as "NaN" and infinities as "Infinity"/"-Infinity".
+    if v.floatVal != v.floatVal:
+      "NaN"
+    elif v.floatVal == Inf:
+      "Infinity"
+    elif v.floatVal == -Inf:
+      "-Infinity"
+    elif v.floatVal == trunc(v.floatVal) and
+        abs(v.floatVal) < 9007199254740991.0:
+      $v.floatVal.int64
+    else:
+      $v.floatVal
+  of tyString:
+    if v.stringVal == nil: ""
+    else: v.stringVal[]
+  of tyJsonStorage: toJson(v.jsonVal)
+  else: $v
+
+proc dynTruthy*(v: Value): bool =
+  ## JS truthiness: nil, false, 0, "", and NaN are falsy.
+  if v == nil:
+    return false
+  case v.typeId
+  of tyNil: false
+  of tyBool: v.boolVal
+  of tyInt: v.intVal != 0
+  of tyFloat: v.floatVal != 0.0 and v.floatVal == v.floatVal
+  of tyString: v.stringVal != nil and v.stringVal[].len > 0
+  else: true
+
+proc dynToInt32*(v: Value): int32 {.inline.} =
+  ## JS ToInt32 (modulo 2^32 into the signed range). NaN/Infinities/
+  ## zeros map to 0; huge magnitudes follow double arithmetic like JS.
+  let n = dynToNumber(v)
+  if n != n or n == Inf or n == -Inf or n == 0.0:
+    return 0
+  var m = n - floor(n / 4294967296.0) * 4294967296.0
+  if m >= 2147483648.0:
+    m -= 4294967296.0
+  m.int32
+
+proc dynToUint32*(v: Value): uint32 {.inline.} =
+  ## JS ToUint32 (modulo 2^32, unsigned).
+  let n = dynToNumber(v)
+  if n != n or n == Inf or n == -Inf or n == 0.0:
+    return 0
+  uint32(n - floor(n / 4294967296.0) * 4294967296.0)
+
+proc dynStrictEq*(a, b: Value): bool =
+  ## JS strict equality (`===`): no coercion except the int<->float
+  ## numeric bridge; objects compare false (the frontend's pinned
+  ## behavior: only primitives carry value equality here).
+  try:
+    let aNil = a == nil or a.typeId == tyNil
+    let bNil = b == nil or b.typeId == tyNil
+    if aNil and bNil:
+      return true
+    if aNil or bNil:
+      return false
+    if a.typeId != b.typeId:
+      if a.typeId == tyInt and b.typeId == tyFloat:
+        return float(a.intVal) == b.floatVal
+      if a.typeId == tyFloat and b.typeId == tyInt:
+        return a.floatVal == float(b.intVal)
+      return false
+    case a.typeId
+    of tyBool: result = a.boolVal == b.boolVal
+    of tyInt: result = a.intVal == b.intVal
+    of tyFloat: result = a.floatVal == b.floatVal
+    of tyString: result = a.stringVal[] == b.stringVal[]
+    of tyNil: result = true
+    else: result = false
+  except CatchableError:
+    result = false
+
+proc dynBinaryOp*(op: DynOpId, a, b: Value): Value =
+  ## Binary dynamic operator (`opcDynOp`): JS-shaped result for
+  ## statically-unknown operands. Total: exotic inputs coerce (NaN)
+  ## or compare false rather than raise, like the host procs did.
+  case op
+  of dopAdd:
+    let aStr = a != nil and a.typeId == tyString
+    let bStr = b != nil and b.typeId == tyString
+    if aStr or bStr:
+      result = initValue(dynDisplayString(a) & dynDisplayString(b))
+      if aStr and bStr:
+        strCombineMeta(result, a, b)
+    elif a != nil and b != nil and a.typeId == tyInt and
+        b.typeId == tyInt:
+      # int64 overflow falls back to the float path (JS doubles lose
+      # precision, never wrap).
+      let ai = a.intVal
+      let bi = b.intVal
+      if (bi > 0 and ai > high(int64) - bi) or
+          (bi < 0 and ai < low(int64) - bi):
+        result = initValue(float(ai) + float(bi))
+      else:
+        result = initValue(ai + bi)
+    else:
+      result = initValue(dynToNumber(a) + dynToNumber(b))
+  of dopSub:
+    result = initValue(dynToNumber(a) - dynToNumber(b))
+  of dopMul:
+    result = initValue(dynToNumber(a) * dynToNumber(b))
+  of dopDiv:
+    result = initValue(dynToNumber(a) / dynToNumber(b))
+  of dopMod:
+    let fa = dynToNumber(a)
+    let fb = dynToNumber(b)
+    # truncated remainder (sign of dividend), like JS
+    if fb == 0.0:
+      result = initValue(0.0/0.0)
+    else:
+      result = initValue(fa - trunc(fa / fb) * fb)
+  of dopPow:
+    if a != nil and b != nil and a.typeId == tyInt and b.typeId == tyInt and
+        b.intVal >= 0:
+      # exact path for 0/1/-1 bases (result still float, like the host)
+      if a.intVal == 0:
+        return initValue(if b.intVal == 0: 1.0 else: 0.0)
+      if a.intVal == 1:
+        return initValue(1.0)
+      if a.intVal == -1:
+        return initValue(if b.intVal mod 2 == 0: 1.0 else: -1.0)
+    result = initValue(pow(dynToNumber(a), dynToNumber(b)))
+  of dopEq:
+    result = initValue(dynStrictEq(a, b))
+  of dopNe:
+    result = initValue(not dynStrictEq(a, b))
+  of dopLt, dopLe, dopGt, dopGe:
+    try:
+      if a != nil and b != nil and a.typeId == tyString and
+          b.typeId == tyString and a.stringVal != nil and
+          b.stringVal != nil:
+        case op
+        of dopLt: result = initValue(a.stringVal[] < b.stringVal[])
+        of dopLe: result = initValue(a.stringVal[] <= b.stringVal[])
+        of dopGt: result = initValue(a.stringVal[] > b.stringVal[])
+        else: result = initValue(a.stringVal[] >= b.stringVal[])
+      else:
+        let fa = dynToNumber(a)
+        let fb = dynToNumber(b)
+        case op
+        of dopLt: result = initValue(fa < fb)
+        of dopLe: result = initValue(fa <= fb)
+        of dopGt: result = initValue(fa > fb)
+        else: result = initValue(fa >= fb)
+    except CatchableError:
+      result = initValue(false)
+  of dopBitAnd:
+    result = initValue((dynToInt32(a) and dynToInt32(b)).int64)
+  of dopBitOr:
+    result = initValue((dynToInt32(a) or dynToInt32(b)).int64)
+  of dopBitXor:
+    result = initValue((dynToInt32(a) xor dynToInt32(b)).int64)
+  of dopShl:
+    result = initValue((dynToInt32(a) shl (dynToInt32(b) and 31)).int64)
+  of dopShr:
+    result = initValue((dynToInt32(a) shr (dynToInt32(b) and 31)).int64)
+  of dopUshr:
+    result = initValue(int64(dynToUint32(a) shr
+      (dynToInt32(b) and 31).uint32))
+  else:
+    result = nil
+
+proc dynTypeof*(v: Value): string =
+  ## JS `typeof` for dynamic values. Class-shaped objects (an object
+  ## storage carrying a numeric `cid` field, the duck type JS-like
+  ## frontends mint for classes) are functions, like JS.
+  if v == nil:
+    return "undefined"
+  if v.typeId == tyObjectStorage and v.objectVal != nil:
+    for i, k in v.objectVal.keys.pairs:
+      if k == "cid" and i < v.objectVal.fields.len:
+        let c = v.objectVal.fields[i].toValue()
+        if c != nil and c.typeId == tyInt:
+          return "function"
+        break
+  case v.typeId
+  of tyNil: result = "undefined"
+  of tyBool: result = "boolean"
+  of tyInt, tyFloat: result = "number"
+  of tyString: result = "string"
+  of tyProc: result = "function"
+  else: result = "object"
+
+proc dynUnaryOp*(op: DynOpId, a: Value): Value =
+  ## Unary dynamic operator (`opcDynOp` with a unary op id).
+  case op
+  of dopNeg: result = initValue(-dynToNumber(a))
+  of dopPos: result = initValue(dynToNumber(a))
+  of dopNot: result = initValue(not dynTruthy(a))
+  of dopBitNot: result = initValue((not dynToInt32(a)).int64)
+  of dopTypeof: result = initValue(dynTypeof(a))
+  else: result = nil

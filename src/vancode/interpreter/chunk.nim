@@ -76,6 +76,14 @@ type
     # are no-ops (immutable). Typed frontends keep SetF/SetI/SetJ.
     opcSetDyn = "setDyn"          ## dynamic property set (Carne-only)
 
+    # dynamic operator (Carne-only, flag-gated): pops 1-2 operands per
+    # the u8 `DynOpId` arg, pushes the result. Gradual JS-like
+    # frontends route statically-`any` arithmetic/comparison/bitwise/
+    # unary operations here instead of the static opcode families
+    # (which substitute operand types and miscompile dynamic values).
+    # Typed frontends keep AddI/AddF/EqI/... and never emit this.
+    opcDynOp = "dynOp"            ## dynamic operator (Carne-only)
+
     # string operations
     opcConcatStr = "concatStr"    ## concatenate two strings
 

@@ -2459,6 +2459,30 @@ proc jitSetDynSlow*(recvSlot, keySlot, valSlot: int64,
     return jitRootValue(nil)
   result = jitPackSlotValue(v)
 
+proc jitDynOpSlow*(aSlot, bSlot: int64, kinds: int32,
+    opId: int32): int64 {.cdecl, exportc.} =
+  ## Slow path for JIT `DynOp`: mirrors the `opcDynOp` switch exactly
+  ## via the shared `value.nim` semantics (`dynBinaryOp`/
+  ## `dynUnaryOp`). `kinds` packs a/b slot kinds (bits 0-7/8-15; b is
+  ## a dummy 0 for unary ops). Returns the result packed for
+  ## native-stack transit (raw ints stay raw, like `jitGetDynSlow`).
+  let (av, aok) = jitTryUnroot(aSlot)
+  let a =
+    if aok: av
+    else: jitSlotToValue(aSlot, kinds and 0xFF)
+  var v: Value
+  if opId < dopNeg.int32:
+    let (bv, bok) = jitTryUnroot(bSlot)
+    let b =
+      if bok: bv
+      else: jitSlotToValue(bSlot, (kinds shr 8) and 0xFF)
+    v = dynBinaryOp(DynOpId(opId), a, b)
+  else:
+    v = dynUnaryOp(DynOpId(opId), a)
+  if v == nil:
+    return jitRootValue(nil)
+  result = jitPackSlotValue(v)
+
 proc jitGetFieldSlow*(objSlot: int64, fieldId: int32,
     objKind: int32): int64 {.cdecl, exportc.} =
   ## Slow path for JIT `GetF`: byte-for-byte interpreter semantics

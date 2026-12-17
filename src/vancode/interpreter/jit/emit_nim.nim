@@ -3027,6 +3027,136 @@ proc nsetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
         blr x16
         str x0, [sp, -16], pre
 
+proc nDynOp*(a: var Assembler, slowFn: pointer, opId: int32,
+    kinds: int32, pc: int) =
+  ## Dynamic operator: bridge-only lowering (the shared `value.nim`
+  ## semantics via `jitDynOpSlow`), binary ops pop two operands and
+  ## push the result (net -1), unary ops pop one and push the result
+  ## (net 0). `kinds` packs a/b slot kinds (bits 0-7/8-15; b dummy for
+  ## unary). No inline fast lane yet: dynamically-typed operands are
+  ## by construction not statically provable, and the bridge resolve
+  ## is the exact interpreter semantics.
+  let slowAddr = cast[int64](slowFn)
+  let isBin = opId < dopNeg.int32  # unary ids start at dopNeg
+  when defined(amd64):
+    if isBin:
+      when defined(windows):
+        dynasm a:
+          arch x64
+          # Slow path: a in rcx, b in rdx, kinds in r8, opId in r9;
+          # the bridge returns the packed result slot in rax.
+          pop r11
+          pop rsi
+          mov rcx, rsi
+          mov rdx, r11
+          mov r8d, kinds
+          mov r9d, opId
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          sub rsp, 32
+          movabs rax, slowAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+          push rax
+      else:
+        dynasm a:
+          arch x64
+          # Slow path: a in rdi, b in rsi, kinds in rdx, opId in rcx.
+          pop r11
+          pop rsi
+          mov rdi, rsi
+          mov rsi, r11
+          mov edx, kinds
+          mov ecx, opId
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          movabs rax, slowAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+          push rax
+    else:
+      when defined(windows):
+        dynasm a:
+          arch x64
+          # Unary: a in rcx, b dummy 0 in rdx, kinds in r8, opId in r9.
+          pop rsi
+          mov rcx, rsi
+          `xor` edx, edx
+          mov r8d, kinds
+          mov r9d, opId
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          sub rsp, 32
+          movabs rax, slowAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+          push rax
+      else:
+        dynasm a:
+          arch x64
+          # Unary: a in rdi, b dummy 0 in rsi, kinds in rdx, opId in rcx.
+          pop rsi
+          mov rdi, rsi
+          `xor` esi, esi
+          mov edx, kinds
+          mov ecx, opId
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          movabs rax, slowAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+          push rax
+  else:
+    let sb0 = int(cast[uint64](slowAddr) and 0xFFFF'u64)
+    let sb1 = int((cast[uint64](slowAddr) shr 16) and 0xFFFF'u64)
+    let sb2 = int((cast[uint64](slowAddr) shr 32) and 0xFFFF'u64)
+    let sb3 = int((cast[uint64](slowAddr) shr 48) and 0xFFFF'u64)
+    let kk0 = int(kinds and 0xFFFF)
+    let kk1 = int((kinds shr 16) and 0xFFFF)
+    let op0 = int(opId and 0xFFFF)
+    if isBin:
+      dynasm a:
+        arch aarch64
+        # Pops: b x9, a x10; slow path args a x0, b x1, kinds x2,
+        # opId x3; the bridge returns the packed result in x0.
+        ldr x9, [sp], 16
+        ldr x10, [sp], 16
+        mov x0, x10
+        mov x1, x9
+        movz x2, kk0
+        movk x2, kk1, lsl, 16
+        movz x3, op0
+        movz x16, sb0
+        movk x16, sb1, lsl, 16
+        movk x16, sb2, lsl, 32
+        movk x16, sb3, lsl, 48
+        blr x16
+        str x0, [sp, -16], pre
+    else:
+      dynasm a:
+        arch aarch64
+        # Unary: pop a x9; args a x0, b dummy x1=0, kinds x2, opId x3.
+        ldr x9, [sp], 16
+        mov x0, x9
+        movz x1, 0
+        movz x2, kk0
+        movk x2, kk1, lsl, 16
+        movz x3, op0
+        movz x16, sb0
+        movk x16, sb1, lsl, 16
+        movk x16, sb2, lsl, 32
+        movk x16, sb3, lsl, 48
+        blr x16
+        str x0, [sp, -16], pre
+
 proc ngetF*(a: var Assembler, slowFn: pointer, objKind: int32,
     fieldId: int, pc: int) =
   ## Field load `o.f`: inline tagged-object/int-element fast path, slow
