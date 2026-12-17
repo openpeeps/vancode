@@ -52,14 +52,24 @@ const maxTraceWork* = 100_000
   ## paths every N laps) accumulate far less and still compile on their
   ## diamond window. Attempt counts alone cannot tell these apart.
 
+const maxConsecutiveTraceExits* = 64
+  ## Bounds consecutive mid-run side exits per anchor. A trace whose
+  ## recorded path diverges every lap (per-iteration branch flips)
+  ## pays enter+spill+resume overhead per lap and loses to the plain
+  ## interpreter; after this many exits with no full lap in between
+  ## the anchor is marked failed. Any full lap resets the count, so
+  ## traces that exit only on rare type flips are unaffected.
+
 type
   TraceCache* = ref object
     entries*: Table[(int, pointer), TraceEntry]
     traceWork*: Table[(int, pointer), int]
+    sideExits*: Table[(int, pointer), int]
 
 proc newTraceCache*(): TraceCache =
   TraceCache(entries: initTable[(int, pointer), TraceEntry](),
-    traceWork: initTable[(int, pointer), int]())
+    traceWork: initTable[(int, pointer), int](),
+    sideExits: initTable[(int, pointer), int]())
 
 proc have*(cache: TraceCache, pc: int, chunk: pointer): bool =
   ## Runnable entry only: failed-loop markers (`code == nil`, see
@@ -105,3 +115,17 @@ proc noteTraceWork*(cache: TraceCache, anchorPc: int, chunk: pointer,
   let n = cache.traceWork.getOrDefault(k, 0) + pcs
   cache.traceWork[k] = n
   result = n >= maxTraceWork
+
+proc noteTraceExit*(cache: TraceCache, anchorPc: int, chunk: pointer): bool =
+  ## Count one consecutive mid-run side exit; returns true when the
+  ## consecutive-exit budget is exhausted and the anchor should be
+  ## marked failed (see `maxConsecutiveTraceExits`).
+  let k = (anchorPc, chunk)
+  let n = cache.sideExits.getOrDefault(k, 0) + 1
+  cache.sideExits[k] = n
+  result = n >= maxConsecutiveTraceExits
+
+proc noteTraceSuccess*(cache: TraceCache, anchorPc: int, chunk: pointer) =
+  ## A trace run completed a full lap without exiting: reset the
+  ## consecutive-exit count for the anchor.
+  cache.sideExits.del((anchorPc, chunk))

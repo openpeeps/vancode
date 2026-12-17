@@ -450,3 +450,21 @@ suite "jit trace miscompiles (carne repros)":
         vm.traceCache.probe(anchor, cast[pointer](e.chunk)) == 1
     else:
       skip()
+
+  test "trace side-exit budget marks divergent anchors failed":
+    when defined(vancodeJitNim):
+      let c = newTraceCache()
+      let chunk = cast[pointer](0x1234)
+      for i in 1 ..< maxConsecutiveTraceExits:
+        check not c.noteTraceExit(7, chunk)
+      check c.noteTraceExit(7, chunk)
+      c.addFailed(7, chunk)
+      check c.probe(7, chunk) == 2
+      # A full lap resets the consecutive count.
+      let c2 = newTraceCache()
+      discard c2.noteTraceExit(7, chunk)
+      c2.noteTraceSuccess(7, chunk)
+      for i in 1 ..< maxConsecutiveTraceExits:
+        check not c2.noteTraceExit(7, chunk)
+    else:
+      skip()

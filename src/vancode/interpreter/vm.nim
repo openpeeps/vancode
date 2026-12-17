@@ -1937,6 +1937,13 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                   traceSideExitFlag = false
                   when defined(vancodeJitLog):
                     stderr.writeLine("[jit] side exit anchor=", tgt)
+                  if vm.traceCache.noteTraceExit(tgt,
+                      cast[pointer](currentChunk)):
+                    # Path-divergent trace (exits every lap): stop
+                    # paying enter+spill per lap and let the plain
+                    # interpreter run this loop from here on.
+                    vm.traceCache.addFailed(tgt,
+                      cast[pointer](currentChunk))
                   for j in 0..<numLocals:
                     let idx = stackBottom + j
                     while stack.len <= idx:
@@ -2009,6 +2016,8 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                     stack.setLen(stackBottom + numLocals)
                   pcIdx = tgt - 1
                 else:
+                  vm.traceCache.noteTraceSuccess(tgt,
+                    cast[pointer](currentChunk))
                   for j in 0..<numLocals:
                     let idx = stackBottom + j
                     # Materialize missing slots exactly like the interpreter
