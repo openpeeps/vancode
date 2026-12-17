@@ -5,6 +5,7 @@ import ../src/vancode/interpreter/stdlib/syslib
 import ../src/vancode/interpreter/stdlib/utils
 when defined(vancodeJitNim):
   import ../src/vancode/interpreter/jit/jit as jitmod
+  import ../src/vancode/interpreter/jit/compiler_nim as cnim
 
 # Dynamic operators (`opcDynOp`): the `dynBinaryOp`/`dynUnaryOp`
 # semantics are pinned here at value level plus VM level (explicit
@@ -190,3 +191,89 @@ when defined(vancodeJitNim):
       let res = vm.interpret(e.script, e.chunk)
       # sum(i*2 for i in 0..<500) = 2 * (499*500/2), accumulated float
       check res != nil and res.typeId == tyFloat and res.floatVal == 249500.0
+
+  proc buildDynFib(s: Script, file: string, addOp: DynOpId,
+      cmpOp: DynOpId = dopLt, baseConst: int64 = 2): Proc =
+    ## Hand-built `fib(n) = n <cmp> baseConst ? n : fib(n-1) <addOp> fib(n-2)`
+    ## with core dynops where the legacy shape had jsLt/jsSub/jsAdd
+    ## host calls (jump layout mirrors codegen for the if-expression).
+    var pc = newChunk(file)
+    pc.file = file
+    let selfName = pc.getString("fibdyn")
+    let selfId = s.procs.len.uint16
+    pc.emit(opcPushL); pc.emit(0u8)
+    pc.emit(opcPushI); pc.emit(baseConst)
+    pc.emit(opcDynOp); pc.emit(cmpOp.uint8)
+    pc.emit(opcJumpFwdF); let hFalse = pc.emitHole(2)
+    pc.emit(opcDiscard); pc.emit(1u8)
+    pc.emit(opcPushL); pc.emit(0u8)
+    pc.emit(opcJumpFwd); let hEnd = pc.emitHole(2)
+    pc.patchHole(hFalse)
+    pc.emit(opcDiscard); pc.emit(1u8)
+    pc.emit(opcPushL); pc.emit(0u8)
+    pc.emit(opcPushI); pc.emit(1i64)
+    pc.emit(opcDynOp); pc.emit(dopSub.uint8)
+    pc.emit(opcCallD); pc.emit(selfName); pc.emit(selfId)
+    pc.emit(opcPushL); pc.emit(0u8)
+    pc.emit(opcPushI); pc.emit(2i64)
+    pc.emit(opcDynOp); pc.emit(dopSub.uint8)
+    pc.emit(opcCallD); pc.emit(selfName); pc.emit(selfId)
+    pc.emit(opcDynOp); pc.emit(addOp.uint8)
+    pc.patchHole(hEnd)
+    pc.emit(opcReturnVal)
+    result = Proc(name: "fibdyn", kind: pkNative, chunk: pc,
+      paramCount: 1, hasResult: true)
+    result.procId = s.procs.len
+    s.procs.add(result)
+
+  suite "dynamic fib detector (opcDynOp shape)":
+    test "detector matches the dynop shape, rejects near misses":
+      let e = newEnv("fibdyn1")
+      let p = buildDynFib(e.script, "fibdyn1", dopAdd)
+      let vm = newVm()
+      vm.importedModules["fibdyn1"] = e.script
+      let cached = vm.getCachedOps(p.chunk)
+      check cached != nil and cnim.isDynamicFibShape(vm, p, cached)
+      # `<= 1` base form also matches (dopLe with constant 1)
+      let eLe = newEnv("fibdynle")
+      let pLe = buildDynFib(eLe.script, "fibdynle", dopAdd, dopLe, 1)
+      let vmLe = newVm()
+      vmLe.importedModules["fibdynle"] = eLe.script
+      check cnim.isDynamicFibShape(vmLe, pLe,
+        vmLe.getCachedOps(pLe.chunk))
+      # wrong combining op or wrong comparator: no match
+      let eMul = newEnv("fibdynmul")
+      let pMul = buildDynFib(eMul.script, "fibdynmul", dopMul)
+      let vmMul = newVm()
+      vmMul.importedModules["fibdynmul"] = eMul.script
+      check not cnim.isDynamicFibShape(vmMul, pMul,
+        vmMul.getCachedOps(pMul.chunk))
+      let eGt = newEnv("fibdyngt")
+      let pGt = buildDynFib(eGt.script, "fibdyngt", dopAdd, dopGt)
+      let vmGt = newVm()
+      vmGt.importedModules["fibdyngt"] = eGt.script
+      check not cnim.isDynamicFibShape(vmGt, pGt,
+        vmGt.getCachedOps(pGt.chunk))
+
+    test "guarded iterative fast path installs and stays exact":
+      let e = newEnv("fibdyn2")
+      let p = buildDynFib(e.script, "fibdyn2", dopAdd)
+      let vm = newVirtualMachine(VMPreferences(
+        enableHotCodeDetection: true))
+      vm.importedModules["fibdyn2"] = e.script
+      vm.installJit()
+      jitmod.detectRecursiveAndCompile(vm, true)
+      require p.jitForeign != nil
+      proc call1(n: Value): Value =
+        var one = [n]
+        p.jitForeign(cast[StackView](addr one[0]), 1)
+      check call1(initValue(34)).intVal == 5702887
+      check call1(initValue(10)).intVal == 55
+      check call1(initValue(-3)).intVal == -3
+      # Non-int args skip the fast path; the generic fallback (here:
+      # interpretation, since this module admits no method-JIT dynop)
+      # still computes exact dynop semantics.
+      let asFloat = call1(initValue(10.0))
+      check asFloat.typeId == tyFloat and asFloat.floatVal == 55.0
+      let asStr = call1(initValue("10"))
+      check asStr.typeId == tyFloat and asStr.floatVal == 55.0

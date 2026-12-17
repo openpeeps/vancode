@@ -3764,16 +3764,35 @@ proc hasBinaryRecursiveArith*(cached: CachedOps, selfId: int): bool =
     if oc[i] == opcSubI: hasSub = true
   result = hasAdd and hasSub
 
+proc fibOpMatches(vm: Vm, theProc: Proc, cached: CachedOps, pos: int,
+    callNames: openArray[string], opId: DynOpId): bool =
+  ## One fib-template operator step: either a dynamic host call by
+  ## name (`jsLt`, `jsSub`, `jsAdd`, ...) or the core dynamic
+  ## operator opcode with the matching `DynOpId` (gradual frontends
+  ## emit `opcDynOp` where older ones emitted the host calls; the
+  ## surrounding operand/jump pattern is identical either way).
+  if cached.opcodes[pos] == opcDynOp:
+    return cached.getArg1Int(pos).int == opId.int
+  if cached.opcodes[pos] != opcCallD: return false
+  let t = resolveCallTarget(vm, theProc, cached, pos,
+    cached.arg2[pos].int)
+  if t.tp == nil or t.tp.kind != pkForeign or not t.hasResult or
+      t.tp.paramCount != 2:
+    return false
+  result = t.tp.name in callNames
+
 proc isDynamicFibShape*(vm: Vm, theProc: Proc,
     cached: CachedOps): bool =
   ## Strict syntactic fib detector for *dynamically-typed* bodies (static
   ## `AddI`/`SubI` shapes are owned by `hasBinaryRecursiveArith`): exactly
   ## `return n < 2 ? n : fib(n-1) + fib(n-2)` lowered with dynamic host
-  ## calls — base compare (`jsLt 2` or `jsLe 1`), two self-calls with
-  ## `jsSub 1` / `jsSub 2` args in either order, and one `jsAdd` combining
-  ## them, with the false/true branches landing in the else cleanup and
-  ## at the return. Anything else fails open (no fast path). Sound
-  ## together with the runtime int+range guard at the call site.
+  ## calls or core dynamic operators — base compare (`jsLt 2` / `dopLt`,
+  ## or `jsLe 1` / `dopLe`), two self-calls with `jsSub`/`dopSub 1` /
+  ## `jsSub`/`dopSub 2` args in either order, and one `jsAdd`/`dopAdd`
+  ## combining them, with the false/true branches landing in the else
+  ## cleanup and at the return. Anything else fails open (no fast
+  ## path). Sound together with the runtime int+range guard at the
+  ## call site.
   if theProc == nil or cached == nil: return false
   if theProc.paramCount != 1: return false
   let oc = cached.opcodes
@@ -3786,6 +3805,8 @@ proc isDynamicFibShape*(vm: Vm, theProc: Proc,
         let tt = resolveCallTarget(vm, theProc, cached, i,
           cached.arg2[i].int)
         dbg.add "(" & (if tt.tp == nil: "nil" else: tt.tp.name) & ")"
+      if o == opcDynOp:
+        dbg.add "(" & $DynOpId(cached.getArg1Int(i).int) & ")"
       if o in {opcJumpFwd, opcJumpFwdF, opcJumpFwdT, opcJumpBack}:
         dbg.add "->" & $cached.jumpTargets[i]
     stderr.writeLine("[jit] fibshape cand ", theProc.name, ":", dbg)
@@ -3837,16 +3858,15 @@ proc isDynamicFibShape*(vm: Vm, theProc: Proc,
     inc pos
   block baseCmp:
     while pos < oc.len and oc[pos] == opcNoop: inc pos
-    if pos >= oc.len or oc[pos] != opcCallD: return false
-    let t = resolveCallTarget(vm, theProc, cached, pos,
-      cached.arg2[pos].int)
-    if t.tp == nil or t.tp.kind != pkForeign or not t.hasResult or
-        t.tp.paramCount != 2:
-      return false
+    if pos >= oc.len: return false
     if isLe:
-      if t.tp.name != "jsLe" and t.tp.name != "jsle": return false
+      if not fibOpMatches(vm, theProc, cached, pos,
+          ["jsLe", "jsle"], dopLe):
+        return false
     else:
-      if t.tp.name != "jsLt" and t.tp.name != "jslt": return false
+      if not fibOpMatches(vm, theProc, cached, pos,
+          ["jsLt", "jslt"], dopLt):
+        return false
     inc pos
   # Conditional jump over the true branch, with cleanup discards on
   # both paths. The false branch must land in the else cleanup (the
@@ -3899,12 +3919,8 @@ proc isDynamicFibShape*(vm: Vm, theProc: Proc,
       inc pos
     block recSub:
       while pos < oc.len and oc[pos] == opcNoop: inc pos
-      if pos >= oc.len or oc[pos] != opcCallD: return false
-      let t = resolveCallTarget(vm, theProc, cached, pos,
-        cached.arg2[pos].int)
-      if t.tp == nil or t.tp.kind != pkForeign or not t.hasResult or
-          t.tp.paramCount != 2 or
-          (t.tp.name != "jsSub" and t.tp.name != "jssub"):
+      if pos >= oc.len or not fibOpMatches(vm, theProc, cached, pos,
+          ["jsSub", "jssub"], dopSub):
         return false
       inc pos
     block recSelf:
@@ -3920,12 +3936,8 @@ proc isDynamicFibShape*(vm: Vm, theProc: Proc,
     return false
   block addCall:
     while pos < oc.len and oc[pos] == opcNoop: inc pos
-    if pos >= oc.len or oc[pos] != opcCallD: return false
-    let t = resolveCallTarget(vm, theProc, cached, pos,
-      cached.arg2[pos].int)
-    if t.tp == nil or t.tp.kind != pkForeign or not t.hasResult or
-        t.tp.paramCount != 2 or
-        (t.tp.name != "jsAdd" and t.tp.name != "jsadd"):
+    if pos >= oc.len or not fibOpMatches(vm, theProc, cached, pos,
+        ["jsAdd", "jsadd"], dopAdd):
       return false
     inc pos
   # The true-branch jump lands at (or pads to) the return; the return
