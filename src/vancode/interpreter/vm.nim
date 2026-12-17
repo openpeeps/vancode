@@ -944,6 +944,28 @@ proc formatVmTrace*(frames: seq[VmTraceFrame]): string =
         $f.ln & ":" & $f.col & ")")
   s
 
+const traceRecordableOps* = {opcPushI, opcPushTrue, opcPushFalse, opcPushNil,
+  opcPushS,
+  opcPushL, opcPopL, opcIncL, opcDecL,
+  opcPushG, opcPopG,
+  opcPushF, opcNegF,
+  opcAddF, opcSubF, opcMultF, opcDivF,
+  opcEqF, opcLessF, opcGreaterF,
+  opcAddI, opcSubI, opcMultI, opcDivI, opcModI, opcNegI,
+  opcEqI, opcLessI, opcGreaterI,
+  opcInvB, opcDiscard,
+  opcGetI, opcSetI,
+  opcGetF, opcSetF,
+  opcGetDyn, opcSetDyn, opcDynOp, opcPatOp,
+  opcJumpFwd, opcJumpFwdF, opcJumpFwdT, opcJumpBack,
+  opcCallD, opcReturnVal, opcReturnVoid, opcHalt,
+  opcNoop}
+  ## Opcodes the trace recorder may capture, taken path and
+  ## not-taken path alike. One shared set: the two sites drifted
+  ## apart once (PushS/GetDyn/DynOp missing from the not-taken
+  ## list), which silently aborted recording for every loop whose
+  ## not-taken region contained a dynamic access.
+
 proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         args: openArray[Value] = [],
         staticString: Option[string] = none(string),
@@ -1184,20 +1206,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         if notTakenOc in {opcPushL, opcPopL, opcIncL, opcDecL}:
           let nidx = co.getArg1Int(p)
           if nidx + 1 > traceNumLocals: traceNumLocals = nidx + 1
-        if notTakenOc notin {opcPushI, opcPushTrue, opcPushFalse, opcPushNil,
-                             opcPushL, opcPopL, opcIncL, opcDecL,
-                             opcPushG, opcPopG,
-                             opcPushF, opcNegF,
-                             opcAddF, opcSubF, opcMultF, opcDivF,
-                             opcEqF, opcLessF, opcGreaterF,
-                             opcAddI, opcSubI, opcMultI, opcDivI, opcModI, opcNegI,
-                             opcEqI, opcLessI, opcGreaterI,
-                             opcInvB, opcDiscard,
-                             opcGetI, opcSetI,
-                             opcGetF, opcSetF,
-                             opcJumpFwd, opcJumpFwdF, opcJumpFwdT,
-                             opcCallD, opcReturnVal, opcReturnVoid, opcHalt,
-                             opcNoop}:
+        if notTakenOc notin traceRecordableOps:
           traceState = tsIdle
           break
 
@@ -1309,21 +1318,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
             let idx = co.getArg1Int(pcIdx)
             if idx + 1 > traceNumLocals:
               traceNumLocals = idx + 1
-          if oc notin {opcPushI, opcPushTrue, opcPushFalse, opcPushNil,
-                       opcPushL, opcPopL, opcIncL, opcDecL,
-                       opcPushG, opcPopG,
-                       opcPushF, opcNegF,
-                       opcAddF, opcSubF, opcMultF, opcDivF,
-                       opcEqF, opcLessF, opcGreaterF,
-                       opcAddI, opcSubI, opcMultI, opcDivI, opcModI, opcNegI,
-                       opcEqI, opcLessI, opcGreaterI,
-                       opcInvB, opcDiscard,
-                       opcGetI, opcSetI,
-                       opcGetF, opcSetF,
-                       opcGetDyn, opcSetDyn, opcDynOp, opcPatOp,
-                       opcJumpFwd, opcJumpFwdF, opcJumpFwdT, opcJumpBack,
-                       opcCallD, opcReturnVal, opcReturnVoid, opcHalt,
-                       opcNoop}:
+          if oc notin traceRecordableOps:
             traceState = tsIdle
     # single debug output for opcode/stack at top of loop
     when defined(hayaVmWriteStackOps):

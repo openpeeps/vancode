@@ -1,10 +1,11 @@
 import unittest
-import std/[options, tables]
+import std/[options, tables, strutils]
 import ../src/vancode/interpreter/[ast, codegen, chunk, value, vm, sym]
 import ../src/vancode/interpreter/stdlib/syslib
 import ../src/vancode/interpreter/stdlib/utils
 when defined(vancodeJitNim):
   import ../src/vancode/interpreter/jit/jit as jitmod
+  import ../src/vancode/interpreter/jit/trace_cache
 
 # helpers (mirroring test_jit_comprehensive) -----------------------------
 proc newEnv(file="jit"): tuple[script: Script, module: Module, chunk: Chunk, gen: CodeGen] =
@@ -62,6 +63,16 @@ when defined(vancodeJitNim):
     if argc < 2 or args[0] == nil or args[1] == nil:
       return initValue(0'i64)
     initValue(args[0].intVal + args[1].intVal)
+
+when defined(vancodeJitNim):
+  proc zeroAnyHost(args: StackView, argc: int): Value {.nimcall.} =
+    result = initValue(0)
+
+  proc mkObjHost(args: StackView, argc: int): Value {.nimcall.} =
+    ## Test-only object factory returning {x: 1} for hand-built chunks.
+    let o = initObject(tyObjectStorage, 0)
+    discard dynSetProp(o, initValue("x"), initValue(1))
+    result = o
 
 when defined(vancodeJitNim):
   proc nilHost(args: StackView, argc: int): Value {.nimcall.} =
@@ -372,5 +383,70 @@ suite "jit trace miscompiles (carne repros)":
         withNilHost = true)
       check res.typeId == tyBool
       check res.boolVal == true
+    else:
+      skip()
+
+  test "trace recording accepts PushS and GetDyn on both paths":
+    # Regression: the recorder's taken-path allowlist lacked
+    # opcPushS and its not-taken-path list lacked PushS/GetDyn/
+    # SetDyn/DynOp/PatOp, so any loop with dynamic field reads
+    # aborted recording every lap and never compiled (the two
+    # lists are one shared const now). The loop body's
+    # PushS+GetDyn (bracket read on an `any` object) sits in the
+    # exit jump's not-taken region, exercising both recorder sites.
+    when defined(vancodeJitNim):
+      let e = newEnv("dynrec")
+      e.script.addProc(e.module, "mkObj", @[], ttyAny, mkObjHost)
+      e.script.addProc(e.module, "zeroAny", @[], ttyAny, zeroAnyHost)
+      var capF = 0.0
+      var capI = -1'i64
+      e.script.addProc(e.module, "capacc", @[paramDef("v", ttyFloat)], ttyVoid,
+        impl = proc (args: StackView, argc: int): Value =
+          if argc >= 1 and args[0] != nil and args[0].typeId == tyFloat:
+            capF = args[0].floatVal
+          elif argc >= 1 and args[0] != nil and args[0].typeId == tyInt:
+            capF = float(args[0].intVal))
+      e.script.addProc(e.module, "capi", @[paramDef("v", ttyInt)], ttyVoid,
+        impl = proc (args: StackView, argc: int): Value =
+          if argc >= 1 and args[0] != nil and args[0].typeId == tyInt:
+            capI = args[0].intVal)
+      let body = newTree(nkBlock,
+        newTree(nkInfix, newIdent("="), newIdent("acc"),
+          newTree(nkBracket, newIdent("p"), newStringLit("x"))),
+        newTree(nkInfix, newIdent("="), newIdent("i"),
+          newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))
+      let loop = newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(200)),
+        body)
+      e.gen.allowExprResult = true
+      let ast = Ast(sourcePath: "dynrec", nodes: @[
+        mkVar("p", "any", newTree(nkCall, newIdent("mkObj"))),
+        mkVar("i", "int", newIntLit(0)),
+        mkVar("acc", "any", newTree(nkCall, newIdent("zeroAny"))),
+        loop,
+        newTree(nkCall, newIdent("capi"), newIdent("i")),
+        newTree(nkCall, newIdent("capacc"), newIdent("acc"))])
+      e.gen.genScript(ast, none(string))
+      discard newVm().interpret(e.script, e.chunk)
+      check capF == 1.0
+      check capI == 200
+      capF = 0.0
+      capI = -1
+      let prefs = VMPreferences(enableHotCodeDetection: true)
+      let vm = newVirtualMachine(prefs)
+      vm.installJit()
+      vm.prewarmScriptOps(e.script)
+      discard vm.interpret(e.script, e.chunk)
+      check capF == 1.0
+      check capI == 200
+      let co = vm.getCachedOps(e.chunk)
+      var anchor = -1
+      for i, oc in co.opcodes:
+        if oc == opcJumpBack:
+          anchor = co.jumpTargets[i]
+          break
+      check anchor >= 0
+      check vm.traceCache != nil and
+        vm.traceCache.probe(anchor, cast[pointer](e.chunk)) == 1
     else:
       skip()
