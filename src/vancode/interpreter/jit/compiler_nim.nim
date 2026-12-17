@@ -160,6 +160,20 @@ proc kindFromTypeId*(t: int32): SlotKind =
   of tyFloat.int32: skFloat
   else: skUnknown
 
+proc dynOpResultKind*(op: DynOpId): SlotKind =
+  ## Walk kind of an `opcDynOp` result: the declared result type,
+  ## exactly like a `CallD` to a typed host proc. The bridge packs to
+  ## match (raw float bits / raw 0-1 bools / raw ints; strings tagged
+  ## refs). `dopAdd` stays unknown (int, float, or string by runtime
+  ## types) so its consumers keep the resolve-first slow paths.
+  case op
+  of dopSub, dopMul, dopDiv, dopMod, dopPow, dopNeg, dopPos: skFloat
+  of dopEq, dopNe, dopLt, dopLe, dopGt, dopGe, dopNot: skBool
+  of dopBitAnd, dopBitOr, dopBitXor, dopShl, dopShr, dopUshr,
+      dopBitNot: skInt
+  of dopTypeof: skRef
+  of dopAdd: skUnknown
+
 proc procResultKind*(tp: Proc): SlotKind =
   ## Abstract result type from the callee's static return flags
   ## (set by codegen). All-false = int, matching the JIT closures.
@@ -212,7 +226,7 @@ const inlineLeafOps* = {opcPushI, opcPushTrue, opcPushFalse, opcPushNil,
   opcEqF, opcLessF, opcGreaterF,
   opcAddI, opcSubI, opcMultI, opcDivI, opcModI, opcNegI,
   opcEqI, opcLessI, opcGreaterI, opcInvB, opcDiscard, opcNoop,
-  opcPushS}
+  opcPushS, opcDynOp}
   ## Ops allowed inside an inlined body: pure stack/local/global effects.
   ## No jumps (caller label space), no item/field access (their pc-suffixed
   ## slow labels would collide). Calls are allowed only to the
@@ -1777,13 +1791,32 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             if dynIsBin:
               dynBK = typeStack.tpop()
             let dynAK = typeStack.tpop()
-            typeStack.tpush(skUnknown)
+            typeStack.tpush(dynOpResultKind(DynOpId(dynOpId)))
             if hasBackEdge and not forceBox and
                 (dynAK == skUnknown or (dynIsBin and dynBK == skUnknown)):
               # Same resolve-first hazard as `opcGetDyn` (see above).
               sawRiskyUnknown = true
-            nDynOp(jit.a, jitDynOpSlow, dynOpId,
-              dynAK.kindToTypeId or (dynBK.kindToTypeId shl 8), pc)
+            if dynOpId in {dopSub.int32, dopMul.int32, dopDiv.int32,
+                dopLt.int32, dopGt.int32}:
+              # Guarded float lane (inline numeric path, exact bridge
+              # fallback): bit-identical to `opcDynOp` for these ops.
+              let laneOp = case DynOpId(dynOpId)
+                of dopSub: 0'i32
+                of dopMul: 1'i32
+                of dopDiv: 2'i32
+                of dopLt: 3'i32
+                else: 4'i32
+              let laneFn = case DynOpId(dynOpId)
+                of dopSub: cast[pointer](jitDynOpSub)
+                of dopMul: cast[pointer](jitDynOpMul)
+                of dopDiv: cast[pointer](jitDynOpDiv)
+                of dopLt: cast[pointer](jitDynOpLt)
+                else: cast[pointer](jitDynOpGt)
+              emitDynFloatLane(jit.a, laneOp, laneFn,
+                dynAK.kindToTypeId or (dynBK.kindToTypeId shl 8), pc)
+            else:
+              nDynOp(jit.a, jitDynOpSlow, dynOpId,
+                dynAK.kindToTypeId or (dynBK.kindToTypeId shl 8), pc)
             if dynIsBin:
               dec stackDepth
               discard provPop()
@@ -2888,6 +2921,38 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                         inc stackDepth
                         typeStack.tpush(skRef)
                         provPushInv()
+                      of opcDynOp:
+                        let ibOp = cCached.getArg1Int(cpc).int32
+                        var ibBK = skInt
+                        if ibOp < dopNeg.int32:
+                          ibBK = typeStack.tpop()
+                          dec stackDepth
+                          discard provPop()
+                        let ibAK = typeStack.tpop()
+                        discard provPop()
+                        typeStack.tpush(dynOpResultKind(DynOpId(ibOp)))
+                        provPushInv()
+                        if ibOp in {dopSub.int32, dopMul.int32,
+                            dopDiv.int32, dopLt.int32, dopGt.int32}:
+                          let laneOp = case DynOpId(ibOp)
+                            of dopSub: 0'i32
+                            of dopMul: 1'i32
+                            of dopDiv: 2'i32
+                            of dopLt: 3'i32
+                            else: 4'i32
+                          let laneFn = case DynOpId(ibOp)
+                            of dopSub: cast[pointer](jitDynOpSub)
+                            of dopMul: cast[pointer](jitDynOpMul)
+                            of dopDiv: cast[pointer](jitDynOpDiv)
+                            of dopLt: cast[pointer](jitDynOpLt)
+                            else: cast[pointer](jitDynOpGt)
+                          emitDynFloatLane(jit.a, laneOp, laneFn,
+                            ibAK.kindToTypeId or
+                            (ibBK.kindToTypeId shl 8), cpc, "I" & $pc)
+                        else:
+                          nDynOp(jit.a, jitDynOpSlow, ibOp,
+                            ibAK.kindToTypeId or (ibBK.kindToTypeId shl 8),
+                            cpc)
                       of opcCallD:
                         # Intrinsic-eligible by the leaf check above; emit
                         # the allocation-free form (same exactness contract
@@ -4834,9 +4899,26 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
               if tDynOpId < dopNeg.int32:
                 tDynBK = traceTypeStack.tpop()
               let tDynAK = traceTypeStack.tpop()
-              traceTypeStack.tpush(skUnknown)
-              nDynOp(jit.a, jitDynOpSlow, tDynOpId,
-                tDynAK.kindToTypeId or (tDynBK.kindToTypeId shl 8), pc)
+              traceTypeStack.tpush(dynOpResultKind(DynOpId(tDynOpId)))
+              if tDynOpId in {dopSub.int32, dopMul.int32, dopDiv.int32,
+                  dopLt.int32, dopGt.int32}:
+                let laneOp = case DynOpId(tDynOpId)
+                  of dopSub: 0'i32
+                  of dopMul: 1'i32
+                  of dopDiv: 2'i32
+                  of dopLt: 3'i32
+                  else: 4'i32
+                let laneFn = case DynOpId(tDynOpId)
+                  of dopSub: cast[pointer](jitDynOpSub)
+                  of dopMul: cast[pointer](jitDynOpMul)
+                  of dopDiv: cast[pointer](jitDynOpDiv)
+                  of dopLt: cast[pointer](jitDynOpLt)
+                  else: cast[pointer](jitDynOpGt)
+                emitDynFloatLane(jit.a, laneOp, laneFn,
+                  tDynAK.kindToTypeId or (tDynBK.kindToTypeId shl 8), pc)
+              else:
+                nDynOp(jit.a, jitDynOpSlow, tDynOpId,
+                  tDynAK.kindToTypeId or (tDynBK.kindToTypeId shl 8), pc)
             of opcGetF:
               let tGetFObjK = traceTypeStack.tpop()
               traceTypeStack.tpush(skUnknown)
@@ -5402,6 +5484,35 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                               cCached.getArg1Str(cpc, callee.tp.chunk)),
                               cast[pointer](jitBridgePushStr))
                             traceTypeStack.tpush(skRef)
+                          of opcDynOp:
+                            let ibOp = cCached.getArg1Int(cpc).int32
+                            var ibBK = skInt
+                            if ibOp < dopNeg.int32:
+                              ibBK = traceTypeStack.tpop()
+                            let ibAK = traceTypeStack.tpop()
+                            traceTypeStack.tpush(
+                              dynOpResultKind(DynOpId(ibOp)))
+                            if ibOp in {dopSub.int32, dopMul.int32,
+                                dopDiv.int32, dopLt.int32, dopGt.int32}:
+                              let laneOp = case DynOpId(ibOp)
+                                of dopSub: 0'i32
+                                of dopMul: 1'i32
+                                of dopDiv: 2'i32
+                                of dopLt: 3'i32
+                                else: 4'i32
+                              let laneFn = case DynOpId(ibOp)
+                                of dopSub: cast[pointer](jitDynOpSub)
+                                of dopMul: cast[pointer](jitDynOpMul)
+                                of dopDiv: cast[pointer](jitDynOpDiv)
+                                of dopLt: cast[pointer](jitDynOpLt)
+                                else: cast[pointer](jitDynOpGt)
+                              emitDynFloatLane(jit.a, laneOp, laneFn,
+                                ibAK.kindToTypeId or
+                                (ibBK.kindToTypeId shl 8), cpc, "I" & $pc)
+                            else:
+                              nDynOp(jit.a, jitDynOpSlow, ibOp,
+                                ibAK.kindToTypeId or
+                                (ibBK.kindToTypeId shl 8), cpc)
                           of opcPushL:
                             let ibL = cCached.getArg1Int(cpc).int + inlineBase
                             npushL(jit.a, ibL)

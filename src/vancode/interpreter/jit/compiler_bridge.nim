@@ -2459,13 +2459,109 @@ proc jitSetDynSlow*(recvSlot, keySlot, valSlot: int64,
     return jitRootValue(nil)
   result = jitPackSlotValue(v)
 
+proc jitDynFastNum(slot: int64, kind: int32): tuple[f: float64,
+    ok: bool, isInt: bool, iv: int64] =
+  ## Resolve a slot to a number without boxing, for the `jitDynOpSlow`
+  ## fast path. Tagged primitives read directly; raw slots convert by
+  ## baked kind (`tyAny` raws are int payloads: float bits travel
+  ## tagged or under float kinds, and bool raws are 0/1 either way).
+  ## Strings and exotics report not-ok (the caller falls through to
+  ## the exact `dynBinaryOp` semantics).
+  let (v, tagged) = jitTryUnroot(slot)
+  if tagged:
+    if v == nil:
+      return (0.0/0.0, true, false, 0)
+    case v.typeId
+    of tyInt: return (float(v.intVal), true, true, v.intVal)
+    of tyFloat: return (v.floatVal, true, false, 0)
+    of tyBool: return ((if v.boolVal: 1.0 else: 0.0), true, false, 0)
+    of tyNil: return (0.0/0.0, true, false, 0)
+    else: return (0.0, false, false, 0)
+  case kind
+  of tyInt.int32: (float(slot), true, true, slot)
+  of tyFloat.int32: (jitDecodeFloatBits(slot), true, false, 0)
+  of tyBool.int32: ((if slot != 0: 1.0 else: 0.0), true, false, 0)
+  of tyAny.int32: (float(slot), true, true, slot)
+  else: (0.0, false, false, 0)
+
+proc jitDynFastInt32(f: float64): int32 {.inline.} =
+  ## `dynToInt32` on an already-resolved double (same formula).
+  if f != f or f == Inf or f == -Inf or f == 0.0:
+    return 0
+  var m = f - floor(f / 4294967296.0) * 4294967296.0
+  if m >= 2147483648.0:
+    m -= 4294967296.0
+  m.int32
+
 proc jitDynOpSlow*(aSlot, bSlot: int64, kinds: int32,
     opId: int32): int64 {.cdecl, exportc.} =
   ## Slow path for JIT `DynOp`: mirrors the `opcDynOp` switch exactly
   ## via the shared `value.nim` semantics (`dynBinaryOp`/
   ## `dynUnaryOp`). `kinds` packs a/b slot kinds (bits 0-7/8-15; b is
-  ## a dummy 0 for unary ops). Returns the result packed for
-  ## native-stack transit (raw ints stay raw, like `jitGetDynSlow`).
+  ## a dummy 0 for unary ops). Packing matches the walk's declared
+  ## result kind (see `dynOpResultKind`): float ops travel as raw
+  ## float bits, comparisons as raw 0/1, bitwise as raw ints,
+  ## everything else via `jitPackSlotValue` (ints raw, refs tagged).
+  ## Primitive-numeric operands take an allocation-free fast path
+  ## (identical float/int results, no operand boxing); strings,
+  ## exotics, strict equality, and `typeof` fall through to the exact
+  ## shared semantics below.
+  block fastNum:
+    let op = DynOpId(opId)
+    let (fa, okA, intA, ia) = jitDynFastNum(aSlot, kinds and 0xFF)
+    if opId < dopNeg.int32:
+      let (fb, okB, intB, ib) = jitDynFastNum(bSlot, (kinds shr 8) and 0xFF)
+      if okA and okB:
+        case op
+        of dopAdd:
+          if intA and intB:
+            if (ib > 0 and ia > high(int64) - ib) or
+                (ib < 0 and ia < low(int64) - ib):
+              return jitPackSlotValue(initValue(fa + fb))
+            return ia + ib
+          return jitPackSlotValue(initValue(fa + fb))
+        of dopSub: return cast[int64](fa - fb)
+        of dopMul: return cast[int64](fa * fb)
+        of dopDiv: return cast[int64](fa / fb)
+        of dopMod:
+          if fb == 0.0:
+            return cast[int64](0.0/0.0)
+          return cast[int64](fa - trunc(fa / fb) * fb)
+        of dopPow: return cast[int64](pow(fa, fb))
+        of dopLt: return if fa < fb: 1'i64 else: 0'i64
+        of dopLe: return if fa <= fb: 1'i64 else: 0'i64
+        of dopGt: return if fa > fb: 1'i64 else: 0'i64
+        of dopGe: return if fa >= fb: 1'i64 else: 0'i64
+        of dopBitAnd:
+          return (jitDynFastInt32(fa) and jitDynFastInt32(fb)).int64
+        of dopBitOr:
+          return (jitDynFastInt32(fa) or jitDynFastInt32(fb)).int64
+        of dopBitXor:
+          return (jitDynFastInt32(fa) xor jitDynFastInt32(fb)).int64
+        of dopShl:
+          return (jitDynFastInt32(fa) shl
+            (jitDynFastInt32(fb) and 31)).int64
+        of dopShr:
+          return (jitDynFastInt32(fa) shr
+            (jitDynFastInt32(fb) and 31)).int64
+        of dopUshr:
+          let au = if fa != fa or fa == Inf or fa == -Inf or fa == 0.0:
+            0'u32
+          else:
+            uint32(fa - floor(fa / 4294967296.0) * 4294967296.0)
+          return int64(au shr (jitDynFastInt32(fb) and 31).uint32)
+        else: discard
+    elif okA:
+      case op
+      of dopNeg: return cast[int64](-fa)
+      of dopPos: return cast[int64](fa)
+      of dopNot:
+        # truthiness on primitives: NaN/0 falsy, everything else here
+        # is a nonzero number (nil already mapped to NaN above)
+        return if fa != fa or fa == 0.0: 1'i64 else: 0'i64
+      of dopBitNot:
+        return (not jitDynFastInt32(fa)).int64
+      else: discard
   let (av, aok) = jitTryUnroot(aSlot)
   let a =
     if aok: av
@@ -2481,7 +2577,39 @@ proc jitDynOpSlow*(aSlot, bSlot: int64, kinds: int32,
     v = dynUnaryOp(DynOpId(opId), a)
   if v == nil:
     return jitRootValue(nil)
-  result = jitPackSlotValue(v)
+  case DynOpId(opId)
+  of dopSub, dopMul, dopDiv, dopMod, dopPow, dopNeg, dopPos:
+    if v.typeId == tyFloat:
+      result = cast[int64](v.floatVal)
+    else:
+      result = jitPackSlotValue(v)
+  of dopEq, dopNe, dopLt, dopLe, dopGt, dopGe, dopNot:
+    if v.typeId == tyBool:
+      result = if v.boolVal: 1'i64 else: 0'i64
+    else:
+      result = jitPackSlotValue(v)
+  else:
+    result = jitPackSlotValue(v)
+
+# Thin per-op bridges for the guarded float lane (`emitDynFloatLane`):
+# the lane's inline path is bit-identical for numeric operands, and
+# every guard miss lands here with the full `dynBinaryOp` semantics
+# (string ToNumber parsing, lexicographic compares), returned packed
+# exactly like the lane's own intrinsic bridges (raw bits / raw bool).
+proc jitDynOpSub*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
+  jitDynOpSlow(a, b, kinds, dopSub.int32)
+
+proc jitDynOpMul*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
+  jitDynOpSlow(a, b, kinds, dopMul.int32)
+
+proc jitDynOpDiv*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
+  jitDynOpSlow(a, b, kinds, dopDiv.int32)
+
+proc jitDynOpLt*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
+  jitDynOpSlow(a, b, kinds, dopLt.int32)
+
+proc jitDynOpGt*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
+  jitDynOpSlow(a, b, kinds, dopGt.int32)
 
 proc jitGetFieldSlow*(objSlot: int64, fieldId: int32,
     objKind: int32): int64 {.cdecl, exportc.} =
