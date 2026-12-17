@@ -1616,8 +1616,16 @@ proc infix*(node: Node): Sym {.codegen.} =
           # gradual mode: reassignment of a proc binding (JS allows
           # rebinding function declarations); shadow with an `any` var.
           sym = gen.declareVar(receiver, skVar, gen.module.sym"any")
-        # Detect x = x +/- 1 → incL/decL (local vars only)
+        # Detect x = x +/- 1 → incL/decL (local vars only). The fold
+        # is int-only: `opcIncL`/`opcDecL` assume a tyInt local in
+        # every backend (the interpreter reads `.intVal`), so it
+        # must not fire for float-declared locals (gradual frontends
+        # infer float locals and emit static infix for them) nor in
+        # gradual mode, where a declared type is no runtime
+        # guarantee. Strict typed code keeps the fold byte-for-byte.
         if sym.kind == skVar and sym.varLocal and value.kind == nkInfix and value[0].kind == nkIdent and
+           sym.varTy != nil and sym.varTy.kind == skType and
+           sym.varTy.tyKind == ttyInt and gen.checkTypes and
            value[0].ident in ["+", "-"]:
           let receiverName = if receiver.kind == nkIdent: receiver.ident else: ""
           let lhs = value[1]; let rhs = value[2]

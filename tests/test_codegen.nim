@@ -535,6 +535,32 @@ suite "codegen: declarations – var/let/const":
       if o == opcIncL: hasIncL=true
     check hasIncL
 
+  test "float local x = x - 1 does not fold to decL":
+    # opcDecL is int-only (the interpreter reads `.intVal`); a float
+    # local must take the generic assignment path instead.
+    let e = newEnv()
+    let formal = mkFormal("float", [("n", "float")])
+    let body = newTree(nkBlock,
+      newTree(nkVar, newTree(nkBlock, newIdentDefs([newIdent("x")], newIdent("float"), newFloatLit(1.5)))),
+      newTree(nkInfix, newIdent("="), newIdent("x"), newTree(nkInfix, newIdent("-"), newIdent("x"), newIntLit(1))),
+      newTree(nkReturn, newIdent("x"))
+    )
+    let p = mkProcNode("f", "float", formal, body)
+    var cap = 0.0
+    e.script.addProc(e.module, "capf", @[paramDef("v", ttyFloat)], ttyVoid, proc(a:StackView,c:int):Value = cap=a[0].floatVal)
+    discard e.run(@[p, mkVar("r", "float", newTree(nkCall, newIdent("f"), newFloatLit(0.0))), newTree(nkCall, newIdent("capf"), newIdent("r"))])
+    check cap == 0.5
+    var fProc: Proc = nil
+    for pr in e.script.procs:
+      if pr.name == "f": fProc = pr
+    check fProc != nil
+    let vm = newVm()
+    let co = vm.getCachedOps(fProc.chunk)
+    var hasDecL = false
+    for o in co.opcodes:
+      if o == opcDecL: hasDecL = true
+    check not hasDecL
+
   test "policy assignments disabled":
     let c = newChunk("p")
     let s = newScript(c)
