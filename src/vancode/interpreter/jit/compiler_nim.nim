@@ -42,6 +42,15 @@ proc dynIntLaneKindOk*(k: int32): bool {.inline.} =
   ## for them — the gate only licenses the raw case.
   k == tyInt.int32 or k == tyAny.int32
 
+proc dynIntLaneOp*(op: int32): bool {.inline.} =
+  ## Binary dynops with a guarded int lane (`emitDynOpIntLane`):
+  ## add/eq/ne compare or add full int64s, bitwise/shift/mod compute
+  ## in int32 like JS ToInt32. Disjoint from the float-lane set
+  ## (sub/mul/div/lt/gt).
+  op in {dopAdd.int32, dopEq.int32, dopNe.int32, dopBitAnd.int32,
+    dopBitOr.int32, dopBitXor.int32, dopShl.int32, dopShr.int32,
+    dopUshr.int32, dopMod.int32}
+
 type ChainTakeKind* = enum
   ## How a taken conditional forward jump must treat its condition slot
   ## when the target is another conditional jump (`&&`/`||` short-circuit
@@ -1804,7 +1813,13 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 (dynAK == skUnknown or (dynIsBin and dynBK == skUnknown)):
               # Same resolve-first hazard as `opcGetDyn` (see above).
               sawRiskyUnknown = true
-            if dynOpId in {dopSub.int32, dopMul.int32, dopDiv.int32,
+            if dynIsBin and dynIntLaneOp(dynOpId) and
+                dynIntLaneKindOk(dynAK.kindToTypeId) and
+                dynIntLaneKindOk(dynBK.kindToTypeId):
+              emitDynOpIntLane(jit.a, dynOpId,
+                cast[pointer](jitDynOpSlow),
+                dynAK.kindToTypeId or (dynBK.kindToTypeId shl 8), pc)
+            elif dynOpId in {dopSub.int32, dopMul.int32, dopDiv.int32,
                 dopLt.int32, dopGt.int32}:
               # Guarded float lane (inline numeric path, exact bridge
               # fallback): bit-identical to `opcDynOp` for these ops.
@@ -2958,7 +2973,14 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                         discard provPop()
                         typeStack.tpush(dynOpResultKind(DynOpId(ibOp)))
                         provPushInv()
-                        if ibOp in {dopSub.int32, dopMul.int32,
+                        if ibOp < dopNeg.int32 and dynIntLaneOp(ibOp) and
+                            dynIntLaneKindOk(ibAK.kindToTypeId) and
+                            dynIntLaneKindOk(ibBK.kindToTypeId):
+                          emitDynOpIntLane(jit.a, ibOp,
+                            cast[pointer](jitDynOpSlow),
+                            ibAK.kindToTypeId or
+                            (ibBK.kindToTypeId shl 8), cpc, "I" & $pc)
+                        elif ibOp in {dopSub.int32, dopMul.int32,
                             dopDiv.int32, dopLt.int32, dopGt.int32}:
                           let laneOp = case DynOpId(ibOp)
                             of dopSub: 0'i32
@@ -4953,7 +4975,13 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                 tDynBK = traceTypeStack.tpop()
               let tDynAK = traceTypeStack.tpop()
               traceTypeStack.tpush(dynOpResultKind(DynOpId(tDynOpId)))
-              if tDynOpId in {dopSub.int32, dopMul.int32, dopDiv.int32,
+              if tDynOpId < dopNeg.int32 and dynIntLaneOp(tDynOpId) and
+                  dynIntLaneKindOk(tDynAK.kindToTypeId) and
+                  dynIntLaneKindOk(tDynBK.kindToTypeId):
+                emitDynOpIntLane(jit.a, tDynOpId,
+                  cast[pointer](jitDynOpSlow),
+                  tDynAK.kindToTypeId or (tDynBK.kindToTypeId shl 8), pc)
+              elif tDynOpId in {dopSub.int32, dopMul.int32, dopDiv.int32,
                   dopLt.int32, dopGt.int32}:
                 let laneOp = case DynOpId(tDynOpId)
                   of dopSub: 0'i32
@@ -5554,7 +5582,14 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                             let ibAK = traceTypeStack.tpop()
                             traceTypeStack.tpush(
                               dynOpResultKind(DynOpId(ibOp)))
-                            if ibOp in {dopSub.int32, dopMul.int32,
+                            if ibOp < dopNeg.int32 and dynIntLaneOp(ibOp) and
+                                dynIntLaneKindOk(ibAK.kindToTypeId) and
+                                dynIntLaneKindOk(ibBK.kindToTypeId):
+                              emitDynOpIntLane(jit.a, ibOp,
+                                cast[pointer](jitDynOpSlow),
+                                ibAK.kindToTypeId or
+                                (ibBK.kindToTypeId shl 8), cpc, "I" & $pc)
+                            elif ibOp in {dopSub.int32, dopMul.int32,
                                 dopDiv.int32, dopLt.int32, dopGt.int32}:
                               let laneOp = case DynOpId(ibOp)
                                 of dopSub: 0'i32

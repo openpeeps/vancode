@@ -277,3 +277,120 @@ when defined(vancodeJitNim):
       check asFloat.typeId == tyFloat and asFloat.floatVal == 55.0
       let asStr = call1(initValue("10"))
       check asStr.typeId == tyFloat and asStr.floatVal == 55.0
+
+  proc dynHost(op: DynOpId): ForeignProc =
+    ## Flags-off fallback host body (delegates to the shared semantics).
+    result = proc (args: StackView, argc: int): Value =
+      if argc < 2: initValue(0) else: dynBinaryOp(op, args[0], args[1])
+
+  proc registerDynHosts(e: auto) =
+    for (nm, op, rt) in [("jsShr", dopShr, ttyInt), ("jsShl", dopShl, ttyInt),
+        ("jsUShr", dopUshr, ttyInt), ("jsBitAnd", dopBitAnd, ttyInt),
+        ("jsBitOr", dopBitOr, ttyInt), ("jsBitXor", dopBitXor, ttyInt),
+        ("jsEq", dopEq, ttyBool), ("jsNe", dopNe, ttyBool),
+        ("jsMod", dopMod, ttyFloat)]:
+      e.script.addProc(e.module, nm,
+        @[paramDef("a", ttyAny), paramDef("b", ttyAny)], rt,
+        impl = dynHost(op))
+
+  test "int lane ops stay exact in a hot loop (trace)":
+    proc dyn(op: string, a, b: Node): Node =
+      newTree(nkDynOp, newIdent(op), a, b)
+    var stmts: seq[Node] = @[]
+    for (opname, k) in [(">>", 2), ("&", 7), ("|", 16), ("^", 255),
+        ("<<", 1), (">>>", 2)]:
+      stmts.add(newTree(nkInfix, newIdent("="), newIdent("acc"),
+        newTree(nkInfix, newIdent("+"), newIdent("acc"),
+          dyn(opname, newIdent("i"), newIntLit(k)))))
+    stmts.add(newTree(nkInfix, newIdent("="), newIdent("acc"),
+      newTree(nkInfix, newIdent("+"), newIdent("acc"),
+        dyn("%", newIdent("i"), newIntLit(7)))))
+    stmts.add(newTree(nkIf, dyn("==", newIdent("i"), newIntLit(150)),
+      newTree(nkBlock, newTree(nkInfix, newIdent("="), newIdent("acc"),
+        newTree(nkInfix, newIdent("+"), newIdent("acc"), newIntLit(1))))))
+    stmts.add(newTree(nkIf, dyn("!=", newIdent("i"), newIntLit(151)),
+      newTree(nkBlock, newTree(nkInfix, newIdent("="), newIdent("acc"),
+        newTree(nkInfix, newIdent("+"), newIdent("acc"), newIntLit(1))))))
+    stmts.add(newTree(nkInfix, newIdent("="), newIdent("i"),
+      newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))
+    let loop = newTree(nkWhile,
+      newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(200)),
+      newTree(nkBlock, stmts))
+    let e = newEnv("dynintlane")
+    registerDynHosts(e)
+    e.gen.allowExprResult = true
+    let ast = Ast(sourcePath: "dynintlane", nodes: @[
+      mkVar("acc", "float", newFloatLit(0.0)),
+      mkVar("i", "int", newIntLit(0)),
+      loop,
+      newIdent("acc")])
+    e.gen.genScript(ast, none(string))
+    let prefs = VMPreferences(enableHotCodeDetection: true)
+    let vm = newVirtualMachine(prefs)
+    vm.installJit()
+    vm.prewarmScriptOps(e.script)
+    let res = vm.interpret(e.script, e.chunk)
+    var exp = 0.0
+    for i in 0 ..< 200:
+      exp += float((i shr 2) + (i and 7) + (i or 16) + (i xor 255) +
+        (i shl 1) + (i shr 2) + (i mod 7))
+      if i == 150: exp += 1.0
+      if i != 151: exp += 1.0
+    check res != nil and res.typeId == tyFloat and res.floatVal == exp
+
+  test "int lane stays exact in a method-compiled proc":
+    proc dyn(op: string, a, b: Node): Node =
+      newTree(nkDynOp, newIdent(op), a, b)
+    proc mkFormal(ret: string,
+        params: openArray[tuple[name, typ: string]]): Node =
+      let r = if ret.len == 0: newEmpty() else: newIdent(ret)
+      result = newTree(nkFormalParams, r)
+      for (n, t) in params:
+        result.add(newIdentDefs([newIdent(n)], newIdent(t), newEmpty()))
+    proc mkProcNode(name, ret: string, formal, body: Node): Node =
+      newTree(nkProc, newIdent(name), newEmpty(), formal, body)
+    let fBody = newTree(nkBlock,
+      newTree(nkVar, newTree(nkBlock, newIdentDefs(
+        [newIdent("a")], newIdent("int"), newIntLit(0)))),
+      newTree(nkVar, newTree(nkBlock, newIdentDefs(
+        [newIdent("i")], newIdent("int"), newIntLit(0)))),
+      newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("i"), newIdent("n")),
+        newTree(nkBlock,
+          newTree(nkInfix, newIdent("="), newIdent("a"),
+            newTree(nkInfix, newIdent("+"), newIdent("a"),
+              dyn("&", dyn(">>", newIdent("i"), newIntLit(1)),
+                newIntLit(15)))),
+          newTree(nkInfix, newIdent("="), newIdent("i"),
+            newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))),
+      newTree(nkReturn, newIdent("a")))
+    let fNode = mkProcNode("f", "int",
+      mkFormal("int", [("n", "int")]), fBody)
+    let caller = newTree(nkWhile,
+      newTree(nkInfix, newIdent("<"), newIdent("k"), newIntLit(30)),
+      newTree(nkBlock,
+        newTree(nkInfix, newIdent("="), newIdent("total"),
+          newTree(nkInfix, newIdent("+"), newIdent("total"),
+            newTree(nkCall, newIdent("f"), newIntLit(100)))),
+        newTree(nkInfix, newIdent("="), newIdent("k"),
+          newTree(nkInfix, newIdent("+"), newIdent("k"), newIntLit(1)))))
+    let e = newEnv("dynintmeth")
+    registerDynHosts(e)
+    e.gen.allowExprResult = true
+    let ast = Ast(sourcePath: "dynintmeth", nodes: @[
+      fNode,
+      mkVar("total", "int", newIntLit(0)),
+      mkVar("k", "int", newIntLit(0)),
+      caller,
+      newIdent("total")])
+    e.gen.genScript(ast, none(string))
+    let prefs = VMPreferences(enableHotCodeDetection: true)
+    let vm = newVirtualMachine(prefs)
+    vm.installJit()
+    vm.prewarmScriptOps(e.script)
+    let res = vm.interpret(e.script, e.chunk)
+    var perCall = 0'i64
+    for i in 0 ..< 100:
+      perCall += int64((i shr 1) and 15)
+    check res != nil and res.typeId == tyInt and
+      res.intVal == perCall * 30
