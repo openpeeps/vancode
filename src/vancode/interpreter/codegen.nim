@@ -334,6 +334,7 @@ proc genScript*(program: Ast, includePath: Option[string], emitHalt: static bool
 proc genExpr*(node: Node, varUnwrap = true): Sym {.codegen.}
 proc genDynSetField(fieldName: string, value: Node): Sym {.codegen.}
 proc genDynOp*(node: Node): Sym {.codegen.}
+proc genPatOp*(node: Node): Sym {.codegen.}
 proc genBlock*(node: Node, isStmt: bool): Sym {.codegen.}
 proc genStmt*(node: Node) {.codegen.}
 proc genAwait*(node: Node): Sym {.codegen.}
@@ -2330,6 +2331,68 @@ proc genDynOp*(node: Node): Sym {.codegen.} =
     callN.add(node[i])
   result = gen.call(callN)
 
+proc genPatOp*(node: Node): Sym {.codegen.} =
+  ## Pattern shape operation node (`nkPatOp`): `[opIdent, operand...]`.
+  ## With `-d:features.vancode.patOps`, emit `opcPatOp` (operands
+  ## evaluate left to right, exactly once). Without the flag, fall
+  ## back to the legacy host calls by name (`patRoot`, `arrSpread`,
+  ## ...; `objSpread` packs its source the way `Object.assign` does);
+  ## a missing host proc is a clear compile error.
+  let opName = if node.len > 0 and node[0].kind == nkIdent: node[0].ident else: ""
+  let arity = node.len - 1
+  var opId: PatOpId
+  var hostName = ""
+  var resultTy = "any"
+  var packSrc = false
+  case opName
+  of "patRoot":
+    if arity != 1: node.error("patRoot takes 1 operand")
+    opId = popRootObj; hostName = "patRoot"
+  of "patRootArr":
+    if arity != 1: node.error("patRootArr takes 1 operand")
+    opId = popRootArr; hostName = "patRootArr"
+  of "isArray":
+    if arity != 1: node.error("isArray takes 1 operand")
+    opId = popIsArray; hostName = "jsIsArray"; resultTy = "bool"
+  of "arrSpread":
+    if arity != 1: node.error("arrSpread takes 1 operand")
+    opId = popArrSpread; hostName = "arrSpread"
+  of "arrTail":
+    if arity != 2: node.error("arrTail takes 2 operands")
+    opId = popArrTail; hostName = "arrTail"
+  of "objRest":
+    if arity != 2: node.error("objRest takes 2 operands")
+    opId = popObjRest; hostName = "objRest"
+  of "objSpread":
+    if arity != 2: node.error("objSpread takes 2 operands")
+    opId = popObjSpread; hostName = "objAssign"; packSrc = true
+  else:
+    node.error("unknown pattern operation '$1'" % opName)
+  when defined(features.vancode.patOps):
+    for i in 1 ..< node.len:
+      discard gen.genExpr(node[i])
+    gen.chunk.emit(opcPatOp)
+    gen.chunk.emit(opId.uint8)
+    return gen.module.sym(resultTy)
+  let procSym = gen.lookup(ast.newIdent(hostName), quiet = true)
+  if procSym == nil:
+    let msg = "pattern operation '" & opName &
+      "' needs -d:features.vancode.patOps or a host proc named '" &
+      hostName & "'"
+    node.error(msg)
+  var callN = ast.newTree(nkCall, ast.newIdent(hostName))
+  callN.ln = node.ln
+  callN.col = node.col
+  if packSrc:
+    callN.add(node[1])
+    let packed = ast.newTree(nkArray)
+    packed.add(node[2])
+    callN.add(packed)
+  else:
+    for i in 1 ..< node.len:
+      callN.add(node[i])
+  result = gen.call(callN)
+
 proc genGetField*(node: Node): Sym {.codegen.} =
   extendableCase "codegenGetField":
     case node.kind
@@ -3363,6 +3426,8 @@ proc genExpr*(node: Node, varUnwrap = true): Sym {.codegen.} =
       result = gen.genTuple(node)        # tuple/sequence expression
     of nkDynOp:
       result = gen.genDynOp(node)        # dynamic operator expression
+    of nkPatOp:
+      result = gen.genPatOp(node)        # pattern shape operation
     of nkObjectStorage:
       result = gen.genObjectStorage(node)
     of nkObject:

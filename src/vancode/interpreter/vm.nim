@@ -726,6 +726,9 @@ proc parseChunk(currentChunk: Chunk): CachedOps =
       of opcDynOp:
         let op = readArg[uint8](pc).int
         addOp(oc, op.int64, 0, akInt)
+      of opcPatOp:
+        let op = readArg[uint8](pc).int
+        addOp(oc, op.int64, 0, akInt)
       of opcGetF, opcSetF:
         let f = readArg[uint8](pc).int
         addOp(oc, f.int64, 0, akInt)
@@ -1317,7 +1320,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                        opcInvB, opcDiscard,
                        opcGetI, opcSetI,
                        opcGetF, opcSetF,
-                       opcGetDyn, opcSetDyn, opcDynOp,
+                       opcGetDyn, opcSetDyn, opcDynOp, opcPatOp,
                        opcJumpFwd, opcJumpFwdF, opcJumpFwdT, opcJumpBack,
                        opcCallD, opcReturnVal, opcReturnVoid, opcHalt,
                        opcNoop}:
@@ -1567,6 +1570,23 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           if stack.len < 1:
             raise newException(IndexDefect, "stack underflow in opcDynOp")
           stack.push(dynUnaryOp(opId, stack.pop()))
+      of opcPatOp:
+        # Pattern shape operation (Carne-only, flag-gated at codegen):
+        # the u8 arg selects the operation (`PatOpId`); binary ids pop
+        # two operands, unary ids one. Semantics live in `value.nim`
+        # (`dynPatOp`), shared with the JIT bridge. Root checks throw
+        # on nil/non-iterable sources, like the host helpers did.
+        let opId = PatOpId(co.getArg1Int(pcIdx))
+        if opId.int < popArrTail.int:
+          if stack.len < 1:
+            raise newException(IndexDefect, "stack underflow in opcPatOp")
+          stack.push(dynPatOp(opId, stack.pop(), nil))
+        else:
+          if stack.len < 2:
+            raise newException(IndexDefect, "stack underflow in opcPatOp")
+          let bP = stack.pop()
+          let aP = stack.pop()
+          stack.push(dynPatOp(opId, aP, bP))
       #
       # Discard
       #

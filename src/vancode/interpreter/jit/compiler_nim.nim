@@ -174,6 +174,14 @@ proc dynOpResultKind*(op: DynOpId): SlotKind =
   of dopTypeof: skRef
   of dopAdd: skUnknown
 
+proc patOpResultKind*(op: PatOpId, operandKind: SlotKind): SlotKind =
+  ## Walk kind of an `opcPatOp` result: roots pass the operand kind
+  ## through, `isArray` is bool, shape copies are refs.
+  case op
+  of popRootObj, popRootArr: operandKind
+  of popIsArray: skBool
+  else: skRef
+
 proc procResultKind*(tp: Proc): SlotKind =
   ## Abstract result type from the callee's static return flags
   ## (set by codegen). All-false = int, matching the JIT closures.
@@ -226,7 +234,7 @@ const inlineLeafOps* = {opcPushI, opcPushTrue, opcPushFalse, opcPushNil,
   opcEqF, opcLessF, opcGreaterF,
   opcAddI, opcSubI, opcMultI, opcDivI, opcModI, opcNegI,
   opcEqI, opcLessI, opcGreaterI, opcInvB, opcDiscard, opcNoop,
-  opcPushS, opcDynOp}
+  opcPushS, opcDynOp, opcPatOp}
   ## Ops allowed inside an inlined body: pure stack/local/global effects.
   ## No jumps (caller label space), no item/field access (their pc-suffixed
   ## slow labels would collide). Calls are allowed only to the
@@ -1196,7 +1204,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
       for pc in sh .. sb:
         let ocb = cached.opcodes[pc]
         if ocb in {opcPushG, opcPopG, opcGetI, opcSetI, opcGetF, opcSetF,
-            opcGetDyn, opcSetDyn, opcDynOp, opcPushS, opcPushNil, opcReturnVal, opcReturnVoid, opcHalt}:
+            opcGetDyn, opcSetDyn, opcDynOp, opcPatOp, opcPushS, opcPushNil, opcReturnVal, opcReturnVoid, opcHalt}:
           okStruct = false; break
         if ocb == opcCallD and not versionCallAllowed(vm, theProc, cached, pc):
           okStruct = false; break
@@ -1818,6 +1826,24 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
               nDynOp(jit.a, jitDynOpSlow, dynOpId,
                 dynAK.kindToTypeId or (dynBK.kindToTypeId shl 8), pc)
             if dynIsBin:
+              dec stackDepth
+              discard provPop()
+            discard provPop()
+            provPushInv()
+          of opcPatOp:
+            let patOpId = cached.getArg1Int(pc).int32
+            let patIsBin = patOpId >= popArrTail.int32
+            var patBK = skInt
+            if patIsBin:
+              patBK = typeStack.tpop()
+            let patAK = typeStack.tpop()
+            typeStack.tpush(patOpResultKind(PatOpId(patOpId), patAK))
+            if hasBackEdge and not forceBox and
+                (patAK == skUnknown or (patIsBin and patBK == skUnknown)):
+              sawRiskyUnknown = true
+            nPatOp(jit.a, jitPatOpSlow, patOpId,
+              patAK.kindToTypeId or (patBK.kindToTypeId shl 8), pc)
+            if patIsBin:
               dec stackDepth
               discard provPop()
             discard provPop()
@@ -2953,6 +2979,21 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                           nDynOp(jit.a, jitDynOpSlow, ibOp,
                             ibAK.kindToTypeId or (ibBK.kindToTypeId shl 8),
                             cpc)
+                      of opcPatOp:
+                        let ibOp = cCached.getArg1Int(cpc).int32
+                        var ibBK = skInt
+                        if ibOp >= popArrTail.int32:
+                          ibBK = typeStack.tpop()
+                          dec stackDepth
+                          discard provPop()
+                        let ibAK = typeStack.tpop()
+                        discard provPop()
+                        typeStack.tpush(
+                          patOpResultKind(PatOpId(ibOp), ibAK))
+                        provPushInv()
+                        nPatOp(jit.a, jitPatOpSlow, ibOp,
+                          ibAK.kindToTypeId or (ibBK.kindToTypeId shl 8),
+                          cpc)
                       of opcCallD:
                         # Intrinsic-eligible by the leaf check above; emit
                         # the allocation-free form (same exactness contract
@@ -4245,7 +4286,7 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
         traceMayRoot = true
         break
     of opcPushS, opcGetF, opcSetF, opcGetI, opcSetI, opcGetJ,
-        opcGetDyn, opcSetDyn, opcDynOp:
+        opcGetDyn, opcSetDyn, opcDynOp, opcPatOp:
       traceMayRoot = true
       break
     of opcPushG:
@@ -4429,7 +4470,7 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
               # pops plus entry re-check): no dependency recorded.
             for i in 0 ..< scanNeed.len: scanNeed[i] += 1
           of opcPushS, opcPushNil, opcGetI, opcSetI, opcGetF, opcSetF,
-              opcGetJ, opcGetDyn, opcSetDyn, opcDynOp:
+              opcGetJ, opcGetDyn, opcSetDyn, opcDynOp, opcPatOp:
             scanOk = false
             break
           of opcPopL, opcPopG:
@@ -4919,6 +4960,15 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
               else:
                 nDynOp(jit.a, jitDynOpSlow, tDynOpId,
                   tDynAK.kindToTypeId or (tDynBK.kindToTypeId shl 8), pc)
+            of opcPatOp:
+              let tPatOpId = cached.getArg1Int(pc).int32
+              var tPatBK = skInt
+              if tPatOpId >= popArrTail.int32:
+                tPatBK = traceTypeStack.tpop()
+              let tPatAK = traceTypeStack.tpop()
+              traceTypeStack.tpush(patOpResultKind(PatOpId(tPatOpId), tPatAK))
+              nPatOp(jit.a, jitPatOpSlow, tPatOpId,
+                tPatAK.kindToTypeId or (tPatBK.kindToTypeId shl 8), pc)
             of opcGetF:
               let tGetFObjK = traceTypeStack.tpop()
               traceTypeStack.tpush(skUnknown)
@@ -5513,6 +5563,17 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                               nDynOp(jit.a, jitDynOpSlow, ibOp,
                                 ibAK.kindToTypeId or
                                 (ibBK.kindToTypeId shl 8), cpc)
+                          of opcPatOp:
+                            let ibOp = cCached.getArg1Int(cpc).int32
+                            var ibBK = skInt
+                            if ibOp >= popArrTail.int32:
+                              ibBK = traceTypeStack.tpop()
+                            let ibAK = traceTypeStack.tpop()
+                            traceTypeStack.tpush(
+                              patOpResultKind(PatOpId(ibOp), ibAK))
+                            nPatOp(jit.a, jitPatOpSlow, ibOp,
+                              ibAK.kindToTypeId or
+                              (ibBK.kindToTypeId shl 8), cpc)
                           of opcPushL:
                             let ibL = cCached.getArg1Int(cpc).int + inlineBase
                             npushL(jit.a, ibL)

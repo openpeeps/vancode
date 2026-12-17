@@ -117,6 +117,13 @@ type
     # unary/binary. Appended last like `nkTuple` (FBE ordinals).
     nkDynOp
 
+    # pattern/spread shape operation (generic engine: gradual
+    # frontends lower destructuring roots, spread sources, array
+    # tails and object rest here). Children: [opIdent, operand...]
+    # with op idents `patRoot`, `patRootArr`, `isArray`, `arrSpread`,
+    # `arrTail`, `objRest`, `objSpread`. Appended last (FBE ordinals).
+    nkPatOp
+
   HtmlAttributeType* = enum
     htmlAttrClass, htmlAttrId, htmlAttrIdent, htmlAttr
 
@@ -300,6 +307,8 @@ proc render*(node: Node): string =
       result = node[0].render & node[1].render
     else:
       result = node[0].render & '(' & node[1..^1].join(", ") & ')'
+  of nkPatOp:
+    result = node[0].render & '(' & node[1..^1].join(", ") & ')'
   of nkIdentDefs:
     result = node[0..^3].join(", ")
     if node[^2].kind != nkEmpty: result.add(": " & node[^2].render)

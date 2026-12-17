@@ -201,3 +201,22 @@ suite "compile-time feature flags (dynGetField / disableUFCS)":
       expect(CodeGenError):
         discard runMain(@[newTree(nkDynOp, newIdent("??"),
           newIntLit(1), newIntLit(2))])
+
+  test "patop emits opcPatOp with patOps, errors without host fallback":
+    when not defined(vancodeGradualTypes):
+      skip()
+    else:
+      let root = newTree(nkPatOp, newIdent("patRootArr"), newStringLit("ab"))
+      when defined(features.vancode.patOps):
+        let res = runMain(@[root])
+        check res != nil and res.typeId == tyString and res.stringVal[] == "ab"
+        let tail = runMain(@[newTree(nkPatOp, newIdent("arrTail"),
+          newTree(nkArray, newIntLit(1), newIntLit(2)), newIntLit(1))])
+        check tail != nil and tail.typeId == tyArrayObject and
+          tail.objectVal.fields.len == 1 and
+          tail.objectVal.fields[0].toValue().intVal == 2
+      else:
+        expect(CodeGenError):
+          discard runMain(@[root])
+      expect(CodeGenError):
+        discard runMain(@[newTree(nkPatOp, newIdent("nope"), newIntLit(1))])

@@ -924,3 +924,199 @@ proc dynUnaryOp*(op: DynOpId, a: Value): Value =
   of dopBitNot: result = initValue((not dynToInt32(a)).int64)
   of dopTypeof: result = initValue(dynTypeof(a))
   else: result = nil
+
+# ---------------------------------------------------------------------------
+# Pattern/spread shape operations (`opcPatOp`): the exact semantics
+# Carne's host helpers (`patRoot`, `patRootArr`, `arrSpread`,
+# `arrTail`, `objRest`, single-source `objAssign`) implemented before
+# Family 5 moved them to the core. The host `Object.assign` impl
+# delegates here per source so both paths stay bit-identical.
+
+type PatOpId* = enum
+  popRootObj, popRootArr, popIsArray, popArrSpread,
+  popArrTail, popObjRest, popObjSpread
+
+proc dynToInteger*(v: Value): int64 {.inline.} =
+  ## JS ToInteger (truncate toward zero; NaN -> +0; infinities
+  ## saturate; nil -> +0, matching `dynToNumber(nil)` NaN).
+  if v == nil:
+    return 0
+  let f = dynToNumber(v)
+  if f != f:
+    return 0
+  if f == Inf:
+    return high(int64)
+  if f == -Inf:
+    return low(int64)
+  trunc(f).int64
+
+proc dynJsonEntries(j: JsonNode): seq[tuple[k: string, v: Value]] =
+  ## JSON object/array as (key, value) pairs (indices as strings for
+  ## arrays), so shape ops treat parsed JSON like native objects.
+  if j == nil:
+    return @[]
+  if j.kind == JObject:
+    for k, v in j.pairs:
+      result.add((k, initValue(v)))
+  elif j.kind == JArray:
+    for i in 0 ..< j.len:
+      result.add(($i, initValue(j[i])))
+
+proc dynPatRootObj*(v: Value): Value =
+  ## Object-pattern source check: nil throws, anything else passes
+  ## through unchanged (the checked value is the binding source).
+  if v == nil or v.typeId == tyNil:
+    raise newException(CatchableError,
+      "cannot destructure null or undefined")
+  result = v
+
+proc dynPatRootArr*(v: Value): Value =
+  ## Array-pattern source check: nil throws the null message; arrays,
+  ## strings (iterate by rune), and parsed JSON arrays pass; anything
+  ## else throws the not-iterable message.
+  if v == nil or v.typeId == tyNil:
+    raise newException(CatchableError,
+      "cannot destructure null or undefined")
+  if v.typeId == tyArrayObject and v.objectVal != nil:
+    return v
+  if v.typeId == tyString and v.stringVal != nil:
+    return v
+  if v.typeId == tyJsonStorage and v.jsonVal != nil and
+      v.jsonVal.kind == JArray:
+    return v
+  raise newException(CatchableError, "array pattern is not iterable")
+
+proc dynIsArray*(v: Value): bool =
+  ## `Array.isArray` shape test (plain arrays only; parsed JSON
+  ## arrays are a distinct storage and report false, matching the
+  ## host impl this replaces in pattern guards).
+  v != nil and v.typeId == tyArrayObject
+
+proc dynArrSpread*(v: Value): Value =
+  ## Array-spread element source: arrays pass through, parsed JSON
+  ## arrays copy into a mutable array, strings become rune arrays,
+  ## anything else raises (JS: not iterable).
+  if v == nil:
+    raise newException(CatchableError,
+      "array spread of nil is not iterable")
+  if v.typeId == tyArrayObject and v.objectVal != nil:
+    return v
+  if v.typeId == tyJsonStorage and v.jsonVal != nil and
+      v.jsonVal.kind == JArray:
+    result = initArray(v.jsonVal.len)
+    for i in 0 ..< v.jsonVal.len:
+      result.objectVal.fields[i] = initValue(v.jsonVal[i]).toStorage()
+    return result
+  if v.typeId == tyString and v.stringVal != nil:
+    let rs = v.stringVal[].toRunes()
+    result = initArray(rs.len)
+    for i, r in rs:
+      result.objectVal.fields[i] = initValue($r).toStorage()
+    arrNoteStore(result.objectVal, tyString)
+    return result
+  raise newException(CatchableError, "array spread is not iterable")
+
+proc dynArrTail*(v, nVal: Value): Value =
+  ## Array-pattern rest (`[h, ...t]`): copy from element `n`. Strings
+  ## yield rune arrays; anything else yields nil (lenient: binding
+  ## position, not iteration).
+  if v == nil:
+    return nil
+  let n = max(dynToInteger(nVal), 0'i64)
+  if v.typeId == tyJsonStorage and v.jsonVal != nil and
+      v.jsonVal.kind == JArray:
+    if n >= v.jsonVal.len.int64:
+      return initArray(0)
+    result = initArray(v.jsonVal.len - n.int)
+    for i in n ..< v.jsonVal.len.int64:
+      result.objectVal.fields[i - n] =
+        initValue(v.jsonVal[i.int]).toStorage()
+    return result
+  if v.typeId == tyArrayObject and v.objectVal != nil:
+    let f = v.objectVal.fields
+    if n >= f.len.int64:
+      return initArray(0)
+    result = initArray(f.len - n.int)
+    for i in n ..< f.len.int64:
+      result.objectVal.fields[i - n] = f[i]
+    return result
+  if v.typeId == tyString and v.stringVal != nil:
+    let rs = v.stringVal[].toRunes()
+    if n >= rs.len.int64:
+      return initArray(0)
+    result = initArray(rs.len - n.int)
+    for i in n ..< rs.len.int64:
+      result.objectVal.fields[i - n] = initValue($rs[i]).toStorage()
+    arrNoteStore(result.objectVal, tyString)
+    return result
+  nil
+
+proc dynObjRest*(v, keysVal: Value): Value =
+  ## Object-pattern rest (`{a, ...r}`): fresh object with own keys of
+  ## `v` minus the string list in `keysVal`. Arrays contribute index
+  ## keys, JSON contributes entries; non-objects yield `{}`.
+  var skip: seq[string] = @[]
+  if keysVal != nil and keysVal.typeId == tyArrayObject and
+      keysVal.objectVal != nil:
+    for f in keysVal.objectVal.fields:
+      let fv = f.toValue()
+      if fv != nil and fv.typeId == tyString and fv.stringVal != nil:
+        skip.add(fv.stringVal[])
+  result = initObject(tyObjectStorage, 0)
+  if v == nil:
+    return result
+  template keep(key: string, val: Value) =
+    if key notin skip:
+      discard dynSetProp(result, initValue(key), val)
+  if v.typeId == tyObjectStorage and v.objectVal != nil:
+    for i, key in v.objectVal.keys.pairs:
+      if i < v.objectVal.fields.len:
+        keep(key, v.objectVal.fields[i].toValue())
+  elif v.typeId == tyArrayObject and v.objectVal != nil:
+    for i, f in v.objectVal.fields:
+      keep($i, f.toValue())
+  elif v.typeId == tyJsonStorage:
+    for (key, val) in dynJsonEntries(v.jsonVal):
+      keep(key, val)
+
+proc dynObjSpread*(target, src: Value): Value =
+  ## Single-source `Object.assign` fold (object-literal spread and
+  ## the host `Object.assign` impl): own keys of `src` copy over
+  ## `target` in order; nil sources skip, strings spread rune
+  ## indices, arrays spread index keys, JSON contributes entries.
+  ## Non-object targets raise (mirroring TypeError).
+  if target == nil:
+    raise newException(CatchableError, "assign of nil target")
+  if target.typeId != tyObjectStorage or target.objectVal == nil:
+    raise newException(CatchableError, "assign target must be an object")
+  if src == nil:
+    return target
+  if src.typeId == tyObjectStorage and src.objectVal != nil:
+    for i, key in src.objectVal.keys.pairs:
+      if i < src.objectVal.fields.len:
+        discard dynSetProp(target, initValue(key),
+          src.objectVal.fields[i].toValue())
+  elif src.typeId == tyArrayObject and src.objectVal != nil:
+    for i, f in src.objectVal.fields:
+      discard dynSetProp(target, initValue(i.int64), f.toValue())
+  elif src.typeId == tyString and src.stringVal != nil:
+    var si = 0'i64
+    for r in src.stringVal[].runes():
+      discard dynSetProp(target, initValue(si), initValue($r))
+      inc si
+  elif src.typeId == tyJsonStorage:
+    for (key, val) in dynJsonEntries(src.jsonVal):
+      discard dynSetProp(target, initValue(key), val)
+  result = target
+
+proc dynPatOp*(op: PatOpId, a, b: Value): Value =
+  ## Pattern shape operation (`opcPatOp`): `b` is a dummy for the
+  ## unary ids (roots, isArray, arrSpread).
+  case op
+  of popRootObj: result = dynPatRootObj(a)
+  of popRootArr: result = dynPatRootArr(a)
+  of popIsArray: result = initValue(dynIsArray(a))
+  of popArrSpread: result = dynArrSpread(a)
+  of popArrTail: result = dynArrTail(a, b)
+  of popObjRest: result = dynObjRest(a, b)
+  of popObjSpread: result = dynObjSpread(a, b)

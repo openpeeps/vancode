@@ -84,6 +84,13 @@ type
     # Typed frontends keep AddI/AddF/EqI/... and never emit this.
     opcDynOp = "dynOp"            ## dynamic operator (Carne-only)
 
+    # pattern/spread shape operation (Carne-only, flag-gated): pops
+    # 1-2 operands per the u8 `PatOpId` arg (destructuring roots,
+    # array spread/tail, object rest/spread, is-array). Gradual
+    # JS-like frontends lower pattern bindings and spread folds here
+    # instead of host shape helpers. Typed frontends never emit it.
+    opcPatOp = "patOp"            ## pattern shape op (Carne-only)
+
     # string operations
     opcConcatStr = "concatStr"    ## concatenate two strings
 

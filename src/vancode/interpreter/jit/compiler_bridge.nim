@@ -2611,6 +2611,34 @@ proc jitDynOpLt*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
 proc jitDynOpGt*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
   jitDynOpSlow(a, b, kinds, dopGt.int32)
 
+proc jitPatOpSlow*(aSlot, bSlot: int64, kinds: int32,
+    opId: int32): int64 {.cdecl, exportc.} =
+  ## Slow path for JIT `PatOp`: mirrors the `opcPatOp` switch exactly
+  ## via the shared `value.nim` semantics (`dynPatOp`), including
+  ## raised root-check errors. `kinds` packs a/b slot kinds (bits
+  ## 0-7/8-15; b is a dummy 0 for unary ops). Packing matches the
+  ## walk's result kinds: `isArray` travels as raw 0/1, everything
+  ## else via `jitPackSlotValue` (ints raw, refs tagged).
+  let (av, aok) = jitTryUnroot(aSlot)
+  let a =
+    if aok: av
+    else: jitSlotToValue(aSlot, kinds and 0xFF)
+  var v: Value
+  if opId < popArrTail.int32:
+    v = dynPatOp(PatOpId(opId), a, nil)
+  else:
+    let (bv, bok) = jitTryUnroot(bSlot)
+    let b =
+      if bok: bv
+      else: jitSlotToValue(bSlot, (kinds shr 8) and 0xFF)
+    v = dynPatOp(PatOpId(opId), a, b)
+  if v == nil:
+    return jitRootValue(nil)
+  if PatOpId(opId) == popIsArray and v.typeId == tyBool:
+    result = if v.boolVal: 1'i64 else: 0'i64
+  else:
+    result = jitPackSlotValue(v)
+
 proc jitGetFieldSlow*(objSlot: int64, fieldId: int32,
     objKind: int32): int64 {.cdecl, exportc.} =
   ## Slow path for JIT `GetF`: byte-for-byte interpreter semantics
