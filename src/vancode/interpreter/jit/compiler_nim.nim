@@ -588,6 +588,193 @@ proc versionCallAllowed*(vm: Vm, theProc: Proc, cached: CachedOps,
     return true
   false
 
+type SimKind = enum skNumK, skStrK, skUnknownK
+
+type LapCallInfo = tuple[root: bool, nArgs: int, hasResult: bool,
+  resNum: bool]
+
+proc lapBodyMayRoot(cached: CachedOps, pcs: openArray[int],
+    initSlots: seq[SimKind],
+    callInfo: proc (pc: int): LapCallInfo,
+    chunk: Chunk,
+    globKinds: var Table[string, SimKind]): bool =
+  ## Kind-tracking scan for lap ring compaction gating: true when a
+  ## loop body can root temporaries worth releasing per lap -
+  ## string-producing dynamic adds (dopAdd with a non-numeric operand
+  ## possibility) and non-lane calls. Numeric-only loops (collatz)
+  ## root at most small boxed values on guard misses, whose window
+  ## retention is bounded and harmless, so they skip compaction and
+  ## its per-lap bridge calls. Two passes over the body propagate
+  ## loop-carried slot kinds; unmodelled ops bail conservative.
+  ## Gating errors only affect retention/cost, never correctness:
+  ## compaction itself is exact for any loop it runs in.
+  var slots = initSlots
+  for pass in 0 ..< 2:
+    var stack: seq[SimKind] = @[]
+    proc popK(): SimKind =
+      if stack.len == 0: skUnknownK else: stack.pop()
+    for pc in pcs:
+      let oc = cached.opcodes[pc]
+      case oc
+      of opcPushI, opcPushTrue, opcPushFalse, opcPushF:
+        stack.add(skNumK)
+      of opcPushS:
+        stack.add(skStrK)
+      of opcPushNil:
+        stack.add(skUnknownK)
+      of opcPushG:
+        stack.add(globKinds.getOrDefault(
+          cached.getArg1Str(pc, chunk), skUnknownK))
+      of opcPushL:
+        let idx = cached.getArg1Int(pc).int
+        stack.add(if idx < slots.len: slots[idx] else: skUnknownK)
+      of opcPopL:
+        let idx = cached.getArg1Int(pc).int
+        while slots.len <= idx: slots.add(skUnknownK)
+        slots[idx] = popK()
+      of opcPopG:
+        globKinds[cached.getArg1Str(pc, chunk)] = popK()
+      of opcIncL, opcDecL:
+        let idx = cached.getArg1Int(pc).int
+        while slots.len <= idx: slots.add(skUnknownK)
+        slots[idx] = skNumK
+      of opcDynOp:
+        let id = DynOpId(cached.getArg1Int(pc).int32)
+        if id.int32 < dopNeg.int32:
+          let b = popK()
+          let a = popK()
+          # Only a proven-string operand makes the add a string
+          # builder worth compacting for: unknown operands in hot
+          # numeric loops (container reads feeding adds) stay
+          # uncompacted, since missed compaction only retains the
+          # bounded ring window, never corrupts.
+          if id == dopAdd and (a == skStrK or b == skStrK):
+            return true
+          stack.add(if a == skNumK and b == skNumK: skNumK
+            else: skUnknownK)
+        else:
+          discard popK()
+          stack.add(if id == dopTypeof: skStrK else: skNumK)
+      of opcCallD:
+        let ci = callInfo(pc)
+        if ci.root:
+          return true
+        for k in 0 ..< ci.nArgs: discard popK()
+        if ci.hasResult:
+          stack.add(if ci.resNum: skNumK else: skUnknownK)
+      of opcGetF:
+        discard popK()
+        stack.add(skUnknownK)
+      of opcGetI, opcGetJ, opcGetDyn:
+        discard popK()
+        discard popK()
+        stack.add(skUnknownK)
+      of opcSetF:
+        discard popK()
+        discard popK()
+        stack.add(skUnknownK)
+      of opcSetI, opcSetDyn:
+        discard popK()
+        discard popK()
+        discard popK()
+        stack.add(skUnknownK)
+      of opcPatOp:
+        let id = PatOpId(cached.getArg1Int(pc).int32)
+        discard popK()
+        if id.int32 >= popArrTail.int32: discard popK()
+        stack.add(skUnknownK)
+      of opcAddI, opcSubI, opcMultI, opcDivI, opcModI, opcEqI,
+          opcLessI, opcGreaterI, opcAddF, opcSubF, opcMultF, opcDivF,
+          opcEqF, opcLessF, opcGreaterF:
+        discard popK()
+        discard popK()
+        stack.add(skNumK)
+      of opcNegI, opcInvB, opcNegF:
+        discard popK()
+        stack.add(skNumK)
+      of opcJumpFwdF, opcJumpFwdT:
+        discard popK()
+      of opcJumpFwd, opcJumpBack, opcNoop:
+        discard
+      of opcDiscard:
+        let n = cached.getArg1Int(pc).int
+        for k in 0 ..< n: discard popK()
+      of opcReturnVal:
+        discard popK()
+      else:
+        return true
+  false
+
+proc lapCallInfoMethod(vm: Vm, theProc: Proc, cached: CachedOps,
+    pc: int): LapCallInfo =
+  ## Sim call classification for method bodies: lane/intrinsic
+  ## foreign calls and inlinable leaves do not root string payloads;
+  ## everything else roots (the generic bridge may return refs).
+  let cal = resolveCallTarget(vm, theProc, cached, pc,
+    cached.arg2[pc].int)
+  if versionCallAllowed(vm, theProc, cached, pc):
+    (false, cal.nArgs, cal.hasResult,
+      cal.tp != nil and cal.tp.kind == pkForeign)
+  else:
+    (true, cal.nArgs, cal.hasResult, false)
+
+proc lapCallInfoTrace(vm: Vm, trace: TraceBuffer, cached: CachedOps,
+    pc: int): LapCallInfo =
+  ## Sim call classification for trace bodies (mirrors the
+  ## traceMayRoot foreign exemption list). Inlinable native leaves
+  ## are classified by simulating their own bodies (one level):
+  ## numeric leaves like xrand do not root string payloads.
+  let cal = resolveCallTargetTrace(vm, trace, cached, pc,
+    cached.arg2[pc].int)
+  if cal.tp != nil and cal.tp.kind == pkForeign and
+      cal.tp.name in ["jsSub", "jssub", "jsMul", "jsmul", "jsDiv",
+        "jsdiv", "jsMod", "jsmod", "Math_floor", "Math_ceil",
+        "Math_trunc", "Math_abs", "Math_sqrt", "jsLt", "jslt",
+        "jsLe", "jsle", "jsGt", "jsgt", "jsGe", "jsge"]:
+    return (false, cal.nArgs, cal.hasResult, true)
+  if cal.tp != nil and cal.tp.kind == pkNative and
+      cal.tp.chunk != nil:
+    let cCh = vm.getCachedOps(cal.tp.chunk)
+    if cCh != nil:
+      let cOps = cCh.opcodes
+      var cEnd = cOps.len
+      while cEnd > 0 and cOps[cEnd - 1] in {opcDiscard, opcNoop}:
+        dec cEnd
+      var cFirstRet = -1
+      for cpc in 0 ..< cEnd:
+        if cOps[cpc] in {opcReturnVal, opcReturnVoid}:
+          cFirstRet = cpc
+          break
+      if cFirstRet > 2 and cOps[cFirstRet] == opcReturnVal and
+          cOps[0] in {opcPushS, opcPushI, opcPushF, opcPushTrue,
+            opcPushFalse, opcPushNil} and cOps[1] == opcPopL and
+          cFirstRet - 2 <= maxInlineOps:
+        var leafOk = true
+        for cpc in 2 ..< cFirstRet:
+          if cOps[cpc] notin inlineLeafOps + {opcCallD}:
+            leafOk = false
+            break
+        if leafOk:
+          var bodyPcs: seq[int] = @[]
+          for cpc in 2 ..< cFirstRet: bodyPcs.add(cpc)
+          var leafGlobs = initTable[string, SimKind]()
+          let roots = lapBodyMayRoot(cCh, bodyPcs, @[],
+            proc (cpc2: int): LapCallInfo =
+              let inner = resolveCallTargetTrace(vm, trace, cCh, cpc2,
+                cCh.arg2[cpc2].int)
+              if inner.tp != nil and inner.tp.kind == pkForeign and
+                  inner.tp.name in ["jsSub", "jssub", "jsMul", "jsmul",
+                    "jsDiv", "jsdiv", "jsMod", "jsmod", "Math_floor",
+                    "Math_ceil", "Math_trunc", "Math_abs", "Math_sqrt",
+                    "jsLt", "jslt", "jsLe", "jsle", "jsGt", "jsgt",
+                    "jsGe", "jsge"]:
+                (false, inner.nArgs, inner.hasResult, true)
+              else:
+                (true, inner.nArgs, inner.hasResult, false),
+              cal.tp.chunk, leafGlobs)
+          return (roots, cal.nArgs, cal.hasResult, false)
+  (true, cal.nArgs, cal.hasResult, false)
+
 proc findVersionLoop*(cached: CachedOps, jtTargets: seq[int],
     emitStart, emitEnd, opCount: int): tuple[H, B: int] =
   ## D2d P1 structural candidate: single JumpBack loop, body <= cap.
@@ -796,6 +983,45 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
         if target >= 0 and target < opCount and target notin labelForTarget:
           labelForTarget[target] = nextLabel
           inc nextLabel
+
+    # Lap ring-compaction sites: backward edges whose body can root
+    # ring temporaries (string/ref-producing ops or calls) compact
+    # the lap segment at the back-edge instead of retaining every
+    # lap's intermediates until ring wrap (see jitRingCompactLap).
+    # Site ids are per compile attempt; marks live in jit_values.
+    var lapSites = initTable[int, int32]()       # header pc -> site
+    var lapBackEdges = initTable[int, int32]()   # back-edge pc -> site
+    # Self-calling procs skip compaction: their ring use is already
+    # bounded by the per-call checkpoint/commit resets, and those
+    # backward position resets make lap marks circularly ambiguous
+    # across recursion levels (corrupts ancestor frames).
+    var lapHasSelfCall = false
+    for pc in 0 ..< opCount:
+      if cached.opcodes[pc] == opcCallD and
+          cached.arg2[pc].int == theProc.procId:
+        lapHasSelfCall = true
+        break
+    for pc in 0 ..< opCount:
+      if lapHasSelfCall: break
+      if cached.opcodes[pc] != opcJumpBack: continue
+      let tgt = jtTargets[pc]
+      if tgt < 0 or tgt >= pc: continue
+      # Simulate from proc start so preheader assignments seed slot
+      # kinds (loop-carried ints stay proven numeric); two passes
+      # propagate kinds around the back-edge.
+      var bodyPcs: seq[int] = @[]
+      for q in 0 .. pc: bodyPcs.add(q)
+      var initSlots: seq[SimKind] = @[]
+      for i in 0 ..< theProc.paramCount: initSlots.add(skUnknownK)
+      var globKinds = initTable[string, SimKind]()
+      if not lapBodyMayRoot(cached, bodyPcs, initSlots,
+          proc (cpc: int): LapCallInfo =
+            lapCallInfoMethod(vm, theProc, cached, cpc),
+          theProc.chunk, globKinds):
+        continue
+      if tgt notin lapSites:
+        lapSites[tgt] = jitAllocLapSite()
+      lapBackEdges[pc] = lapSites[tgt]
 
     # Structured-diamond phi validation (see the emission loop hooks
     # below): for each conditional branch with a statically recognizable
@@ -1467,6 +1693,13 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           else:
             provInvalidateAll()
           ndefLabel(jit.a, getLbl(pc))
+          # Lap-compaction watermark for loops whose back-edge
+          # compacts (single-version passes only; versioned passes
+          # skip both sides). TOS is flushed above, so the mark
+          # call's clobbers are safe here.
+          if pc in lapSites and verMode == 0:
+            nringLapMark(jit.a, cast[pointer](jitRingMarkLap),
+              lapSites[pc])
 
         # D2c safety net: keep the shadow provenance stack sized to the
         # type stack. Any branch that changes depth without updating
@@ -2250,6 +2483,13 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
               # never to the versioned header.
               njumpBack(jit.a, labelForTarget.getOrDefault(jtTargets[pc], 0))
             else:
+              # Release this lap's ring temporaries at the back-edge
+              # (statement-level loops arrive with an empty operand
+              # stack; anything deeper keeps the retained ring).
+              if pc in lapBackEdges and stackDepth == 0:
+                nringLapCompact(jit.a, cast[pointer](jitRingCompactLap),
+                  lapBackEdges[pc],
+                  max(localTypes.len, max(theProc.paramCount, inlineHigh)))
               njumpBack(jit.a, getTgt(jtTargets[pc]))
           of opcJumpFwdF:
             # Raw ints/bools branch natively; tagged refs/any (and raw
@@ -4395,6 +4635,45 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
         traceMayRoot = true
         break
     else: discard
+  # Lap ring compaction for this trace's loop: when the body roots
+  # temporaries, the back-edge releases the lap segment instead of
+  # retaining intermediates until ring wrap (the refresh below then
+  # becomes redundant). The mark is emitted at the back-edge target
+  # label (or the prologue label for the fallback jump); only
+  # back-edges to that target compact.
+  var lapTarget = -1
+  for rpc in trace.pcs:
+    if cached.opcodes[rpc] == opcJumpBack:
+      lapTarget = jtTargets[rpc]
+      break
+  var lapSite: int32 = -1
+  if lapTarget >= 0 and
+      (lapTarget in labelForTarget or lapTarget == trace.pcs[0]):
+    var lapInitSlots: seq[SimKind] = @[]
+    for k in 0 ..< trace.numLocals:
+      # entryTypes carry true type ids (strings included); the
+      # seeded initLocalKinds collapse non-numeric kinds to any.
+      let ek = if k < trace.entryTypes.len:
+        trace.entryTypes[k]
+      elif k < trace.initLocalKinds.len:
+        trace.initLocalKinds[k] else: tyAny.int32
+      lapInitSlots.add(if ek in {tyInt.int32, tyBool.int32,
+          tyFloat.int32}: skNumK
+        elif ek == tyString.int32: skStrK
+        else: skUnknownK)
+    var lapGlobKinds = initTable[string, SimKind]()
+    for gname, gval in vm.globals:
+      lapGlobKinds[gname] = if gval != nil and gval.typeId == tyString:
+        skStrK
+      elif gval != nil and gval.typeId in {tyInt, tyBool, tyFloat}:
+        skNumK
+      else:
+        skUnknownK
+    if lapBodyMayRoot(cached, trace.pcs, lapInitSlots,
+        proc (cpc: int): LapCallInfo =
+          lapCallInfoTrace(vm, trace, cached, cpc),
+        cast[Chunk](trace.chunk), lapGlobKinds):
+      lapSite = jitAllocLapSite()
   # D2b force-guarded retry flag: persists across attempts (unlike the
   # per-attempt tables above, which reset). Set once when end-of-walk
   # validation fails; the retry emits everything guarded and skips
@@ -4788,6 +5067,11 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
       try:
         nprologue(jit.a)
         ndefLabel(jit.a, 0)
+        # Lap-compaction mark for the fallback back-edge jump (target
+        # is the trace start but has no window label of its own).
+        if lapSite >= 0 and lapTarget == trace.pcs[0] and
+            lapTarget notin labelForTarget:
+          nringLapMark(jit.a, cast[pointer](jitRingMarkLap), lapSite)
 
         var definedLabels: seq[int] = @[]
         # A void CallD consumes its operands natively (like the
@@ -4918,6 +5202,8 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
           if pc in labelForTarget and labelForTarget[pc] notin definedLabels:
             definedLabels.add(labelForTarget[pc])
             ndefLabel(jit.a, labelForTarget[pc])
+            if lapSite >= 0 and pc == lapTarget:
+              nringLapMark(jit.a, cast[pointer](jitRingMarkLap), lapSite)
 
           extendableCase "vmJitNimTraceEmitCase":
             case oc
@@ -5342,7 +5628,14 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
               # in the native frame. Skipped when the body provably roots
               # nothing (traceMayRoot): entry tags then stay live for the
               # whole run and the per-lap bridge + ARC traffic disappears.
-              if traceMayRoot:
+              if lapSite >= 0 and jtTargets[pc] == lapTarget:
+                # Compact instead of refreshing: releases the lap's
+                # ring temporaries (live slot values are collected
+                # and re-rooted by the bridge), bounding retention
+                # for string-building laps to about a lap of churn.
+                nringLapCompact(jit.a, cast[pointer](jitRingCompactLap),
+                  lapSite, trace.numLocals)
+              elif traceMayRoot:
                 for li in 0 ..< trace.numLocals:
                   if li < trace.entryTypes.len and
                       trace.entryTypes[li] notin {tyInt.int32, tyBool.int32,

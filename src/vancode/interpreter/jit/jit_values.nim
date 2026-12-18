@@ -132,6 +132,102 @@ proc jitRingDropCheckpoint*() {.cdecl, exportc.} =
   ## to discard — just balance the save stack).
   if jitRingSaveStack.len > 0: discard jitRingSaveStack.pop()
 
+# Per-lap ring compaction (loop back-edges in traces and method
+# procs): rooted temporaries otherwise accumulate in the ring until
+# overwritten 16k roots later, so a string-building loop retains the
+# last window of full intermediate copies (a 100k-append loop peaked
+# at gigabytes). Each compactable loop header stores the ring
+# position in a per-site lap mark; the back-edge collects the live
+# tagged values from the frame slots, releases the segment from the
+# previous lap's live region through the current position, and
+# re-roots the live values at the segment start. The previous live
+# region is only reused when this lap's mark continues exactly where
+# the last compaction stopped (same invocation); a fresh or
+# recursive invocation whose mark differs clears only its own lap,
+# leaving the older live region for its owner (or ring wrap).
+# Marks (not a save-stack push/pop) keep early returns/breaks
+# balanced by construction: a stale mark is overwritten at the next
+# header pass. Compaction is skipped when the segment spans nearly
+# a full ring turn, where circular age is ambiguous.
+var jitLapMarks: seq[uint32]
+var jitLapMarkValid: seq[bool]
+var jitLapLiveStart: seq[uint32]
+var jitLapLiveEnd: seq[uint32]
+var jitLapLiveValid: seq[bool]
+var jitLapScratchVals: seq[Value]
+var jitLapScratchSlots: seq[int]
+var jitLapSiteCounter = 0
+
+proc jitAllocLapSite*(): int32 =
+  ## Allocate a lap-compaction site id (compile-time counter; ids are
+  ## baked into emitted code as immediates and never reused within a
+  ## process, so compiled attempts may allocate freely).
+  result = jitLapSiteCounter.int32
+  inc jitLapSiteCounter
+  if jitLapSiteCounter > jitLapMarks.len:
+    jitLapMarks.setLen(jitLapSiteCounter)
+    jitLapMarkValid.setLen(jitLapSiteCounter)
+    jitLapLiveStart.setLen(jitLapSiteCounter)
+    jitLapLiveEnd.setLen(jitLapSiteCounter)
+    jitLapLiveValid.setLen(jitLapSiteCounter)
+
+proc jitRingMarkLap*(site: int32) {.cdecl, exportc.} =
+  ## Record the current ring position as a loop-lap start.
+  if site >= 0 and site.int < jitLapMarks.len:
+    jitLapMarks[site.int] = jitValueRingPos.uint32
+    jitLapMarkValid[site.int] = true
+
+proc jitRingCompactLap*(slotsPtr: pointer, count: int32,
+    site: int32) {.cdecl, exportc.} =
+  ## Release ring temporaries rooted since the previous lap's live
+  ## region, keeping the values live in frame slots [0, count):
+  ## collect them first (refs keep payloads alive across the clear),
+  ## clear the segment, reset the ring position to the segment
+  ## start, and re-root the live values into slots. No-op re-mark
+  ## when the site never marked or the segment spans nearly a full
+  ## ring turn.
+  if site < 0 or site.int >= jitLapMarks.len:
+    return
+  if not jitLapMarkValid[site.int]:
+    jitRingMarkLap(site)
+    return
+  let lapStart = jitLapMarks[site.int].int
+  let startPos =
+    if jitLapLiveValid[site.int] and
+        lapStart == jitLapLiveEnd[site.int].int:
+      jitLapLiveStart[site.int].int
+    else:
+      lapStart
+  let segLen = (jitValueRingPos - startPos) mod jitValueRingSize
+  if segLen > jitValueRingSize - min(4096, jitValueRingSize div 4):
+    jitLapMarks[site.int] = jitValueRingPos.uint32
+    jitLapLiveValid[site.int] = false
+    return
+  let slots = cast[ptr UncheckedArray[int64]](slotsPtr)
+  # Reused scratch (the bridge never callbacks, so nesting cannot
+  # interleave): avoids two heap allocations per compacted lap.
+  jitLapScratchVals.setLen(0)
+  jitLapScratchSlots.setLen(0)
+  for i in 0 ..< count.int:
+    let (v, ok) = jitTryUnroot(slots[i])
+    if ok:
+      jitLapScratchVals.add(v)
+      jitLapScratchSlots.add(i)
+  var p = startPos
+  for k in 0 ..< segLen:
+    jitValueRing[p] = nil
+    jitRingEpoch[p] = 0
+    p = (p + 1) mod jitValueRingSize
+  jitValueRingPos = startPos
+  for j, v in jitLapScratchVals:
+    slots[jitLapScratchSlots[j]] = jitRootValue(v)
+  jitLapScratchVals.setLen(0)
+  jitLapScratchSlots.setLen(0)
+  jitLapLiveStart[site.int] = startPos.uint32
+  jitLapLiveEnd[site.int] = jitValueRingPos.uint32
+  jitLapLiveValid[site.int] = true
+  jitLapMarks[site.int] = jitValueRingPos.uint32
+
 proc jitClearRingSaves*() =
   jitRingSaveStack.setLen(0)
 

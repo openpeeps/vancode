@@ -879,6 +879,101 @@ proc nringCommit*(a: var Assembler, fn: pointer) =
       movk x16, f3, lsl, 48
       blr x16
 
+proc nringLapMark*(a: var Assembler, fn: pointer, site: int32) =
+  ## Record the lap-start ring position (`jitRingMarkLap`): emits a
+  ## call with the site id as the sole argument. No stack effect and
+  ## no live TOS at the emission points (loop headers flush first);
+  ## caller-saved regs are clobbered.
+  let fnAddr = cast[int64](fn)
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        mov ecx, site
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+    else:
+      dynasm a:
+        arch x64
+        mov edi, site
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      mov x0, site
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+
+proc nringLapCompact*(a: var Assembler, fn: pointer, site: int32,
+    count: int) =
+  ## Compact the lap's ring temporaries (`jitRingCompactLap`): passes
+  ## the flatArgs base (rbx on x64, x19 on ARM64) as the frame-slot
+  ## array, the slot count, and the site id. No stack effect; the
+  ## alignment sequence preserves the base register across the call.
+  let fnAddr = cast[int64](fn)
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        mov rcx, rbx
+        mov edx, count
+        mov r8d, site
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+    else:
+      dynasm a:
+        arch x64
+        mov rdi, rbx
+        mov esi, count
+        mov edx, site
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      mov x0, x19
+      mov x1, count
+      mov x2, site
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+
 proc ntoFloatBits*(a: var Assembler, fn: pointer, kind: int32) =
   ## Resolve the top operand to raw float bits (`jitToFloatBits`, used
   ## for float-declared proc returns whose static kind is imprecise).

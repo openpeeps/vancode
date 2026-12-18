@@ -588,3 +588,53 @@ suite "jit trace miscompiles (carne repros)":
       check sameVal(jitXs, plainXs)
     else:
       skip()
+
+  test "lap ring compaction keeps live strings exact (append loop)":
+    # Regression: rooted string intermediates accumulated in the
+    # 16384-entry ring until wrap, so a hot append loop retained
+    # O(window x current length) bytes (100k appends peaked at
+    # gigabytes). Traces now compact the lap segment at the
+    # back-edge (collect live slot values, release temporaries,
+    # re-root live); the built string must stay byte-exact.
+    when defined(vancodeGradualTypes) and
+        defined(features.vancode.dynOps):
+      proc buildAppend(): seq[Node] =
+        let loop = newTree(nkWhile,
+          newTree(nkInfix, newIdent("<"), newIdent("i"),
+            newIntLit(300)),
+          newTree(nkBlock,
+            newTree(nkInfix, newIdent("="), newIdent("s"),
+              newTree(nkDynOp, newIdent("+"), newIdent("s"),
+                newIdent("chunk"))),
+            newTree(nkInfix, newIdent("="), newIdent("i"),
+              newTree(nkInfix, newIdent("+"), newIdent("i"),
+                newIntLit(1)))))
+        @[mkVar("chunk", "any", newStringLit("0123456")),
+          mkVar("s", "any", newStringLit("")),
+          mkVar("i", "int", newIntLit(0)), loop, newIdent("s")]
+      proc runAppend(jit: bool): Value =
+        let e = newEnv("lapappend")
+        when compiles(e.gen.withStrictTypes(false)):
+          discard e.gen.withStrictTypes(false)
+        e.gen.allowExprResult = true
+        let ast = Ast(sourcePath: "lapappend", nodes: buildAppend())
+        e.gen.genScript(ast, none(string))
+        var vm: Vm
+        if jit:
+          vm = newVirtualMachine(VMPreferences(
+            enableHotCodeDetection: true))
+          when defined(vancodeJitNim):
+            vm.installJit()
+          vm.prewarmScriptOps(e.script)
+        else:
+          vm = newVm()
+        vm.interpret(e.script, e.chunk)
+      let plain = runAppend(false)
+      let traced = runAppend(true)
+      check plain != nil and plain.typeId == tyString and
+        plain.stringVal != nil and plain.stringVal[].len == 2100
+      check traced != nil and traced.typeId == tyString and
+        traced.stringVal != nil and
+        traced.stringVal[] == plain.stringVal[]
+    else:
+      skip()
