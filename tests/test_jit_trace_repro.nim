@@ -508,3 +508,83 @@ suite "jit trace miscompiles (carne repros)":
       check res != nil and res.typeId == tyInt and res.intVal == 0
     else:
       skip()
+
+  test "inlined leaf callee global accesses hoist exact (xrand shape)":
+    # Regression: a leaf callee whose body (26 raw ops, 23 emitted
+    # after the dead param-init skip) reads/writes a global was
+    # never inlined (the size cap counted raw ops) and its globals
+    # never hoisted (the hoist scan only saw trace pcs), so the
+    # trace paid a bridged call plus per-access PushG/PopG bridges
+    # per lap. The cap now bounds emitted ops and the hoist scan
+    # includes inlined-callee global accesses (kind-checked at the
+    # inline PopG sites, retrying unhoisted on mismatch).
+    when defined(vancodeGradualTypes) and
+        defined(features.vancode.dynOps):
+      proc dynBin(op: string, a, b: Node): Node =
+        newTree(nkDynOp, newIdent(op), a, b)
+      proc buildNodes(): seq[Node] =
+        proc xsStmt(shiftOp: string, k: int): Node =
+          newTree(nkInfix, newIdent("="), newIdent("xs"),
+            dynBin("^", newIdent("xs"),
+              dynBin(shiftOp, newIdent("xs"), newIntLit(k))))
+        let xrand = mkProcNode("xrand", "any", mkFormal("any", []),
+          newTree(nkBlock,
+            xsStmt("<<", 13), xsStmt(">>>", 17), xsStmt("<<", 5),
+            newTree(nkReturn,
+              dynBin("/", dynBin(">>>", newIdent("xs"), newIntLit(0)),
+                newFloatLit(4294967296.0)))))
+        proc callAssign(name: string): Node =
+          newTree(nkVar, newTree(nkBlock, newIdentDefs(
+            [newIdent(name)], newIdent("any"),
+            newTree(nkCall, newIdent("xrand")))))
+        let loop = newTree(nkWhile,
+          newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(500)),
+          newTree(nkBlock,
+            callAssign("x"), callAssign("y"),
+            newTree(nkIf, newTree(nkInfix, newIdent("<"),
+              newTree(nkInfix, newIdent("+"),
+                dynBin("*", newIdent("x"), newIdent("x")),
+                dynBin("*", newIdent("y"), newIdent("y"))),
+              newIntLit(1)),
+              newTree(nkBlock, newTree(nkInfix, newIdent("="),
+                newIdent("inside"),
+                newTree(nkInfix, newIdent("+"), newIdent("inside"),
+                  newIntLit(1))))),
+            newTree(nkInfix, newIdent("="), newIdent("i"),
+              newTree(nkInfix, newIdent("+"), newIdent("i"),
+                newIntLit(1)))))
+        @[mkVar("xs", "any", newIntLit(123456789)), xrand,
+          mkVar("inside", "int", newIntLit(0)),
+          mkVar("i", "int", newIntLit(0)), loop, newIdent("inside")]
+      proc runXrand(jit: bool): tuple[inside, xs: Value] =
+        let e = newEnv("xrandhoist")
+        when compiles(e.gen.withStrictTypes(false)):
+          discard e.gen.withStrictTypes(false)
+        e.gen.allowExprResult = true
+        let ast = Ast(sourcePath: "xrandhoist", nodes: buildNodes())
+        e.gen.genScript(ast, none(string))
+        var vm: Vm
+        if jit:
+          vm = newVirtualMachine(VMPreferences(
+            enableHotCodeDetection: true))
+          when defined(vancodeJitNim):
+            vm.installJit()
+          vm.prewarmScriptOps(e.script)
+        else:
+          vm = newVm()
+        let res = vm.interpret(e.script, e.chunk)
+        (res, vm.globals.getOrDefault("xs", nil))
+      proc sameVal(a, b: Value): bool =
+        if a == nil or b == nil: return a == b
+        if a.typeId != b.typeId: return false
+        case a.typeId
+        of tyInt: a.intVal == b.intVal
+        of tyFloat: a.floatVal == b.floatVal
+        of tyBool: a.boolVal == b.boolVal
+        else: true
+      let (plainIn, plainXs) = runXrand(false)
+      let (jitIn, jitXs) = runXrand(true)
+      check sameVal(jitIn, plainIn)
+      check sameVal(jitXs, plainXs)
+    else:
+      skip()

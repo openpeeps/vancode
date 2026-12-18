@@ -1363,10 +1363,48 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             if typeStack.len != snR.armLen or typeStack != snR.armKinds:
               jit.a.execBuf.destroy()
               return nil
-            if not dmLocalsEq(localTypes, snR.armLocals) or
-                not dmBoxedEq(snR.armBoxed, boxedKinds):
-              jit.a.execBuf.destroy()
-              return nil
+            # Merge arm-end local kinds slot by slot instead of
+            # bailing on any difference: slots both arms agree on
+            # keep their kind; a slot written differently (or only
+            # on one arm, e.g. `if (c) lo = m + 1; else hi = m - 1`
+            # where the arms' walk kinds differ only because the
+            # writers are dopAdd vs dopSub) decays to unknown, which
+            # every consumer resolves exactly at runtime, and loses
+            # precise boxed/raw float tracking. A differing slot
+            # that is an IncL/DecL target anywhere in the proc still
+            # bails: raw inc/dec cannot tolerate a possibly-float
+            # slot. The operand-stack kinds above must match exactly.
+            block dmMerge:
+              var armBoxedTab = initTable[int, SlotKind]()
+              for (bk, bv) in snR.armBoxed: armBoxedTab[bk] = bv
+              var differSlots: seq[int] = @[]
+              let mergedLen = max(localTypes.len, snR.armLocals.len)
+              var mergedKinds = newSeq[SlotKind](mergedLen)
+              for i in 0 ..< mergedLen:
+                let ak = if i < snR.armLocals.len: snR.armLocals[i]
+                  else: skUnknown
+                let bk2 = if i < localTypes.len: localTypes[i]
+                  else: skUnknown
+                let aBox = armBoxedTab.getOrDefault(i, skUnknown)
+                let bBox = boxedKinds.getOrDefault(i, skUnknown)
+                if ak == bk2 and aBox == bBox:
+                  mergedKinds[i] = ak
+                else:
+                  differSlots.add(i)
+                  mergedKinds[i] = skUnknown
+                  boxedKinds.del(i)
+                  rawFloatSlots.del(i)
+              if differSlots.len > 0:
+                var badMerge = false
+                for q in 0 ..< opCount:
+                  if cached.opcodes[q] in {opcIncL, opcDecL} and
+                      cached.getArg1Int(q).int in differSlots:
+                    badMerge = true
+                    break
+                if badMerge:
+                  jit.a.execBuf.destroy()
+                  return nil
+                localTypes = mergedKinds
         for (mBr, mBnd, mRjn) in dmTriples:
           if pc == mBr:
             dmSnaps.add((mBr, typeStack.len, typeStack[0..^1],
@@ -2870,7 +2908,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 let cCached = vm.getCachedOps(callee.tp.chunk)
                 let cOps = cCached.opcodes
                 let cCount = cOps.len
-                if cCount >= 2 and cCount <= maxInlineOps:
+                if cCount >= 2:
                   # Inline range: stop at the first return (anything after
                   # is unreachable in branch-free code, so the dead epilogue
                   # never emits) and drop a leading dead store.
@@ -2901,7 +2939,11 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                   # A body with no explicit return has no defined inline
                   # result (fall-off semantics differ); an empty inline
                   # range is likewise a no-inline.
-                  var leafOk = cFirstRet >= 0 and cFirstRet > cStart
+                  # The size cap bounds emitted ops (dead-init skipped,
+                  # epilogue after the first return never emits), not
+                  # the raw chunk length.
+                  var leafOk = cFirstRet >= 0 and cFirstRet > cStart and
+                    cFirstRet - cStart <= maxInlineOps
                   if leafOk:
                     for cpc in cStart ..< cFirstRet:
                       if cOps[cpc] in inlineLeafOps + {opcCallD}:
@@ -4272,6 +4314,26 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
       of opcPopG:
         let hn = cached.getArg1Str(hpc, hCh)
         if hn notin gWrote: gWrote.add(hn)
+      of opcCallD:
+        # Globals an inlined leaf callee touches hoist too: the
+        # inline emission below consults hoistSlot for its
+        # PushG/PopG sites. If the call ends up bridged instead,
+        # the generic-bridge hoist bailout retries unhoisted.
+        let hCal = resolveCallTargetTrace(vm, trace, cached, hpc,
+          cached.arg2[hpc].int)
+        if hCal.tp != nil and hCal.tp.kind == pkNative and
+            hCal.tp.chunk != nil:
+          let cCh = vm.getCachedOps(hCal.tp.chunk)
+          if cCh != nil:
+            for cpc2 in 0 ..< cCh.opcodes.len:
+              case cCh.opcodes[cpc2]
+              of opcPushG:
+                let hn = cCh.getArg1Str(cpc2, hCal.tp.chunk)
+                if hn notin gRead: gRead.add(hn)
+              of opcPopG:
+                let hn = cCh.getArg1Str(cpc2, hCal.tp.chunk)
+                if hn notin gWrote: gWrote.add(hn)
+              else: discard
       else: discard
     for hn in gWrote:
       if hn in gRead: hoistNames.add(hn)
@@ -5482,7 +5544,7 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                   let cCached = vm.getCachedOps(callee.tp.chunk)
                   let cOps = cCached.opcodes
                   let cCount = cOps.len
-                  if cCount >= 2 and cCount <= maxInlineOps:
+                  if cCount >= 2:
                     var cEnd = cCount
                     while cEnd > 0 and
                         cOps[cEnd-1] in {opcDiscard, opcNoop}:
@@ -5512,7 +5574,10 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                               cCached.getArg1Int(cpc).int == initSlot:
                             break inlDeadInit
                         cStart = 2
-                      var inlLeafOk = cFirstRet > cStart
+                      # Size cap bounds emitted ops (see the method
+                      # compiler's inline site).
+                      var inlLeafOk = cFirstRet > cStart and
+                        cFirstRet - cStart <= maxInlineOps
                       if inlLeafOk:
                         for cpc in cStart ..< cFirstRet:
                           if cOps[cpc] in inlineLeafOps + {opcCallD}:
@@ -5655,15 +5720,34 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                               traceLocalTypes.add(skUnknown)
                             traceLocalTypes[ibD] = skInt
                           of opcPushG:
-                            npushG(jit.a, jitImmortalStr(
-                              cCached.getArg1Str(cpc, callee.tp.chunk)),
-                              cast[pointer](jitBridgePushG))
-                            traceTypeStack.tpush(skUnknown)
+                            let ibGn = cCached.getArg1Str(cpc,
+                              callee.tp.chunk)
+                            if hoistSlot.hasKey(ibGn):
+                              npushL(jit.a, hoistSlot[ibGn])
+                              traceTypeStack.tpush(
+                                kindFromTypeId(hoistKinds[ibGn]))
+                            else:
+                              npushG(jit.a, jitImmortalStr(ibGn),
+                                cast[pointer](jitBridgePushG))
+                              traceTypeStack.tpush(skUnknown)
                           of opcPopG:
-                            let ibGKind = traceTypeStack.tpop().kindToTypeId
-                            npopG(jit.a, jitImmortalStr(
-                              cCached.getArg1Str(cpc, callee.tp.chunk)),
-                              cast[pointer](jitBridgePopG), ibGKind)
+                            let ibGn = cCached.getArg1Str(cpc,
+                              callee.tp.chunk)
+                            if hoistSlot.hasKey(ibGn):
+                              # Same kind contract as the trace-level
+                              # hoisted PopG: a mismatched write kind
+                              # retries the whole compile unhoisted.
+                              if traceTypeStack.tpop() !=
+                                  kindFromTypeId(hoistKinds[ibGn]):
+                                trace.failKind = tfShape
+                                jit.a.execBuf.destroy()
+                                needRetry = true
+                                break emitOnce
+                              npopL(jit.a, hoistSlot[ibGn])
+                            else:
+                              let ibGKind = traceTypeStack.tpop().kindToTypeId
+                              npopG(jit.a, jitImmortalStr(ibGn),
+                                cast[pointer](jitBridgePopG), ibGKind)
                           of opcAddI:
                             naddI(jit.a)
                             traceTypeStack.tpopN(2)
