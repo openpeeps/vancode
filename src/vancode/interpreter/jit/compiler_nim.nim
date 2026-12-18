@@ -2168,7 +2168,18 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 (dynAK == skUnknown or (dynIsBin and dynBK == skUnknown)):
               # Same resolve-first hazard as `opcGetDyn` (see above).
               sawRiskyUnknown = true
-            if dynIsBin and dynIntLaneOp(dynOpId) and
+            if dynIsBin and dynOpId == dopAdd.int32 and
+                (dynAK == skRef or dynBK == skRef):
+              # String-add lane: ref-kind operand(s) take the direct
+              # concat bridge (runtime-checked both-strings inside,
+              # exact slow fallback otherwise). Checked before the
+              # int lane, whose tyAny kind gate would otherwise claim
+              # ref operands only to fail the runtime tyInt check.
+              nfloatBinop(jit.a, cast[pointer](jitDynStrAdd),
+                dynAK.kindToTypeId or (dynBK.kindToTypeId shl 8),
+                topInReg = tosLive)
+              tosLive = false
+            elif dynIsBin and dynIntLaneOp(dynOpId) and
                 dynIntLaneKindOk(dynAK.kindToTypeId) and
                 dynIntLaneKindOk(dynBK.kindToTypeId):
               emitDynOpIntLane(jit.a, dynOpId,
@@ -3356,7 +3367,13 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                         discard provPop()
                         typeStack.tpush(dynOpResultKind(DynOpId(ibOp)))
                         provPushInv()
-                        if ibOp < dopNeg.int32 and dynIntLaneOp(ibOp) and
+                        if ibOp == dopAdd.int32 and
+                            (ibAK == skRef or ibBK == skRef):
+                          nfloatBinop(jit.a,
+                            cast[pointer](jitDynStrAdd),
+                            ibAK.kindToTypeId or
+                            (ibBK.kindToTypeId shl 8))
+                        elif ibOp < dopNeg.int32 and dynIntLaneOp(ibOp) and
                             dynIntLaneKindOk(ibAK.kindToTypeId) and
                             dynIntLaneKindOk(ibBK.kindToTypeId):
                           emitDynOpIntLane(jit.a, ibOp,
@@ -5431,7 +5448,11 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                 tDynBK = traceTypeStack.tpop()
               let tDynAK = traceTypeStack.tpop()
               traceTypeStack.tpush(dynOpResultKind(DynOpId(tDynOpId)))
-              if tDynOpId < dopNeg.int32 and dynIntLaneOp(tDynOpId) and
+              if tDynOpId == dopAdd.int32 and
+                  (tDynAK == skRef or tDynBK == skRef):
+                nfloatBinop(jit.a, cast[pointer](jitDynStrAdd),
+                  tDynAK.kindToTypeId or (tDynBK.kindToTypeId shl 8))
+              elif tDynOpId < dopNeg.int32 and dynIntLaneOp(tDynOpId) and
                   dynIntLaneKindOk(tDynAK.kindToTypeId) and
                   dynIntLaneKindOk(tDynBK.kindToTypeId):
                 emitDynOpIntLane(jit.a, tDynOpId,

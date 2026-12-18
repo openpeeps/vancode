@@ -3168,6 +3168,23 @@ proc jitStrCharCodeAt*(aSlot, bSlot: int64,
   of tyFloat: result = cast[int64](r.floatVal)
   else: result = jitPackSlotValue(r)
 
+proc jitDynStrAdd*(aSlot, bSlot: int64,
+    kinds: int32): int64 {.cdecl, exportc.} =
+  ## String-add fast path for `opcDynOp` dopAdd: both operands
+  ## resolve resolve-first to tagged strings, concatenate as a
+  ## rope (with metadata propagation, exactly like `dynBinaryOp`),
+  ## and pack tagged. Anything else (numbers, nil, untagged slots,
+  ## exotics) falls through to `jitDynOpSlow` untouched, so the
+  ## lane can be emitted speculatively for ref-kind operands.
+  let (av, aok) = jitTryUnroot(aSlot)
+  let (bv, bok) = jitTryUnroot(bSlot)
+  if aok and bok and av != nil and bv != nil and
+      av.typeId == tyString and bv.typeId == tyString:
+    let r = strConcatValues(av, bv)
+    strCombineMeta(r, av, bv)
+    return jitPackSlotValue(r)
+  jitDynOpSlow(aSlot, bSlot, kinds, dopAdd.int32)
+
 # Thin per-op bridges for the guarded float lane (`emitDynFloatLane`):
 # the lane's inline path is bit-identical for numeric operands, and
 # every guard miss lands here with the full `dynBinaryOp` semantics
