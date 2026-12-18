@@ -632,9 +632,9 @@ suite "jit trace miscompiles (carne repros)":
       let plain = runAppend(false)
       let traced = runAppend(true)
       check plain != nil and plain.typeId == tyString and
-        plain.stringVal != nil and plain.stringVal[].len == 2100
+        plain.stringVal != nil and strFlat(plain).len == 2100
       check traced != nil and traced.typeId == tyString and
         traced.stringVal != nil and
-        traced.stringVal[] == plain.stringVal[]
+        strFlat(traced) == strFlat(plain)
     else:
       skip()

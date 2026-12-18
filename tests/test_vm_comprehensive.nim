@@ -126,7 +126,7 @@ suite "vm: arithmetic & logic":
   test "string concat & and equality":
     let e = newEnv()
     var capS=""
-    e.script.addProc(e.module, "capS", @[paramDef("v", ttyString)], ttyVoid, proc(a:StackView,c:int):Value = capS=a[0].stringVal[])
+    e.script.addProc(e.module, "capS", @[paramDef("v", ttyString)], ttyVoid, proc(a:StackView,c:int):Value = capS=strFlat(a[0]))
     let cat = newTree(nkInfix, newIdent("&"), newStringLit("hello"), newStringLit(" world"))
     discard e.run(@[mkVar("s","string", cat), newTree(nkCall, newIdent("capS"), newIdent("s"))])
     check capS == "hello world"
@@ -422,7 +422,7 @@ suite "vm: objects & arrays":
     ch.emit(opcPushS); ch.emit(ch.getString(" world"))
     ch.emit(opcConcatStr); ch.emit(opcHalt)
     let r = newVm().interpret(s, ch)
-    check r.stringVal[] == "hello world"
+    check strFlat(r) == "hello world"
 
 suite "vm: coroutines, scheduler & hot code":
   test "coroutine yield/resume via direct chunk":

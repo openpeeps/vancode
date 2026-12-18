@@ -56,7 +56,7 @@ suite "dynamic get (opcGetDyn)":
     let v = e.run(@[
       mkVar("s", "string", newStringLit("h\xc3\xa9llo")),
       newTree(nkBracket, newIdent("s"), newIntLit(1))])
-    check v != nil and v.typeId == tyString and v.stringVal[] == "\xc3\xa9"
+    check v != nil and v.typeId == tyString and strFlat(v) == "\xc3\xa9"
     let e2 = newEnv("stroob")
     let v2 = e2.run(@[
       mkVar("s", "string", newStringLit("hi")),
@@ -176,7 +176,7 @@ when defined(vancodeJitNim):
       vm.installJit()
       vm.prewarmScriptOps(e.script)
       let res = vm.interpret(e.script, e.chunk)
-      check res != nil and res.typeId == tyString and res.stringVal[] == "end"
+      check res != nil and res.typeId == tyString and strFlat(res) == "end"
 
 suite "json set (opcSetJ)":
   test "object field set and add round-trip through getJ":

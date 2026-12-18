@@ -101,7 +101,7 @@ type
     ttyBool = "bool"
     ttyInt = "int"        # int64
     ttyFloat = "float"    # float64
-    ttyString = "string"  # ref string
+    ttyString = "string"  # rope-backed string
     ttyPointer = "pointer" # a raw pointer type
     ttyProc = "proc"       # a callable proc reference
     ttyJson = "json"

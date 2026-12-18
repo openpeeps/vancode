@@ -105,7 +105,7 @@ suite "dynamic set value matrix (dynSetProp)":
   test "strings and JSON are immutable no-ops":
     let s = initValue("hi")
     check dynSetProp(s, initValue(0'i64), initValue("X")) != nil
-    check s.stringVal[] == "hi"
+    check strFlat(s) == "hi"
     let j = initValue(parseJson("""{"a": 1}"""))
     discard dynSetProp(j, initValue("a"), initValue(99))
     check j.jsonVal["a"].getInt == 1

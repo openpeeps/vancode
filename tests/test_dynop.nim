@@ -64,7 +64,7 @@ suite "dynamic binary operators (dynBinaryOp)":
     let ov = dynBinaryOp(dopAdd, initValue(high(int64)), initValue(1'i64))
     check ov.typeId == tyFloat and ov.floatVal == float(high(int64))
     let cat = dynBinaryOp(dopAdd, initValue("a"), initValue(3'i64))
-    check cat.typeId == tyString and cat.stringVal[] == "a3"
+    check cat.typeId == tyString and strFlat(cat) == "a3"
     let num = dynBinaryOp(dopAdd, initValue(1.5), initValue(2'i64))
     check num.typeId == tyFloat and num.floatVal == 3.5
     let nan = dynBinaryOp(dopAdd, nil, initValue(1'i64))
@@ -150,7 +150,7 @@ suite "dynamic operator through the VM (opcDynOp)":
     check v2 != nil and v2.typeId == tyFloat and v2.floatVal == -2.5
     let e3 = newEnv("dynopto")
     let v3 = e3.runDynUn(dopTypeof, newBoolLit(true))
-    check v3 != nil and v3.typeId == tyString and v3.stringVal[] == "boolean"
+    check v3 != nil and v3.typeId == tyString and strFlat(v3) == "boolean"
 
 when defined(vancodeJitNim):
   suite "dynamic operator under JIT":

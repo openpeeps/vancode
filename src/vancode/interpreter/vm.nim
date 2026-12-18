@@ -908,7 +908,7 @@ proc throwDisplay*(v: Value): string =
         abs(v.floatVal) < 9007199254740991.0: $v.floatVal.int64
     else: $v.floatVal
   of tyString:
-    if v.stringVal == nil: "" else: v.stringVal[]
+    strFlat(v)
   of tyObjectStorage:
     if v.objectVal == nil:
       "[object Object]"
@@ -920,7 +920,7 @@ proc throwDisplay*(v: Value): string =
           let f = v.objectVal.fields[i].toValue()
           let s =
             if f != nil and f.typeId == tyString and f.stringVal != nil:
-              f.stringVal[]
+              strFlat(f)
             else: ""
           if k == "message": em = s
           elif k == "name": en = s
@@ -1497,7 +1497,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         of tyInt:
           jsonValue = obj.jsonVal[key.intVal.int]
         of tyString:
-          jsonValue = obj.jsonVal[key.stringVal[]]
+          jsonValue = obj.jsonVal[strFlat(key)]
         else: discard
         stack.push(initValue(jsonValue))
       of opcSetJ:
@@ -1660,9 +1660,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
       of opcConcatStr:
         let b = stack.pop()
         let a = stack.pop()
-        var result = Value(typeId: tyString)
-        new(result.stringVal)
-        result.stringVal[] = a.stringVal[] & b.stringVal[]
+        var result = strConcatValues(a, b)
         if a != nil and b != nil and a.typeId == tyString and
             b.typeId == tyString:
           strCombineMeta(result, a, b)
@@ -1745,7 +1743,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           raise newException(IndexDefect, "stack underflow in opcEqS")
         let sEqS = cast[ptr UncheckedArray[Value]](addr stack[0])
         let nEqS = stack.len
-        let rEqS = sEqS[nEqS - 2].stringVal[] == sEqS[nEqS - 1].stringVal[]
+        let rEqS = strFlat(sEqS[nEqS - 2]) == strFlat(sEqS[nEqS - 1])
         stack[nEqS - 2] = initValue(rEqS)
         stack.setLen(nEqS - 1)
       #

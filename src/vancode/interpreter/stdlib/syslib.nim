@@ -68,7 +68,7 @@ proc initSystemOps*(script: Script, module: Module) =
     of tyBool: result = initValue(args[0].boolVal == args[1].boolVal)
     of tyInt: result = initValue(args[0].intVal == args[1].intVal)
     of tyFloat: result = initValue(args[0].floatVal == args[1].floatVal)
-    of tyString: result = initValue(args[0].stringVal[] == args[1].stringVal[])
+    of tyString: result = initValue(strFlat(args[0]) == strFlat(args[1]))
     else: result = initValue(false)
   let isnotImpl = proc (args: StackView; argc: int): Value =
     result = isImpl(args, argc)
@@ -94,7 +94,7 @@ proc initSystemOps*(script: Script, module: Module) =
     if k == nil or k.typeId != tyString or k.stringVal == nil:
       return nil
     for i, key in o.objectVal.keys.pairs:
-      if key == k.stringVal[] and i < o.objectVal.fields.len:
+      if key == strFlat(k) and i < o.objectVal.fields.len:
         return o.objectVal.fields[i].toValue()
     nil
   script.addProc(module, "sysGetField",

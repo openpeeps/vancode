@@ -42,7 +42,7 @@ proc defaultNodeFromValue*(v: Value): Node =
     result.floatVal = v.floatVal
   of tyString:
     result = ast.newNode(nkString)
-    result.stringVal = v.stringVal[]
+    result.stringVal = strFlat(v)
   of tyNil:
     result = ast.newNode(nkNil)
   else:

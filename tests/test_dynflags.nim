@@ -112,9 +112,9 @@ suite "compile-time feature flags (dynGetField / disableUFCS)":
         check resCall.intVal == 1
       else:
         check resBare.typeId == tyString
-        check resBare.stringVal[] == "hi"
+        check strFlat(resBare) == "hi"
         check resCall.typeId == tyString
-        check resCall.stringVal[] == "hi"
+        check strFlat(resCall) == "hi"
 
   test "bare any-typed statements discard with discardAny, leak without":
     when not defined(vancodeGradualTypes):
@@ -191,7 +191,7 @@ suite "compile-time feature flags (dynGetField / disableUFCS)":
         let res = runMain(@[mul])
         check res != nil and res.typeId == tyFloat and res.floatVal == 12.0
         let tof = runMain(@[newTree(nkDynOp, newIdent("typeof"), newIntLit(1))])
-        check tof != nil and tof.typeId == tyString and tof.stringVal[] == "number"
+        check tof != nil and tof.typeId == tyString and strFlat(tof) == "number"
       else:
         # No `jsMul` host proc in this bare env: clear error, not a
         # silently stranded operand.
@@ -209,7 +209,7 @@ suite "compile-time feature flags (dynGetField / disableUFCS)":
       let root = newTree(nkPatOp, newIdent("patRootArr"), newStringLit("ab"))
       when defined(features.vancode.patOps):
         let res = runMain(@[root])
-        check res != nil and res.typeId == tyString and res.stringVal[] == "ab"
+        check res != nil and res.typeId == tyString and strFlat(res) == "ab"
         let tail = runMain(@[newTree(nkPatOp, newIdent("arrTail"),
           newTree(nkArray, newIntLit(1), newIntLit(2)), newIntLit(1))])
         check tail != nil and tail.typeId == tyArrayObject and

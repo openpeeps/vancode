@@ -2841,8 +2841,7 @@ proc jitBridgeConcatStr*(a: int64, b: int64): int64 {.cdecl, exportc.} =
   let av = cast[Value](a)
   let bv = cast[Value](b)
   if av == nil or bv == nil: return 0
-  let resultVal = Value(typeId: tyString, stringVal: new string)
-  resultVal.stringVal[] = av.stringVal[] & bv.stringVal[]
+  let resultVal = strConcatValues(av, bv)
   if av.typeId == tyString and bv.typeId == tyString:
     strCombineMeta(resultVal, av, bv)
   result = cast[int64](resultVal)
@@ -2852,7 +2851,7 @@ proc jitBridgeEqStr*(a: int64, b: int64): int64 {.cdecl, exportc.} =
   let av = cast[Value](a)
   let bv = cast[Value](b)
   if av == nil or bv == nil: return int64(av == bv)
-  result = int64(av.stringVal[] == bv.stringVal[])
+  result = int64(strFlat(av) == strFlat(bv))
 
 proc jitBridgeGetField*(objVal: int64, fieldId: int32): int64 {.cdecl, exportc.} =
   ## JIT bridge: get field by index from an object Value
@@ -3277,7 +3276,7 @@ proc jitNumCoerce*(slot: int64, kind: int32): float64 {.inline.} =
     of tyNil: return 0.0/0.0
     of tyString:
       if v.stringVal == nil: return 0.0/0.0
-      let s = v.stringVal[].strip()
+      let s = strFlat(v).strip()
       if s.len == 0: return 0.0
       try: return parseFloat(s)
       except ValueError: return 0.0/0.0
@@ -3386,8 +3385,8 @@ proc jitCmpImpl(op: int32, a, b: int64, kinds: int32): int64 =
     if oka and okb and va != nil and vb != nil and
         va.typeId == tyString and vb.typeId == tyString and
         va.stringVal != nil and vb.stringVal != nil:
-      let x = va.stringVal[]
-      let y = vb.stringVal[]
+      let x = strFlat(va)
+      let y = strFlat(vb)
       case op
       of 0: result = if x < y: 1 else: 0
       of 1: result = if x <= y: 1 else: 0
@@ -3548,7 +3547,7 @@ proc jitEqImpl*(op: int32, a, b: int64, kinds: int32): int64 =
         of tyString.int32:
           if oka and okb and va != nil and vb != nil and
               va.stringVal != nil and vb.stringVal != nil:
-            eq = va.stringVal[] == vb.stringVal[]
+            eq = strFlat(va) == strFlat(vb)
           else:
             eq = false
         of tyNil.int32:

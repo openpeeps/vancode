@@ -71,6 +71,26 @@ proc `=destroy`*(fd: var ForeignData) =
   fd.tag = ""
 
 type
+  RopeKind = enum
+    rkLeaf, rkConcat
+
+  RopeStr* {.acyclic.} = ref object
+    ## Rope payload of a string Value: a leaf holds flat bytes, a
+    ## concat node references two older ropes. Contents are immutable
+    ## (`cache` only materializes the same bytes), so ropes can be
+    ## shared freely between Values. `byteLen` answers byte-length
+    ## queries without materializing, and `depth` caps tree height;
+    ## concat flattens into a leaf past `ropeMaxDepth`.
+    case kind*: RopeKind
+    of rkLeaf:
+      flat: string
+    of rkConcat:
+      left, right: RopeStr
+    byteLen*: int
+    depth*: int
+    cache: string
+    cacheReady: bool
+
   ProcRef* = object
     procId*: int
     procScript*: string
@@ -108,7 +128,7 @@ type
     of tyFloat:
       floatVal*: float64
     of tyString:
-      stringVal*: ref string
+      stringVal*: RopeStr
       strRunes*: int
         ## Cached rune count (JS `.length` uses rune semantics here, not
         ## UTF-16 units — pre-existing gap, unchanged). Valid only when
@@ -118,10 +138,11 @@ type
         ## ASCII strings index by byte, so `charCodeAt`/`s[i]` skip the
         ## rune walk entirely.
       strHasMeta*: bool
-        ## Whether the two fields above are populated. String buffers
-        ## are never mutated in place (every op builds a new buffer),
-        ## so a lazily filled cache never goes stale; constructors
-        ## leave it false (= unknown) by default.
+        ## Whether the two fields above are populated. String ropes
+        ## are immutable (concat builds a new node; materialization
+        ## only caches the same bytes), so a lazily filled cache
+        ## never goes stale; constructors leave it false (= unknown)
+        ## by default.
     of tyJsonStorage:
       jsonVal*: JsonNode
     of tyProc:
@@ -151,6 +172,103 @@ type
     ## A foreign proc implementation, used for native code in
     ## the standard library and user-defined foreign procs in general
 
+const ropeMaxDepth = 256
+  ## Concat depth past which `ropeConcatNodes` flattens into a leaf.
+  ## Repeated appends then cost one O(n) copy per 256 appends instead
+  ## of O(n) per append, and flatten recursion stays shallow.
+
+proc ropeLeaf(s: string): RopeStr =
+  RopeStr(kind: rkLeaf, flat: s, byteLen: s.len, depth: 1)
+
+proc ropeMaterialize(r: RopeStr) =
+  ## Ensure the root node's flat cache is populated, in one O(n) pass
+  ## (iterative leaf walk into a single buffer; a recursive
+  ## `left & right` fold would copy each segment at every tree level),
+  ## then release the root's children. Void on purpose: returning the
+  ## cache string copies it, which hot per-character readers must not
+  ## pay (they index the field in place after materializing).
+  if r == nil or r.cacheReady:
+    return
+  if r.kind == rkLeaf:
+    r.cache = r.flat
+    r.flat = ""
+    r.cacheReady = true
+    return
+  var buf = ""
+  var stack: seq[RopeStr] = @[r]
+  while stack.len > 0:
+    let n = stack.pop()
+    if n == nil:
+      continue
+    if n.cacheReady:
+      buf.add(n.cache)
+    elif n.kind == rkLeaf:
+      buf.add(n.flat)
+      n.cache = n.flat
+      n.flat = ""
+      n.cacheReady = true
+    else:
+      stack.add(n.right)
+      stack.add(n.left)
+  r.cache = buf
+  r.cacheReady = true
+  r.left = nil
+  r.right = nil
+
+proc ropeFlat(r: RopeStr): string =
+  ## Materialized flat contents (see `ropeMaterialize`); the result
+  ## must not be mutated by callers.
+  ropeMaterialize(r)
+  if r == nil: "" else: r.cache
+
+proc ropeConcatNodes(a, b: RopeStr): RopeStr =
+  ## Concatenate two ropes without copying bytes, unless the result
+  ## would exceed `ropeMaxDepth`, in which case it flattens into one
+  ## leaf (one O(n) copy now instead of quadratic copying later).
+  ## Nil and empty sides read as "" and return the other side.
+  if a == nil or a.byteLen == 0:
+    return if b == nil: ropeLeaf("") else: b
+  if b == nil or b.byteLen == 0:
+    return a
+  let d = 1 + max(a.depth, b.depth)
+  if d > ropeMaxDepth:
+    ropeLeaf(ropeFlat(a) & ropeFlat(b))
+  else:
+    RopeStr(kind: rkConcat, left: a, right: b,
+      byteLen: a.byteLen + b.byteLen, depth: d)
+
+proc strFlat*(v: Value): string =
+  ## Flat contents of a string Value; nil Values and nil buffers
+  ## read as "". The result must not be mutated by callers.
+  if v == nil or v.stringVal == nil:
+    ""
+  else:
+    ropeFlat(v.stringVal)
+
+proc strByteAt*(v: Value, i: int): char =
+  ## Byte at position `i` of a string Value, read in place from the
+  ## materialized cache (never copies the flat contents out; callers
+  ## on the ASCII fast path index through this per character). Nil
+  ## buffers and out-of-range positions read `'\0'`.
+  if v == nil or v.stringVal == nil or i < 0 or i >= v.stringVal.byteLen:
+    return '\0'
+  ropeMaterialize(v.stringVal)
+  v.stringVal.cache[i]
+
+proc strByteLen*(v: Value): int =
+  ## Byte length of a string Value without materializing its rope.
+  if v == nil or v.stringVal == nil:
+    0
+  else:
+    v.stringVal.byteLen
+
+proc strConcatValues*(a, b: Value): Value =
+  ## Rope concatenation of two string Values (nil reads as empty).
+  result = Value(typeId: tyString)
+  result.stringVal = ropeConcatNodes(
+    if a == nil: nil else: a.stringVal,
+    if b == nil: nil else: b.stringVal)
+
 proc toValue*(vs: ValueStorage): Value {.inline.} =
   case vs.typeId
   of tyInt: Value(typeId: tyInt, intVal: vs.intVal)
@@ -175,7 +293,7 @@ proc dumpHook*(s: var string, val: Value) =
   of tyInt: s.add($val.intVal)
   of tyFloat: s.add($val.floatVal)
   of tyString:
-    s.add("\"" & val.stringVal[] & "\"")
+    s.add("\"" & strFlat(val) & "\"")
   of tyJsonStorage: 
     dumpHook(s, val.jsonVal)
   of tyArrayObject:
@@ -184,7 +302,7 @@ proc dumpHook*(s: var string, val: Value) =
       let f = val.objectVal.fields[i]
       case f.typeId
       of tyString:
-        s.add("\"" & f.refVal.stringVal[] & "\"")
+        s.add("\"" & strFlat(f.refVal) & "\"")
       of tyInt, tyBool, tyFloat:
         dumpHook(s, f.toValue)
       else:
@@ -238,7 +356,7 @@ proc `$`*(value: Value): string =
     of tyBool: $value.boolVal
     of tyInt: $value.intVal
     of tyFloat: $value.floatVal
-    of tyString: value.stringVal[]
+    of tyString: strFlat(value)
     of tyJsonStorage: toJson(value.jsonVal)
     of tyArrayObject:
       var vs = newSeq[Value](value.objectVal.fields.len)
@@ -287,9 +405,7 @@ proc initValue*(v: float64): Value =
 
 proc initValue*(v: string): Value =
   ## Initializes a string value.
-  result = Value(typeId: tyString)
-  new(result.stringVal)
-  result.stringVal[] = v
+  result = Value(typeId: tyString, stringVal: ropeLeaf(v))
 
 proc strMeta*(v: Value): tuple[runes: int, ascii: bool] =
   ## Rune count + ASCII-only flag for a string Value (callers guarantee
@@ -301,7 +417,8 @@ proc strMeta*(v: Value): tuple[runes: int, ascii: bool] =
   var runes = 0
   var ascii = true
   if v.stringVal != nil:
-    for r in v.stringVal[].runes:
+    ropeMaterialize(v.stringVal)
+    for r in v.stringVal.cache.runes:
       inc runes
       if r.ord > 127:
         ascii = false
@@ -345,7 +462,7 @@ proc jsonOfValue*(v: Value): JsonNode =
   of tyFloat:
     result = newJFloat(v.floatVal)
   of tyString:
-    result = newJString(if v.stringVal == nil: "" else: v.stringVal[])
+    result = newJString(strFlat(v))
   of tyJsonStorage:
     result = if v.jsonVal == nil: newJNull() else: v.jsonVal
   of tyArrayObject:
@@ -519,7 +636,7 @@ proc dynArrayPos*(idx: Value): tuple[ok: bool, n: int64] =
   of tyString:
     result = (false, 0)
     if idx.stringVal != nil:
-      let s = idx.stringVal[]
+      let s = strFlat(idx)
       if s.len > 0 and s.len <= 18:
         try:
           let n = parseBiggestInt(s)
@@ -546,7 +663,7 @@ proc dynObjectKey*(idx: Value): tuple[ok: bool, key: string] =
       result = (false, "")
   of tyString:
     if idx.stringVal == nil: result = (false, "")
-    else: result = (true, idx.stringVal[])
+    else: result = (true, strFlat(idx))
   else:
     result = (false, "")
 
@@ -565,7 +682,7 @@ proc dynGetProp*(recv, key: Value): Value =
     if recv.objectVal == nil:
       return nil
     if key != nil and key.typeId == tyString and key.stringVal != nil and
-        key.stringVal[] == "length":
+        strFlat(key) == "length":
       return initValue(recv.objectVal.fields.len.int64)
     let (ok, n) = dynArrayPos(key)
     if ok and n >= 0 and n < recv.objectVal.fields.len.int64:
@@ -585,18 +702,19 @@ proc dynGetProp*(recv, key: Value): Value =
     if recv.stringVal == nil:
       return nil
     if key != nil and key.typeId == tyString and key.stringVal != nil and
-        key.stringVal[] == "length":
+        strFlat(key) == "length":
       return initValue(strRuneLen(recv))
     let (ok, n) = dynArrayPos(key)
     if not ok or n < 0:
       return nil
     let meta = strMeta(recv)
     if meta.ascii:
-      if n < recv.stringVal[].len.int64:
-        return initValue($recv.stringVal[][n.int])
+      if n < recv.stringVal.byteLen.int64:
+        return initValue($strByteAt(recv, n.int))
       return nil
+    ropeMaterialize(recv.stringVal)
     var pos = 0'i64
-    for r in recv.stringVal[].runes():
+    for r in recv.stringVal.cache.runes():
       if pos == n:
         return initValue($r)
       inc pos
@@ -606,7 +724,7 @@ proc dynGetProp*(recv, key: Value): Value =
       return nil
     if recv.jsonVal.kind == JArray:
       if key != nil and key.typeId == tyString and key.stringVal != nil and
-          key.stringVal[] == "length":
+          strFlat(key) == "length":
         return initValue(recv.jsonVal.len.int64)
       let (ok, n) = dynArrayPos(key)
       if ok and n >= 0 and n < recv.jsonVal.len:
@@ -640,7 +758,7 @@ proc dynSetProp*(recv, key, val: Value): Value =
     if recv.objectVal == nil:
       raise newException(FieldDefect, "opcSetDyn on nil base")
     if key != nil and key.typeId == tyString and key.stringVal != nil and
-        key.stringVal[] == "length":
+        strFlat(key) == "length":
       let (ok, n) = dynArrayPos(val)
       if not ok or n < 0:
         raise newException(FieldDefect, "opcSetDyn: invalid array length")
@@ -712,7 +830,7 @@ proc dynToNumber*(v: Value): float =
   of tyString:
     if v.stringVal == nil:
       return 0.0/0.0
-    let s = v.stringVal[].strip()
+    let s = strFlat(v).strip()
     if s.len == 0:
       return 0.0
     try: parseFloat(s)
@@ -743,7 +861,7 @@ proc dynDisplayString*(v: Value): string =
       $v.floatVal
   of tyString:
     if v.stringVal == nil: ""
-    else: v.stringVal[]
+    else: strFlat(v)
   of tyJsonStorage: toJson(v.jsonVal)
   else: $v
 
@@ -756,7 +874,7 @@ proc dynTruthy*(v: Value): bool =
   of tyBool: v.boolVal
   of tyInt: v.intVal != 0
   of tyFloat: v.floatVal != 0.0 and v.floatVal == v.floatVal
-  of tyString: v.stringVal != nil and v.stringVal[].len > 0
+  of tyString: strByteLen(v) > 0
   else: true
 
 proc dynToInt32*(v: Value): int32 {.inline.} =
@@ -798,7 +916,7 @@ proc dynStrictEq*(a, b: Value): bool =
     of tyBool: result = a.boolVal == b.boolVal
     of tyInt: result = a.intVal == b.intVal
     of tyFloat: result = a.floatVal == b.floatVal
-    of tyString: result = a.stringVal[] == b.stringVal[]
+    of tyString: result = strFlat(a) == strFlat(b)
     of tyNil: result = true
     else: result = false
   except CatchableError:
@@ -812,10 +930,11 @@ proc dynBinaryOp*(op: DynOpId, a, b: Value): Value =
   of dopAdd:
     let aStr = a != nil and a.typeId == tyString
     let bStr = b != nil and b.typeId == tyString
-    if aStr or bStr:
+    if aStr and bStr:
+      result = strConcatValues(a, b)
+      strCombineMeta(result, a, b)
+    elif aStr or bStr:
       result = initValue(dynDisplayString(a) & dynDisplayString(b))
-      if aStr and bStr:
-        strCombineMeta(result, a, b)
     elif a != nil and b != nil and a.typeId == tyInt and
         b.typeId == tyInt:
       # int64 overflow falls back to the float path (JS doubles lose
@@ -864,10 +983,10 @@ proc dynBinaryOp*(op: DynOpId, a, b: Value): Value =
           b.typeId == tyString and a.stringVal != nil and
           b.stringVal != nil:
         case op
-        of dopLt: result = initValue(a.stringVal[] < b.stringVal[])
-        of dopLe: result = initValue(a.stringVal[] <= b.stringVal[])
-        of dopGt: result = initValue(a.stringVal[] > b.stringVal[])
-        else: result = initValue(a.stringVal[] >= b.stringVal[])
+        of dopLt: result = initValue(strFlat(a) < strFlat(b))
+        of dopLe: result = initValue(strFlat(a) <= strFlat(b))
+        of dopGt: result = initValue(strFlat(a) > strFlat(b))
+        else: result = initValue(strFlat(a) >= strFlat(b))
       else:
         let fa = dynToNumber(a)
         let fb = dynToNumber(b)
@@ -1008,7 +1127,7 @@ proc dynArrSpread*(v: Value): Value =
       result.objectVal.fields[i] = initValue(v.jsonVal[i]).toStorage()
     return result
   if v.typeId == tyString and v.stringVal != nil:
-    let rs = v.stringVal[].toRunes()
+    let rs = strFlat(v).toRunes()
     result = initArray(rs.len)
     for i, r in rs:
       result.objectVal.fields[i] = initValue($r).toStorage()
@@ -1041,7 +1160,7 @@ proc dynArrTail*(v, nVal: Value): Value =
       result.objectVal.fields[i - n] = f[i]
     return result
   if v.typeId == tyString and v.stringVal != nil:
-    let rs = v.stringVal[].toRunes()
+    let rs = strFlat(v).toRunes()
     if n >= rs.len.int64:
       return initArray(0)
     result = initArray(rs.len - n.int)
@@ -1061,7 +1180,7 @@ proc dynObjRest*(v, keysVal: Value): Value =
     for f in keysVal.objectVal.fields:
       let fv = f.toValue()
       if fv != nil and fv.typeId == tyString and fv.stringVal != nil:
-        skip.add(fv.stringVal[])
+        skip.add(strFlat(fv))
   result = initObject(tyObjectStorage, 0)
   if v == nil:
     return result
@@ -1101,7 +1220,7 @@ proc dynObjSpread*(target, src: Value): Value =
       discard dynSetProp(target, initValue(i.int64), f.toValue())
   elif src.typeId == tyString and src.stringVal != nil:
     var si = 0'i64
-    for r in src.stringVal[].runes():
+    for r in strFlat(src).runes():
       discard dynSetProp(target, initValue(si), initValue($r))
       inc si
   elif src.typeId == tyJsonStorage:

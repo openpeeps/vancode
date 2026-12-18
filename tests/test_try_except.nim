@@ -42,7 +42,7 @@ suite "exception engine":
     let vm = newVm()
     let res = vm.interpret(script, main)
     check res.typeId == tyString
-    check res.stringVal[] == "boom"
+    check strFlat(res) == "boom"
 
   test "converted host defect is caught as its message":
     var main = newChunk("t2")
@@ -62,7 +62,7 @@ suite "exception engine":
     let vm = newVm()
     let res = vm.interpret(script, main)
     check res.typeId == tyString
-    check res.stringVal[] == "kaboom"
+    check strFlat(res) == "kaboom"
 
   test "control-flow errors are never converted":
     var main = newChunk("t3")
@@ -151,7 +151,7 @@ suite "exception engine":
       initValue("hooked:" & name & ":" & msg)
     let res = vm.interpret(script, main)
     check res.typeId == tyString
-    check res.stringVal[] == "hooked:Error:kaboom"
+    check strFlat(res) == "hooked:Error:kaboom"
 
   test "routed-error hook observes each caught value":
     var main = newChunk("t7")
@@ -173,7 +173,7 @@ suite "exception engine":
     var seen: seq[string] = @[]
     vm.onRoutedError = proc (v: Value) =
       if v != nil and v.typeId == tyString and v.stringVal != nil:
-        seen.add(v.stringVal[])
+        seen.add(strFlat(v))
     discard vm.interpret(script, main)
     check seen == @["boom"]
 

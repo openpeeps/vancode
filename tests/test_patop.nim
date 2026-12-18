@@ -68,7 +68,7 @@ suite "pattern roots (dynPatRootObj/Arr)":
 
   test "array root accepts arrays, strings, JSON arrays":
     check dynPatRootArr(intArr(1, 2)) != nil
-    check dynPatRootArr(initValue("ab")).stringVal[] == "ab"
+    check strFlat(dynPatRootArr(initValue("ab"))) == "ab"
     check dynPatRootArr(initValue(parseJson("[1, 2]"))) != nil
     expect CatchableError:
       discard dynPatRootArr(nil)
@@ -92,7 +92,7 @@ suite "spread and tail (dynArrSpread/dynArrTail)":
     check j.objectVal.fields[1].toValue().jsonVal.getInt == 2
     let s = dynArrSpread(initValue("h\xc3\xa9"))
     check s.objectVal.fields.len == 2
-    check s.objectVal.fields[1].toValue().stringVal[] == "\xc3\xa9"
+    check strFlat(s.objectVal.fields[1].toValue()) == "\xc3\xa9"
     expect CatchableError:
       discard dynArrSpread(nil)
     expect CatchableError:
@@ -106,7 +106,7 @@ suite "spread and tail (dynArrSpread/dynArrTail)":
     check dynArrTail(intArr(1), initValue(5)).objectVal.fields.len == 0
     let ts = dynArrTail(initValue("abcd"), initValue(1))
     check ts.objectVal.fields.len == 3
-    check ts.objectVal.fields[0].toValue().stringVal[] == "b"
+    check strFlat(ts.objectVal.fields[0].toValue()) == "b"
     let tj = dynArrTail(initValue(parseJson("[1, 2, 3]")), initValue(1))
     check tj.typeId == tyArrayObject and tj.objectVal.fields.len == 2
     check dynArrTail(nil, initValue(1)) == nil
@@ -137,8 +137,8 @@ suite "object rest and spread (dynObjRest/dynObjSpread)":
     discard dynObjSpread(t, nil)
     check t.objectVal.keys.len == 2
     discard dynObjSpread(t, initValue("xy"))
-    check dynGetProp(t, initValue("0")).stringVal[] == "x"
-    check dynGetProp(t, initValue("1")).stringVal[] == "y"
+    check strFlat(dynGetProp(t, initValue("0"))) == "x"
+    check strFlat(dynGetProp(t, initValue("1"))) == "y"
     expect CatchableError:
       discard dynObjSpread(nil, objOf(("a", 1'i64)))
     expect CatchableError:
@@ -148,7 +148,7 @@ suite "pattern op through the VM (opcPatOp)":
   test "explicit opcode root and spread":
     let e = newEnv("patopvm")
     let v = e.runPatOp(popRootArr, newStringLit("ab"))
-    check v != nil and v.typeId == tyString and v.stringVal[] == "ab"
+    check v != nil and v.typeId == tyString and strFlat(v) == "ab"
     let e2 = newEnv("patopvm2")
     expect CatchableError:
       discard e2.runPatOp(popRootObj, newNil())
@@ -230,7 +230,7 @@ suite "deleteProp and arrConcat (dynPatOp)":
     check c.objectVal.fields[2].toValue().intVal == 3
     let m = dynArrConcat(intArr(1), initValue("x"))
     check m.objectVal.fields.len == 2 and
-      m.objectVal.fields[1].toValue().stringVal[] == "x"
+      strFlat(m.objectVal.fields[1].toValue()) == "x"
     let n = dynArrConcat(nil, intArr(7))
     check n.objectVal.fields.len == 2 and
       n.objectVal.fields[0].typeId == tyNil and
