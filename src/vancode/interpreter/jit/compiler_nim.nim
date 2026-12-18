@@ -1820,7 +1820,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 cast[pointer](jitDynOpSlow),
                 dynAK.kindToTypeId or (dynBK.kindToTypeId shl 8), pc)
             elif dynOpId in {dopSub.int32, dopMul.int32, dopDiv.int32,
-                dopLt.int32, dopGt.int32}:
+                dopLt.int32, dopGt.int32, dopMod.int32}:
               # Guarded float lane (inline numeric path, exact bridge
               # fallback): bit-identical to `opcDynOp` for these ops.
               let laneOp = case DynOpId(dynOpId)
@@ -1828,12 +1828,14 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 of dopMul: 1'i32
                 of dopDiv: 2'i32
                 of dopLt: 3'i32
+                of dopMod: 8'i32
                 else: 4'i32
               let laneFn = case DynOpId(dynOpId)
                 of dopSub: cast[pointer](jitDynOpSub)
                 of dopMul: cast[pointer](jitDynOpMul)
                 of dopDiv: cast[pointer](jitDynOpDiv)
                 of dopLt: cast[pointer](jitDynOpLt)
+                of dopMod: cast[pointer](jitDynOpMod)
                 else: cast[pointer](jitDynOpGt)
               emitDynFloatLane(jit.a, laneOp, laneFn,
                 dynAK.kindToTypeId or (dynBK.kindToTypeId shl 8), pc)
@@ -2981,18 +2983,21 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                             ibAK.kindToTypeId or
                             (ibBK.kindToTypeId shl 8), cpc, "I" & $pc)
                         elif ibOp in {dopSub.int32, dopMul.int32,
-                            dopDiv.int32, dopLt.int32, dopGt.int32}:
+                            dopDiv.int32, dopLt.int32, dopGt.int32,
+                            dopMod.int32}:
                           let laneOp = case DynOpId(ibOp)
                             of dopSub: 0'i32
                             of dopMul: 1'i32
                             of dopDiv: 2'i32
                             of dopLt: 3'i32
+                            of dopMod: 8'i32
                             else: 4'i32
                           let laneFn = case DynOpId(ibOp)
                             of dopSub: cast[pointer](jitDynOpSub)
                             of dopMul: cast[pointer](jitDynOpMul)
                             of dopDiv: cast[pointer](jitDynOpDiv)
                             of dopLt: cast[pointer](jitDynOpLt)
+                            of dopMod: cast[pointer](jitDynOpMod)
                             else: cast[pointer](jitDynOpGt)
                           emitDynFloatLane(jit.a, laneOp, laneFn,
                             ibAK.kindToTypeId or
@@ -4982,18 +4987,20 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                   cast[pointer](jitDynOpSlow),
                   tDynAK.kindToTypeId or (tDynBK.kindToTypeId shl 8), pc)
               elif tDynOpId in {dopSub.int32, dopMul.int32, dopDiv.int32,
-                  dopLt.int32, dopGt.int32}:
+                  dopLt.int32, dopGt.int32, dopMod.int32}:
                 let laneOp = case DynOpId(tDynOpId)
                   of dopSub: 0'i32
                   of dopMul: 1'i32
                   of dopDiv: 2'i32
                   of dopLt: 3'i32
+                  of dopMod: 8'i32
                   else: 4'i32
                 let laneFn = case DynOpId(tDynOpId)
                   of dopSub: cast[pointer](jitDynOpSub)
                   of dopMul: cast[pointer](jitDynOpMul)
                   of dopDiv: cast[pointer](jitDynOpDiv)
                   of dopLt: cast[pointer](jitDynOpLt)
+                  of dopMod: cast[pointer](jitDynOpMod)
                   else: cast[pointer](jitDynOpGt)
                 emitDynFloatLane(jit.a, laneOp, laneFn,
                   tDynAK.kindToTypeId or (tDynBK.kindToTypeId shl 8), pc)
@@ -5590,18 +5597,21 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                                 ibAK.kindToTypeId or
                                 (ibBK.kindToTypeId shl 8), cpc, "I" & $pc)
                             elif ibOp in {dopSub.int32, dopMul.int32,
-                                dopDiv.int32, dopLt.int32, dopGt.int32}:
+                                dopDiv.int32, dopLt.int32, dopGt.int32,
+                                dopMod.int32}:
                               let laneOp = case DynOpId(ibOp)
                                 of dopSub: 0'i32
                                 of dopMul: 1'i32
                                 of dopDiv: 2'i32
                                 of dopLt: 3'i32
+                                of dopMod: 8'i32
                                 else: 4'i32
                               let laneFn = case DynOpId(ibOp)
                                 of dopSub: cast[pointer](jitDynOpSub)
                                 of dopMul: cast[pointer](jitDynOpMul)
                                 of dopDiv: cast[pointer](jitDynOpDiv)
                                 of dopLt: cast[pointer](jitDynOpLt)
+                                of dopMod: cast[pointer](jitDynOpMod)
                                 else: cast[pointer](jitDynOpGt)
                               emitDynFloatLane(jit.a, laneOp, laneFn,
                                 ibAK.kindToTypeId or

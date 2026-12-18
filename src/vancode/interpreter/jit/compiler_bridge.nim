@@ -1102,6 +1102,22 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
           add rsp, dfDrop
           push rax
           jmp fwd(doneLbl)
+      of 8:
+        # JS remainder in doubles: a - trunc(a/b)*b (host formula);
+        # roundsd mode 3 truncates, NaN/Inf/zero propagate exactly.
+        dynasm a:
+          arch x64
+          movsd xmm2, xmm0
+          divsd xmm2, xmm1
+          roundsd xmm2, xmm2, 3
+          mulsd xmm2, xmm1
+          subsd xmm0, xmm2
+          sub rsp, 8
+          movsd [rsp], xmm0
+          pop rax
+          add rsp, dfDrop
+          push rax
+          jmp fwd(doneLbl)
       else:
         dynasm a:
           arch x64
@@ -1238,6 +1254,18 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
           fcmp d0, d1
           b.vs fwd(oneLbl)
           cset w9, ne
+        nlaneDropPush(a, not topInReg)
+        dynasm a:
+          arch aarch64
+          b fwd(doneLbl)
+      of 8:
+        dynasm a:
+          arch aarch64
+          fdiv d2, d0, d1
+          frintz d2, d2
+          fmul d2, d2, d1
+          fsub d0, d0, d2
+          fmov x9, d0
         nlaneDropPush(a, not topInReg)
         dynasm a:
           arch aarch64
@@ -1528,6 +1556,22 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
         add rsp, dfDrop
         push rax
         jmp fwd(doneLbl)
+    of 8:
+      # JS remainder in doubles: a - trunc(a/b)*b (host formula);
+      # roundsd mode 3 truncates, NaN/Inf/zero propagate exactly.
+      dynasm a:
+        arch x64
+        movsd xmm2, xmm0
+        divsd xmm2, xmm1
+        roundsd xmm2, xmm2, 3
+        mulsd xmm2, xmm1
+        subsd xmm0, xmm2
+        sub rsp, 8
+        movsd [rsp], xmm0
+        pop rax
+        add rsp, dfDrop
+        push rax
+        jmp fwd(doneLbl)
     else:
       dynasm a:
         arch x64
@@ -1799,6 +1843,18 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
         fcmp d0, d1
         b.vs fwd(slowLbl)
         cset w9, lt
+      nlaneDropPush(a, not topInReg)
+      dynasm a:
+        arch aarch64
+        b fwd(doneLbl)
+    of 8:
+      dynasm a:
+        arch aarch64
+        fdiv d2, d0, d1
+        frintz d2, d2
+        fmul d2, d2, d1
+        fsub d0, d0, d2
+        fmov x9, d0
       nlaneDropPush(a, not topInReg)
       dynasm a:
         arch aarch64
@@ -3076,6 +3132,9 @@ proc jitDynOpMul*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
 
 proc jitDynOpDiv*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
   jitDynOpSlow(a, b, kinds, dopDiv.int32)
+
+proc jitDynOpMod*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
+  jitDynOpSlow(a, b, kinds, dopMod.int32)
 
 proc jitDynOpLt*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
   jitDynOpSlow(a, b, kinds, dopLt.int32)

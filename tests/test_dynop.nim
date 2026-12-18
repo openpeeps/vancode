@@ -394,3 +394,42 @@ when defined(vancodeJitNim):
       perCall += int64((i shr 1) and 15)
     check res != nil and res.typeId == tyInt and
       res.intVal == perCall * 30
+
+  test "float lane mod stays exact in a hot loop (trace)":
+    proc runMod(divisor: Node): Value =
+      let e = newEnv("dynmodlane")
+      registerDynHosts(e)
+      e.gen.allowExprResult = true
+      let loop = newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(200)),
+        newTree(nkBlock,
+          newTree(nkInfix, newIdent("="), newIdent("acc"),
+            newTree(nkInfix, newIdent("+"), newIdent("acc"),
+              newTree(nkDynOp, newIdent("%"), newIdent("x"), divisor))),
+          newTree(nkInfix, newIdent("="), newIdent("x"),
+            newTree(nkInfix, newIdent("+"), newIdent("x"),
+              newFloatLit(0.37))),
+          newTree(nkInfix, newIdent("="), newIdent("i"),
+            newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1)))))
+      let ast = Ast(sourcePath: "dynmodlane", nodes: @[
+        mkVar("acc", "float", newFloatLit(0.0)),
+        mkVar("x", "float", newFloatLit(0.5)),
+        mkVar("i", "int", newIntLit(0)),
+        loop,
+        newIdent("acc")])
+      e.gen.genScript(ast, none(string))
+      let prefs = VMPreferences(enableHotCodeDetection: true)
+      let vm = newVirtualMachine(prefs)
+      vm.installJit()
+      vm.prewarmScriptOps(e.script)
+      vm.interpret(e.script, e.chunk)
+    var exp = 0.0
+    var xx = 0.5
+    for i in 0 ..< 200:
+      exp += xx - trunc(xx / 7.0) * 7.0
+      xx += 0.37
+    let res = runMod(newFloatLit(7.0))
+    check res != nil and res.typeId == tyFloat and res.floatVal == exp
+    let nanRes = runMod(newFloatLit(0.0))
+    check nanRes != nil and nanRes.typeId == tyFloat and
+      nanRes.floatVal != nanRes.floatVal
