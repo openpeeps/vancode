@@ -785,6 +785,20 @@ proc findVersionLoop*(cached: CachedOps, jtTargets: seq[int],
   ## of versioning). Disabled to keep P0 (enc + float-direct) clean with
   ## no dispatch/bail overhead: float_math 0.02s (was 0.03s), collatz
   ## unchanged 0.33s, all differentials MATCH.
+  ##
+  ## Step-3 spike (Dec 18, re-enable attempt): still dead for the
+  ## carne dynop shape, for structural reasons beyond the kill gate:
+  ## verDecide's producer analysis classifies opcDynOp producers
+  ## peInvalid, its header-enc gate rejects peInvalid loop slots
+  ## (any-typed params/locals), and hasFloatOp ignores dynops - so
+  ## dynop loops never approve. Even approved, the dispatch probe
+  ## routes integral float bits to VFloat (hi32 tag check first):
+  ## carne collatz's loop-carried value is integral float every lap
+  ## (P0 profile: max 1.6e9, zero safe-int violations), never raw
+  ## int, so VInt would never dispatch. A P2 needs dynop producer
+  ## analysis plus integral-float dispatch/conversion as one design
+  ## (cf. JSC int speculation + OSR exit); expected ceiling is low
+  ## (Dec 7 typed gain was ~6%), so it stays disabled.
   result = (-1, -1)
   return
   var backs: seq[(int, int)] = @[]
