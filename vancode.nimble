@@ -1,6 +1,6 @@
 # Package
 
-version       = "0.5.0"
+version       = "0.4.0"
 author        = "George Lemon"
 description   = "A flexible AST, Codegen and Virtual Machine library"
 license       = "MIT"
