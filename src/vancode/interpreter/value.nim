@@ -1069,6 +1069,26 @@ proc dynToInteger*(v: Value): int64 {.inline.} =
     return low(int64)
   trunc(f).int64
 
+proc dynStrCharCodeAt*(recv, idx: Value): Value =
+  ## `String.prototype.charCodeAt` semantics, core-owned so the JIT
+  ## intrinsic bridge and frontends share one implementation: nil
+  ## receiver yields nil; non-string receivers coerce via the
+  ## display string; ASCII strings read bytes in place; others
+  ## walk runes. The index goes through JS ToInteger; out of range
+  ## yields NaN.
+  if recv == nil:
+    return nil
+  let i = dynToInteger(idx)
+  if recv.typeId == tyString and recv.stringVal != nil and
+      strMeta(recv).ascii:
+    if i < 0 or i >= strByteLen(recv).int64:
+      return initValue(0.0/0.0)
+    return initValue(strByteAt(recv, i.int).ord.int64)
+  let rs = dynDisplayString(recv).toRunes()
+  if i < 0 or i >= rs.len.int64:
+    return initValue(0.0/0.0)
+  initValue(rs[i].ord.int64)
+
 proc dynJsonEntries(j: JsonNode): seq[tuple[k: string, v: Value]] =
   ## JSON object/array as (key, value) pairs (indices as strings for
   ## arrays), so shape ops treat parsed JSON like native objects.

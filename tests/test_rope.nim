@@ -88,6 +88,27 @@ suite "rope strings":
     # byte reads do not disturb the rope for later materialization
     check strFlat(acc) == rep("ab", 1000)
 
+  test "dynStrCharCodeAt mirrors host semantics":
+    let abc = initValue("abc")
+    check dynStrCharCodeAt(abc, initValue(0)).intVal == 97
+    check dynStrCharCodeAt(abc, initValue(2)).intVal == 99
+    check dynStrCharCodeAt(abc, initValue(1.9)).intVal == 98
+    check dynStrCharCodeAt(abc, initValue("1")).intVal == 98
+    check dynStrCharCodeAt(abc, nil).intVal == 97
+    let oob = dynStrCharCodeAt(abc, initValue(3))
+    check oob.typeId == tyFloat and oob.floatVal != oob.floatVal
+    let neg = dynStrCharCodeAt(abc, initValue(-1))
+    check neg.typeId == tyFloat and neg.floatVal != neg.floatVal
+    check dynStrCharCodeAt(nil, initValue(0)) == nil
+    check dynStrCharCodeAt(initValue(123), initValue(0)).intVal == 49
+    check dynStrCharCodeAt(initValue(true), initValue(0)).intVal == 116
+    var rope = initValue("")
+    for i in 0 ..< 1000:
+      rope = strConcatValues(rope, initValue("ab"))
+    check dynStrCharCodeAt(rope, initValue(5)).intVal == 98
+    check dynStrCharCodeAt(initValue("a\195\169bc"),
+      initValue(1)).intVal == 233
+
   test "nil buffer reads as empty everywhere":
     let weird = Value(typeId: tyString)
     check strFlat(weird) == ""

@@ -3149,6 +3149,25 @@ proc jitDynOpSlow*(aSlot, bSlot: int64, kinds: int32,
   else:
     result = jitPackSlotValue(v)
 
+proc jitStrCharCodeAt*(aSlot, bSlot: int64,
+    kinds: int32): int64 {.cdecl, exportc.} =
+  ## Intrinsic string-index read (`String.prototype.charCodeAt`):
+  ## resolve-first operands, shared core semantics
+  ## (`dynStrCharCodeAt`), packed exactly like the generic foreign
+  ## bridge for a ttyInt-returning host (raw ord, raw NaN bits out
+  ## of range, tagged nil on nil receiver).
+  let (av, aok) = jitTryUnroot(aSlot)
+  let a = if aok: av else: jitSlotToValue(aSlot, kinds and 0xFF)
+  let (bv, bok) = jitTryUnroot(bSlot)
+  let b = if bok: bv else: jitSlotToValue(bSlot, (kinds shr 8) and 0xFF)
+  let r = dynStrCharCodeAt(a, b)
+  if r == nil:
+    return jitRootValue(nil)
+  case r.typeId
+  of tyInt: result = r.intVal
+  of tyFloat: result = cast[int64](r.floatVal)
+  else: result = jitPackSlotValue(r)
+
 # Thin per-op bridges for the guarded float lane (`emitDynFloatLane`):
 # the lane's inline path is bit-identical for numeric operands, and
 # every guard miss lands here with the full `dynBinaryOp` semantics

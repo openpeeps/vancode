@@ -272,27 +272,32 @@ proc intrinsicBridgeFor*(name: string): tuple[fn: pointer, resKind: SlotKind] =
     of "==": result = (cast[pointer](jitCmpEq), skBool)
     of "!=": result = (cast[pointer](jitCmpNe), skBool)
     of "neg": result = (cast[pointer](jitNegNum), skFloat)
+    of "charCodeAt", "charcodeat": result = (cast[pointer](jitStrCharCodeAt), skInt)
     else: result = (nil, skUnknown)
 
-proc intrinsicClass*(name: string): tuple[arith, cmp, math: bool] =
+proc intrinsicClass*(name: string): tuple[arith, cmp, math,
+    strIdx: bool] =
   ## Classification of an intrinsic-eligible host name by bridge
   ## identity: binary arithmetic (incl. the float-first add),
-  ## binary comparison, or single-arg math/negation. The single
-  ## classification source for every name-list check in the JIT
-  ## compilers; spellings resolve through `intrinsicBridgeFor`
-  ## (generic core names plus frontend extensions).
+  ## binary comparison, single-arg math/negation, or the arity-2
+  ## string-index read. The single classification source for every
+  ## name-list check in the JIT compilers; spellings resolve
+  ## through `intrinsicBridgeFor` (generic core names plus
+  ## frontend extensions).
   let f = intrinsicBridgeFor(name).fn
-  if f == nil: return (false, false, false)
+  if f == nil: return (false, false, false, false)
   if f in [cast[pointer](jitArithSub), cast[pointer](jitArithMul),
       cast[pointer](jitArithDiv), cast[pointer](jitArithMod),
       cast[pointer](jitFloatAdd)]:
-    (true, false, false)
+    (true, false, false, false)
   elif f in [cast[pointer](jitCmpLt), cast[pointer](jitCmpLe),
       cast[pointer](jitCmpGt), cast[pointer](jitCmpGe),
       cast[pointer](jitCmpEq), cast[pointer](jitCmpNe)]:
-    (false, true, false)
+    (false, true, false, false)
+  elif f == cast[pointer](jitStrCharCodeAt):
+    (false, false, false, true)
   else:
-    (false, false, true)
+    (false, false, true, false)
 
 proc intrinsicLaneFor*(name: string): tuple[op: int32, fn: pointer,
     ok: bool] =
@@ -316,11 +321,14 @@ proc intrinsicLaneFor*(name: string): tuple[op: int32, fn: pointer,
 proc intrinsicNonRooting*(name: string): bool =
   ## Trace ring-churn exemption: intrinsic hosts whose emission is
   ## always raw (never roots) - all except add/eq/ne, whose int-lane
-  ## slow paths go through the rooting generic bridge.
+  ## slow paths go through the rooting generic bridge, and the
+  ## string-index read, whose nil result roots a tagged nil (and
+  ## whose tagged receiver must stay valid across ring wraps; the
+  ## lap sims classify it rooting for the same reason).
   let f = intrinsicBridgeFor(name).fn
   if f == nil: return false
   f notin [cast[pointer](jitFloatAdd), cast[pointer](jitCmpEq),
-    cast[pointer](jitCmpNe)]
+    cast[pointer](jitCmpNe), cast[pointer](jitStrCharCodeAt)]
 
 proc intrinsicForCall*(name: string, nArgs: int,
     kinds: openArray[int32]): tuple[ok: bool, fn: pointer, resKind: SlotKind] =
@@ -334,6 +342,18 @@ proc intrinsicForCall*(name: string, nArgs: int,
   ## never the generic float intrinsic.
   result = (false, nil, skUnknown)
   let cls = intrinsicClass(name)
+  if cls.strIdx:
+    # String-index read: the receiver may be a ref (tagged string),
+    # which the bridge resolves exactly like the host; the index
+    # must be numeric-shaped. Other shapes keep the generic bridge.
+    if nArgs != 2 or kinds.len != 2: return
+    if kinds[0] notin {tyString.int32, tyAny.int32}: return
+    if kinds[1] notin {tyInt.int32, tyBool.int32, tyFloat.int32,
+        tyAny.int32}: return
+    let ib2 = intrinsicBridgeFor(name)
+    if ib2.fn == nil: return
+    result = (true, ib2.fn, ib2.resKind)
+    return
   if cls.arith or cls.cmp:
     if nArgs != 2: return
   elif cls.math:
@@ -741,6 +761,16 @@ proc lapCallInfoMethod(vm: Vm, theProc: Proc, cached: CachedOps,
   ## everything else roots (the generic bridge may return refs).
   let cal = resolveCallTarget(vm, theProc, cached, pc,
     cached.arg2[pc].int)
+  if cal.tp != nil and cal.tp.kind == pkForeign and
+      intrinsicBridgeFor(cal.tp.name).fn ==
+        cast[pointer](jitStrCharCodeAt):
+    # Rooting for lap purposes: the receiver travels as a tagged
+    # slot value across laps, and classifying this call non-rooting
+    # can skip per-lap compaction in loops whose other ops (e.g.
+    # getDyn length reads) root temporaries anyway; at ring wrap
+    # the receiver tag then goes stale mid-loop. Compaction
+    # re-roots live slot values each lap and keeps it valid.
+    return (true, cal.nArgs, cal.hasResult, false)
   if versionCallAllowed(vm, theProc, cached, pc):
     (false, cal.nArgs, cal.hasResult,
       cal.tp != nil and cal.tp.kind == pkForeign)
@@ -755,6 +785,12 @@ proc lapCallInfoTrace(vm: Vm, trace: TraceBuffer, cached: CachedOps,
   ## numeric leaves like xrand do not root string payloads.
   let cal = resolveCallTargetTrace(vm, trace, cached, pc,
     cached.arg2[pc].int)
+  if cal.tp != nil and cal.tp.kind == pkForeign and
+      intrinsicBridgeFor(cal.tp.name).fn ==
+        cast[pointer](jitStrCharCodeAt):
+    # Rooting for lap purposes, mirroring `lapCallInfoMethod`: the
+    # tagged receiver must stay valid across ring wraps.
+    return (true, cal.nArgs, cal.hasResult, false)
   if cal.tp != nil and cal.tp.kind == pkForeign and
       intrinsicBridgeFor(cal.tp.name).fn != nil:
     return (false, cal.nArgs, cal.hasResult, true)
@@ -3172,6 +3208,28 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 dec stackDepth
                 typeStack.tpush(skBool)
                 continue
+              if callee.tp != nil and callee.tp.kind == pkForeign and
+                  callee.hasResult and callee.nArgs == 2 and
+                  intrinsicBridgeFor(callee.tp.name).fn ==
+                    cast[pointer](jitStrCharCodeAt) and
+                  callArgKinds[0] in {tyString.int32, tyAny.int32} and
+                  callArgKinds[1] in {tyInt.int32, tyBool.int32,
+                    tyFloat.int32, tyAny.int32}:
+                # String-index read through the core bridge (exact
+                # host semantics incl. NaN/nil packing); skips the
+                # generic bridge's tmpbuf marshaling per call.
+                if hasBackEdge and not forceBox and
+                    (callArgKinds[0] == tyAny.int32 or
+                      callArgKinds[1] == tyAny.int32):
+                  sawRiskyUnknown = true
+                nfloatBinop(jit.a, cast[pointer](jitStrCharCodeAt),
+                  callArgKinds[0] or (callArgKinds[1] shl 8),
+                  topInReg = tosLive)
+                tosLive = false
+                dec stackDepth
+                typeStack.tpush(skInt)
+                provPushE(true, peEither, @[])
+                continue
               # B2: inline expansion and the generic bridge shuffle read
               # memory — flush the cache once for both.
               if tosLive:
@@ -3244,6 +3302,10 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                               break
                           elif intrinsicClass(ibCal.tp.name).math:
                             if ibCal.nArgs != 1:
+                              leafOk = false
+                              break
+                          elif intrinsicClass(ibCal.tp.name).strIdx:
+                            if ibCal.nArgs != 2:
                               leafOk = false
                               break
                           else:
@@ -3360,6 +3422,13 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                               ibK != tyFloat.int32 and ibK != tyAny.int32:
                             ibKindOk = false
                         let ibFn = intrinsicBridgeFor(ibCal.tp.name)
+                        if not ibKindOk and
+                            ibFn.fn == cast[pointer](jitStrCharCodeAt) and
+                            ibKinds.len == 2 and
+                            ibKinds[0] == tyString.int32 and
+                            ibKinds[1] in {tyInt.int32, tyBool.int32,
+                              tyFloat.int32, tyAny.int32}:
+                          ibKindOk = true
                         if not ibKindOk or ibFn.fn == nil:
                           # Ref-typed operand or unknown callee: fall back
                           # to the interpreter rather than miscompile.
@@ -5934,6 +6003,10 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                                   if ibTgt.nArgs != 1:
                                     inlLeafOk = false
                                     break
+                                elif intrinsicClass(ibTgt.tp.name).strIdx:
+                                  if ibTgt.nArgs != 2:
+                                    inlLeafOk = false
+                                    break
                                 else:
                                   inlLeafOk = false
                                   break
@@ -6174,6 +6247,13 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                                   ibK != tyAny.int32:
                                 ibKindOk = false
                             let ibFn = intrinsicBridgeFor(ibCal.tp.name)
+                            if not ibKindOk and
+                                ibFn.fn == cast[pointer](jitStrCharCodeAt) and
+                                ibKinds.len == 2 and
+                                ibKinds[0] == tyString.int32 and
+                                ibKinds[1] in {tyInt.int32, tyBool.int32,
+                                  tyFloat.int32, tyAny.int32}:
+                              ibKindOk = true
                             if ibKindOk and ibFn.fn != nil:
                               if ibN == 2 and
                                   intrinsicLaneFor(ibCal.tp.name).ok and
