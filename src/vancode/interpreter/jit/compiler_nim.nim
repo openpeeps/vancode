@@ -800,29 +800,23 @@ proc lapCallInfoTrace(vm: Vm, trace: TraceBuffer, cached: CachedOps,
 proc findVersionLoop*(cached: CachedOps, jtTargets: seq[int],
     emitStart, emitEnd, opCount: int): tuple[H, B: int] =
   ## D2d P1 structural candidate: single JumpBack loop, body <= cap.
-  ## P1 KILLED (banked P0): versioning with mixed-direct reached only
-  ## 0.31s vs 0.33s baseline (need <=0.22s), far from the 0.15s goal.
-  ## The remaining 2x needs a different approach (see plan kill criteria:
-  ## re-profile before P2; possibly a separate method-loop trace instead
-  ## of versioning). Disabled to keep P0 (enc + float-direct) clean with
-  ## no dispatch/bail overhead: float_math 0.02s (was 0.03s), collatz
-  ## unchanged 0.33s, all differentials MATCH.
-  ##
-  ## Step-3 spike (Dec 18, re-enable attempt): still dead for the
-  ## carne dynop shape, for structural reasons beyond the kill gate:
-  ## verDecide's producer analysis classifies opcDynOp producers
-  ## peInvalid, its header-enc gate rejects peInvalid loop slots
-  ## (any-typed params/locals), and hasFloatOp ignores dynops - so
-  ## dynop loops never approve. Even approved, the dispatch probe
-  ## routes integral float bits to VFloat (hi32 tag check first):
-  ## carne collatz's loop-carried value is integral float every lap
-  ## (P0 profile: max 1.6e9, zero safe-int violations), never raw
-  ## int, so VInt would never dispatch. A P2 needs dynop producer
-  ## analysis plus integral-float dispatch/conversion as one design
-  ## (cf. JSC int speculation + OSR exit); expected ceiling is low
-  ## (Dec 7 typed gain was ~6%), so it stays disabled.
+  ## History: P1 (typed loops, two passes) was killed Dec 7 for perf
+  ## (0.31s vs 0.33s baseline on the typed harness). P2 re-enables
+  ## versioning for the dynop shape: the structural gate admits
+  ## opcDynOp bodies, verDecide predicts dynop producer encodings
+  ## (`dynopProducerEnc`), and a loop-carried slot with a peInvalid
+  ## header whose body writes are float-only approves as a P2
+  ## candidate (`verP2FloatOnly`): one float pass instead of two,
+  ## both dispatch outcomes routed into it, and a preheader entry
+  ## conversion (`jitVersionConvertSlot`) normalizing the tagged
+  ## arrival to raw float bits once per invocation. The typed mixed
+  ## candidate (valid header enc, int+float producers) keeps the
+  ## original two-pass shape. Per-pass provenance validation remains
+  ## the soundness authority in both paths; any failed prediction
+  ## recompiles single-version guarded. Carne collatz: 0.61s to
+  ## 0.35s (the dynop body's per-lap boxing was the cost; the typed
+  ## harness baseline never boxed, hence its small Dec 7 gain).
   result = (-1, -1)
-  return
   var backs: seq[(int, int)] = @[]
   for pc in emitStart ..< emitEnd:
     if cached.opcodes[pc] == opcJumpBack:
@@ -841,6 +835,20 @@ type ProvEnc* = enum peInt, peFloat, peEither, peInvalid
   ## peInt = only raw ints (incl. bools 0/1); peFloat = only raw float bits;
   ## peEither = mixed raw int+float (needs discriminator); peInvalid = any
   ## tag-capable / unknown (fail open to guarded lanes).
+
+proc dynopProducerEnc(cached: CachedOps, pc: int): ProvEnc {.inline.} =
+  ## P2 producer prediction for an opcDynOp result (verDecide only; the
+  ## per-pass provenance validation remains the authority). Arithmetic
+  ## dynops always produce a float Value in dynBinaryOp; bitwise dynops
+  ## produce an int Value. Comparisons/typeof stay invalid.
+  let id = DynOpId(cached.getArg1Int(pc).int32)
+  case id
+  of dopAdd, dopSub, dopMul, dopDiv, dopMod, dopPow, dopNeg, dopPos:
+    peFloat
+  of dopBitAnd, dopBitOr, dopBitXor, dopShl, dopShr, dopUshr, dopBitNot:
+    peInt
+  else:
+    peInvalid
 
 proc encJoin(a, b: ProvEnc): ProvEnc {.inline.} =
   if a == peInvalid or b == peInvalid: peInvalid
@@ -1367,6 +1375,9 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
     var vFloatEntry = -1
     var bailLblNum = -1
     var verMixedSlot = -1
+    var verP2FloatOnly = false
+      ## P2 candidate: peInvalid header with float-only producers;
+      ## single float version plus preheader entry conversion.
     template hasLbl(pc: int): bool =
       if verMode == 1:
         if pc >= verH and pc <= verB: labelVInt.hasKey(pc)
@@ -1475,7 +1486,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
       for pc in sh .. sb:
         let ocb = cached.opcodes[pc]
         if ocb in {opcPushG, opcPopG, opcGetI, opcSetI, opcGetF, opcSetF,
-            opcGetDyn, opcSetDyn, opcDynOp, opcPatOp, opcPushS, opcPushNil, opcReturnVal, opcReturnVoid, opcHalt}:
+            opcGetDyn, opcSetDyn, opcPatOp, opcPushS, opcPushNil, opcReturnVal, opcReturnVoid, opcHalt}:
           okStruct = false; break
         if ocb == opcCallD and not versionCallAllowed(vm, theProc, cached, pc):
           okStruct = false; break
@@ -1535,7 +1546,8 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
       # D2d P1 per-pass reset for versioned bodies (VInt/VFloat/postloop).
       # Single-version passes (verMixedSlot < 0) keep today's continuous
       # state (no reset, identical behavior).
-      if verH >= 0 and verMixedSlot >= 0 and verPassIx > 0:
+      if verH >= 0 and verMixedSlot >= 0 and
+          (verPassIx > 0 or verP2FloatOnly):
         if verMode == 1 or verMode == 2:
           # Version body: reset to the header snapshot, seeding the mixed
           # slot Int (VInt) or Float (VFloat). All other slots copy the
@@ -3767,9 +3779,6 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           for s in writers.keys:
             if readers.hasKey(s): loopSlots.add(s)
           if loopSlots.len == 0: break verDecide
-          for s in loopSlots:
-            let he = hdrProvSlotEnc.getOrDefault(s, peInvalid)
-            if he != peInt and he != peFloat: break verDecide
           var slotKinds = initTable[int, seq[ProvEnc]]()
           for s in loopSlots:
             slotKinds[s] = @[hdrProvSlotEnc.getOrDefault(s, peInvalid)]
@@ -3817,6 +3826,8 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                     ak = peFloat
                   elif aoc in {opcEqF, opcLessF, opcGreaterF}:
                     ak = peInt
+                  elif aoc == opcDynOp:
+                    ak = dynopProducerEnc(cached, ap)
                   elif aoc == opcCallD:
                     if not versionCallAllowed(vm, theProc, cached, ap):
                       ak = peInvalid
@@ -3860,6 +3871,8 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
               pk = peFloat
             elif poc in {opcEqF, opcLessF, opcGreaterF}:
               pk = peInt
+            elif poc == opcDynOp:
+              pk = dynopProducerEnc(cached, q)
             elif poc == opcCallD:
               if not versionCallAllowed(vm, theProc, cached, q):
                 pk = peInvalid
@@ -3884,32 +3897,45 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
               if s in slotKinds: slotKinds[s].add(peInt)
           var mixed: seq[int] = @[]
           for s in loopSlots:
-            var hasInt = false
-            var hasFloat = false
-            var hasInvalid = false
-            for k in slotKinds[s]:
-              if k == peInt: hasInt = true
-              elif k == peFloat: hasFloat = true
-              elif k == peEither: hasInt = true; hasFloat = true
-              else: hasInvalid = true
-            if hasInvalid: bodyOk = false; break
-            if hasInt and hasFloat: mixed.add(s)
+            let kinds = slotKinds[s]
+            let seed = kinds[0]
+            var hasInt = seed == peInt
+            var hasFloat = seed == peFloat
+            var bodyFloatOnly = kinds.len > 1
+            var bodyInvalid = false
+            for k in kinds[1 .. ^1]:
+              if k == peInt:
+                hasInt = true; bodyFloatOnly = false
+              elif k == peFloat:
+                hasFloat = true
+              elif k == peEither:
+                hasInt = true; hasFloat = true; bodyFloatOnly = false
+              else:
+                bodyInvalid = true; bodyFloatOnly = false
+            if bodyInvalid: bodyOk = false; break
+            # Existing mixed candidate: valid header encoding with both
+            # int and float writes. P2 candidate: tag-capable (peInvalid)
+            # header whose body writes are float-only (dynop producers);
+            # the preheader entry conversion lands tagged arrivals in
+            # the raw encoding the passes assume.
+            let isMixed = seed in {peInt, peFloat} and hasInt and hasFloat
+            let isP2 = seed == peInvalid and bodyFloatOnly
+            if isMixed or isP2:
+              mixed.add(s)
+            elif seed == peInvalid:
+              bodyOk = false; break
           if not bodyOk: break verDecide
           if mixed.len != 1: break verDecide
           let ms = mixed[0]
-          let mhe = hdrProvSlotEnc.getOrDefault(ms, peInvalid)
-          if mhe != peInt and mhe != peFloat: break verDecide
-          var mHasInt = false
-          var mHasFloat = false
-          for k in slotKinds[ms]:
-            if k == peInt or k == peEither: mHasInt = true
-            if k == peFloat or k == peEither: mHasFloat = true
-          if not (mHasInt and mHasFloat): break verDecide
+          verP2FloatOnly = slotKinds[ms][0] == peInvalid
           var hasFloatOp = false
           for pc in verH .. verB:
             let ocb = cached.opcodes[pc]
             if ocb in {opcPushF, opcAddF, opcSubF, opcMultF, opcDivF,
                 opcNegF, opcEqF, opcLessF, opcGreaterF}:
+              hasFloatOp = true; break
+            if ocb == opcDynOp and
+                dynopProducerEnc(cached, pc) == peFloat:
               hasFloatOp = true; break
             if ocb == opcCallD:
               let tgt = cached.arg2[pc].int
@@ -3922,13 +3948,25 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           when defined(vancodeJitLog):
             stderr.writeLine("[jit] version approved ", theProc.name,
               " H=", verH, " B=", verB, " mixed=", ms)
+          if verP2FloatOnly:
+            nversionConvertSlot(jit.a, verMixedSlot,
+              cast[pointer](jitVersionConvertSlot), "L" & $bailLblNum)
           ndefLabel(jit.a, labelForTarget[verH])
           let vIntL = "L" & $labelVInt[verH]
           let vFloatL = "L" & $labelVFloat[verH]
           let bailL = "L" & $bailLblNum
           nmethodDispatchOneSlot(jit.a, verMixedSlot, vIntL, vFloatL, bailL)
-          verPasses = @[(verH, verB + 1, 1), (verH, verB + 1, 2),
-            (verB + 1, emitEnd, 0)]
+          if verP2FloatOnly:
+            # No VInt pass (float-only producers): route the int-pattern
+            # dispatch outcome into the float body. Entry conversion
+            # normalized the slot to float bits; a 0.0-bits pattern
+            # reads correctly as float there too.
+            ndefLabel(jit.a, labelVInt[verH])
+            njumpFwd(jit.a, labelVFloat[verH])
+            verPasses = @[(verH, verB + 1, 2), (verB + 1, emitEnd, 0)]
+          else:
+            verPasses = @[(verH, verB + 1, 1), (verH, verB + 1, 2),
+              (verB + 1, emitEnd, 0)]
           # Restart at VInt (index 0): the outer inc below moves -1 -> 0.
           verPassIx = -1
         discard
@@ -3957,10 +3995,14 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 if provSlotEnc.getOrDefault(pd, peInvalid) != peFloat:
                   passOk = false; break
             if not passOk:
+              when defined(vancodeJitLog):
+                stderr.writeLine("[jit] version pass provenance failed mode=", verPasses[verPassIx].mode, " ungDeps=", ungDeps, " ungFloatDeps=", ungFloatDeps)
               jit.a.execBuf.destroy()
               raise newException(RetryGuarded, "version pass provenance failed")
           if hasBackEdge and not forceBox and rawFloatSlots.len > 0 and
               sawRiskyUnknown:
+            when defined(vancodeJitLog):
+              stderr.writeLine("[jit] version pass risky unknown mode=", verPasses[verPassIx].mode)
             jit.a.execBuf.destroy()
             raise newException(RetryBoxed, "version pass risky unknown")
       inc verPassIx

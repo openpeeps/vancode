@@ -1359,6 +1359,59 @@ proc nmethodDispatchOneSlot*(a: var Assembler, slot: int,
       cbz x14, fwd(bailLbl)
       b fwd(bailLbl)
 
+proc nversionConvertSlot*(a: var Assembler, slot: int, fn: pointer,
+    bailLbl: string) =
+  ## P2 versioning entry conversion: call the conversion bridge on
+  ## the address of frame `slot` (once per invocation, at the end of
+  ## the preheader where the operand stack is empty); a negative
+  ## return (non-numeric loop-carried arrival) jumps to the
+  ## whole-proc bail label.
+  let disp = slot * 8
+  let fnAddr = cast[int64](fn)
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        lea rcx, [rbx + disp]
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        test eax, eax
+        js fwd(bailLbl)
+    else:
+      dynasm a:
+        arch x64
+        lea rdi, [rbx + disp]
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        test eax, eax
+        js fwd(bailLbl)
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      add x0, x19, disp
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+      cmp w0, wzr
+      b.lt fwd(bailLbl)
+
 proc ntraceKindGuard*(a: var Assembler, slot: int, wantBool: bool,
     sideLbl, tag: string) =
   ## Back-edge kind guard for one loop-carried slot. Int slots pass

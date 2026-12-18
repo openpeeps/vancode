@@ -2846,6 +2846,37 @@ proc jitBridgeConcatStr*(a: int64, b: int64): int64 {.cdecl, exportc.} =
     strCombineMeta(resultVal, av, bv)
   result = cast[int64](resultVal)
 
+proc jitVersionConvertSlot*(slotPtr: ptr int64): int32 {.cdecl, exportc.} =
+  ## P2 versioning entry conversion (called once per invocation from
+  ## the preheader, before the per-lap dispatch): normalize the mixed
+  ## loop-carried slot to raw float bits so the float version can
+  ## consume it kind-direct. Tagged numeric Values convert by value
+  ## (int64 to float64 conversion, JS-number semantics); raw
+  ## int-pattern bits (hi32 0/0xFFFFFFFF) convert numerically; other
+  ## raw bits are genuine float bits and pass through (the dispatch
+  ## tag-check bails safely on collisions). Nil tagged arrivals pass
+  ## through untouched (the dispatch tag-check bails). Returns -1
+  ## for non-numeric tagged arrivals (whole-proc interpreter bail).
+  let bits = slotPtr[]
+  let (v, ok) = jitTryUnroot(bits)
+  if ok:
+    if v == nil:
+      return 0
+    case v.typeId
+    of tyInt:
+      slotPtr[] = cast[int64](float(v.intVal))
+    of tyFloat:
+      slotPtr[] = cast[int64](v.floatVal)
+    of tyBool:
+      slotPtr[] = cast[int64](float(v.boolVal.ord))
+    else:
+      return -1
+    return 0
+  let hu = (cast[uint64](bits) shr 32).uint32
+  if hu == 0 or hu == 0xFFFFFFFF'u32:
+    slotPtr[] = cast[int64](float(bits))
+  0
+
 proc jitBridgeEqStr*(a: int64, b: int64): int64 {.cdecl, exportc.} =
   ## JIT bridge: compare two string Values for equality, returns 0/1
   let av = cast[Value](a)
