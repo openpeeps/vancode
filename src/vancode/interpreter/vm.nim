@@ -1775,12 +1775,14 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
       of opcJumpFwdT:
         # jump if true
         let val = stack.peek()
-        let cond = 
-          case val.typeId
-          of tyBool: val.boolVal
-          of tyJsonStorage:
-            val.jsonVal != nil and val.jsonVal.kind == JBool and val.jsonVal.bVal
-          else: false
+        let cond =
+          if val == nil: false
+          else:
+            case val.typeId
+            of tyBool: val.boolVal
+            of tyJsonStorage:
+              val.jsonVal != nil and val.jsonVal.kind == JBool and val.jsonVal.bVal
+            else: false
         if cond:
           let tgt = co.jumpTargets[pcIdx]
           if tgt >= 0:
@@ -1793,12 +1795,14 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
       of opcJumpFwdF:
         # jump if false
         let val = stack.peek()
-        let cond = 
-          case val.typeId
-          of tyBool: val.boolVal
-          of tyJsonStorage:
-            val.jsonVal != nil and val.jsonVal.kind == JBool and val.jsonVal.bVal
-          else: false
+        let cond =
+          if val == nil: false
+          else:
+            case val.typeId
+            of tyBool: val.boolVal
+            of tyJsonStorage:
+              val.jsonVal != nil and val.jsonVal.kind == JBool and val.jsonVal.bVal
+            else: false
         if not cond:
           let tgt = co.jumpTargets[pcIdx]
           if tgt >= 0:
@@ -1836,13 +1840,14 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                 for i in 0..<numLocals:
                   let idx = stackBottom + i
                   let cur =
-                    if idx < stack.len:
+                    if idx >= stack.len: tyInt.int32
+                    elif stack[idx] == nil: tyAny.int32
+                    else:
                       case stack[idx].typeId
                       of tyInt: tyInt.int32
                       of tyBool: tyBool.int32
                       of tyFloat: tyFloat.int32
                       else: tyAny.int32
-                    else: tyInt.int32
                   # A recorded `any` (unknown at record time, e.g. a slot
                   # not yet materialized at loop top) matches anything:
                   # the compiler treats unknown kinds generically, so the
@@ -1894,16 +1899,18 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                 for i in 0..<numLocals:
                   let idx = stackBottom + i
                   traceOrigTypes[i] =
-                    if idx < stack.len: stack[idx].typeId
-                    else: tyInt
+                    if idx >= stack.len: tyInt
+                    elif stack[idx] == nil: tyNil
+                    else: stack[idx].typeId
                   traceFlatLocals[i] =
-                    if idx < stack.len:
+                    if idx >= stack.len: 999 # mirror ensureLocal's placeholder int
+                    elif stack[idx] == nil: jitRootValue(nil)
+                    else:
                       case stack[idx].typeId
                       of tyInt: stack[idx].intVal
                       of tyBool: stack[idx].boolVal.ord.int64
                       of tyFloat: cast[int64](stack[idx].floatVal)
                       else: jitRootValue(stack[idx])
-                    else: 999 # mirror ensureLocal's placeholder int
                 # Depth snapshot before the native run: the resume logic
                 # below needs the pre-existing interpreter depth to
                 # reconcile trailing loop-exit discards (see below).
@@ -2105,16 +2112,17 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
               for li in 0 ..< traceNumLocals:
                 let lidx = stackBottom + li
                 traceBuf.initLocalKinds[li] =
-                  if lidx < stack.len:
+                  if lidx >= stack.len or stack[lidx] == nil: tyAny.int32
+                  else:
                     case stack[lidx].typeId
                     of tyInt: tyInt.int32
                     of tyBool: tyBool.int32
                     of tyFloat: tyFloat.int32
                     else: tyAny.int32
-                  else: tyAny.int32
                 traceBuf.entryTypes[li] =
-                  if lidx < stack.len: stack[lidx].typeId.int32
-                  else: tyInt.int32
+                  if lidx >= stack.len: tyInt.int32
+                  elif stack[lidx] == nil: tyNil.int32
+                  else: stack[lidx].typeId.int32
               let code =
                 if vm.jit.compileTrace != nil:
                   vm.jit.compileTrace(cast[pointer](traceBuf))

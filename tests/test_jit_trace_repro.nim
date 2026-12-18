@@ -468,3 +468,43 @@ suite "jit trace miscompiles (carne repros)":
         check not c2.noteTraceExit(7, chunk)
     else:
       skip()
+
+  test "nil condition in hot loop does not crash (JumpFwdF nil guard)":
+    # Regression: opcJumpFwdF/T dereferenced stack.peek().typeId
+    # without a nil check; dynGetProp misses push Nim-nil, so
+    # `if (a[i])` on an empty/out-of-range read segfaulted the VM.
+    # The trace entry/recording samplers had the same hole.
+    when defined(vancodeGradualTypes):
+      let e = newEnv("nilcond")
+      when compiles(e.gen.withStrictTypes(false)):
+        discard e.gen.withStrictTypes(false)
+      let loop = newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(200)),
+        newTree(nkBlock,
+          newTree(nkVar, newTree(nkBlock, newIdentDefs(
+            [newIdent("t")], newIdent("any"),
+            newTree(nkBracket, newIdent("a"), newIdent("i"))))),
+          newTree(nkIf, newIdent("t"),
+            newTree(nkBlock, newTree(nkInfix, newIdent("="), newIdent("s"),
+              newTree(nkInfix, newIdent("+"), newIdent("s"), newIntLit(1))))),
+          newTree(nkInfix, newIdent("="), newIdent("i"),
+            newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1)))))
+      e.gen.allowExprResult = true
+      let ast = Ast(sourcePath: "nilcond", nodes: @[
+        mkVar("a", "any", newTree(nkArray)),
+        mkVar("s", "int", newIntLit(0)),
+        mkVar("i", "int", newIntLit(0)),
+        loop,
+        newIdent("s")])
+      e.gen.genScript(ast, none(string))
+      let plain = newVm().interpret(e.script, e.chunk)
+      check plain != nil and plain.typeId == tyInt and plain.intVal == 0
+      let prefs = VMPreferences(enableHotCodeDetection: true)
+      let vm = newVirtualMachine(prefs)
+      when defined(vancodeJitNim):
+        vm.installJit()
+      vm.prewarmScriptOps(e.script)
+      let res = vm.interpret(e.script, e.chunk)
+      check res != nil and res.typeId == tyInt and res.intVal == 0
+    else:
+      skip()
