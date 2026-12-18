@@ -686,12 +686,12 @@ proc dynSetProp*(recv, key, val: Value): Value =
 
 # ---------------------------------------------------------------------------
 # Dynamic operators (`opcDynOp`): JS-shaped semantics for gradual
-# frontends. These are the exact semantics Carne's host operator
-# procs (`jsAdd`, `jsSub`, ...) implemented before Family 4 moved them
-# to the core; the host registrations that remain (generic `(any,any)`
-# fallbacks for the operator names) delegate here so both paths stay
-# bit-identical. Nil (null/undefined conflated) coerces to NaN, so
-# misuse stays visible instead of silently becoming 0.
+# frontends. These are the exact semantics frontend host operator
+# procs implemented before the core took them over; the host
+# registrations that remain (generic `(any,any)` fallbacks for the
+# operator names) delegate here so both paths stay bit-identical.
+# Nil (null/undefined conflated) coerces to NaN, so misuse stays
+# visible instead of silently becoming 0.
 
 type DynOpId* = enum
   dopAdd, dopSub, dopMul, dopDiv, dopMod, dopPow,

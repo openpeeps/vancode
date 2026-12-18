@@ -131,7 +131,7 @@ proc findJitForeignFast*(name: string, argc: int): pointer =
 proc emitDynIntLane*(a: var Assembler, isCmp, isNe: bool, procId: int32,
     bridgeFn, typesPtr, procRef: pointer, k0, k1: int32, pc: int,
     topInReg = false) =
-  ## Guarded int lane for dynamic `jsAdd`/`jsEq`/`jsNe` (x64): both
+  ## Guarded int lane for dynamic add/eq/ne intrinsics (x64): both
   ## operands resolve to ints exactly like the bridges (tagged `tyInt`,
   ## or raw with int/any static kinds — see `dynIntLaneKindOk`), then a
   ## raw add (with overflow fallback) or compare, pushing a raw int/bool.
@@ -266,7 +266,7 @@ proc emitDynIntLane*(a: var Assembler, isCmp, isNe: bool, procId: int32,
         push rax
         jmp fwd(doneLbl)
     a.localLabel(slowLbl)
-    # Exact fallback: the callee's own bridge (fastAdd for jsAdd, the
+    # Exact fallback: the callee's own bridge (fastAdd for add, the
     # generic bridge for Eq/Ne) with identical arg resolution, so every
     # exotic shape (strings, floats, bools, nil, overflow) behaves
     # exactly as before — the lane only skips the call on int pairs.
@@ -931,14 +931,14 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
     kinds: int32, pc: int, pcTag = "", topInReg = false,
     untagged = false, floatDirect = false,
     aEnc: int32 = 1, bEnc: int32 = 1) =
-  ## Guarded float lane for dynamic `jsSub`/`jsMul`/`jsDiv`/`jsLt`/`jsGt`
+  ## Guarded float lane for dynamic sub/mul/div/lt/gt intrinsics
   ## (x64): both operands resolve to doubles exactly like the intrinsic
   ## bridges (`tyInt` converts via `cvtsi2sd`, `tyFloat` passes bits;
   ## untagged small ints always convert regardless of the static kind,
   ## raw float bits (nonzero, non-0xFFFFFFFF exponent) move directly,
   ## which may be stale after a walk-ahead flip), then one raw IEEE op —
   ## bit-identical to the host (doubles never trap; division by zero and
-  ## NaN propagate in hardware exactly like `jsToNum` arithmetic;
+  ## NaN propagate in hardware exactly like `dynToNumber` arithmetic;
   ## NaN comparisons exit to the intrinsic, which returns false like JS).
   ## Anything else falls back to the same intrinsic call the compiler
   ## would have emitted, so behavior never diverges. Net stack effect -1
@@ -946,7 +946,7 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
   ## Labels are pc-suffixed (`pcTag` disambiguates inlined copies).
   ## `op`: 0=sub, 1=mul, 2=div, 3=lt, 4=gt, 5=add (static `AddF` only),
   ## 6=eq, 7=ne (strict; unordered pushes false/true directly, no call).
-  ## Dynamic `jsAdd` uses `emitDynAddFloatLane` with the `fastAdd` fallback.
+  ## Dynamic add uses `emitDynAddFloatLane` with the `fastAdd` fallback.
   ## ARM64 mirrors the x64 lane (same guards, same fallback).
   ## `untagged` (D2c): the operands are PROVEN never to be ring indices
   ## (see the method compiler's forward proof), so the tag/epoch
@@ -1507,7 +1507,7 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
         push rax
         jmp fwd(doneLbl)
     of 5:
-      # Raw add for static `AddF` (dynamic `jsAdd` uses its own lane with
+      # Raw add for static `AddF` (dynamic add uses its own lane with
       # the `fastAdd` fallback; here the fallback is the same float
       # intrinsic, so string/overflow semantics cannot diverge — static
       # float ops never see strings).
@@ -1521,7 +1521,7 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
         push rax
         jmp fwd(doneLbl)
     of 6:
-      # Raw strict `==` for static `EqF` (dynamic `jsEq` float pairs use
+      # Raw strict `==` for static `EqF` (dynamic eq float pairs use
       # the same op with the `jitCmpEq` fallback): NaN is unordered, so
       # an unordered compare pushes false directly — still exact, still
       # no call. `-0.0 == +0.0` compares equal, like the host.
@@ -1899,18 +1899,18 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
 proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
     procRef: pointer, procId: int32, kinds: int32, pc: int,
     topInReg = false) =
-  ## Guarded float lane for dynamic `jsAdd` (x64+ARM64): both operands
+  ## Guarded float lane for dynamic add (x64+ARM64): both operands
   ## resolve to doubles exactly like the `fastAdd` bridge's numeric path
   ## (tagged `tyInt` converts, `tyFloat` passes bits, raw float bits move
   ## directly; untagged small ints
   ## always convert regardless of the static kind, which may be stale
   ## after a walk-ahead flip), then one raw IEEE add — bit-identical to
-  ## numeric pairs (NaN propagates in hardware exactly like `jsToNum`
+  ## numeric pairs (NaN propagates in hardware exactly like `dynToNumber`
   ## arithmetic). Strings, bools and other exotics fall back to the
   ## callee's own `fastAdd` bridge, so concatenation and bool/overflow
   ## semantics never diverge. Net stack effect -1 (pops 2, pushes raw
   ## float bits). Labels are pc-suffixed. Callers must route int-only
-  ## sites to `emitDynIntLane` first (int+int stays int per `jsPlusImpl`);
+  ## sites to `emitDynIntLane` first (int+int stays int per the add host);
   ## this lane serves sites where at least one side is statically float.
   let slowLbl = "daS" & $pc
   let doneLbl = "daD" & $pc
@@ -3297,22 +3297,22 @@ proc jitNumCoerce*(slot: int64, kind: int32): float64 {.inline.} =
   else: result = slot.float
 
 proc jitArithMul*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
-  ## Intrinsic `jsMul`: exact jsToNum-coerced multiply, float bits out.
+  ## Intrinsic mul: exact dynToNumber-coerced multiply, float bits out.
   result = cast[int64](jitNumCoerce(a, kinds and 0xFF) *
     jitNumCoerce(b, (kinds shr 8) and 0xFF))
 
 proc jitArithDiv*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
-  ## Intrinsic `jsDiv`: exact jsToNum-coerced division, float bits out.
+  ## Intrinsic div: exact dynToNumber-coerced division, float bits out.
   result = cast[int64](jitNumCoerce(a, kinds and 0xFF) /
     jitNumCoerce(b, (kinds shr 8) and 0xFF))
 
 proc jitArithSub*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
-  ## Intrinsic `jsSub`: exact jsToNum-coerced subtraction.
+  ## Intrinsic sub: exact dynToNumber-coerced subtraction.
   result = cast[int64](jitNumCoerce(a, kinds and 0xFF) -
     jitNumCoerce(b, (kinds shr 8) and 0xFF))
 
 proc jitArithMod*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
-  ## Intrinsic `jsMod`: truncated remainder like the host (NaN on zero).
+  ## Intrinsic mod: truncated remainder like the host (NaN on zero).
   let fa = jitNumCoerce(a, kinds and 0xFF)
   let fb = jitNumCoerce(b, (kinds shr 8) and 0xFF)
   if fb == 0.0:
@@ -3321,7 +3321,7 @@ proc jitArithMod*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
     result = cast[int64](fa - math.trunc(fa / fb) * fb)
 
 proc jitMathFloor*(a: int64, kind: int32): int64 {.cdecl, exportc.} =
-  ## Intrinsic `Math.floor`: exact jsToNum-coerced floor, float bits out.
+  ## Intrinsic floor: exact dynToNumber-coerced floor, float bits out.
   result = cast[int64](math.floor(jitNumCoerce(a, kind)))
 
 proc jitMathCeil*(a: int64, kind: int32): int64 {.cdecl, exportc.} =
@@ -3341,7 +3341,7 @@ proc jitMathSqrt*(a: int64, kind: int32): int64 {.cdecl, exportc.} =
   result = cast[int64](math.sqrt(jitNumCoerce(a, kind)))
 
 proc jitCmpImpl(op: int32, a, b: int64, kinds: int32): int64 =
-  ## Shared relational core mirroring the `jsLt/jsLe/jsGt/jsGe` hosts
+  ## Shared relational core mirroring the lt/le/gt/ge hosts
   ## exactly: both-strings compare lexicographically, otherwise both
   ## sides coerce via ToNumber (NaN comparisons are false, like JS);
   ## anything raised becomes false. `op`: 0=<, 1=<=, 2=>, 3=>=.
@@ -3424,7 +3424,7 @@ proc jitCmpGe*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
   result = jitCmpImpl(3, a, b, kinds)
 
 proc jitEqImpl*(op: int32, a, b: int64, kinds: int32): int64 =
-  ## Shared strict-equality core mirroring the `jsEq/jsNe` hosts exactly:
+  ## Shared strict-equality core mirroring the eq/ne hosts exactly:
   ## nil (Nim-nil or tyNil) equals nil, int<->float compare numerically,
   ## all other mismatched types are false; same-type bools/ints/floats
   ## compare by value, strings by contents, nil by true, everything else
@@ -3563,11 +3563,11 @@ proc jitEqImpl*(op: int32, a, b: int64, kinds: int32): int64 =
     result = if op == 0: 0 else: 1
 
 proc jitCmpEq*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
-  ## Intrinsic `==` / `jsEq` (see jitEqImpl).
+  ## Intrinsic `==` (see jitEqImpl).
   result = jitEqImpl(0, a, b, kinds)
 
 proc jitCmpNe*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
-  ## Intrinsic `!=` / `jsNe` (see jitEqImpl).
+  ## Intrinsic `!=` (see jitEqImpl).
   result = jitEqImpl(1, a, b, kinds)
 
 proc jitFloatEq*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
@@ -3590,8 +3590,8 @@ proc jitFloatNeg*(a: int64, kind: int32): int64 {.cdecl, exportc.} =
     result = cast[int64](-jitSlotToValue(a, kind).floatVal)
 
 proc jitNegNum*(a: int64, kind: int32): int64 {.cdecl, exportc.} =
-  ## ToNumber unary minus for dynamic `jsNeg` (D2a): exact like the
-  ## host (`-jsToNum(v)`, float result always, `-0.0` for `-0`).
+  ## ToNumber unary minus for dynamic negation (D2a): exact like the
+  ## host (`-dynToNumber(v)`, float result always, `-0.0` for `-0`).
   ## `jitNumCoerce` mirrors the host's conversion on every `Value`
   ## (ints/bools convert, floats pass, nil/strings/refs coerce the
   ## same), so int/bool/float/any operand kinds are all exact here.

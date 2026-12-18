@@ -2303,60 +2303,81 @@ proc genDynOp*(node: Node): Sym {.codegen.} =
   ## Dynamic operator node (`nkDynOp`): `[opIdent, operand...]`. With
   ## `-d:features.vancode.dynOps`, emit `opcDynOp` (operands evaluate
   ## left to right, exactly once) and return the operator's result
-  ## type. Without the flag, fall back to the legacy host call by
-  ## name (`jsAdd`, `jsSub`, ...); a missing host proc is a clear
+  ## type. Without the flag, fall back to a host call by the generic
+  ## operator name (frontends may override via the
+  ## "dynFallbackName" voodoo case); a missing host proc is a clear
   ## compile error rather than a silent stranded operand.
   let opName = if node.len > 0 and node[0].kind == nkIdent: node[0].ident else: ""
   let arity = node.len - 1
   var opId: DynOpId
   var hostName = ""
+  var legacyName = ""
+    ## Legacy JS-frontend spelling tried when no generic-named host
+    ## proc is registered (flag-off compatibility shim; frontends
+    ## override either name via the "dynFallbackName" hook below).
   var resultTy = "any"
   if arity == 2:
     case opName
-    of "+": opId = dopAdd; hostName = "jsAdd"
-    of "-": opId = dopSub; hostName = "jsSub"; resultTy = "float"
-    of "*": opId = dopMul; hostName = "jsMul"; resultTy = "float"
-    of "/": opId = dopDiv; hostName = "jsDiv"; resultTy = "float"
-    of "%": opId = dopMod; hostName = "jsMod"; resultTy = "float"
+    of "+": opId = dopAdd; hostName = "+"; legacyName = "jsAdd"
+    of "-": opId = dopSub; hostName = "-"; legacyName = "jsSub"; resultTy = "float"
+    of "*": opId = dopMul; hostName = "*"; legacyName = "jsMul"; resultTy = "float"
+    of "/": opId = dopDiv; hostName = "/"; legacyName = "jsDiv"; resultTy = "float"
+    of "%": opId = dopMod; hostName = "%"; legacyName = "jsMod"; resultTy = "float"
     of "**": opId = dopPow; hostName = "**"; resultTy = "float"
-    of "==": opId = dopEq; hostName = "jsEq"; resultTy = "bool"
-    of "!=": opId = dopNe; hostName = "jsNe"; resultTy = "bool"
-    of "<": opId = dopLt; hostName = "jsLt"; resultTy = "bool"
-    of "<=": opId = dopLe; hostName = "jsLe"; resultTy = "bool"
-    of ">": opId = dopGt; hostName = "jsGt"; resultTy = "bool"
-    of ">=": opId = dopGe; hostName = "jsGe"; resultTy = "bool"
-    of "&": opId = dopBitAnd; hostName = "jsBitAnd"; resultTy = "int"
-    of "|": opId = dopBitOr; hostName = "jsBitOr"; resultTy = "int"
-    of "^": opId = dopBitXor; hostName = "jsBitXor"; resultTy = "int"
-    of "<<": opId = dopShl; hostName = "jsShl"; resultTy = "int"
-    of ">>": opId = dopShr; hostName = "jsShr"; resultTy = "int"
-    of ">>>": opId = dopUshr; hostName = "jsUShr"; resultTy = "int"
+    of "==": opId = dopEq; hostName = "=="; legacyName = "jsEq"; resultTy = "bool"
+    of "!=": opId = dopNe; hostName = "!="; legacyName = "jsNe"; resultTy = "bool"
+    of "<": opId = dopLt; hostName = "<"; legacyName = "jsLt"; resultTy = "bool"
+    of "<=": opId = dopLe; hostName = "<="; legacyName = "jsLe"; resultTy = "bool"
+    of ">": opId = dopGt; hostName = ">"; legacyName = "jsGt"; resultTy = "bool"
+    of ">=": opId = dopGe; hostName = ">="; legacyName = "jsGe"; resultTy = "bool"
+    of "&": opId = dopBitAnd; hostName = "&"; legacyName = "jsBitAnd"; resultTy = "int"
+    of "|": opId = dopBitOr; hostName = "|"; legacyName = "jsBitOr"; resultTy = "int"
+    of "^": opId = dopBitXor; hostName = "^"; legacyName = "jsBitXor"; resultTy = "int"
+    of "<<": opId = dopShl; hostName = "<<"; legacyName = "jsShl"; resultTy = "int"
+    of ">>": opId = dopShr; hostName = ">>"; legacyName = "jsShr"; resultTy = "int"
+    of ">>>": opId = dopUshr; hostName = ">>>"; legacyName = "jsUShr"; resultTy = "int"
     else:
       node.error("unknown dynamic operator '$1'" % opName)
   elif arity == 1:
     case opName
-    of "-": opId = dopNeg; hostName = "jsNeg"; resultTy = "float"
-    of "+": opId = dopPos; hostName = "jsPos"; resultTy = "float"
-    of "!", "not": opId = dopNot; hostName = "jsNot"; resultTy = "bool"
-    of "~": opId = dopBitNot; hostName = "jsBitNot"; resultTy = "int"
-    of "typeof": opId = dopTypeof; hostName = "jsTypeof"; resultTy = "string"
+    of "-": opId = dopNeg; hostName = "neg"; legacyName = "jsNeg"; resultTy = "float"
+    of "+": opId = dopPos; hostName = "pos"; legacyName = "jsPos"; resultTy = "float"
+    of "!", "not": opId = dopNot; hostName = "not"; legacyName = "jsNot"; resultTy = "bool"
+    of "~": opId = dopBitNot; hostName = "bitNot"; legacyName = "jsBitNot"; resultTy = "int"
+    of "typeof": opId = dopTypeof; hostName = "typeof"; legacyName = "jsTypeof"; resultTy = "string"
     else:
       node.error("unknown dynamic unary operator '$1'" % opName)
   else:
     node.error("dynamic operator '$1' takes 1 or 2 operands" % opName)
+  let preHookName = hostName
+  extendableCase "dynFallbackName":
+    case opName
+    else: discard
   when defined(features.vancode.dynOps):
     for i in 1 ..< node.len:
       discard gen.genExpr(node[i])
     gen.chunk.emit(opcDynOp)
     gen.chunk.emit(opId.uint8)
     return gen.module.sym(resultTy)
-  let procSym = gen.lookup(ast.newIdent(hostName), quiet = true)
+  # Fallback resolution order: frontend hook override, then the
+  # legacy frontend spelling, then the generic name (syslib's own
+  # typed overloads would otherwise shadow the dynamic impl).
+  var procSym: Sym = nil
+  var foundName = hostName
+  if hostName != preHookName:
+    procSym = gen.lookup(ast.newIdent(hostName), quiet = true)
+  elif legacyName.len > 0:
+    procSym = gen.lookup(ast.newIdent(legacyName), quiet = true)
+    if procSym != nil: foundName = legacyName
+  if procSym == nil:
+    procSym = gen.lookup(ast.newIdent(hostName), quiet = true)
+    foundName = hostName
   if procSym == nil:
     let msg = "dynamic operator '" & opName &
       "' needs -d:features.vancode.dynOps or a host proc named '" &
       hostName & "'"
     node.error(msg)
-  var callN = ast.newTree(nkCall, ast.newIdent(hostName))
+  var callN = ast.newTree(nkCall, ast.newIdent(foundName))
   callN.ln = node.ln
   callN.col = node.col
   for i in 1 ..< node.len:
@@ -2374,6 +2395,7 @@ proc genPatOp*(node: Node): Sym {.codegen.} =
   let arity = node.len - 1
   var opId: PatOpId
   var hostName = ""
+  var legacyName = ""
   var resultTy = "any"
   var packSrc = false
   case opName
@@ -2385,7 +2407,8 @@ proc genPatOp*(node: Node): Sym {.codegen.} =
     opId = popRootArr; hostName = "patRootArr"
   of "isArray":
     if arity != 1: node.error("isArray takes 1 operand")
-    opId = popIsArray; hostName = "jsIsArray"; resultTy = "bool"
+    opId = popIsArray; hostName = "isArray"; legacyName = "jsIsArray"
+    resultTy = "bool"
   of "arrSpread":
     if arity != 1: node.error("arrSpread takes 1 operand")
     opId = popArrSpread; hostName = "arrSpread"
@@ -2406,19 +2429,33 @@ proc genPatOp*(node: Node): Sym {.codegen.} =
     opId = popArrConcat; hostName = "arrConcat"
   else:
     node.error("unknown pattern operation '$1'" % opName)
+  let preHookName = hostName
+  extendableCase "patFallbackName":
+    case opName
+    else: discard
   when defined(features.vancode.patOps):
     for i in 1 ..< node.len:
       discard gen.genExpr(node[i])
     gen.chunk.emit(opcPatOp)
     gen.chunk.emit(opId.uint8)
     return gen.module.sym(resultTy)
-  let procSym = gen.lookup(ast.newIdent(hostName), quiet = true)
+  # Resolution order as in genDynOp: hook, legacy, generic.
+  var procSym: Sym = nil
+  var foundName = hostName
+  if hostName != preHookName:
+    procSym = gen.lookup(ast.newIdent(hostName), quiet = true)
+  elif legacyName.len > 0:
+    procSym = gen.lookup(ast.newIdent(legacyName), quiet = true)
+    if procSym != nil: foundName = legacyName
+  if procSym == nil:
+    procSym = gen.lookup(ast.newIdent(hostName), quiet = true)
+    foundName = hostName
   if procSym == nil:
     let msg = "pattern operation '" & opName &
       "' needs -d:features.vancode.patOps or a host proc named '" &
       hostName & "'"
     node.error(msg)
-  var callN = ast.newTree(nkCall, ast.newIdent(hostName))
+  var callN = ast.newTree(nkCall, ast.newIdent(foundName))
   callN.ln = node.ln
   callN.col = node.col
   if packSrc:
@@ -2931,10 +2968,6 @@ proc genIf*(node: Node, isStmt: bool): Sym {.codegen.} =
   # if the 'if' is a statement, its type is void
   if isStmt:
     result = gen.module.sym"void"
-
-# proc* storeJavaScript(node: Node): Sym {.codegen.} =
-#   ## Store a JavaScript snippet into the current module.
-#   gen.script.jsOutput.add(node.snippetCode)
 
 proc genParam(name: Node, ty: Sym, sym: Sym = nil, isMut, isOpt = false): ProcParam =
   (name, ty, sym, isMut, isOpt)

@@ -165,7 +165,6 @@ type
     scripts*: Table[string, Script]
       ## a table of scripts, basically reprresenting the
       ## modules the script imports
-    jsOutput*: string
 
   LineInfo* = tuple
     ## Line information.

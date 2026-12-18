@@ -41,7 +41,7 @@ proc detectRecursiveAndCompile*(vm: Vm; enableJit: bool = true) =
               let resultI = fn(addr flatLocals[0], argc.cint)
               result = initValue(resultI)
         elif cached != nil and isDynamicFibShape(vm, p, cached):
-          # Dynamic fib (host jsSub/jsAdd/lt calls or core
+          # Dynamic fib (host lt/sub/add calls or core
           # dopSub/dopAdd/dopLt dynops): same iterative code, but
           # guarded — only single int args below the overflow boundary
           # take it (exact: the host's int path computes the same sums).

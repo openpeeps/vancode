@@ -250,62 +250,98 @@ const inlineLeafOps* = {opcPushI, opcPushTrue, opcPushFalse, opcPushNil,
   ## allocation-free intrinsics below (checked separately, as they need
   ## callee resolution, not just an opcode test).
 
-const intrinsicArithNames* = ["jsSub", "jssub", "jsMul", "jsmul",
-  "jsDiv", "jsdiv", "jsMod", "jsmod"]
-  ## Float-declared pure arithmetic hosts with allocation-free native
-  ## equivalents (see the method-compiler intrinsic emission for the
-  ## exactness contract; keep in sync with intrinsicBridgeFor).
-const intrinsicMathNames* = ["Math_floor", "Math_ceil",
-  "Math_trunc", "Math_abs", "Math_sqrt", "jsNeg", "jsneg"]
-  ## Pure single-arg float hosts with native equivalents (same contract).
-  ## `jsNeg` lowers through `jitNegNum`, exact like the host on every
-  ## operand kind (see its contract).
-const intrinsicCmpNames* = ["jsLt", "jslt", "jsLe", "jsle",
-  "jsGt", "jsgt", "jsGe", "jsge",
-  "jsEq", "jseq", "jsNe", "jsne", "==", "!="]
-  ## Pure comparison hosts with native equivalents (same contract).
-
 proc intrinsicBridgeFor*(name: string): tuple[fn: pointer, resKind: SlotKind] =
-  ## Allocation-free native bridge for an intrinsic-eligible host name,
-  ## or (nil, skUnknown). Foreign arithmetic/comparison/math hosts only;
-  ## keep in sync with the three name tables above.
-  case name
-  of "jsSub", "jssub": result = (cast[pointer](jitArithSub), skFloat)
-  of "jsMul", "jsmul": result = (cast[pointer](jitArithMul), skFloat)
-  of "jsDiv", "jsdiv": result = (cast[pointer](jitArithDiv), skFloat)
-  of "jsMod", "jsmod": result = (cast[pointer](jitArithMod), skFloat)
-  of "Math_floor": result = (cast[pointer](jitMathFloor), skFloat)
-  of "Math_ceil": result = (cast[pointer](jitMathCeil), skFloat)
-  of "Math_trunc": result = (cast[pointer](jitMathTrunc), skFloat)
-  of "Math_abs": result = (cast[pointer](jitMathAbs), skFloat)
-  of "Math_sqrt": result = (cast[pointer](jitMathSqrt), skFloat)
-  of "jsLt", "jslt": result = (cast[pointer](jitCmpLt), skBool)
-  of "jsLe", "jsle": result = (cast[pointer](jitCmpLe), skBool)
-  of "jsGt", "jsgt": result = (cast[pointer](jitCmpGt), skBool)
-  of "jsGe", "jsge": result = (cast[pointer](jitCmpGe), skBool)
-  of "jsEq", "jseq", "==": result = (cast[pointer](jitCmpEq), skBool)
-  of "jsNe", "jsne", "!=": result = (cast[pointer](jitCmpNe), skBool)
-  of "jsNeg", "jsneg": result = (cast[pointer](jitNegNum), skFloat)
-  else: result = (nil, skUnknown)
+  ## Allocation-free native bridge for an intrinsic-eligible host
+  ## name, or (nil, skUnknown). Canonical names are generic operator
+  ## spellings owned by core; language frontends extend the
+  ## "jitIntrinsicName" voodoo case with their own spellings (e.g.
+  ## Carne's wires maps its legacy js* and Math_* names here), so
+  ## core stays language-agnostic. Foreign arity-2 arithmetic and
+  ## comparison hosts and arity-1 math hosts only.
+  extendableCase "jitIntrinsicName":
+    case name
+    of "-": result = (cast[pointer](jitArithSub), skFloat)
+    of "*": result = (cast[pointer](jitArithMul), skFloat)
+    of "/": result = (cast[pointer](jitArithDiv), skFloat)
+    of "%": result = (cast[pointer](jitArithMod), skFloat)
+    of "+": result = (cast[pointer](jitFloatAdd), skFloat)
+    of "<": result = (cast[pointer](jitCmpLt), skBool)
+    of "<=": result = (cast[pointer](jitCmpLe), skBool)
+    of ">": result = (cast[pointer](jitCmpGt), skBool)
+    of ">=": result = (cast[pointer](jitCmpGe), skBool)
+    of "==": result = (cast[pointer](jitCmpEq), skBool)
+    of "!=": result = (cast[pointer](jitCmpNe), skBool)
+    of "neg": result = (cast[pointer](jitNegNum), skFloat)
+    else: result = (nil, skUnknown)
+
+proc intrinsicClass*(name: string): tuple[arith, cmp, math: bool] =
+  ## Classification of an intrinsic-eligible host name by bridge
+  ## identity: binary arithmetic (incl. the float-first add),
+  ## binary comparison, or single-arg math/negation. The single
+  ## classification source for every name-list check in the JIT
+  ## compilers; spellings resolve through `intrinsicBridgeFor`
+  ## (generic core names plus frontend extensions).
+  let f = intrinsicBridgeFor(name).fn
+  if f == nil: return (false, false, false)
+  if f in [cast[pointer](jitArithSub), cast[pointer](jitArithMul),
+      cast[pointer](jitArithDiv), cast[pointer](jitArithMod),
+      cast[pointer](jitFloatAdd)]:
+    (true, false, false)
+  elif f in [cast[pointer](jitCmpLt), cast[pointer](jitCmpLe),
+      cast[pointer](jitCmpGt), cast[pointer](jitCmpGe),
+      cast[pointer](jitCmpEq), cast[pointer](jitCmpNe)]:
+    (false, true, false)
+  else:
+    (false, false, true)
+
+proc intrinsicLaneFor*(name: string): tuple[op: int32, fn: pointer,
+    ok: bool] =
+  ## Guarded float-lane operation for a binary intrinsic name:
+  ## sub 0, mul 1, div 2, lt 3, gt 4, add 5, eq 6, ne 7, mod 8.
+  ## Names without a lane op (le/ge, single-arg math) report
+  ## `ok = false` with their bridge fn for the generic intrinsic path.
+  let f = intrinsicBridgeFor(name).fn
+  if f == nil: return (-1'i32, nil, false)
+  if f == cast[pointer](jitArithSub): (0'i32, f, true)
+  elif f == cast[pointer](jitArithMul): (1'i32, f, true)
+  elif f == cast[pointer](jitArithDiv): (2'i32, f, true)
+  elif f == cast[pointer](jitCmpLt): (3'i32, f, true)
+  elif f == cast[pointer](jitCmpGt): (4'i32, f, true)
+  elif f == cast[pointer](jitFloatAdd): (5'i32, f, true)
+  elif f == cast[pointer](jitCmpEq): (6'i32, f, true)
+  elif f == cast[pointer](jitCmpNe): (7'i32, f, true)
+  elif f == cast[pointer](jitArithMod): (8'i32, f, true)
+  else: (-1'i32, f, false)
+
+proc intrinsicNonRooting*(name: string): bool =
+  ## Trace ring-churn exemption: intrinsic hosts whose emission is
+  ## always raw (never roots) - all except add/eq/ne, whose int-lane
+  ## slow paths go through the rooting generic bridge.
+  let f = intrinsicBridgeFor(name).fn
+  if f == nil: return false
+  f notin [cast[pointer](jitFloatAdd), cast[pointer](jitCmpEq),
+    cast[pointer](jitCmpNe)]
 
 proc intrinsicForCall*(name: string, nArgs: int,
     kinds: openArray[int32]): tuple[ok: bool, fn: pointer, resKind: SlotKind] =
   ## Shared intrinsic gate for the method and trace compilers: a pure
   ## foreign host with the right arity and non-ref operand kinds inlines
   ## as one allocation-free native op with the host's exact semantics
-  ## (jsToNum-mirrored arithmetic, lexicographic-or-ToNumber compares).
-  ## Refs keep the generic bridge (string concatenation/coercion).
+  ## (ToNumber-mirrored arithmetic, lexicographic-or-ToNumber compares).
+  ## Refs keep the generic bridge (string concatenation/coercion). The
+  ## add bridge is excluded here: add sites route through the dedicated
+  ## float-first/int lanes in the call arms (int+int must stay int),
+  ## never the generic float intrinsic.
   result = (false, nil, skUnknown)
-  let ib =
-    if name in intrinsicArithNames or name in intrinsicCmpNames:
-      if nArgs != 2: return
-      intrinsicBridgeFor(name)
-    elif name in intrinsicMathNames:
-      if nArgs != 1: return
-      intrinsicBridgeFor(name)
-    else:
-      return
-  if ib.fn == nil: return
+  let cls = intrinsicClass(name)
+  if cls.arith or cls.cmp:
+    if nArgs != 2: return
+  elif cls.math:
+    if nArgs != 1: return
+  else:
+    return
+  let ib = intrinsicBridgeFor(name)
+  if ib.fn == nil or ib.fn == cast[pointer](jitFloatAdd): return
   for k in kinds:
     if k notin {tyInt.int32, tyBool.int32, tyFloat.int32, tyAny.int32}:
       return
@@ -550,14 +586,7 @@ proc versionCallAllowed*(vm: Vm, theProc: Proc, cached: CachedOps,
   let tgt = cached.arg2[pc].int
   let cal = resolveCallTarget(vm, theProc, cached, pc, tgt)
   if cal.tp != nil and cal.tp.kind == pkForeign:
-    let nm = cal.tp.name
-    if nm in ["jsAdd", "jsadd", "jsSub", "jssub", "jsMul", "jsmul",
-        "jsDiv", "jsdiv", "jsMod", "jsmod", "jsEq", "jseq", "==",
-        "jsNe", "jsne", "!=", "jsLt", "jslt", "jsLe", "jsle",
-        "jsGt", "jsgt", "jsGe", "jsge", "Math_floor", "Math_ceil",
-        "Math_trunc", "Math_abs", "Math_sqrt", "jsNeg", "jsneg"]:
-      return true
-    return false
+    return intrinsicBridgeFor(cal.tp.name).fn != nil
   if cal.tp != nil and cal.tp.kind == pkNative and cal.tp.chunk != nil:
     if tgt == theProc.procId: return false
     let cCached = vm.getCachedOps(cal.tp.chunk)
@@ -727,10 +756,7 @@ proc lapCallInfoTrace(vm: Vm, trace: TraceBuffer, cached: CachedOps,
   let cal = resolveCallTargetTrace(vm, trace, cached, pc,
     cached.arg2[pc].int)
   if cal.tp != nil and cal.tp.kind == pkForeign and
-      cal.tp.name in ["jsSub", "jssub", "jsMul", "jsmul", "jsDiv",
-        "jsdiv", "jsMod", "jsmod", "Math_floor", "Math_ceil",
-        "Math_trunc", "Math_abs", "Math_sqrt", "jsLt", "jslt",
-        "jsLe", "jsle", "jsGt", "jsgt", "jsGe", "jsge"]:
+      intrinsicBridgeFor(cal.tp.name).fn != nil:
     return (false, cal.nArgs, cal.hasResult, true)
   if cal.tp != nil and cal.tp.kind == pkNative and
       cal.tp.chunk != nil:
@@ -763,11 +789,7 @@ proc lapCallInfoTrace(vm: Vm, trace: TraceBuffer, cached: CachedOps,
               let inner = resolveCallTargetTrace(vm, trace, cCh, cpc2,
                 cCh.arg2[cpc2].int)
               if inner.tp != nil and inner.tp.kind == pkForeign and
-                  inner.tp.name in ["jsSub", "jssub", "jsMul", "jsmul",
-                    "jsDiv", "jsdiv", "jsMod", "jsmod", "Math_floor",
-                    "Math_ceil", "Math_trunc", "Math_abs", "Math_sqrt",
-                    "jsLt", "jslt", "jsLe", "jsle", "jsGt", "jsgt",
-                    "jsGe", "jsge"]:
+                  intrinsicBridgeFor(inner.tp.name).fn != nil:
                 (false, inner.nArgs, inner.hasResult, true)
               else:
                 (true, inner.nArgs, inner.hasResult, false),
@@ -2713,14 +2735,15 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
               # Placed before the intrinsics so covered sites never emit the
               # call; everything else falls through unchanged. All lanes carry
               # x64 and ARM64 backends (selected inside the emitters).
-              # `jsAdd` routes float-first (int+int must stay int per
-              # `jsPlusImpl`, so float-involved sites take the float lane and
+              # The add intrinsic routes float-first (int+int must stay int per
+              # the add host's semantics, so float-involved sites take the float lane and
               # int-only sites the int lane); the float lane records `skFloat`
               # (raw float bits never travel under `any` — see the invariant
               # on `jitFloatArg`).
               if callee.tp != nil and callee.tp.kind == pkForeign and
                   callee.hasResult and callee.nArgs == 2:
-                if callee.tp.name in ["jsAdd", "jsadd"] and
+                if intrinsicBridgeFor(callee.tp.name).fn ==
+                    cast[pointer](jitFloatAdd) and
                     dynFloatLaneKindOk(callArgKinds[0]) and
                     dynFloatLaneKindOk(callArgKinds[1]) and
                     (callArgKinds[0] == tyFloat.int32 or
@@ -2767,13 +2790,15 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                   dec stackDepth
                   typeStack.tpush(skFloat)
                   continue
-                if callee.tp.name in ["jsAdd", "jsadd",
-                    "jsEq", "jseq", "==", "jsNe", "jsne", "!="] and
+                if intrinsicBridgeFor(callee.tp.name).fn in
+                    [cast[pointer](jitFloatAdd),
+                     cast[pointer](jitCmpEq), cast[pointer](jitCmpNe)] and
                     dynIntLaneKindOk(callArgKinds[0]) and
                     dynIntLaneKindOk(callArgKinds[1]):
-                  let dlCmp = callee.tp.name in ["jsEq", "jseq", "==",
-                    "jsNe", "jsne", "!="]
-                  let dlNe = callee.tp.name in ["jsNe", "jsne", "!="]
+                  let dlIntrFn = intrinsicBridgeFor(callee.tp.name).fn
+                  let dlCmp = dlIntrFn in [cast[pointer](jitCmpEq),
+                    cast[pointer](jitCmpNe)]
+                  let dlNe = dlIntrFn == cast[pointer](jitCmpNe)
                   emitDynIntLane(jit.a, dlCmp, dlNe, targetProcId.int32,
                     callee.bridgeFn, callTypes, callee.procRef,
                     callArgKinds[0], callArgKinds[1], pc,
@@ -2786,20 +2811,17 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                   dec stackDepth
                   typeStack.tpush(callee.tp.procResultKind)
                   continue
-                if callee.tp.name in ["jsEq", "jseq", "==",
-                    "jsNe", "jsne", "!="] and
+                if intrinsicBridgeFor(callee.tp.name).fn in
+                    [cast[pointer](jitCmpEq), cast[pointer](jitCmpNe)] and
                     dynFloatLaneKindOk(callArgKinds[0]) and
                     dynFloatLaneKindOk(callArgKinds[1]) and
                     (callArgKinds[0] == tyFloat.int32 or
                       callArgKinds[1] == tyFloat.int32):
                   # Float-involved strict equality skips even the intrinsic:
                   # NaN pushes false/true directly, still exact.
-                  let dlOp: int32 = if callee.tp.name in ["jsNe", "jsne",
-                      "!="]: 7 else: 6
-                  let dlFn = if callee.tp.name in ["jsNe", "jsne", "!="]:
-                    cast[pointer](jitCmpNe)
-                  else:
-                    cast[pointer](jitCmpEq)
+                  let dlLane = intrinsicLaneFor(callee.tp.name)
+                  let dlOp: int32 = dlLane.op
+                  let dlFn = dlLane.fn
                   block provEqLane:
                     # The lane keeps the runtime int-vs-bits discriminator
                     # and its exact slow path, so no static-kind gate is
@@ -2838,22 +2860,14 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                   dec stackDepth
                   typeStack.tpush(callee.tp.procResultKind)
                   continue
-                if callee.tp.name in ["jsSub", "jssub", "jsMul", "jsmul",
-                    "jsDiv", "jsdiv", "jsLt", "jslt", "jsGt", "jsgt"] and
+                if intrinsicLaneFor(callee.tp.name).ok and
+                    intrinsicLaneFor(callee.tp.name).op in [0'i32, 1'i32,
+                      2'i32, 3'i32, 4'i32] and
                     dynFloatLaneKindOk(callArgKinds[0]) and
                     dynFloatLaneKindOk(callArgKinds[1]):
-                  let dlOp: int32 = case callee.tp.name
-                    of "jsSub", "jssub": 0
-                    of "jsMul", "jsmul": 1
-                    of "jsDiv", "jsdiv": 2
-                    of "jsLt", "jslt": 3
-                    else: 4
-                  let dlFn = case callee.tp.name
-                    of "jsSub", "jssub": cast[pointer](jitArithSub)
-                    of "jsMul", "jsmul": cast[pointer](jitArithMul)
-                    of "jsDiv", "jsdiv": cast[pointer](jitArithDiv)
-                    of "jsLt", "jslt": cast[pointer](jitCmpLt)
-                    else: cast[pointer](jitCmpGt)
+                  let dlLane = intrinsicLaneFor(callee.tp.name)
+                  let dlOp: int32 = dlLane.op
+                  let dlFn = dlLane.fn
                   block provFloatArith:
                     # The lane keeps the runtime int-vs-bits discriminator
                     # and its exact slow path, so no static-kind gate is
@@ -2862,8 +2876,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                       provAllRaw(callArgProv, 2)
                     let bothFloatArith = canUnguard and
                       provAllProven(callArgEnc, 2)
-                    let isCmpArith = callee.tp.name in ["jsLt", "jslt",
-                      "jsGt", "jsgt"]
+                    let isCmpArith = dlOp in [3'i32, 4'i32]
                     let outEncArith: ProvEnc =
                       if isCmpArith: peInt else: peFloat
                     # Div-CSE use: this div is identical to the inlined
@@ -2947,32 +2960,31 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                   # Variant leaves the result on the memory top.
                   tosLive = false
                   dec stackDepth
-                  if callee.tp.name in ["jsLt", "jslt", "jsGt", "jsgt"]:
+                  if dlOp in [3'i32, 4'i32]:
                     typeStack.tpush(skBool)
                   else:
                     typeStack.tpush(skFloat)
                   continue
               #
-              # Float-declared host arithmetic (`jsSub/jsMul/jsDiv/jsMod`)
-              # over provably non-ref operands skips even the bridge: ints,
-              # bools and floats convert exactly like the host's jsToNum,
+              # Float-declared host arithmetic (sub/mul/div/mod
+              # intrinsics) over provably non-ref operands skips even
+              # the bridge: ints, bools and floats convert exactly like
+              # the host's dynToNumber,
               # and tagged loop-carried values resolve through the same
               # unroot the bridges use (popL boxes loop-carried floats, so
               # a raw-bits/unknown-kind mismatch cannot occur). Refs keep
               # the generic bridge (string concatenation/coercion).
               if callee.tp != nil and callee.tp.kind == pkForeign and
                   callee.hasResult and callee.nArgs == 2 and
-                  callee.tp.name in ["jsSub", "jssub", "jsMul", "jsmul",
-                    "jsDiv", "jsdiv", "jsMod", "jsmod"]:
+                  intrinsicClass(callee.tp.name).arith and
+                  intrinsicBridgeFor(callee.tp.name).fn !=
+                    cast[pointer](jitFloatAdd):
                 if callArgKinds[0] in {tyInt.int32, tyBool.int32,
                     tyFloat.int32, tyAny.int32} and
                     callArgKinds[1] in {tyInt.int32, tyBool.int32,
                       tyFloat.int32, tyAny.int32}:
-                  let arithFn: pointer = case callee.tp.name
-                    of "jsSub", "jssub": cast[pointer](jitArithSub)
-                    of "jsMul", "jsmul": cast[pointer](jitArithMul)
-                    of "jsDiv", "jsdiv": cast[pointer](jitArithDiv)
-                    else: cast[pointer](jitArithMod)
+                  let arithFn: pointer =
+                    intrinsicBridgeFor(callee.tp.name).fn
                   if hasBackEdge and not forceBox and
                       (callArgKinds[0] == tyAny.int32 or
                         callArgKinds[1] == tyAny.int32):
@@ -2980,14 +2992,10 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                     # kind tag; stale raw float bits would box as int.
                     sawRiskyUnknown = true
                   block provArithIntr:
-                    let opn: int32 = case callee.tp.name
-                      of "jsSub", "jssub": 0
-                      of "jsMul", "jsmul": 1
-                      of "jsDiv", "jsdiv": 2
-                      else: 5   # jsMod has no lane op; stays guarded
+                    let opn: int32 = intrinsicLaneFor(callee.tp.name).op
                     let untaggedSite = canUnguard and
                       provAllRaw(callArgProv, 2) and
-                      callee.tp.name != "jsMod" and callee.tp.name != "jsmod"
+                      arithFn != cast[pointer](jitArithMod)
                     let bothFloatIntr = canUnguard and
                       provAllProven(callArgEnc, 2)
                     if untaggedSite and bothFloatIntr:
@@ -3023,7 +3031,8 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                   continue
               if callee.tp != nil and callee.tp.kind == pkForeign and
                   callee.hasResult and callee.nArgs == 1 and
-                  callee.tp.name == "Math_floor" and
+                  intrinsicBridgeFor(callee.tp.name).fn ==
+                    cast[pointer](jitMathFloor) and
                   callArgKinds[0] in {tyInt.int32, tyFloat.int32,
                     tyAny.int32}:
                 # Raw floor lane (`roundsd`/`frintm`, NaN/Inf/-0 exact in
@@ -3050,7 +3059,8 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 continue
               if callee.tp != nil and callee.tp.kind == pkForeign and
                   callee.hasResult and callee.nArgs == 1 and
-                  callee.tp.name in ["jsNeg", "jsneg"] and
+                  intrinsicBridgeFor(callee.tp.name).fn ==
+                    cast[pointer](jitNegNum) and
                   callArgKinds[0] in {tyInt.int32, tyBool.int32,
                     tyFloat.int32, tyAny.int32}:
                 # ToNumber unary minus through `jitNegNum` (exact like the
@@ -3073,16 +3083,16 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 continue
               if callee.tp != nil and callee.tp.kind == pkForeign and
                   callee.hasResult and callee.nArgs == 1 and
-                  callee.tp.name in ["Math_floor", "Math_ceil",
-                    "Math_trunc", "Math_abs", "Math_sqrt"] and
+                  intrinsicBridgeFor(callee.tp.name).fn in
+                    [cast[pointer](jitMathFloor),
+                     cast[pointer](jitMathCeil),
+                     cast[pointer](jitMathTrunc),
+                     cast[pointer](jitMathAbs),
+                     cast[pointer](jitMathSqrt)] and
                   callArgKinds[0] in {tyInt.int32, tyBool.int32,
                     tyFloat.int32, tyAny.int32}:
-                let mathFn: pointer = case callee.tp.name
-                  of "Math_floor": cast[pointer](jitMathFloor)
-                  of "Math_ceil": cast[pointer](jitMathCeil)
-                  of "Math_trunc": cast[pointer](jitMathTrunc)
-                  of "Math_abs": cast[pointer](jitMathAbs)
-                  else: cast[pointer](jitMathSqrt)
+                let mathFn: pointer =
+                  intrinsicBridgeFor(callee.tp.name).fn
                 # Unary float bridge: same pop/call/push shape as negation.
                 if hasBackEdge and not forceBox and
                     callArgKinds[0] == tyAny.int32:
@@ -3097,16 +3107,14 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 continue
               if callee.tp != nil and callee.tp.kind == pkForeign and
                   callee.hasResult and callee.nArgs == 2 and
-                  callee.tp.name in ["jsLt", "jslt", "jsLe", "jsle",
-                    "jsGt", "jsgt", "jsGe", "jsge"]:
+                  intrinsicBridgeFor(callee.tp.name).fn in
+                    [cast[pointer](jitCmpLt), cast[pointer](jitCmpLe),
+                     cast[pointer](jitCmpGt), cast[pointer](jitCmpGe)]:
                 # Relational hosts go through one allocation-free bridge
                 # that mirrors cmpValues exactly (lexicographic for
                 # string pairs, ToNumber otherwise, false on error).
-                let cmpFn: pointer = case callee.tp.name
-                  of "jsLt", "jslt": cast[pointer](jitCmpLt)
-                  of "jsLe", "jsle": cast[pointer](jitCmpLe)
-                  of "jsGt", "jsgt": cast[pointer](jitCmpGt)
-                  else: cast[pointer](jitCmpGe)
+                let cmpFn: pointer =
+                  intrinsicBridgeFor(callee.tp.name).fn
                 if hasBackEdge and not forceBox and
                     (callArgKinds[0] == tyAny.int32 or
                       callArgKinds[1] == tyAny.int32):
@@ -3114,12 +3122,13 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 block provCmpIntr:
                   let untaggedSite = canUnguard and
                     provAllRaw(callArgProv, 2) and
-                    callee.tp.name in ["jsLt", "jslt", "jsGt", "jsgt"]
+                    cmpFn in [cast[pointer](jitCmpLt),
+                      cast[pointer](jitCmpGt)]
                   let bothFloatCmp = canUnguard and
                     provAllProven(callArgEnc, 2)
                   if untaggedSite and bothFloatCmp:
                     let cop: int32 =
-                      if callee.tp.name in ["jsLt", "jslt"]: 3 else: 4
+                      if cmpFn == cast[pointer](jitCmpLt): 3'i32 else: 4'i32
                     if tosLive:
                       ntosFlush(jit.a)
                       tosLive = false
@@ -3131,7 +3140,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                     provRecordFloat(ud)
                   elif untaggedSite:
                     let cop: int32 =
-                      if callee.tp.name in ["jsLt", "jslt"]: 3 else: 4
+                      if cmpFn == cast[pointer](jitCmpLt): 3'i32 else: 4'i32
                     if tosLive:
                       ntosFlush(jit.a)
                       tosLive = false
@@ -3211,15 +3220,17 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                           if ibCal.tp == nil or
                               ibCal.tp.kind != pkForeign or
                               not ibCal.hasResult or
-                              intrinsicBridgeFor(ibCal.tp.name).fn == nil:
+                              intrinsicBridgeFor(ibCal.tp.name).fn == nil or
+                              intrinsicBridgeFor(ibCal.tp.name).fn ==
+                                cast[pointer](jitFloatAdd):
                             leafOk = false
                             break
-                          if ibCal.tp.name in intrinsicArithNames or
-                              ibCal.tp.name in intrinsicCmpNames:
+                          if intrinsicClass(ibCal.tp.name).arith or
+                              intrinsicClass(ibCal.tp.name).cmp:
                             if ibCal.nArgs != 2:
                               leafOk = false
                               break
-                          elif ibCal.tp.name in intrinsicMathNames:
+                          elif intrinsicClass(ibCal.tp.name).math:
                             if ibCal.nArgs != 1:
                               leafOk = false
                               break
@@ -3342,24 +3353,17 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                           # to the interpreter rather than miscompile.
                           jit.a.execBuf.destroy()
                           return nil
-                        if ibN == 2 and ibCal.tp.name in ["jsSub", "jssub",
-                            "jsMul", "jsmul", "jsDiv", "jsdiv",
-                            "jsLt", "jslt", "jsGt", "jsgt",
-                            "jsEq", "jseq", "==", "jsNe", "jsne", "!="] and
+                        if ibN == 2 and
+                            intrinsicLaneFor(ibCal.tp.name).ok and
+                            intrinsicLaneFor(ibCal.tp.name).op != 8 and
                             dynFloatLaneKindOk(ibKinds[0]) and
                             dynFloatLaneKindOk(ibKinds[1]):
                           # Raw lane inside the inline (same contract as the
                           # CallD lanes; label tagged with the inner index).
                           # Eq/Ne use the NaN-exact float lane (op 6/7),
                           # like direct sites — no intrinsic call per lap.
-                          let ibOp: int32 = case ibCal.tp.name
-                            of "jsSub", "jssub": 0
-                            of "jsMul", "jsmul": 1
-                            of "jsDiv", "jsdiv": 2
-                            of "jsLt", "jslt": 3
-                            of "jsEq", "jseq", "==": 6
-                            of "jsNe", "jsne", "!=": 7
-                            else: 4
+                          let ibOp: int32 =
+                            intrinsicLaneFor(ibCal.tp.name).op
                           emitDynFloatLane(jit.a, ibOp, ibFn.fn,
                             ibKinds[0] or (ibKinds[1] shl 8), pc, "i" & $cpc)
                           # Div-CSE def: an inlined div on (param slot,
@@ -3420,7 +3424,8 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                           nfloatBinop(jit.a, ibFn.fn,
                             ibKinds[0] or (ibKinds[1] shl 8))
                           dec stackDepth
-                        elif ibCal.tp.name == "Math_floor" and ibKinds[0] in
+                        elif ibFn.fn == cast[pointer](jitMathFloor) and
+                            ibKinds[0] in
                             {tyInt.int32, tyFloat.int32, tyAny.int32}:
                           emitDynFloorLane(jit.a, ibFn.fn, ibKinds[0], pc,
                             "i" & $cpc)
@@ -3819,20 +3824,10 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                       let tgt = cached.arg2[ap].int
                       let cal = resolveCallTarget(vm, theProc, cached, ap, tgt)
                       if cal.tp != nil and cal.tp.kind == pkForeign:
-                        let nm = cal.tp.name
-                        if nm in ["jsSub", "jssub", "jsMul", "jsmul",
-                            "jsDiv", "jsdiv", "Math_floor", "Math_ceil",
-                            "Math_trunc", "Math_abs", "Math_sqrt", "jsNeg",
-                            "jsneg"]:
-                          ak = peFloat
-                        elif nm in ["jsEq", "jseq", "==", "jsNe", "jsne",
-                            "!=", "jsLt", "jslt", "jsLe", "jsle", "jsGt",
-                            "jsgt", "jsGe", "jsge"]:
-                          ak = peInt
-                        elif nm in ["jsAdd", "jsadd"]:
-                          ak = peFloat
-                        else:
-                          ak = peInvalid
+                        ak = case intrinsicBridgeFor(cal.tp.name).resKind
+                          of skFloat: peFloat
+                          of skBool: peInt
+                          else: peInvalid
                       else:
                         ak = peInvalid
                   else:
@@ -3872,19 +3867,10 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 let tgt = cached.arg2[q].int
                 let cal = resolveCallTarget(vm, theProc, cached, q, tgt)
                 if cal.tp != nil and cal.tp.kind == pkForeign:
-                  let nm = cal.tp.name
-                  if nm in ["jsSub", "jssub", "jsMul", "jsmul", "jsDiv",
-                      "jsdiv", "Math_floor", "Math_ceil", "Math_trunc",
-                      "Math_abs", "Math_sqrt", "jsNeg", "jsneg"]:
-                    pk = peFloat
-                  elif nm in ["jsEq", "jseq", "==", "jsNe", "jsne", "!=",
-                      "jsLt", "jslt", "jsLe", "jsle", "jsGt", "jsgt",
-                      "jsGe", "jsge"]:
-                    pk = peInt
-                  elif nm in ["jsAdd", "jsadd"]:
-                    pk = peFloat
-                  else:
-                    pk = peInvalid
+                  pk = case intrinsicBridgeFor(cal.tp.name).resKind
+                    of skFloat: peFloat
+                    of skBool: peInt
+                    else: peInvalid
                 else:
                   pk = peInvalid
             elif poc in {opcIncL, opcDecL}:
@@ -3928,14 +3914,9 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             if ocb == opcCallD:
               let tgt = cached.arg2[pc].int
               let cal = resolveCallTarget(vm, theProc, cached, pc, tgt)
-              if cal.tp != nil and cal.tp.kind == pkForeign:
-                let nm = cal.tp.name
-                if nm in ["jsAdd", "jsadd", "jsSub", "jssub", "jsMul",
-                    "jsmul", "jsDiv", "jsdiv", "jsLt", "jslt", "jsGt",
-                    "jsgt", "jsEq", "jseq", "==", "jsNe", "jsne", "!=",
-                    "Math_floor", "Math_ceil", "Math_trunc", "Math_abs",
-                    "Math_sqrt", "jsNeg", "jsneg"]:
-                  hasFloatOp = true; break
+              if cal.tp != nil and cal.tp.kind == pkForeign and
+                  intrinsicBridgeFor(cal.tp.name).fn != nil:
+                hasFloatOp = true; break
           if not hasFloatOp: break verDecide
           verMixedSlot = ms
           when defined(vancodeJitLog):
@@ -4088,9 +4069,10 @@ proc hasBinaryRecursiveArith*(cached: CachedOps, selfId: int): bool =
   result = hasAdd and hasSub
 
 proc fibOpMatches(vm: Vm, theProc: Proc, cached: CachedOps, pos: int,
-    callNames: openArray[string], opId: DynOpId): bool =
-  ## One fib-template operator step: either a dynamic host call by
-  ## name (`jsLt`, `jsSub`, `jsAdd`, ...) or the core dynamic
+    callFn: pointer, opId: DynOpId): bool =
+  ## One fib-template operator step: either a dynamic host call
+  ## resolving to the expected intrinsic bridge (generic operator
+  ## spellings or frontend-extension aliases) or the core dynamic
   ## operator opcode with the matching `DynOpId` (gradual frontends
   ## emit `opcDynOp` where older ones emitted the host calls; the
   ## surrounding operand/jump pattern is identical either way).
@@ -4102,16 +4084,16 @@ proc fibOpMatches(vm: Vm, theProc: Proc, cached: CachedOps, pos: int,
   if t.tp == nil or t.tp.kind != pkForeign or not t.hasResult or
       t.tp.paramCount != 2:
     return false
-  result = t.tp.name in callNames
+  result = intrinsicBridgeFor(t.tp.name).fn == callFn
 
 proc isDynamicFibShape*(vm: Vm, theProc: Proc,
     cached: CachedOps): bool =
   ## Strict syntactic fib detector for *dynamically-typed* bodies (static
   ## `AddI`/`SubI` shapes are owned by `hasBinaryRecursiveArith`): exactly
   ## `return n < 2 ? n : fib(n-1) + fib(n-2)` lowered with dynamic host
-  ## calls or core dynamic operators — base compare (`jsLt 2` / `dopLt`,
-  ## or `jsLe 1` / `dopLe`), two self-calls with `jsSub`/`dopSub 1` /
-  ## `jsSub`/`dopSub 2` args in either order, and one `jsAdd`/`dopAdd`
+  ## calls or core dynamic operators — base compare (`< 2` host / `dopLt`,
+  ## or `<= 1` host / `dopLe`), two self-calls with sub-host/`dopSub 1` /
+  ## sub-host/`dopSub 2` args in either order, and one add-host/`dopAdd`
   ## combining them, with the false/true branches landing in the else
   ## cleanup and at the return. Anything else fails open (no fast
   ## path). Sound together with the runtime int+range guard at the
@@ -4163,7 +4145,7 @@ proc isDynamicFibShape*(vm: Vm, theProc: Proc,
   # Cursor over the body; Noops are codegen padding and skipped inline
   # at each step. PushL slots must all be the single param (0).
   var pos = cStart
-  # Base: `n < 2` (jsLt 2) or `n <= 1` (jsLe 1); the constant selects
+  # Base: `n < 2` or `n <= 1`; the constant selects
   # the comparator.
   var isLe = false
   block basePush:
@@ -4184,11 +4166,11 @@ proc isDynamicFibShape*(vm: Vm, theProc: Proc,
     if pos >= oc.len: return false
     if isLe:
       if not fibOpMatches(vm, theProc, cached, pos,
-          ["jsLe", "jsle"], dopLe):
+          cast[pointer](jitCmpLe), dopLe):
         return false
     else:
       if not fibOpMatches(vm, theProc, cached, pos,
-          ["jsLt", "jslt"], dopLt):
+          cast[pointer](jitCmpLt), dopLt):
         return false
     inc pos
   # Conditional jump over the true branch, with cleanup discards on
@@ -4243,7 +4225,7 @@ proc isDynamicFibShape*(vm: Vm, theProc: Proc,
     block recSub:
       while pos < oc.len and oc[pos] == opcNoop: inc pos
       if pos >= oc.len or not fibOpMatches(vm, theProc, cached, pos,
-          ["jsSub", "jssub"], dopSub):
+          cast[pointer](jitArithSub), dopSub):
         return false
       inc pos
     block recSelf:
@@ -4260,7 +4242,7 @@ proc isDynamicFibShape*(vm: Vm, theProc: Proc,
   block addCall:
     while pos < oc.len and oc[pos] == opcNoop: inc pos
     if pos >= oc.len or not fibOpMatches(vm, theProc, cached, pos,
-        ["jsAdd", "jsadd"], dopAdd):
+        cast[pointer](jitFloatAdd), dopAdd):
       return false
     inc pos
   # The true-branch jump lands at (or pads to) the return; the return
@@ -4626,18 +4608,14 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
       # raw lanes or allocation-free intrinsics (both return raw
       # bits/bools, never ring tags — including their slow fallbacks),
       # so they never churn the ring: exempt them and the per-lap
-      # tag refresh below disappears. `jsAdd`/`jsEq`/`jsNe` keep the
+      # tag refresh below disappears. Add/eq/ne keep the
       # flag: their int-lane slow path is the rooting generic bridge.
       # User-proc calls keep it too (a leaf-inline body may still
       # bridge). Anything unresolvable keeps it (fail-open).
       let rtId = cached.arg2[rpc].int
       let rtCal = resolveCallTargetTrace(vm, trace, cached, rpc, rtId)
       if rtCal.tp == nil or rtCal.tp.kind != pkForeign or
-          rtCal.tp.name notin ["jsSub", "jssub", "jsMul", "jsmul",
-            "jsDiv", "jsdiv", "jsMod", "jsmod",
-            "Math_floor", "Math_ceil", "Math_trunc", "Math_abs",
-            "Math_sqrt", "jsLt", "jslt", "jsLe", "jsle",
-            "jsGt", "jsgt", "jsGe", "jsge"]:
+          not intrinsicNonRooting(rtCal.tp.name):
         traceMayRoot = true
         break
     of opcPushS, opcGetF, opcSetF, opcGetI, opcSetI, opcGetJ,
@@ -5693,11 +5671,12 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                 # for `+`/`-`/`*`/`/`/`<`/`>` and `Math.floor`. Placed before
                 # the intrinsics so covered sites never emit the per-lap call.
                 # All lanes carry x64 and ARM64 backends (in the emitters).
-                # `jsAdd` routes float-first (int+int stays int); the float
+                # The add intrinsic routes float-first (int+int stays int); the float
                 # lane records `skFloat` (raw bits never travel under `any`).
                 if callee.tp.kind == pkForeign and callee.hasResult and
                     callee.nArgs == 2:
-                  if callee.tp.name in ["jsAdd", "jsadd"] and
+                  if intrinsicBridgeFor(callee.tp.name).fn ==
+                      cast[pointer](jitFloatAdd) and
                       dynFloatLaneKindOk(tCallArgKinds[0]) and
                       dynFloatLaneKindOk(tCallArgKinds[1]) and
                       (tCallArgKinds[0] == tyFloat.int32 or
@@ -5719,13 +5698,15 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                       laneKinds[emitIdx] = 1
                     traceTypeStack.tpush(skFloat)
                     continue
-                  if callee.tp.name in ["jsAdd", "jsadd",
-                      "jsEq", "jseq", "==", "jsNe", "jsne", "!="] and
+                  if intrinsicBridgeFor(callee.tp.name).fn in
+                      [cast[pointer](jitFloatAdd),
+                       cast[pointer](jitCmpEq), cast[pointer](jitCmpNe)] and
                       dynIntLaneKindOk(tCallArgKinds[0]) and
                       dynIntLaneKindOk(tCallArgKinds[1]):
-                    let dlCmp = callee.tp.name in ["jsEq", "jseq", "==",
-                      "jsNe", "jsne", "!="]
-                    let dlNe = callee.tp.name in ["jsNe", "jsne", "!="]
+                    let dlIntrFn = intrinsicBridgeFor(callee.tp.name).fn
+                    let dlCmp = dlIntrFn in [cast[pointer](jitCmpEq),
+                      cast[pointer](jitCmpNe)]
+                    let dlNe = dlIntrFn == cast[pointer](jitCmpNe)
                     emitDynIntLane(jit.a, dlCmp, dlNe, targetProc.int32,
                       callee.bridgeFn, tCallTypes, callee.procRef,
                       tCallArgKinds[0], tCallArgKinds[1], pc)
@@ -5735,18 +5716,15 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                     # tagged operands), so they are not raw producers.
                     traceTypeStack.tpush(callee.tp.procResultKind)
                     continue
-                  if callee.tp.name in ["jsEq", "jseq", "==",
-                      "jsNe", "jsne", "!="] and
+                  if intrinsicBridgeFor(callee.tp.name).fn in
+                      [cast[pointer](jitCmpEq), cast[pointer](jitCmpNe)] and
                       dynFloatLaneKindOk(tCallArgKinds[0]) and
                       dynFloatLaneKindOk(tCallArgKinds[1]) and
                       (tCallArgKinds[0] == tyFloat.int32 or
                         tCallArgKinds[1] == tyFloat.int32):
-                    let dlOp: int32 = if callee.tp.name in ["jsNe", "jsne",
-                        "!="]: 7 else: 6
-                    let dlFn = if callee.tp.name in ["jsNe", "jsne", "!="]:
-                      cast[pointer](jitCmpNe)
-                    else:
-                      cast[pointer](jitCmpEq)
+                    let dlLane = intrinsicLaneFor(callee.tp.name)
+                    let dlOp: int32 = dlLane.op
+                    let dlFn = dlLane.fn
                     callNargs[emitIdx] = 2
                     if not forceGuarded and tCallArgKinds[0] in
                         {tyInt.int32, tyFloat.int32} and
@@ -5761,22 +5739,14 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                       laneKinds[emitIdx] = 0
                     traceTypeStack.tpush(callee.tp.procResultKind)
                     continue
-                  if callee.tp.name in ["jsSub", "jssub", "jsMul", "jsmul",
-                      "jsDiv", "jsdiv", "jsLt", "jslt", "jsGt", "jsgt"] and
+                  if intrinsicLaneFor(callee.tp.name).ok and
+                      intrinsicLaneFor(callee.tp.name).op in [0'i32, 1'i32,
+                        2'i32, 3'i32, 4'i32] and
                       dynFloatLaneKindOk(tCallArgKinds[0]) and
                       dynFloatLaneKindOk(tCallArgKinds[1]):
-                    let dlOp: int32 = case callee.tp.name
-                      of "jsSub", "jssub": 0
-                      of "jsMul", "jsmul": 1
-                      of "jsDiv", "jsdiv": 2
-                      of "jsLt", "jslt": 3
-                      else: 4
-                    let dlFn = case callee.tp.name
-                      of "jsSub", "jssub": cast[pointer](jitArithSub)
-                      of "jsMul", "jsmul": cast[pointer](jitArithMul)
-                      of "jsDiv", "jsdiv": cast[pointer](jitArithDiv)
-                      of "jsLt", "jslt": cast[pointer](jitCmpLt)
-                      else: cast[pointer](jitCmpGt)
+                    let dlLane = intrinsicLaneFor(callee.tp.name)
+                    let dlOp: int32 = dlLane.op
+                    let dlFn = dlLane.fn
                     callNargs[emitIdx] = 2
                     if not forceGuarded and tCallArgKinds[0] in
                         {tyInt.int32, tyFloat.int32} and
@@ -5789,7 +5759,7 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                       emitDynFloatLane(jit.a, dlOp, dlFn,
                         tCallArgKinds[0] or (tCallArgKinds[1] shl 8), pc)
                       laneKinds[emitIdx] = 0
-                    if callee.tp.name in ["jsLt", "jslt", "jsGt", "jsgt"]:
+                    if dlOp in [3'i32, 4'i32]:
                       traceTypeStack.tpush(skBool)
                     else:
                       traceTypeStack.tpush(skFloat)
@@ -5798,7 +5768,9 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                 # (see intrinsicForCall): a bridged host call per lap
                 # costs ~10x an inline float op.
                 if callee.tp.kind == pkForeign and callee.hasResult and
-                    callee.nArgs == 1 and callee.tp.name == "Math_floor" and
+                    callee.nArgs == 1 and
+                    intrinsicBridgeFor(callee.tp.name).fn ==
+                      cast[pointer](jitMathFloor) and
                     tCallArgKinds[0] in {tyInt.int32, tyFloat.int32,
                       tyAny.int32}:
                   callNargs[emitIdx] = 1
@@ -5815,14 +5787,14 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                     callee.nArgs, tCallArgKinds)
                   if tIntr.ok:
                     callNargs[emitIdx] = callee.nArgs
-                    # D2b: numeric unary/binary intrinsics (jsNeg,
-                    # jsSub/Mul/Div, cmp/math) are raw producers on
+                    # D2b: numeric unary/binary intrinsics (neg,
+                    # sub/mul/div, cmp/math) are raw producers on
                     # every path — `jitNumCoerce` returns raw double
                     # bits and never a tag. Emit them unguarded when
-                    # the operands are statically numeric; `jsNeg`
+                    # the operands are statically numeric; negation
                     # gets the dedicated register lane.
                     if not forceGuarded and callee.nArgs == 1 and
-                        callee.tp.name in ["jsNeg", "jsneg"] and
+                        tIntr.fn == cast[pointer](jitNegNum) and
                         tCallArgKinds[0] in {tyInt.int32, tyFloat.int32}:
                       emitRawFloatNeg(jit.a, tCallArgKinds[0])
                       unguardedSites.add((emitIdx, 1))
@@ -5898,23 +5870,25 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                               # fast-bridge-eligible (allocation-light
                               # bridge, same as the generic path would
                               # emit). Anything else keeps the bridge.
-                              let ibIntr =
+                              var ibIntr =
                                 if ibTgt.tp.kind != pkForeign:
                                   (nil, skUnknown)
                                 else:
                                   intrinsicBridgeFor(ibTgt.tp.name)
+                              if ibIntr[0] == cast[pointer](jitFloatAdd):
+                                ibIntr = (nil, skUnknown)
                               let ibFast = findJitForeignFast(
                                 ibTgt.tp.name, ibTgt.nArgs)
                               if ibIntr[0] == nil and ibFast == nil:
                                 inlLeafOk = false
                                 break
                               if ibIntr[0] != nil:
-                                if ibTgt.tp.name in intrinsicArithNames or
-                                    ibTgt.tp.name in intrinsicCmpNames:
+                                if intrinsicClass(ibTgt.tp.name).arith or
+                                    intrinsicClass(ibTgt.tp.name).cmp:
                                   if ibTgt.nArgs != 2:
                                     inlLeafOk = false
                                     break
-                                elif ibTgt.tp.name in intrinsicMathNames:
+                                elif intrinsicClass(ibTgt.tp.name).math:
                                   if ibTgt.nArgs != 1:
                                     inlLeafOk = false
                                     break
@@ -6159,28 +6133,20 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                                 ibKindOk = false
                             let ibFn = intrinsicBridgeFor(ibCal.tp.name)
                             if ibKindOk and ibFn.fn != nil:
-                              if ibN == 2 and ibCal.tp.name in ["jsSub",
-                                  "jssub", "jsMul", "jsmul", "jsDiv", "jsdiv",
-                                  "jsLt", "jslt", "jsGt", "jsgt",
-                                  "jsEq", "jseq", "==", "jsNe", "jsne",
-                                  "!="] and
+                              if ibN == 2 and
+                                  intrinsicLaneFor(ibCal.tp.name).ok and
+                                  intrinsicLaneFor(ibCal.tp.name).op != 8 and
                                   dynFloatLaneKindOk(ibKinds[0]) and
                                   dynFloatLaneKindOk(ibKinds[1]):
-                                let ibOp: int32 = case ibCal.tp.name
-                                  of "jsSub", "jssub": 0
-                                  of "jsMul", "jsmul": 1
-                                  of "jsDiv", "jsdiv": 2
-                                  of "jsLt", "jslt": 3
-                                  of "jsEq", "jseq", "==": 6
-                                  of "jsNe", "jsne", "!=": 7
-                                  else: 4
+                                let ibOp: int32 =
+                                  intrinsicLaneFor(ibCal.tp.name).op
                                 emitDynFloatLane(jit.a, ibOp, ibFn.fn,
                                   ibKinds[0] or (ibKinds[1] shl 8), pc,
                                   "i" & $cpc)
                               elif ibN == 2:
                                 nfloatBinop(jit.a, ibFn.fn,
                                   ibKinds[0] or (ibKinds[1] shl 8))
-                              elif ibCal.tp.name == "Math_floor" and
+                              elif ibFn.fn == cast[pointer](jitMathFloor) and
                                   ibKinds[0] in {tyInt.int32, tyFloat.int32,
                                     tyAny.int32}:
                                 emitDynFloorLane(jit.a, ibFn.fn, ibKinds[0],

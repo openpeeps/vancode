@@ -170,8 +170,9 @@ when defined(vancodeJitNim):
           newTree(nkInfix, newIdent("="), newIdent("i"),
             newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1)))))
       let e = newEnv("dynophot")
-      # Flag-off builds fall back to the `jsMul` host call in codegen;
-      # flag-on builds emit `opcDynOp` and ignore this registration.
+      # Flag-off builds fall back to the `*` host call in codegen
+      # (generic name first, legacy js* alias second); flag-on
+      # builds emit `opcDynOp` and ignore this registration.
       e.script.addProc(e.module, "jsMul",
         @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyFloat,
         impl = proc (args: StackView, argc: int): Value =
