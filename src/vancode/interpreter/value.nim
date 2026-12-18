@@ -88,8 +88,12 @@ type
       left, right: RopeStr
     byteLen*: int
     depth*: int
-    cache: string
-    cacheReady: bool
+    cache*: string
+    cacheReady*: bool
+    ascii*: bool
+      ## Every byte < 128 (computed at leaf creation, conjoined at
+      ## concat). The JIT inline string-read stage keys off this:
+      ## byte indexing equals rune indexing only for ASCII ropes.
 
   ProcRef* = object
     procId*: int
@@ -178,7 +182,12 @@ const ropeMaxDepth = 256
   ## of O(n) per append, and flatten recursion stays shallow.
 
 proc ropeLeaf(s: string): RopeStr =
-  RopeStr(kind: rkLeaf, flat: s, byteLen: s.len, depth: 1)
+  var asc = true
+  for ch in s:
+    if ch.ord > 127:
+      asc = false
+      break
+  RopeStr(kind: rkLeaf, flat: s, byteLen: s.len, depth: 1, ascii: asc)
 
 proc ropeMaterialize(r: RopeStr) =
   ## Ensure the root node's flat cache is populated, in one O(n) pass
@@ -235,7 +244,8 @@ proc ropeConcatNodes(a, b: RopeStr): RopeStr =
     ropeLeaf(ropeFlat(a) & ropeFlat(b))
   else:
     RopeStr(kind: rkConcat, left: a, right: b,
-      byteLen: a.byteLen + b.byteLen, depth: d)
+      byteLen: a.byteLen + b.byteLen, depth: d,
+      ascii: a.ascii and b.ascii)
 
 proc strFlat*(v: Value): string =
   ## Flat contents of a string Value; nil Values and nil buffers
@@ -254,6 +264,21 @@ proc strByteAt*(v: Value, i: int): char =
     return '\0'
   ropeMaterialize(v.stringVal)
   v.stringVal.cache[i]
+
+proc strEqLit*(v: Value, lit: string): bool =
+  ## String Value equals a literal without materializing or copying:
+  ## leaves and cached ropes compare in place; only an uncached
+  ## concat rope falls back to flattening. Nil Values and nil
+  ## buffers read as not-equal (mirrors the guarded deref checks
+  ## this replaces in the `length` dispatch below).
+  if v == nil or v.typeId != tyString or v.stringVal == nil:
+    return false
+  let r = v.stringVal
+  if r.cacheReady:
+    return r.cache == lit
+  if r.kind == rkLeaf:
+    return r.flat == lit
+  r.byteLen == lit.len and ropeFlat(r) == lit
 
 proc strByteLen*(v: Value): int =
   ## Byte length of a string Value without materializing its rope.
@@ -681,8 +706,7 @@ proc dynGetProp*(recv, key: Value): Value =
   of tyArrayObject:
     if recv.objectVal == nil:
       return nil
-    if key != nil and key.typeId == tyString and key.stringVal != nil and
-        strFlat(key) == "length":
+    if strEqLit(key, "length"):
       return initValue(recv.objectVal.fields.len.int64)
     let (ok, n) = dynArrayPos(key)
     if ok and n >= 0 and n < recv.objectVal.fields.len.int64:
@@ -701,8 +725,7 @@ proc dynGetProp*(recv, key: Value): Value =
   of tyString:
     if recv.stringVal == nil:
       return nil
-    if key != nil and key.typeId == tyString and key.stringVal != nil and
-        strFlat(key) == "length":
+    if strEqLit(key, "length"):
       return initValue(strRuneLen(recv))
     let (ok, n) = dynArrayPos(key)
     if not ok or n < 0:
@@ -757,8 +780,7 @@ proc dynSetProp*(recv, key, val: Value): Value =
   of tyArrayObject:
     if recv.objectVal == nil:
       raise newException(FieldDefect, "opcSetDyn on nil base")
-    if key != nil and key.typeId == tyString and key.stringVal != nil and
-        strFlat(key) == "length":
+    if strEqLit(key, "length"):
       let (ok, n) = dynArrayPos(val)
       if not ok or n < 0:
         raise newException(FieldDefect, "opcSetDyn: invalid array length")

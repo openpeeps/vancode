@@ -2652,19 +2652,37 @@ proc jitGlobalName(namePtr: pointer): string {.inline.} =
   result = $cast[cstring](namePtr)
   jitGlobalNames[namePtr] = result
 
-var jitStrValueCache {.global.}: Table[pointer, string]
+var jitStrValueCache {.global.}: Table[pointer, Value]
+  ## Interned string Values per immortal constant pointer. String
+  ## Values are immutable (rope contents never mutate; only the
+  ## rune-metadata cache fields fill in), so one Value per literal
+  ## serves every push; pushes still re-root per call because ring
+  ## indices go stale at wrap.
 
 proc jitBridgePushStr*(strPtr: pointer): int64 {.cdecl, exportc.} =
   ## JIT bridge: push a string constant (`opcPushS`). The immortal C
-  ## pointer is resolved to its interned Nim string once, then each push
-  ## boxes a fresh Value and roots it for native transit.
-  var s: string
+  ## pointer resolves to one interned Value; each push re-roots it
+  ## for native transit (fresh ring index, shared immutable Value).
+  var v: Value
   if strPtr in jitStrValueCache:
-    s = jitStrValueCache[strPtr]
+    v = jitStrValueCache[strPtr]
   else:
-    s = $cast[cstring](strPtr)
-    jitStrValueCache[strPtr] = s
-  result = jitRootValue(initValue(s))
+    v = initValue($cast[cstring](strPtr))
+    jitStrValueCache[strPtr] = v
+  result = jitRootValue(v)
+
+var jitByteStrCache: array[256, Value]
+
+proc jitBoxByteStr*(b: int64): int64 {.cdecl, exportc.} =
+  ## Boxing for the inline string-read stage: rooted 1-char string
+  ## Value for an ASCII byte (interned per byte value; string
+  ## Values are immutable, so sharing one per byte is safe).
+  let bi = (b and 0xFF).int
+  var v = jitByteStrCache[bi]
+  if v == nil:
+    v = initValue($chr(bi))
+    jitByteStrCache[bi] = v
+  jitRootValue(v)
 
 proc jitBridgePushG*(namePtr: pointer): int64 {.cdecl, exportc.} =
   ## JIT bridge: push a global variable value by name. Reads the LIVE

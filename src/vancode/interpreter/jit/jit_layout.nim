@@ -36,6 +36,13 @@ const
     ## Offset of the `fields` seq value inside an `Object` (24).
   offObjFieldsPtr* = offObjFields + 8
     ## Offset of the heap block pointer inside the `fields` seq value (32).
+  offRopeCache* = offsetof(RopeStr, cache)
+    ## Offset of the materialized flat string inside a RopeStr.
+  offRopeCachePtr* = offRopeCache + 8
+    ## Heap block pointer inside the cache seq value (seqPtrOff).
+  offRopeCacheReady* = offsetof(RopeStr, cacheReady)
+  offRopeAscii* = offsetof(RopeStr, ascii)
+    ## ASCII flag byte read by the inline string-read stage.
   offObjArrKind* = offsetof(Object, arrKind)
     ## Offset of the array indexing-kind byte inside an `Object` (JSC
     ## `IndexingType`-lite). Read by the `GetI`/`SetI` fast paths to select
@@ -66,6 +73,8 @@ static:
   assert offVsType == 0
   assert offVsInt == 8
   assert offVsInt == 8
+  assert offRopeCacheReady > offRopeCache
+  assert offRopeAscii > offRopeCacheReady
   assert offObjArrKind > offObjFields
     # The kind byte lives past the `fields` seq value so the seq offset
     # above (and every emitter chasing it) stays frozen.

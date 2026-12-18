@@ -109,6 +109,21 @@ suite "rope strings":
     check dynStrCharCodeAt(initValue("a\195\169bc"),
       initValue(1)).intVal == 233
 
+  test "strEqLit compares without materializing":
+    let leaf = initValue("length")
+    check strEqLit(leaf, "length")
+    check not strEqLit(leaf, "len")
+    check not strEqLit(leaf, "")
+    var rope = initValue("")
+    for i in 0 ..< 100:
+      rope = strConcatValues(rope, initValue("ab"))
+    check strEqLit(rope, rep("ab", 100))
+    check not strEqLit(rope, "ab")
+    check strEqLit(initValue(""), "")
+    check not strEqLit(nil, "length")
+    check not strEqLit(Value(typeId: tyString), "")
+    check not strEqLit(initValue(3), "length")
+
   test "nil buffer reads as empty everywhere":
     let weird = Value(typeId: tyString)
     check strFlat(weird) == ""

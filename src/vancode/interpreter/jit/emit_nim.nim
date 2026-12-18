@@ -2506,15 +2506,22 @@ proc ngetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
       str x0, [sp, -16], pre
     a.localLabel(doneLbl)
 
-proc ngetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
-  ## Dynamic get `recv[key]`: inline fast path for plain arrays with
-  ## raw-int indices, homogeneous int elements and in-bounds access;
-  ## everything else (misses, strings, objects, JSON, exotic keys)
-  ## falls through to the bridge, which returns nil like the
-  ## interpreter. Net stack effect -1. Labels are pc-suffixed.
+proc ngetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int,
+    boxFn: pointer = nil) =
+  ## Dynamic get `recv[key]`: inline fast paths for plain arrays with
+  ## raw-int indices and homogeneous int elements, and (when `boxFn`
+  ## is given) for ASCII strings with raw-int indices and a
+  ## materialized rope cache (byte read boxed via `boxFn`); everything
+  ## else (misses, objects, JSON, exotic keys) falls through to the
+  ## bridge, which returns nil like the interpreter. Net stack
+  ## effect -1. Labels are pc-suffixed.
   let slowLbl = "gdS" & $pc
   let doneLbl = "gdD" & $pc
+  let strLbl = "gdT" & $pc
+  let fltLbl = "gdF" & $pc
+  let keyKind = ((kinds shr 8) and 0xFF).int32
   let slowAddr = cast[int64](slowFn)
+  let boxAddr = cast[int64](boxFn)
   let ringBase = jitRingBase()
   let epochBase = jitRingEpochBase()
   let intOnlyK = arrIntOnly.int
@@ -2525,6 +2532,40 @@ proc ngetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
       # Fast path needs a raw-int key (epoch 0 = untagged int payload).
       pop r12
       pop rsi
+    if keyKind == tyFloat.int32:
+      dynasm a:
+        arch x64
+        # Float-key conversion: live tags (boxed floats) go slow; the
+        # ring probe decides. Untagged bits convert only when exactly
+        # integral and in int64 range (back-conversion must compare
+        # equal), after which r12 is a raw int key for the stages
+        # below. NaN/overflow fail the compare into the slow path.
+        mov rax, r12
+        `shr` rax, 32
+        test eax, eax
+        jz fwd(fltLbl)
+        mov ecx, r12d
+        `and` ecx, jitRingMask
+        `shl` rcx, 3
+        movabs r8, ringBase
+        add r8, rcx
+        mov r9, [r8]
+        `shr` rcx, 1
+        movabs r8, epochBase
+        add r8, rcx
+        cmp [r8], eax
+        je fwd(slowLbl)
+      a.localLabel(fltLbl)
+      dynasm a:
+        arch x64
+        movq xmm0, r12
+        cvttsd2si r12, xmm0
+        cvtsi2sd xmm1, r12
+        ucomisd xmm0, xmm1
+        jp fwd(slowLbl)
+        jne fwd(slowLbl)
+    dynasm a:
+      arch x64
       mov rax, r12
       `shr` rax, 32
       test eax, eax
@@ -2547,6 +2588,13 @@ proc ngetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
       cmp [r8], eax
       jne fwd(slowLbl)
       mov rax, [r9]
+    if boxFn != nil:
+      dynasm a:
+        arch x64
+        cmp rax, tyString
+        je fwd(strLbl)
+    dynasm a:
+      arch x64
       cmp rax, tyArrayObject
       jne fwd(slowLbl)
       mov r8, [r9 + offValObj]
@@ -2575,6 +2623,66 @@ proc ngetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
       mov rax, [r10 + offVsInt]
       push rax
       jmp fwd(doneLbl)
+    if boxFn != nil:
+      a.localLabel(strLbl)
+      when defined(windows):
+        dynasm a:
+          arch x64
+          # String stage: container Value in r9, raw-int key in r12,
+          # container slot in rsi (kept for the slow path). ASCII +
+          # materialized cache only; boxing via boxFn (byte in ecx).
+          mov r8, [r9 + offValObj]
+          test r8, r8
+          jz fwd(slowLbl)
+          cmp byte [r8 + offRopeAscii], 0
+          je fwd(slowLbl)
+          cmp byte [r8 + offRopeCacheReady], 0
+          je fwd(slowLbl)
+          mov r10, [r8 + offRopeCache]
+          cmp r12, 0
+          jl fwd(slowLbl)
+          cmp r12, r10
+          jge fwd(slowLbl)
+          mov r10, [r8 + offRopeCachePtr]
+          add r10, r12
+          movzx ecx, byte [r10 + blockDataOff]
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          sub rsp, 32
+          movabs rax, boxAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+          push rax
+          jmp fwd(doneLbl)
+      else:
+        dynasm a:
+          arch x64
+          mov r8, [r9 + offValObj]
+          test r8, r8
+          jz fwd(slowLbl)
+          cmp byte [r8 + offRopeAscii], 0
+          je fwd(slowLbl)
+          cmp byte [r8 + offRopeCacheReady], 0
+          je fwd(slowLbl)
+          mov r10, [r8 + offRopeCache]
+          cmp r12, 0
+          jl fwd(slowLbl)
+          cmp r12, r10
+          jge fwd(slowLbl)
+          mov r10, [r8 + offRopeCachePtr]
+          add r10, r12
+          movzx edi, byte [r10 + blockDataOff]
+          push rbx
+          mov rbx, rsp
+          `and` rsp, -16
+          movabs rax, boxAddr
+          call rax
+          mov rsp, rbx
+          pop rbx
+          push rax
+          jmp fwd(doneLbl)
     a.localLabel(slowLbl)
     when defined(windows):
       dynasm a:
@@ -2621,6 +2729,10 @@ proc ngetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
     let sb1 = int((cast[uint64](slowAddr) shr 16) and 0xFFFF'u64)
     let sb2 = int((cast[uint64](slowAddr) shr 32) and 0xFFFF'u64)
     let sb3 = int((cast[uint64](slowAddr) shr 48) and 0xFFFF'u64)
+    let bb0 = int(cast[uint64](boxAddr) and 0xFFFF'u64)
+    let bb1 = int((cast[uint64](boxAddr) shr 16) and 0xFFFF'u64)
+    let bb2 = int((cast[uint64](boxAddr) shr 32) and 0xFFFF'u64)
+    let bb3 = int((cast[uint64](boxAddr) shr 48) and 0xFFFF'u64)
     let kk0 = int(kinds and 0xFFFF)
     dynasm a:
       arch aarch64
@@ -2629,6 +2741,42 @@ proc ngetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
       # IntOnly lane loads the payload directly.
       ldr x9, [sp], 16
       ldr x10, [sp], 16
+    if keyKind == tyFloat.int32:
+      dynasm a:
+        arch aarch64
+        # Float-key conversion (mirrors x64): live tags go slow via
+        # the ring probe; untagged bits convert only when exactly
+        # integral and in int64 range.
+        lsr x11, x9, 32
+        cbz x11, fwd(fltLbl)
+        `and` x12, x9, jitRingMask
+        lsl x12, x12, 3
+        movz x13, rb0
+        movk x13, rb1, lsl, 16
+        movk x13, rb2, lsl, 32
+        movk x13, rb3, lsl, 48
+        add x13, x13, x12
+        ldr x14, [x13]
+        lsr x12, x12, 1
+        movz x13, eb0
+        movk x13, eb1, lsl, 16
+        movk x13, eb2, lsl, 32
+        movk x13, eb3, lsl, 48
+        add x13, x13, x12
+        ldr w14, [x13]
+        cmp w14, w11
+        b.eq fwd(slowLbl)
+      a.localLabel(fltLbl)
+      dynasm a:
+        arch aarch64
+        fmov d0, x9
+        fcvtzs x9, d0
+        scvtf d1, x9
+        fcmp d0, d1
+        b.ne fwd(slowLbl)
+        b.vs fwd(slowLbl)
+    dynasm a:
+      arch aarch64
       lsr x11, x9, 32
       cbnz x11, fwd(slowLbl)
       `and` x12, x10, jitRingMask
@@ -2651,6 +2799,13 @@ proc ngetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
       cmp w15, w11
       b.ne fwd(slowLbl)
       ldr x13, [x14]
+    if boxFn != nil:
+      dynasm a:
+        arch aarch64
+        cmp x13, tyString
+        b.eq fwd(strLbl)
+    dynasm a:
+      arch aarch64
       cmp x13, tyArrayObject
       b.ne fwd(slowLbl)
       ldr x13, [x14, offValObj]
@@ -2674,6 +2829,34 @@ proc ngetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
       ldr x11, [x14, offVsInt]
       str x11, [sp, -16], pre
       b fwd(doneLbl)
+    if boxFn != nil:
+      a.localLabel(strLbl)
+      dynasm a:
+        arch aarch64
+        # String stage: container Value in x14, raw-int key in x9,
+        # container slot in x10 (kept for the slow path).
+        ldr x11, [x14, offValObj]
+        cbz x11, fwd(slowLbl)
+        ldrb w12, [x11, offRopeAscii]
+        cbz w12, fwd(slowLbl)
+        ldrb w12, [x11, offRopeCacheReady]
+        cbz w12, fwd(slowLbl)
+        ldr x12, [x11, offRopeCache]
+        cmp x9, 0
+        b.lt fwd(slowLbl)
+        cmp x9, x12
+        b.ge fwd(slowLbl)
+        ldr x13, [x11, offRopeCachePtr]
+        add x13, x13, x9
+        ldrb w9, [x13, blockDataOff]
+        mov x0, x9
+        movz x16, bb0
+        movk x16, bb1, lsl, 16
+        movk x16, bb2, lsl, 32
+        movk x16, bb3, lsl, 48
+        blr x16
+        str x0, [sp, -16], pre
+        b fwd(doneLbl)
     a.localLabel(slowLbl)
     dynasm a:
       arch aarch64
@@ -2924,13 +3107,17 @@ proc nsetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
 
 proc nsetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
   ## Dynamic store `recv[key] = v`: inline fast path for plain arrays
-  ## with raw-int keys, in-bounds access and compiler-proven int values
-  ## (int into any array kind needs no kind update, like `nsetI`);
-  ## everything else (growth, objects, `length`, misses, exotic keys)
+  ## with raw-int keys and in-bounds access. Int values store inline
+  ## when compiler-proven (`valKind == tyInt`) or when they resolve to
+  ## a tyInt at runtime (tagged payload or raw bits); int into any
+  ## array kind needs no kind update, like `nsetI`. Everything else
+  ## (growth, objects, `length`, misses, exotic keys, non-int values)
   ## falls through to the bridge, which pushes the stored value like
   ## the interpreter. Net stack effect -2. Labels are pc-suffixed.
   let slowLbl = "sdS" & $pc
   let doneLbl = "sdD" & $pc
+  let sdVR = "sdVR" & $pc
+  let sdVO = "sdVO" & $pc
   let slowAddr = cast[int64](slowFn)
   let valKind = ((kinds shr 16) and 0xFF).int32
   let ringBase = jitRingBase()
@@ -3031,14 +3218,93 @@ proc nsetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
           push rax
       a.localLabel(doneLbl)
     else:
+      dynasm a:
+        arch x64
+        # Runtime-resolved int fast path: pop value (r11, kept intact
+        # for the slow path and the stored-value push), key (r12) and
+        # container (rsi); resolve the value payload into r13.
+        pop r11
+        pop r12
+        pop rsi
+        mov rax, r11
+        `shr` rax, 32
+        test eax, eax
+        jz fwd(sdVR)
+        mov ecx, r11d
+        `and` ecx, jitRingMask
+        `shl` rcx, 3
+        movabs r8, ringBase
+        add r8, rcx
+        mov r9, [r8]
+        `shr` rcx, 1
+        movabs r8, epochBase
+        add r8, rcx
+        cmp [r8], eax
+        jne fwd(slowLbl)
+        test r9, r9
+        jz fwd(slowLbl)
+        mov rax, [r9]
+        cmp rax, tyInt
+        jne fwd(slowLbl)
+        mov r13, [r9 + offValObj]
+        jmp fwd(sdVO)
+      a.localLabel(sdVR)
+      dynasm a:
+        arch x64
+        mov r13, r11
+      a.localLabel(sdVO)
+      dynasm a:
+        arch x64
+        mov rax, r12
+        `shr` rax, 32
+        test eax, eax
+        jnz fwd(slowLbl)
+        mov rax, rsi
+        `shr` rax, 32
+        test eax, eax
+        jz fwd(slowLbl)
+        mov ecx, esi
+        `and` ecx, jitRingMask
+        `shl` rcx, 3
+        movabs r8, ringBase
+        add r8, rcx
+        mov r9, [r8]
+        `shr` rcx, 1
+        movabs r8, epochBase
+        add r8, rcx
+        cmp [r8], eax
+        jne fwd(slowLbl)
+        mov rax, [r9]
+        cmp rax, tyArrayObject
+        jne fwd(slowLbl)
+        mov r8, [r9 + offValObj]
+        test r8, r8
+        jz fwd(slowLbl)
+        cmp byte [r8], 0
+        jne fwd(slowLbl)
+        mov r10, [r8 + offObjFields]
+        cmp r12, 0
+        jl fwd(slowLbl)
+        cmp r12, r10
+        jge fwd(slowLbl)
+        mov r8, [r8 + offObjFieldsPtr]
+        test r8, r8
+        jz fwd(slowLbl)
+        mov r10, r12
+        `shl` r10, 4
+        add r10, r8
+        add r10, blockDataOff
+        mov rax, tyInt
+        mov [r10], rax
+        mov [r10 + offVsInt], r13
+        push r11
+        jmp fwd(doneLbl)
+      a.localLabel(slowLbl)
       when defined(windows):
         dynasm a:
           arch x64
-          # Non-int values always go through the bridge (needs rooting);
-          # the bridge returns the stored-value slot in rax.
-          pop r11
-          pop r12
-          pop rsi
+          # Slow path: container in rcx, key in rdx, value in r8, kinds
+          # in r9; the bridge returns the stored-value slot in rax.
           mov rcx, rsi
           mov rdx, r12
           mov r8, r11
@@ -3055,10 +3321,8 @@ proc nsetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
       else:
         dynasm a:
           arch x64
-          # Non-int values always go through the bridge (needs rooting).
-          pop r11
-          pop r12
-          pop rsi
+          # Slow path: container in rdi, key in rsi, value in rdx, kinds
+          # in ecx; the bridge returns the stored-value slot in rax.
           mov rdi, rsi
           mov rsi, r12
           mov rdx, r11
@@ -3071,6 +3335,7 @@ proc nsetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
           mov rsp, rbx
           pop rbx
           push rax
+      a.localLabel(doneLbl)
   else:
     let rb0 = int(cast[uint64](ringBase) and 0xFFFF'u64)
     let rb1 = int((cast[uint64](ringBase) shr 16) and 0xFFFF'u64)
@@ -3159,13 +3424,94 @@ proc nsetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
     else:
       dynasm a:
         arch aarch64
-        # Non-int values always go through the bridge (needs rooting).
+        # Runtime-resolved int fast path (mirrors x64): original value
+        # saved in x16 (slow-path arg and stored-value push), payload
+        # resolved into x9. Pops: value x9, key x10, container x11.
         ldr x9, [sp], 16
+        mov x16, x9
         ldr x10, [sp], 16
         ldr x11, [sp], 16
+        lsr x13, x9, 32
+        cbz x13, fwd(sdVR)
+        `and` x12, x9, jitRingMask
+        lsl x12, x12, 3
+        movz x14, rb0
+        movk x14, rb1, lsl, 16
+        movk x14, rb2, lsl, 32
+        movk x14, rb3, lsl, 48
+        add x14, x14, x12
+        ldr x15, [x14]
+        lsr x12, x12, 1
+        movz x14, eb0
+        movk x14, eb1, lsl, 16
+        movk x14, eb2, lsl, 32
+        movk x14, eb3, lsl, 48
+        add x14, x14, x12
+        ldr w14, [x14]
+        cmp w14, w13
+        b.ne fwd(slowLbl)
+        cbz x15, fwd(slowLbl)
+        ldr x12, [x15]
+        cmp x12, tyInt
+        b.ne fwd(slowLbl)
+        ldr x9, [x15, offValObj]
+        b fwd(sdVO)
+      a.localLabel(sdVR)
+      a.localLabel(sdVO)
+      dynasm a:
+        arch aarch64
+        lsr x12, x10, 32
+        cbnz x12, fwd(slowLbl)
+        lsr x12, x11, 32
+        cbz x12, fwd(slowLbl)
+        `and` x13, x11, jitRingMask
+        lsl x13, x13, 3
+        movz x14, rb0
+        movk x14, rb1, lsl, 16
+        movk x14, rb2, lsl, 32
+        movk x14, rb3, lsl, 48
+        add x14, x14, x13
+        ldr x15, [x14]
+        lsr x13, x13, 1
+        movz x14, eb0
+        movk x14, eb1, lsl, 16
+        movk x14, eb2, lsl, 32
+        movk x14, eb3, lsl, 48
+        add x14, x14, x13
+        ldr w14, [x14]
+        cmp w14, w12
+        b.ne fwd(slowLbl)
+        ldr x14, [x15]
+        cmp x14, tyArrayObject
+        b.ne fwd(slowLbl)
+        ldr x14, [x15, offValObj]
+        cbz x14, fwd(slowLbl)
+        ldr w15, [x14]
+        `and` w15, w15, 0xFF
+        cbnz w15, fwd(slowLbl)
+        ldr x15, [x14, offObjFields]
+        cmp x10, 0
+        b.lt fwd(slowLbl)
+        cmp x10, x15
+        b.ge fwd(slowLbl)
+        ldr x14, [x14, offObjFieldsPtr]
+        cbz x14, fwd(slowLbl)
+        lsl x15, x10, 4
+        add x15, x15, x14
+        add x15, x15, blockDataOff
+        mov x14, tyInt
+        str x14, [x15]
+        str x9, [x15, offVsInt]
+        str x16, [sp, -16], pre
+        b fwd(doneLbl)
+      a.localLabel(slowLbl)
+      dynasm a:
+        arch aarch64
+        # Slow path: container x0, key x1, value x2, kinds x3; the
+        # bridge returns the stored-value slot in x0, pushed below.
         mov x0, x11
         mov x1, x10
-        mov x2, x9
+        mov x2, x16
         movz x3, kk0
         movk x3, kk1, lsl, 16
         movz x16, sb0
@@ -3174,6 +3520,7 @@ proc nsetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
         movk x16, sb3, lsl, 48
         blr x16
         str x0, [sp, -16], pre
+      a.localLabel(doneLbl)
 
 proc nDynOp*(a: var Assembler, slowFn: pointer, opId: int32,
     kinds: int32, pc: int) =

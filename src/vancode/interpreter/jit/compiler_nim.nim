@@ -2136,7 +2136,8 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
               # Same resolve-first hazard as `opcGetI` (see above).
               sawRiskyUnknown = true
             ngetDyn(jit.a, jitGetDynSlow,
-              getDynRecvK.kindToTypeId or (getDynKeyK.kindToTypeId shl 8), pc)
+              getDynRecvK.kindToTypeId or (getDynKeyK.kindToTypeId shl 8), pc,
+              cast[pointer](jitBoxByteStr))
             dec stackDepth
           of opcSetDyn:
             let setDynValK = typeStack.tpop()
@@ -5425,7 +5426,8 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
               let tGetDynRecvK = traceTypeStack.tpop()
               traceTypeStack.tpush(skUnknown)
               ngetDyn(jit.a, jitGetDynSlow,
-                tGetDynRecvK.kindToTypeId or (tGetDynKeyK.kindToTypeId shl 8), pc)
+                tGetDynRecvK.kindToTypeId or (tGetDynKeyK.kindToTypeId shl 8), pc,
+                cast[pointer](jitBoxByteStr))
             of opcSetI:
               let tSetValK = traceTypeStack.tpop()
               let tSetIdxK = traceTypeStack.tpop()
