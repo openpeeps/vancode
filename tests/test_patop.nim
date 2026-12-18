@@ -204,3 +204,53 @@ when defined(vancodeJitNim):
       let res = vm.interpret(e.script, e.chunk)
       # tail(a, 499) = [499]; 200 iterations of +499
       check res != nil and res.typeId == tyFloat and res.floatVal == 99800.0
+
+suite "deleteProp and arrConcat (dynPatOp)":
+  test "deleteProp nil-holes objects and arrays, nil base is false":
+    let o = objOf(("a", 1'i64), ("b", 2'i64))
+    check dynDeleteProp(o, initValue("a")).boolVal
+    check dynGetProp(o, initValue("a")) == nil
+    check dynGetProp(o, initValue("b")).intVal == 2
+    check dynDeleteProp(o, initValue("missing")).boolVal
+    check dynDeleteProp(o, initValue(2)).boolVal
+    let a = intArr(1, 2, 3)
+    check dynDeleteProp(a, initValue(1)).boolVal
+    check dynGetProp(a, initValue(1)) == nil
+    check dynDeleteProp(a, initValue("2")).boolVal
+    check dynGetProp(a, initValue(2)) == nil
+    check dynDeleteProp(a, initValue(9)).boolVal
+    check not dynDeleteProp(nil, initValue("a")).boolVal
+    check not dynDeleteProp(Value(typeId: tyNil),
+      initValue("a")).boolVal
+    check dynDeleteProp(initValue(5), initValue("a")).boolVal
+
+  test "arrConcat spreads arrays one level, wraps scalars":
+    let c = dynArrConcat(intArr(1, 2), intArr(3))
+    check c.typeId == tyArrayObject and c.objectVal.fields.len == 3
+    check c.objectVal.fields[2].toValue().intVal == 3
+    let m = dynArrConcat(intArr(1), initValue("x"))
+    check m.objectVal.fields.len == 2 and
+      m.objectVal.fields[1].toValue().stringVal[] == "x"
+    let n = dynArrConcat(nil, intArr(7))
+    check n.objectVal.fields.len == 2 and
+      n.objectVal.fields[0].typeId == tyNil and
+      n.objectVal.fields[1].toValue().intVal == 7
+
+  test "deleteProp through the VM (nkPatOp node)":
+    let e = newEnv("delvm")
+    # Flag-off fallback: host proc by name; flag-on emits opcode.
+    e.script.addProc(e.module, "deleteProp",
+      @[paramDef("o", ttyAny), paramDef("k", ttyAny)], ttyBool,
+      impl = proc (args: StackView, argc: int): Value =
+        if argc < 2: initValue(true)
+        else: dynPatOp(popDeleteProp, args[0], args[1]))
+    let objLit = newTree(nkObjectStorage,
+      newTree(nkColon, newIdent("a"), newIntLit(1)),
+      newTree(nkColon, newIdent("b"), newIntLit(2)))
+    let delNode = newTree(nkPatOp, newIdent("deleteProp"),
+      newIdent("o"), newStringLit("a"))
+    let res = e.run(@[
+      mkVar("o", "any", objLit),
+      mkVar("r", "any", delNode),
+      newIdent("r")])
+    check res != nil and res.typeId == tyBool and res.boolVal

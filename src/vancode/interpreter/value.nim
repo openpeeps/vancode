@@ -934,7 +934,7 @@ proc dynUnaryOp*(op: DynOpId, a: Value): Value =
 
 type PatOpId* = enum
   popRootObj, popRootArr, popIsArray, popArrSpread,
-  popArrTail, popObjRest, popObjSpread
+  popArrTail, popObjRest, popObjSpread, popDeleteProp, popArrConcat
 
 proc dynToInteger*(v: Value): int64 {.inline.} =
   ## JS ToInteger (truncate toward zero; NaN -> +0; infinities
@@ -1109,6 +1109,44 @@ proc dynObjSpread*(target, src: Value): Value =
       discard dynSetProp(target, initValue(key), val)
   result = target
 
+proc dynDeleteProp*(o, k: Value): Value =
+  ## `delete o[k]` / `delete o.k`: nil base yields false (like an
+  ## unqualified identifier in sloppy mode); objects and arrays get
+  ## a nil hole in place (field access is positional, so physically
+  ## removing a key would shift later fields); anything else yields
+  ## true. Total.
+  if o == nil or o.typeId == tyNil:
+    return initValue(false)
+  if o.typeId == tyObjectStorage and o.objectVal != nil:
+    let (ok, key) = dynObjectKey(k)
+    if ok:
+      for i, kk in o.objectVal.keys.pairs:
+        if kk == key and i < o.objectVal.fields.len:
+          o.objectVal.fields[i] = ValueStorage(typeId: tyNil)
+          break
+    return initValue(true)
+  if o.typeId == tyArrayObject and o.objectVal != nil:
+    let (ok, n) = dynArrayPos(k)
+    if ok and n >= 0 and n < o.objectVal.fields.len.int64:
+      o.objectVal.fields[n] = ValueStorage(typeId: tyNil)
+    return initValue(true)
+  initValue(true)
+
+proc dynArrConcat*(a, b: Value): Value =
+  ## Two-source array fold for array-literal spreads (`[x, ...y, z]`
+  ## folds pairwise): array sources spread one level; a non-array
+  ## source contributes itself as one element.
+  var items: seq[ValueStorage] = @[]
+  for u in [a, b]:
+    if u != nil and u.typeId == tyArrayObject and u.objectVal != nil:
+      for f in u.objectVal.fields:
+        items.add(f)
+    else:
+      items.add(u.toStorage())
+  result = initArray(items.len)
+  for i, f in items:
+    result.objectVal.fields[i] = f
+
 proc dynPatOp*(op: PatOpId, a, b: Value): Value =
   ## Pattern shape operation (`opcPatOp`): `b` is a dummy for the
   ## unary ids (roots, isArray, arrSpread).
@@ -1120,3 +1158,5 @@ proc dynPatOp*(op: PatOpId, a, b: Value): Value =
   of popArrTail: result = dynArrTail(a, b)
   of popObjRest: result = dynObjRest(a, b)
   of popObjSpread: result = dynObjSpread(a, b)
+  of popDeleteProp: result = dynDeleteProp(a, b)
+  of popArrConcat: result = dynArrConcat(a, b)

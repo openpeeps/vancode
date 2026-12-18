@@ -188,7 +188,7 @@ proc patOpResultKind*(op: PatOpId, operandKind: SlotKind): SlotKind =
   ## through, `isArray` is bool, shape copies are refs.
   case op
   of popRootObj, popRootArr: operandKind
-  of popIsArray: skBool
+  of popIsArray, popDeleteProp: skBool
   else: skRef
 
 proc procResultKind*(tp: Proc): SlotKind =

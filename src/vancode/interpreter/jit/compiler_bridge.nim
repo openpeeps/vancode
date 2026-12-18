@@ -3148,8 +3148,8 @@ proc jitPatOpSlow*(aSlot, bSlot: int64, kinds: int32,
   ## via the shared `value.nim` semantics (`dynPatOp`), including
   ## raised root-check errors. `kinds` packs a/b slot kinds (bits
   ## 0-7/8-15; b is a dummy 0 for unary ops). Packing matches the
-  ## walk's result kinds: `isArray` travels as raw 0/1, everything
-  ## else via `jitPackSlotValue` (ints raw, refs tagged).
+  ## walk's result kinds: `isArray`/`deleteProp` travel as raw 0/1,
+  ## everything else via `jitPackSlotValue` (ints raw, refs tagged).
   let (av, aok) = jitTryUnroot(aSlot)
   let a =
     if aok: av
@@ -3165,7 +3165,8 @@ proc jitPatOpSlow*(aSlot, bSlot: int64, kinds: int32,
     v = dynPatOp(PatOpId(opId), a, b)
   if v == nil:
     return jitRootValue(nil)
-  if PatOpId(opId) == popIsArray and v.typeId == tyBool:
+  if PatOpId(opId) in {popIsArray, popDeleteProp} and
+      v.typeId == tyBool:
     result = if v.boolVal: 1'i64 else: 0'i64
   else:
     result = jitPackSlotValue(v)

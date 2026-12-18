@@ -2398,6 +2398,12 @@ proc genPatOp*(node: Node): Sym {.codegen.} =
   of "objSpread":
     if arity != 2: node.error("objSpread takes 2 operands")
     opId = popObjSpread; hostName = "objAssign"; packSrc = true
+  of "deleteProp":
+    if arity != 2: node.error("deleteProp takes 2 operands")
+    opId = popDeleteProp; hostName = "deleteProp"; resultTy = "bool"
+  of "arrConcat":
+    if arity != 2: node.error("arrConcat takes 2 operands")
+    opId = popArrConcat; hostName = "arrConcat"
   else:
     node.error("unknown pattern operation '$1'" % opName)
   when defined(features.vancode.patOps):
