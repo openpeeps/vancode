@@ -936,6 +936,130 @@ proc resolveFragmentCall(vm: Vm, script: Script, chunk: Chunk,
     return owner.procs[procId]
   nil
 
+
+proc fragUsesDefs(oc: Opcode, cached: CachedOps, pc: int):
+    tuple[uses: seq[int], defs: seq[int]] =
+  ## Register use/def sets for liveness (see `fragLiveIn`).
+  template both(u: int, d: int) =
+    if u >= 0 and u < 0xFFFF: result.uses.add(u)
+    if d >= 0 and d < 0xFFFF: result.defs.add(d)
+  template useOnly(u: int) =
+    if u >= 0 and u < 0xFFFF: result.uses.add(u)
+  template defOnly(d: int) =
+    if d >= 0 and d < 0xFFFF: result.defs.add(d)
+  case oc
+  of opcRLoadTrue, opcRLoadFalse, opcRLoadNil, opcRLoadJNil,
+     opcRLoadPointer, opcRLoadProc, opcRLoadI, opcRLoadF, opcRLoadS,
+     opcRLoadG, opcRCatchValue, opcRCreateCoro:
+    defOnly(cached.regDst(pc))
+  of opcRMove:
+    both(cached.regA(pc), cached.regDst(pc))
+  of opcRStoreG, opcRThrow, opcRCoroYield:
+    useOnly(cached.regDst(pc))
+  of opcRInc, opcRDec:
+    both(cached.regDst(pc), cached.regDst(pc))
+  of opcRAddI, opcRSubI, opcRMultI, opcRDivI, opcRModI,
+     opcRAddF, opcRSubF, opcRMultF, opcRDivF,
+     opcREqB, opcREqI, opcRLessI, opcRGreaterI,
+     opcREqF, opcRLessF, opcRGreaterF, opcREqS, opcRConcatStr:
+    both(cached.regA(pc), cached.regDst(pc))
+    useOnly(cached.regB(pc))
+  of opcRNegI, opcRNegF, opcRInvB:
+    both(cached.regA(pc), cached.regDst(pc))
+  of opcRGetF:
+    both(cached.regA(pc), cached.regDst(pc))
+  of opcRSetF:
+    useOnly(cached.regDst(pc))
+    useOnly(cached.regA(pc))
+  of opcRGetI, opcRGetJ, opcRGetDyn:
+    both(cached.regA(pc), cached.regDst(pc))
+    useOnly(cached.arg2[pc].int)
+  of opcRSetI, opcRSetJ:
+    useOnly(cached.regDst(pc))
+    useOnly(cached.regA(pc))
+    useOnly(cached.arg2[pc].int)
+  of opcRSetDyn:
+    both(cached.regA(pc), cached.regDst(pc))
+    useOnly(cached.regB(pc))
+    useOnly(cached.arg2[pc].int)
+  of opcRDynOp, opcRPatOp:
+    both(cached.regA(pc), cached.regDst(pc))
+    useOnly(cached.regB(pc))
+  of opcRConstrArray, opcRConstrObj:
+    defOnly(cached.regDst(pc))
+    for i in 0 ..< cached.arg2[pc].int:
+      useOnly(cached.regA(pc) + i)
+  of opcRJumpIfTrue, opcRJumpIfFalse:
+    useOnly(cached.regDst(pc))
+  of opcRCallD:
+    defOnly(cached.regDst(pc))
+    let argBase = cached.regA(pc)
+    for i in 0 ..< (cached.arg3[pc] and 0xFF).int:
+      useOnly(argBase + i)
+  of opcRCallI:
+    defOnly(cached.regDst(pc))
+    useOnly(cached.regA(pc))
+    for i in 0 ..< cached.arg3[pc].int:
+      useOnly(cached.arg2[pc].int + i)
+  of opcRReturnVal:
+    useOnly(cached.regDst(pc))
+  of opcRHalt:
+    useOnly(cached.regDst(pc))
+  of opcRCoroResume:
+    defOnly(cached.regDst(pc))
+    useOnly(cached.regA(pc))
+    for i in 0 ..< cached.arg3[pc].int:
+      useOnly(cached.arg2[pc].int + i)
+  else:
+    discard
+
+proc fragLiveIn(cached: CachedOps, frameSize: int): seq[seq[bool]] =
+  ## Backward liveness over the whole chunk: liveIn[pc][slot] is
+  ## true when the slot's value at pc may be read later before
+  ## being overwritten. Used to restrict fragment writeback
+  ## kind-stability checks to slots live at the exit pc.
+  ## Chunks containing try regions are treated conservatively
+  ## (everything live everywhere) because handler edges are not
+  ## in `jumpTargets`.
+  let n = cached.opcodes.len
+  result = newSeq[seq[bool]](n)
+  for i in 0 ..< n:
+    result[i] = newSeq[bool](frameSize)
+  for pc in 0 ..< n:
+    if cached.opcodes[pc] in {opcRTryBegin, opcRThrow}:
+      for row in result.mitems:
+        for v in row.mitems: v = true
+      return
+  var changed = true
+  while changed:
+    changed = false
+    for pc in countdown(n - 1, 0):
+      let oc = cached.opcodes[pc]
+      let (uses, defs) = fragUsesDefs(oc, cached, pc)
+      var liveOut = newSeq[bool](frameSize)
+      template addSucc(tt: int) =
+        if tt >= 0 and tt < n:
+          for i in 0 ..< frameSize:
+            if result[tt][i]: liveOut[i] = true
+      case oc
+      of opcRJump, opcRJumpBack:
+        addSucc(cached.jumpTargets[pc])
+      of opcRJumpIfTrue, opcRJumpIfFalse:
+        addSucc(pc + 1)
+        addSucc(cached.jumpTargets[pc])
+      of opcRReturnVal, opcRReturnVoid, opcRHalt:
+        discard
+      else:
+        addSucc(pc + 1)
+      var newIn = liveOut
+      for d in defs:
+        if d >= 0 and d < frameSize: newIn[d] = false
+      for u in uses:
+        if u >= 0 and u < frameSize: newIn[u] = true
+      if newIn != result[pc]:
+        result[pc] = newIn
+        changed = true
+
 proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
     fragPtr: pointer): ForeignProc =
   ## Compile a recorded straight-line loop fragment to native code.
@@ -1021,6 +1145,36 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
               merged[i] = m
               changed = true
           inStates[succ] = merged
+
+  # Writeback stability: at every exit, slots live at the exit
+  # pc must have analysis kinds pack-compatible with their
+  # sampled kinds, or the closure's unpack would mis-decode a
+  # flipped live slot on resume. Dead slots (temps recycled with
+  # other kinds along the lap) are exempt: writeback may corrupt
+  # them, but they are overwritten before any read, and the next
+  # lap's entry guard rechecks sampled kinds anyway. Tagged
+  # content always unroots correctly, so unknown sources
+  # (globals, fields) are fine for int/bool slots; precise wrong
+  # kinds are not.
+  let liveIn = fragLiveIn(cached, frameSize)
+  for pc in frag.topPc .. frag.backPc:
+    let oc = cached.opcodes[pc]
+    if oc in {opcRJumpIfTrue, opcRJumpIfFalse} and
+       cached.jumpTargets[pc] == frag.exitPc:
+      let st = inStates[pc]
+      let live = liveIn[frag.exitPc]
+      for i in 0 ..< frameSize:
+        if i >= frag.kinds.len or not live[i]: continue
+        let sampled = frag.kinds[i]
+        let ak = if i < st.len and st[i] >= 0: SlotKind(st[i])
+                 else: skUnknown
+        let bad = case sampled
+          of tyInt.int32: ak in {skBool, skFloat, skRef}
+          of tyBool.int32: ak in {skInt, skFloat, skRef}
+          of tyFloat.int32: ak in {skInt, skBool, skRef}
+          of tyNil.int32: ak notin {skRef}
+          else: ak in {skBool, skFloat}
+        if bad: return nil
 
   var jit = initNimJit()
   let theProc: Proc = nil
@@ -1497,16 +1651,19 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
     let r = cast[JitFn](codePtr)(addr flat[0], frameSizeF.cint)
     if r != exitPcF.int64:
       return initValue(-2'i64)
-    # Write the frame window back through the view.
+    # Write the frame window back through the view. Tagged
+    # content unroots first (bridge-packed refs/numerics are
+    # exact); raw slots decode by sampled kind (stability-checked
+    # at compile time for every exit point).
     for i in 0 ..< frameSizeF:
       let want = if i < kindsCopy.len: kindsCopy[i] else: tyAny.int32
-      args[i] = case want
-        of tyInt.int32: initValue(flat[i])
-        of tyBool.int32: Value(typeId: tyBool, boolVal: flat[i] != 0)
-        of tyFloat.int32: initValue(cast[float64](flat[i]))
-        of tyNil.int32: Value(typeId: tyNil)
-        else:
-          let (uv, uok) = jitTryUnroot(flat[i])
-          if uok: uv else: initValue(flat[i])
+      let (uv, uok) = jitTryUnroot(flat[i])
+      args[i] = if uok: uv
+        elif want == tyInt.int32: initValue(flat[i])
+        elif want == tyBool.int32:
+          Value(typeId: tyBool, boolVal: flat[i] != 0)
+        elif want == tyFloat.int32: initValue(cast[float64](flat[i]))
+        elif want == tyNil.int32: Value(typeId: tyNil)
+        else: initValue(flat[i])
     initValue(r)
 
