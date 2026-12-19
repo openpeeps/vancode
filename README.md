@@ -206,12 +206,14 @@ What differs:
 - **Bytecode is backend-specific** (register dumps show `r*` opcodes);
   chunks are not interchangeable between backends, and injected
   Voodoo branches must use the active backend's operand conventions.
-- **JIT coverage is not identical yet.** The stack frontend keeps its
-  trace JIT and optimisation ladder; the register frontend is
-  whole-proc (call-threshold + hot-loop back-edge promotion) with
-  bail-to-interpreter for shapes it cannot prove (try/catch,
-  coroutines, indirect calls — the same shapes the stack frontend
-  declines).
+- **JIT coverage is close but not identical.** Both frontends share
+  the emitter and bridges; the stack frontend keeps its trace
+  fragment shapes (diamonds, calls) and optimisation ladder, while
+  the register frontend compiles whole procs (call-threshold,
+  direct self-calls with tail-loop conversion) plus validated
+  straight-line loop fragments with guarded side exits. Shapes
+  neither frontend proves (try/catch, coroutines, indirect calls)
+  bail to the interpreter in both modes.
 - **Performance:** on arithmetic/control-heavy loops the register
   interpreter measured ~3.5x the stack interpreter with JIT off
   (`tests/bench_backends.nim`); the JIT remains the larger win where
