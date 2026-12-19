@@ -10,6 +10,7 @@
 # `vmJitNimEmitCase` branch emits it, so a proc using it JITs.
 
 import unittest
+import std/[options, tables, strutils]
 import pkg/voodoo/extensibles
 
 block extendVancode:
@@ -72,7 +73,8 @@ when defined(features.vancode.registerVm) and defined(vancodeJitNim):
       naddI(jit.a)
       npopL(jit.a, cached.regDst(pc))
 
-import ../src/vancode/interpreter/[chunk, value, vm]
+import ../src/vancode/interpreter/[chunk, value, vm, sym]
+import ../src/vancode/interpreter/stdlib/[syslib, utils]
 when defined(features.vancode.registerVm):
   import ../src/vancode/interpreter/jit/jit
 
@@ -127,5 +129,63 @@ suite "custom opcode via voodoo anchors":
       check machine.interpret(scr, main).intVal == 42
       check machine.interpret(scr, main).intVal == 42
       check p.jitForeign != nil
+    else:
+      skip()
+
+  test "custom opcode in hot loop fragments via trace anchor":
+    when defined(features.vancode.registerVm) and defined(vancodeJitNim):
+      # Main-chunk loop: sum += Sum3(1, 2, 3) x100 = 600. The loop
+      # fragment compiles through vmJitNimTraceEmitCase (the derived
+      # trace emitter), proving host branches fire in fragments.
+      var cap = -1'i64
+      var main = newChunk("custfrag")
+      let scr = newScript(main)
+      let mdl = newModule("custfrag", some("custfrag"))
+      mdl.initSystemTypes()
+      scr.initSystemOps(mdl)
+      scr.addProc(mdl, "capI",
+        @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = cap = a[0].intVal)
+      var capIId = -1
+      for i, p in scr.procs:
+        if p.name.toLowerAscii == "capi": capIId = i
+      check capIId >= 0
+      # R0=sum, R1=i, R2=100, R3=tmp, R4=cond, R10..R12 = 1/2/3.
+      main.emit(opcRLoadI); main.emit(10'u16); main.emit(1'i64)
+      main.emit(opcRLoadI); main.emit(11'u16); main.emit(2'i64)
+      main.emit(opcRLoadI); main.emit(12'u16); main.emit(3'i64)
+      main.emit(opcRLoadI); main.emit(0'u16); main.emit(0'i64)
+      main.emit(opcRLoadI); main.emit(1'u16); main.emit(0'i64)
+      main.emit(opcRLoadI); main.emit(2'u16); main.emit(100'i64)
+      let loopTop = main.code.len
+      main.emit(opcRLessI); main.emit(4'u16); main.emit(1'u16)
+      main.emit(2'u16)
+      main.emit(opcRJumpIfFalse); main.emit(4'u16)
+      let exitHole = main.emitHole(2)
+      main.emit(opcSum3); main.emit(3'u16); main.emit(10'u16)
+      main.emit(11'u16); main.emit(12'u16)
+      main.emit(opcRAddI); main.emit(0'u16); main.emit(0'u16)
+      main.emit(3'u16)
+      main.emit(opcRInc); main.emit(1'u16)
+      main.emit(opcRJumpBack)
+      main.emit(uint16(main.code.len - loopTop - 1))
+      main.fillHole(exitHole, uint16(main.code.len - exitHole + 1))
+      main.emit(opcRMove); main.emit(1'u16); main.emit(0'u16)
+      main.emit(opcRCallD); main.emit(2'u16); main.emit(1'u16)
+      main.emit(1'u8)
+      main.emit(main.getString("custfrag"))
+      main.emit(capIId.uint16)
+      main.emit(opcRHalt); main.emit(1'u16)
+      let prefs = VMPreferences(enableHotCodeDetection: true,
+        hotProcThreshold: 100000, hotLoopThreshold: 50)
+      let machine = newVirtualMachine(prefs)
+      machine.installJit()
+      discard machine.interpret(scr, main)
+      check cap == 600
+      var ranNative = false
+      for frag in machine.loopFragments.values:
+        if frag.fn != nil and not frag.failed:
+          ranNative = true
+      check ranNative
     else:
       skip()
