@@ -134,15 +134,16 @@ type
       ## Resume-site result register in the resumer frame (-1 = none).
 
   LoopFragment* = object
-    ## A validated straight-line loop fragment: pcs
-    ## topPc..backPc executed in order, one forward conditional
-    ## exit to exitPc, JumpBack at backPc returning to topPc.
-    ## `kinds` samples each frame slot's TypeId at loop top on the
-    ## recorded lap (the entry guard for later compilation).
+    ## A validated loop fragment: pcs topPc..backPc with internal
+    ## forward jumps, inner back-edges (nested loops), and one or
+    ## more exits past the back-edge (conditionals or breaks);
+    ## JumpBack at backPc returns to topPc. The compiled closure
+    ## returns the exit pc it took. `kinds` samples each frame
+    ## slot's TypeId at loop top on the recorded lap (the entry
+    ## guard for later compilation).
     topPc*: int
     backPc*: int
-    exitPc*: int
-    exitIsTrue*: bool
+    exitPcs*: seq[int]
     frameSize*: int
     kinds*: seq[int32]
     fn*: ForeignProc
@@ -1566,9 +1567,10 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
 
     # Fragment recording: at an armed loop top, validate the
     # static pc range and sample slot kinds. Valid shapes:
-    # internal forward jumps only (diamonds included), exactly
-    # one exit target past the back-edge from a conditional,
-    # no inner back-edges, no calls-indirect/returns/try/coroutines.
+    # internal forward jumps and inner back-edges (nested loops,
+    # diamonds), one or more exit targets past the back-edge
+    # (conditionals or unconditional breaks), no conditional
+    # back-edges, no calls-indirect/returns/try/coroutines.
     if recPendingTop >= 0 and pcIdx == recPendingTop and
        currentChunk != nil and
        cast[int](currentChunk) == recPendingChunk and
@@ -1577,8 +1579,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
       let recBack = recPendingBack
       let recKey = (recPendingChunk, recTop)
       var fit = recBack > recTop and recBack < co.opcodes.len
-      var exitPc = -1
-      var exitIsTrue = false
+      var exitPcs: seq[int] = @[]
       if fit:
         for q in recTop .. recBack:
           let qoc = co.opcodes[q]
@@ -1586,22 +1587,26 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           of opcRJumpIfTrue, opcRJumpIfFalse:
             let t = co.jumpTargets[q]
             if t > recBack:
-              if exitPc < 0:
-                exitPc = t
-                exitIsTrue = qoc == opcRJumpIfTrue
-              elif exitPc != t:
-                fit = false
-                break
+              if t notin exitPcs:
+                exitPcs.add(t)
             elif t <= q or t < recTop:
               fit = false
               break
           of opcRJump:
             let t = co.jumpTargets[q]
-            if t <= q or t > recBack or t < recTop:
+            if t > recBack:
+              if t notin exitPcs:
+                exitPcs.add(t)
+            elif t == q or t < recTop:
               fit = false
               break
           of opcRJumpBack:
-            if q != recBack or co.jumpTargets[q] != recTop:
+            let t = co.jumpTargets[q]
+            if q == recBack:
+              if t != recTop:
+                fit = false
+                break
+            elif t < recTop or t >= q:
               fit = false
               break
           of opcRCallI, opcRReturnVal, opcRReturnVoid, opcRHalt,
@@ -1612,14 +1617,14 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           else:
             discard
       recPendingTop = -1
-      if fit and exitPc > recBack:
+      if fit and exitPcs.len > 0:
         var kinds = newSeq[int32](co.frameSize)
         for ri in 0 ..< co.frameSize:
           let rv = regs[frameBase + ri]
           kinds[ri] = if rv == nil: tyNil.int32 else: rv.typeId.int32
         vm.loopFragments[recKey] =
-          LoopFragment(topPc: recTop, backPc: recBack, exitPc: exitPc,
-            exitIsTrue: exitIsTrue, frameSize: co.frameSize, kinds: kinds)
+          LoopFragment(topPc: recTop, backPc: recBack, exitPcs: exitPcs,
+            frameSize: co.frameSize, kinds: kinds)
         if recTop notin co.fragTops:
           co.fragTops.add(recTop)
       else:

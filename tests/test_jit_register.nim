@@ -533,7 +533,7 @@ else:
       var found = false
       var ranNative = false
       for frag in machine.loopFragments.values:
-        if frag.topPc < frag.backPc and frag.exitPc > frag.backPc and
+        if frag.topPc < frag.backPc and frag.exitPcs.len >= 1 and
            frag.kinds.len == frag.frameSize and frag.frameSize > 0:
           found = true
         if frag.fn != nil and not frag.failed:
@@ -676,6 +676,70 @@ else:
       discard e.runJit(prog)
       check caps == @[2550'i64, 2550'i64]
       check findJitForeign(e.script, "sumevens")
+
+    test "nested loop fragments with inner back-edge":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+      # s = (1+..+10) * (1+..+10) = 3025; inner while inside outer.
+      let inner = newTree(nkWhile,
+        newTree(nkInfix, newIdent("<="), newIdent("j"), newIntLit(10)),
+        newTree(nkBlock,
+          newTree(nkInfix, newIdent("="), newIdent("s"),
+            newTree(nkInfix, newIdent("+"), newIdent("s"),
+              newTree(nkInfix, newIdent("*"), newIdent("i"),
+                newIdent("j")))),
+          newTree(nkInfix, newIdent("="), newIdent("j"),
+            newTree(nkInfix, newIdent("+"), newIdent("j"), newIntLit(1)))))
+      let prog: seq[Node] = @[
+        mkVar("s", "int", newIntLit(0)),
+        mkVar("i", "int", newIntLit(1)),
+        newTree(nkWhile,
+          newTree(nkInfix, newIdent("<="), newIdent("i"), newIntLit(10)),
+          newTree(nkBlock,
+            mkVar("j", "int", newIntLit(1)),
+            inner,
+            newTree(nkInfix, newIdent("="), newIdent("i"),
+              newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))),
+        capCall("cap", newIdent("s"))]
+      let (_, machine) = e.runJitLoop(prog)
+      check caps == @[3025'i64]
+      check machine.loopFragments.len >= 1
+      var ranNative = false
+      for frag in machine.loopFragments.values:
+        if frag.fn != nil and not frag.failed:
+          ranNative = true
+      check ranNative
+
+    test "break-exit loop fragments via jump stub":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+      # s = 1+..+79 = 3160; exits via break (Jump), not the
+      # condition (break past the 50-lap recording threshold).
+      let brkIf = newTree(nkIf,
+        newTree(nkInfix, newIdent("=="), newIdent("i"), newIntLit(80)),
+        newTree(nkBlock, newNode(nkBreak)))
+      let prog: seq[Node] = @[
+        mkVar("s", "int", newIntLit(0)),
+        mkVar("i", "int", newIntLit(1)),
+        newTree(nkWhile,
+          newTree(nkInfix, newIdent("<="), newIdent("i"), newIntLit(100)),
+          newTree(nkBlock, brkIf,
+            newTree(nkInfix, newIdent("="), newIdent("s"),
+              newTree(nkInfix, newIdent("+"), newIdent("s"), newIdent("i"))),
+            newTree(nkInfix, newIdent("="), newIdent("i"),
+              newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))),
+        capCall("cap", newIdent("s"))]
+      let (_, machine) = e.runJitLoop(prog)
+      check caps == @[3160'i64]
+      var ranNative = false
+      for frag in machine.loopFragments.values:
+        if frag.fn != nil and not frag.failed:
+          ranNative = true
+      check ranNative
 
     test "compileProc API compiles directly":
       let e = newEnv()

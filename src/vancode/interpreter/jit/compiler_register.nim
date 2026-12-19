@@ -136,6 +136,13 @@ proc transferKinds(oc: Opcode, cached: CachedOps, pc: int,
   of opcRCallD:
     if callTarget != nil and callTarget.hasResult:
       st.setKind(dst(), resultKindOf(callTarget))
+  # Core ops with no register write (StoreG/Set* only read their
+  # dst slot): degrading it to Unknown here would poison
+  # loop-carried slots at back-edge merges.
+  of opcRStoreG, opcRSetF, opcRSetI, opcRSetJ, opcRJump, opcRJumpBack,
+     opcRJumpIfTrue, opcRJumpIfFalse, opcRReturnVal, opcRReturnVoid,
+     opcRHalt, opcRNoop, opcRTryBegin, opcRTryEnd, opcRThrow:
+    discard
   else:
     # Host-defined (admitted) opcode: result kind unknown. The
     # packing convention puts dst in `arg1` low bits (see
@@ -1181,12 +1188,17 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
   ## recording); anything else here is a hard nil.
   let frag = cast[ptr LoopFragment](fragPtr)[]
   if frag.topPc < 0 or frag.backPc < frag.topPc or
-     frag.exitPc <= frag.backPc:
+     frag.exitPcs.len == 0:
     return nil
+  for ep in frag.exitPcs:
+    if ep <= frag.backPc:
+      return nil
   let cached = vm.getCachedOps(chunk)
   if cached == nil: return nil
   let n = cached.opcodes.len
-  if frag.backPc >= n or frag.exitPc >= n: return nil
+  if frag.backPc >= n: return nil
+  for ep in frag.exitPcs:
+    if ep >= n: return nil
   let frameSize = frag.frameSize
   if frameSize <= 0: return nil
   var allocFrameSize = frameSize
@@ -1201,11 +1213,17 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
     if not jitRegAdmitted(oc): return nil
     if oc == opcRJump:
       let t = cached.jumpTargets[pc]
-      if t <= pc or t > frag.backPc: return nil
+      if t == pc or t < frag.topPc: return nil
+      if t > frag.backPc and t notin frag.exitPcs: return nil
     if oc in {opcRJumpIfTrue, opcRJumpIfFalse}:
       let t = cached.jumpTargets[pc]
-      if t <= pc or (t > frag.backPc and t != frag.exitPc): return nil
-    if oc == opcRJumpBack and pc != frag.backPc: return nil
+      if t <= pc: return nil
+      if t > frag.backPc and t notin frag.exitPcs: return nil
+    if oc == opcRJumpBack:
+      let t = cached.jumpTargets[pc]
+      if pc == frag.backPc:
+        if t != frag.topPc: return nil
+      elif t < frag.topPc or t >= pc: return nil
     if oc == opcRCallD:
       let tp = resolveFragmentCall(vm, script, chunk, cached, pc)
       if tp == nil: return nil
@@ -1230,7 +1248,7 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
     of opcRJump:
       if tgt >= frag.topPc and tgt <= frag.backPc: result.add(tgt)
     of opcRJumpBack:
-      if tgt == frag.topPc: result.add(tgt)
+      if tgt >= frag.topPc and tgt <= frag.backPc: result.add(tgt)
     of opcRJumpIfTrue, opcRJumpIfFalse:
       if pc + 1 <= frag.backPc: result.add(pc + 1)
       if tgt >= frag.topPc and tgt <= frag.backPc: result.add(tgt)
@@ -1273,10 +1291,11 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
   let liveIn = fragLiveIn(cached, frameSize)
   for pc in frag.topPc .. frag.backPc:
     let oc = cached.opcodes[pc]
-    if oc in {opcRJumpIfTrue, opcRJumpIfFalse} and
-       cached.jumpTargets[pc] == frag.exitPc:
+    if (oc in {opcRJumpIfTrue, opcRJumpIfFalse} and
+        cached.jumpTargets[pc] in frag.exitPcs) or
+       (oc == opcRJump and cached.jumpTargets[pc] in frag.exitPcs):
       let st = inStates[pc]
-      let live = liveIn[frag.exitPc]
+      let live = liveIn[cached.jumpTargets[pc]]
       for i in 0 ..< frameSize:
         if i >= frag.kinds.len or not live[i]: continue
         let sampled = frag.kinds[i]
@@ -1307,14 +1326,19 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
     var inlSkipReturn = -1
     var labelFor = initTable[int, int]()
     labelFor[frag.topPc] = 0
-    var nextLbl = 2
+    var nextLbl = 1
     for q in frag.topPc .. frag.backPc:
       let qoc = cached.opcodes[q]
-      if qoc in {opcRJump, opcRJumpIfTrue, opcRJumpIfFalse}:
+      if qoc in {opcRJump, opcRJumpIfTrue, opcRJumpIfFalse,
+                 opcRJumpBack}:
         let t = cached.jumpTargets[q]
         if t >= frag.topPc and t <= frag.backPc and t notin labelFor:
           labelFor[t] = nextLbl
           inc nextLbl
+    var exitLblFor = initTable[int, int]()
+    for ep in frag.exitPcs:
+      exitLblFor[ep] = nextLbl
+      inc nextLbl
     proc labelOf(t: int): int =
       labelFor.getOrDefault(t, -1)
     nprologue(jit.a)
@@ -1719,19 +1743,23 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
           popReg(cached.regDst(pc))
         of opcRJump:
           flushCache()
-          let lblJ = labelOf(cached.jumpTargets[pc])
-          if lblJ < 0: bail()
-          if cached.jumpTargets[pc] <= pc: njumpBack(jit.a, lblJ)
-          else: njumpFwd(jit.a, lblJ)
+          let tgtJ = cached.jumpTargets[pc]
+          if tgtJ in exitLblFor:
+            njumpFwd(jit.a, exitLblFor[tgtJ])
+          else:
+            let lblJ = labelOf(tgtJ)
+            if lblJ < 0: bail()
+            if tgtJ <= pc: njumpBack(jit.a, lblJ)
+            else: njumpFwd(jit.a, lblJ)
         of opcRJumpBack:
           flushCache()
-          let lbl2 = 0
+          let lbl2 = labelOf(cached.jumpTargets[pc])
           if lbl2 < 0: bail()
           njumpBack(jit.a, lbl2)
         of opcRJumpIfFalse, opcRJumpIfTrue:
           flushCache()
           let tgtC = cached.jumpTargets[pc]
-          let lbl3 = if tgtC == frag.exitPc: 1 else: labelOf(tgtC)
+          let lbl3 = exitLblFor.getOrDefault(tgtC, labelOf(tgtC))
           if lbl3 < 0 or tgtC <= pc: bail()
           let condReg = cached.regDst(pc)
           pushReg(condReg)
@@ -1756,11 +1784,12 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
           # anything else bails to the interpreter.
           bail()
 
-    # Side-exit stub: the exit conditional jumps here with the
-    # condition consumed; report the exit pc and return.
-    ndefLabel(jit.a, 1)
-    npushI(jit.a, frag.exitPc)
-    nreturnVal(jit.a)
+    # Side-exit stubs: each exit edge jumps to its stub with any
+    # condition consumed; report that exit pc and return.
+    for ep in frag.exitPcs:
+      ndefLabel(jit.a, exitLblFor[ep])
+      npushI(jit.a, ep)
+      nreturnVal(jit.a)
   except RegBail as e:
     when defined(vancodeJitLog):
       stderr.writeLine "[jit-register] fragment bail ", e.msg
@@ -1782,7 +1811,7 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
   let kindsCopy = frag.kinds
   let frameSizeF = frameSize
   let allocFrameSizeF = allocFrameSize
-  let exitPcF = frag.exitPc
+  let exitPcsF = frag.exitPcs
   result = proc (args: StackView, argc: int): Value {.closure.} =
     # Entry guard + pack, by sampled kind per slot. The buffer is
     # allocFrameSizeF wide (fragment window + inline scratch);
@@ -1801,7 +1830,7 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
         else: jitRootValue(v)
     type JitFn = proc (flatArgs: ptr int64, argc: int): int64 {.cdecl.}
     let r = cast[JitFn](codePtr)(addr flat[0], frameSizeF.cint)
-    if r != exitPcF.int64:
+    if r.int notin exitPcsF:
       return initValue(-2'i64)
     # Write the frame window back through the view. Tagged
     # content unroots first (bridge-packed refs/numerics are
