@@ -207,17 +207,23 @@ What differs:
   chunks are not interchangeable between backends, and injected
   Voodoo branches must use the active backend's operand conventions.
 - **JIT coverage is close but not identical.** Both frontends share
-  the emitter and bridges; the stack frontend keeps its trace
-  fragment shapes (diamonds, calls) and optimisation ladder, while
-  the register frontend compiles whole procs (call-threshold,
-  direct self-calls with tail-loop conversion) plus validated
-  straight-line loop fragments with guarded side exits. Shapes
+  the emitter and bridges. The register frontend compiles whole
+  procs (call-threshold, hot-loop and whole-main promotion, direct
+  self-calls with tail-loop conversion, leaf inlining, guarded
+  float lanes, TOS-in-register operand cache) plus validated loop
+  fragments with guarded side exits (diamonds, calls, nested
+  loops, break and multiple exits). The stack frontend keeps its
+  provenance/versioning ladder (unguarded lanes on proven flows,
+  loop versioning for mixed-encoding loop-carried slots). Shapes
   neither frontend proves (try/catch, coroutines, indirect calls)
   bail to the interpreter in both modes.
 - **Performance:** on arithmetic/control-heavy loops the register
   interpreter measured ~3.5x the stack interpreter with JIT off
-  (`tests/bench_backends.nim`); the JIT remains the larger win where
-  it applies. Measure with your workload before choosing.
+  (`tests/bench_backends.nim`), and register-JIT measures at or
+  above stack-JIT on the bench workloads (sum loop, fib, float,
+  string build, array/object access, DynOp). The JIT remains the
+  larger win where it applies. Measure with your workload before
+  choosing.
 
 Tests: `clue test` (stack, default) and
 `clue test -d:features.vancode.registerVm` (register) both run the

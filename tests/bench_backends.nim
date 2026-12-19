@@ -148,6 +148,19 @@ when defined(vancodeJitNim):
       echo "register-jit sum=", acc2, " time=", cpuTime() - t1
     else:
       echo "stack-jit   sum=", acc2, " time=", cpuTime() - t1
+    # Direct jitForeign calls (no interpret/dispatch): isolates the
+    # publisher closure + native loop from interpreter entry cost.
+    var dargs = @[initValue(1000'i64)]
+    let jf = scr2.procs[pid2].jitForeign
+    doAssert jf(cast[StackView](addr dargs[0]), 1).intVal == 500500
+    let t2 = cpuTime()
+    var acc3 = 0'i64
+    for rep in 1..3000:
+      acc3 += jf(cast[StackView](addr dargs[0]), 1).intVal
+    when defined(features.vancode.registerVm):
+      echo "register-jit-direct sum=", acc3, " time=", cpuTime() - t2
+    else:
+      echo "stack-jit-direct    sum=", acc3, " time=", cpuTime() - t2
 
 # ---------------------------------------------------------------------------
 # Workload benches (AST-built procs, both dialects from codegen).
