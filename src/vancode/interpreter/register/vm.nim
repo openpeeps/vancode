@@ -36,18 +36,6 @@ import ../jit/trace_cache
 when defined(hayaVmWriteStackOps):
   import pkg/kapsis/interactive/prompts
 
-macro conditionalPlaceholder(id: static string, blockScope: static bool = true) =
-  if ExtendableProcBodies.contains(id):
-    result =
-      if blockScope:
-        nnkBlockStmt.newTree(
-          ident("VoodooInjectedSnippet_" & id),
-          ExtendableProcBodies[id]
-        )
-      else: ExtendableProcBodies[id]
-  else:
-    result = newStmtList()
-
 import ../vmutils
 export vmutils
 
@@ -92,12 +80,6 @@ injectHandles()
 
 proc newVm*(): Vm =
   result = RegisterVm(traceCache: newTraceCache())
-
-proc getHotProcCount*(vm: Vm, procName: string): int =
-  vm.hotProcCounts.getOrDefault(procName)
-
-proc getHotChunkCount*(vm: Vm, chunk: Chunk): int =
-  vm.hotCounts.getOrDefault($chunk)
 
 proc newVirtualMachine*(prefs: VMPreferences): Vm =
   ## Create a new VM instance with optional preferences. If preferences are not
@@ -283,42 +265,6 @@ proc `{}`[T](x: seq[T], i: int): ptr UncheckedArray[T] =
 proc `{}`[T](x: seq[T], i: BackwardsIndex): ptr UncheckedArray[T] =
   result = x{x.len - i.int}
 
-proc read[T](code: ptr UncheckedArray[uint8], offset: int): T =
-  result = cast[ptr T](code[offset].unsafeAddr)[]
-
-proc push(stack: var Stack, val: Value) =
-  let i = stack.len
-  stack.setLen(i + 1)
-  stack[i] = val
-  
-  # additional debug output for stack operations
-  when defined(hayaVmWriteStackOps):
-    display(span("push", fgCyan), span($stack))
-
-proc pop(stack: var Stack): Value =
-  # additional debug output for stack operations
-  when defined(hayaVmWriteStackOps):
-    display(span("pop", fgCyan), span($stack[^1]))
-
-  result = stack[^1]
-  stack.setLen(stack.len - 1)
-
-proc peek(stack: Stack): Value =
-  result = stack[^1]
-
-template inc[T](p: ptr UncheckedArray[T], offset = 1) =
-  p = cast[ptr UncheckedArray[T]](cast[int](p) + offset)
-
-template dec[T](p: ptr UncheckedArray[T], offset = 1) =
-  p = cast[ptr UncheckedArray[T]](cast[int](p) - offset)
-
-# Bit helpers
-template packFlags(a1, a2: ArgKind): int16 =
-  (ord(a1) or (ord(a2) shl 2)).int16
-
-template arg1Kind(f: int16): ArgKind = ArgKind((f and 0b11).int)
-template arg2Kind(f: int16): ArgKind = ArgKind(((f shr 2) and 0b11).int)
-
 #
 # Forward declarations
 #
@@ -332,157 +278,6 @@ proc parseChunk(currentChunk: Chunk): CachedOps
 #   of tyString: addr type_pointer
 #   of tyPointer: addr type_pointer
 #   else: addr type_void
-
-# Hot code detection
-proc markHot(vm: Vm, currentChunk: Chunk) =
-  if vm.preferences.enableHotCodeDetection and currentChunk != nil:
-    vm.hotCounts.mgetOrPut($currentChunk, 0).inc
-const
-  maxProfileSlots* = 32
-    ## Slots sampled per loop header (frame slice cap).
-  maxProfileEntries* = 1024
-    ## Table cap: pathological programs cannot grow profiles unboundedly.
-  profileStableThreshold* = 8
-    ## Consecutive matching laps/calls before a profile counts as stable.
-
-proc recordLoopKinds(vm: Vm, key: (Hash, int), stack: seq[Value],
-    base, count: int) =
-  ## Sample frame-slot kinds at a loop back-edge (Phase-1 profiling).
-  ## Interpreter-only, JIT-gated, zero effect on execution.
-  if not vm.preferences.enableHotCodeDetection:
-    return
-  if vm.loopKindProfiles.len >= maxProfileEntries and
-      not vm.loopKindProfiles.hasKey(key):
-    return
-  if base < 0 or count <= 0 or base + min(count, maxProfileSlots) > stack.len:
-    return
-  let n = min(count, maxProfileSlots)
-  var prof = vm.loopKindProfiles.getOrDefault(key)
-  # Compare without allocating: stable laps (the common case after
-  # warmup) must not burn a seq alloc per back-edge.
-  var same = prof.slots.len == n
-  if same:
-    for i in 0 ..< n:
-      let v = stack[base + i]
-      let k =
-        if v == nil: tyAny.int32
-        else:
-          case v.typeId
-          of tyInt: tyInt.int32
-          of tyBool: tyBool.int32
-          of tyFloat: tyFloat.int32
-          else: tyAny.int32
-      if k != prof.slots[i]:
-        same = false
-        break
-  if same:
-    prof.stableLaps.inc
-  else:
-    var kinds = newSeq[int32](n)
-    for i in 0 ..< n:
-      let v = stack[base + i]
-      kinds[i] =
-        if v == nil: tyAny.int32
-        else:
-          case v.typeId
-          of tyInt: tyInt.int32
-          of tyBool: tyBool.int32
-          of tyFloat: tyFloat.int32
-          else: tyAny.int32
-    prof.slots = kinds
-    prof.stableLaps = 1
-  prof.totalLaps.inc
-  when defined(vancodeJitLog):
-    if prof.stableLaps == profileStableThreshold:
-      stderr.writeLine("[jit] kinds stable loop=", key[1],
-        " kinds=", prof.slots)
-  vm.loopKindProfiles[key] = prof
-
-proc recordProcArgKinds(vm: Vm, p: Proc, stack: seq[Value]) =
-  ## Sample argument typeIds for one proc (Phase-1 profiling). Bounded:
-  ## only during the warmup window, frozen once the method compiler
-  ## takes over — exactly the sample Phase-3 entry guards need.
-  if not vm.preferences.enableHotCodeDetection:
-    return
-  if p == nil or p.kind != pkNative or p.paramCount <= 0:
-    return
-  if p.jitCallCount >= vm.preferences.hotProcThreshold * 2:
-    return
-  if stack.len < p.paramCount:
-    return
-  let key = cast[pointer](p)
-  if vm.procArgProfiles.len >= maxProfileEntries and
-      not vm.procArgProfiles.hasKey(key):
-    return
-  var kinds = newSeq[int32](p.paramCount)
-  for i in 0 ..< p.paramCount:
-    let v = stack[stack.len - p.paramCount + i]
-    kinds[i] =
-      if v == nil: tyAny.int32
-      else:
-        case v.typeId
-        of tyInt: tyInt.int32
-        of tyBool: tyBool.int32
-        of tyFloat: tyFloat.int32
-        else: tyAny.int32
-  let e = vm.procArgProfiles.getOrDefault(key)
-  if e.paramCount == p.paramCount and e.procId == p.procId and
-      e.name == p.name:
-    var upd = e
-    if upd.kinds == kinds:
-      upd.stable.inc
-    else:
-      upd.kinds = kinds
-      upd.stable = 1
-    when defined(vancodeJitLog):
-      if upd.stable == profileStableThreshold:
-        stderr.writeLine("[jit] kinds stable proc=", p.name,
-          " kinds=", kinds)
-    vm.procArgProfiles[key] = upd
-  else:
-    vm.procArgProfiles[key] = ProcArgProfile(procId: p.procId,
-      name: p.name, paramCount: p.paramCount, kinds: kinds, stable: 1)
-
-proc markHotProc(vm: Vm, theProc: Proc) =
-  # Only native procs can JIT-compile (threshold + queue below); foreign
-  # calls (e.g. `len` in a hot loop, millions of hits) skip the accounting
-  # table entirely instead of burning a string hash per call.
-  if vm.preferences.enableHotCodeDetection and theProc != nil and
-      theProc.kind == pkNative:
-    theProc.jitCallCount.inc
-    vm.hotProcCounts.mgetOrPut(theProc.name, 0).inc
-    if theProc.jitCallCount == vm.preferences.hotProcThreshold:
-      if vm.jit.queueCompile != nil:
-        vm.jit.queueCompile(cast[pointer](theProc))
-      elif vm.jit.getForeign != nil:
-        let jitFn = vm.jit.getForeign(cast[pointer](theProc))
-        if jitFn != nil:
-          theProc.jitForeign = jitFn
-
-var globalHotChunkCounts {.global.}: Table[string, int]
-  ## Process-wide main-chunk run counts, keyed by chunk file path. Per-VM
-  ## `hotCounts` cannot observe watch-mode recompiles: each save builds a
-  ## fresh Chunk (new id) on a fresh VM, so a per-VM counter never passes 1.
-  ## The file path is stable across saves of the same entry.
-
-proc hotChunkKey(c: Chunk): string =
-  if c == nil: return ""
-  if c.file.len > 0: return c.file
-  $c
-
-proc markHotChunkGlobal(c: Chunk) =
-  ## Record one interpreted run of the main chunk `c` in the process table.
-  if c == nil: return
-  globalHotChunkCounts.mgetOrPut(hotChunkKey(c), 0).inc
-
-proc getGlobalHotChunkCount*(c: Chunk): int =
-  ## How many times the entry behind `c` has run in this process.
-  if c == nil: return 0
-  globalHotChunkCounts.getOrDefault(hotChunkKey(c))
-
-proc resetGlobalHotChunkCounts*() =
-  ## Clear the process-wide run counts (test isolation).
-  globalHotChunkCounts.clear()
 
 template regDst*(co: CachedOps, i: int): int =
   ## First packed register (dst / src / sole operand) of instruction `i`.
@@ -793,147 +588,11 @@ proc parseChunk(currentChunk: Chunk): CachedOps =
     frameSize: frameSize
   )
 
-#
-# Cache layer uses new parse
-#
-proc getStableProcArgKinds*(vm: Vm, p: Proc): seq[int32] =
-  ## Phase-1 observed argument kinds for `p`, but only once the sample is
-  ## stable (>= `profileStableThreshold` consecutive identical calls) and
-  ## the (procId, name, paramCount) triple still matches — the same
-  ## validation as `procParamKinds`, since ids are not unique across
-  ## modules or VM generations. Empty = no trustworthy sample.
-  if vm == nil or p == nil: return @[]
-  let e = vm.procArgProfiles.getOrDefault(cast[pointer](p))
-  if e.kinds.len == p.paramCount and e.procId == p.procId and
-      e.name == p.name and e.stable >= profileStableThreshold:
-    result = e.kinds
-  else:
-    result = @[]
-
-proc procGuardKinds*(vm: Vm, p: Proc): seq[int32] =
-  ## Entry-guard kinds for a method-compiled proc (Phase 3, used by the
-  ## D2c provenance proof): declared numeric kinds as-is, plus `tyInt`
-  ## for a declared-`any` parameter whose Phase-1 sample is a stable
-  ## int. Everything else stays `tyAny` (unguarded: the callee sees the
-  ## open convention). Guards are enforced before any native code runs
-  ## (bridge slot check / closure Value check), so a guarded param is
-  ## always raw at native entry — the fact provenance relies on.
-  result = newSeq[int32](max(p.paramCount, 0))
-  if p == nil: return
-  let declared = getProcParamKinds(p)
-  for i in 0 ..< p.paramCount:
-    result[i] = if i < declared.len: declared[i] else: tyAny.int32
-  let obs = getStableProcArgKinds(vm, p)
-  for i in 0 ..< min(obs.len, p.paramCount):
-    if obs[i] == tyInt.int32 and result[i] == tyAny.int32:
-      result[i] = tyInt.int32
-
 proc getCachedOps*(vm: Vm, currentChunk: Chunk): CachedOps =
-  # let key = cast[pointer](currentChunk)
-  let hashed = hash(currentChunk)
-  if vm.opCache.contains(hashed):
-    when defined(hayaVmWriteStackOps):
-      display(span("cached_ops:", fgGreen), span("chunk=" & $currentChunk))
-    return vm.opCache[hashed] # already cached
-  result = parseChunk(currentChunk)
-  vm.opCache[hashed] = result
-
-#
-# Decoders
-#
-template getArg1Int*(co: CachedOps, i: int): int =
-  co.arg1[i].int
-
-template getArg1Float*(co: CachedOps, i: int): float64 =
-  cast[float64](co.arg1[i])
-
-template getArg1Str*(co: CachedOps, i: int, currentChunk: Chunk): string =
-  let id = co.arg1[i].uint16
-  if id < uint16(currentChunk.strings.len):
-    currentChunk.strings[id]
-  else:
-    raise newException(IndexDefect, "String index " & $id & " out of bounds for chunk " & $currentChunk)
-
-template pushConst(co: CachedOps, i: int, currentChunk: Chunk, stack: var Stack) =
-  let k = co.flags[i].arg1Kind
-  case k
-  of akInt:
-    stack.push(initValue(co.getArg1Int(i)))
-  of akFloat:
-    stack.push(initValue(co.getArg1Float(i)))
-  of akString:
-    stack.push(initValue(co.getArg1Str(i, currentChunk)))
-  else: discard
-  
-  # additional debug output for stack operations
-  when defined(hayaVmWriteStackOps):
-    echo "PushConst: opcode=", oc, " value=", stack[^1]
-
-proc prewarmScriptOpsRec(vm: Vm, s: Script, seen: var Table[Hash, bool]) =
-  # Recursively prewarm cached ops for all chunks
-  # in the script and its imports.
-  if s.isNil: return
-  let h = hash(s)
-  if seen.hasKey(h): return # already prewarmed this script (handles cycles in imports)
-  seen[h] = true
-
-  if not s.mainChunk.isNil:
-    vm.importedModules[s.mainChunk.file] = s
-    discard vm.getCachedOps(s.mainChunk)
-
-  for p in s.procs:
-    if p.kind == pkNative and not p.chunk.isNil:
-      discard vm.getCachedOps(p.chunk)
-
-  for modPath, modScript in s.scripts:
-    vm.importedModules[modPath] = modScript
-    vm.prewarmScriptOpsRec(modScript, seen)
+  getCachedOpsWith(vm, currentChunk, parseChunk)
 
 proc prewarmScriptOps*(vm: Vm, s: Script) =
-  ## Call this once after loading from persistent cache
-  ## (or after compile) to prewarm the VM's opcode cache
-  ## with all chunks in the script and its imports
-  var seen = initTable[Hash, bool]()
-  vm.prewarmScriptOpsRec(s, seen)
-
-proc throwDisplay*(v: Value): string =
-  ## Display for uncaught thrown values (JS-style): nil -> "undefined",
-  ## integral floats without decimals, error-like objects (`message`,
-  ## optional `name`) as `Name: message`, anything else a generic tag.
-  if v == nil:
-    return "undefined"
-  case v.typeId
-  of tyNil: "undefined"
-  of tyBool: $v.boolVal
-  of tyInt: $v.intVal
-  of tyFloat:
-    if v.floatVal != v.floatVal: "NaN"
-    elif v.floatVal == Inf: "Infinity"
-    elif v.floatVal == -Inf: "-Infinity"
-    elif v.floatVal == trunc(v.floatVal) and
-        abs(v.floatVal) < 9007199254740991.0: $v.floatVal.int64
-    else: $v.floatVal
-  of tyString:
-    strFlat(v)
-  of tyObjectStorage:
-    if v.objectVal == nil:
-      "[object Object]"
-    else:
-      var em = ""
-      var en = ""
-      for i, k in v.objectVal.keys.pairs:
-        if i < v.objectVal.fields.len:
-          let f = v.objectVal.fields[i].toValue()
-          let s =
-            if f != nil and f.typeId == tyString and f.stringVal != nil:
-              strFlat(f)
-            else: ""
-          if k == "message": em = s
-          elif k == "name": en = s
-      if em.len > 0 and en.len > 0: en & ": " & em
-      elif em.len > 0: em
-      else: "[object Object]"
-  else: "[object Object]"
+  prewarmScriptOpsWith(vm, s, parseChunk)
 
 proc formatVmTrace*(frames: seq[VmTraceFrame]): string =
   ## "  at name (file:ln:col)" lines for a captured trace (position
@@ -2031,22 +1690,4 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
   return Value(typeId: tyNil)
 
 proc stepCoroutine*(vm: Vm, coro: Coroutine): CoroutineResult =
-  if coro.state notin {csCreated, csSuspended}:
-    return CoroutineResult(kind: crErrored,
-      errorMsg: "stepCoroutine: coroutine is in invalid state " & $coro.state)
-  let startChunk =
-    if coro.state == csSuspended: coro.savedChunk
-    else: coro.callee.chunk
-  var r: Value
-  {.cast(gcsafe).}:
-    r = vm.interpret(coro.script, startChunk, stepping = coro)
-  case coro.state
-  of csSuspended:
-    CoroutineResult(kind: crYielded, yieldedValue: r)
-  of csCompleted:
-    CoroutineResult(kind: crCompleted, resultValue: r)
-  of csErrored:
-    CoroutineResult(kind: crErrored)
-  else:
-    CoroutineResult(kind: crErrored,
-      errorMsg: "stepCoroutine: unexpected final state " & $coro.state)
+  stepCoroutineWith(vm, coro, interpret)
