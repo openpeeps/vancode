@@ -452,6 +452,27 @@ proc allocBlock(gen: CodeGen, n: int): int =
   for j in i..<i + n:
     gen.regUsed[j] = true
 
+proc allocBlockTop(gen: CodeGen, n: int): int =
+  ## Allocate `n` consecutive registers ABOVE every live slot
+  ## (call/resume argument blocks). Unlike `allocBlock`, this
+  ## never reuses a hole below a live temp: the callee frame
+  ## window starts at the arg block and extends upward by the
+  ## callee's frame size (unknown at this call site), so any
+  ## live caller temp in that span would be overwritten.
+  if n <= 0:
+    result = gen.regBase()
+    return
+  var highest = gen.regBase() - 1
+  for i in countdown(gen.regUsed.len - 1, gen.regBase()):
+    if gen.regUsed[i]:
+      highest = i
+      break
+  result = highest + 1
+  if result + n > gen.regUsed.len:
+    gen.regUsed.setLen(result + n)
+  for j in result ..< result + n:
+    gen.regUsed[j] = true
+
 proc freeTemp(gen: CodeGen, r: int) =
   ## Release a temp register for reuse (locals are never freed).
   if r >= 0 and r < gen.regUsed.len and r >= gen.regBase():
@@ -1507,7 +1528,7 @@ proc callProc*(procSym: Sym, argTypes: seq[Sym],
     # full parameter list (defaults fill the tail slots below).
     let params = theProc.procParams
     let totalArgs = max(callArgs.len, params.len)
-    let argBase = gen.allocBlock(totalArgs)
+    let argBase = gen.allocBlockTop(totalArgs)
     for i in 0..<callArgs.len:
       gen.emitMove(argBase + i, callArgs[i])
       if i < callTemps.len and callTemps[i]:
@@ -2319,7 +2340,7 @@ proc genCoroResume*(node: Node): Sym {.codegen.} =
     gen.clearExpr()
   let coroType = gen.genExpr(node[1])
   let coroOp = gen.takeExpr()
-  let argBase = gen.allocBlock(argRegs.len)
+  let argBase = gen.allocBlockTop(argRegs.len)
   for i in 0..<argRegs.len:
     gen.emitMove(argBase + i, argRegs[i])
     if argTemps[i]:
@@ -2437,7 +2458,7 @@ proc call*(node: Node): Sym {.codegen.} =
         if varTarget != nil and varTarget.kind == skProc:
           targetParams = varTarget.procParams
           totalArgc = max(totalArgc, targetParams.len)
-        let argBase = gen.allocBlock(totalArgc)
+        let argBase = gen.allocBlockTop(totalArgc)
         for i in 0..<callRegs.len:
           gen.emitMove(argBase + i, callRegs[i])
           if callTemps[i]:
@@ -2557,7 +2578,7 @@ proc call*(node: Node): Sym {.codegen.} =
             if probeTarget != nil and probeTarget.kind == skProc:
               targetParams = probeTarget.procParams
               totalArgc = max(totalArgc, targetParams.len)
-            let argBase = gen.allocBlock(totalArgc)
+            let argBase = gen.allocBlockTop(totalArgc)
             for i in 0..<callRegs.len:
               gen.emitMove(argBase + i, callRegs[i])
               if callTemps[i]:
@@ -3191,7 +3212,7 @@ proc genGetField*(node: Node): Sym {.codegen.} =
         if mTarget != nil and mTarget.kind == skProc:
           targetParams = mTarget.procParams
           totalArgc = max(totalArgc, targetParams.len)
-        let argBase = gen.allocBlock(totalArgc)
+        let argBase = gen.allocBlockTop(totalArgc)
         for i in 0..<callRegs.len:
           gen.emitMove(argBase + i, callRegs[i])
           if callTemps[i]:

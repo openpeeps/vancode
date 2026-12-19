@@ -275,6 +275,29 @@ else:
           newTree(nkCall, newIdent("count"), newIntLit(5000), newIntLit(0)))])
       check cap == 5000
 
+    test "nested call operands survive sibling calls (fib)":
+      # Regression: call arg blocks allocated in a hole below the
+      # left operand's temp let the callee frame overwrite it.
+      let e = newEnv()
+      let formal = mkFormal("int", [("n", "int")])
+      let body = newTree(nkBlock,
+        newTree(nkIf,
+          newTree(nkInfix, newIdent("<"), newIdent("n"), newIntLit(2)),
+          newTree(nkBlock, newTree(nkReturn, newIdent("n"))),
+          newTree(nkBlock, newTree(nkReturn,
+            newTree(nkInfix, newIdent("+"),
+              newTree(nkCall, newIdent("fib"),
+                newTree(nkInfix, newIdent("-"), newIdent("n"), newIntLit(1))),
+              newTree(nkCall, newIdent("fib"),
+                newTree(nkInfix, newIdent("-"), newIdent("n"), newIntLit(2))))))))
+      var cap = -1'i64
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = cap = a[0].intVal)
+      discard e.run(@[mkProcNode("fib", "int", formal, body),
+        newTree(nkCall, newIdent("cap"),
+          newTree(nkCall, newIdent("fib"), newIntLit(15)))])
+      check cap == 610
+
     test "array index mutation and object field mutation":
       let e = newEnv()
       var caps: seq[int64] = @[]
