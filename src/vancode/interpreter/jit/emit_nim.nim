@@ -4899,6 +4899,36 @@ proc ntosInv*(a: var Assembler) =
       cmp x9, 0
       cset w9, eq
 
+proc ntosJumpFwdT*(a: var Assembler, target: int) =
+  ## Jump-if-true on the TOS register (rax/x9) directly: no stack
+  ## pop/pushback. The TOS value stays in the register on both
+  ## paths (callers treat the condition as consumed).
+  let lbl = "L" & $target
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      test rax, rax
+      jnz fwd(lbl)
+  else:
+    dynasm a:
+      arch aarch64
+      cmp x9, 0
+      b.ne fwd(lbl)
+
+proc ntosJumpFwdF*(a: var Assembler, target: int) =
+  ## Jump-if-false on the TOS register (see `ntosJumpFwdT`).
+  let lbl = "L" & $target
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      test rax, rax
+      jz fwd(lbl)
+  else:
+    dynasm a:
+      arch aarch64
+      cmp x9, 0
+      b.eq fwd(lbl)
+
 proc nlaneDropPush*(a: var Assembler, dropTwoSlots: bool) =
   ## Lane epilogue helper (B2, ARM64 only): drop one or two 16-byte
   ## operand slots, then push x9. Literals only — a variable SP
