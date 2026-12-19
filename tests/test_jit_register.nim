@@ -603,6 +603,41 @@ else:
           ranNative = true
       check ranNative
 
+    test "tiny leaf callee inlines into compiled caller":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+      let leafBody = newTree(nkBlock,
+        newTree(nkReturn,
+          newTree(nkInfix, newIdent("=="),
+            newTree(nkInfix, newIdent("%"), newIdent("n"), newIntLit(2)),
+            newIntLit(0))))
+      let body = newTree(nkBlock,
+        mkVar("s", "int", newIntLit(0)),
+        mkVar("i", "int", newIntLit(1)),
+        newTree(nkWhile,
+          newTree(nkInfix, newIdent("<="), newIdent("i"), newIntLit(100)),
+          newTree(nkBlock,
+            newTree(nkIf,
+              newTree(nkCall, newIdent("isEven"), newIdent("i")),
+              newTree(nkBlock,
+                newTree(nkInfix, newIdent("="), newIdent("s"),
+                  newTree(nkInfix, newIdent("+"), newIdent("s"),
+                    newIdent("i"))))),
+            newTree(nkInfix, newIdent("="), newIdent("i"),
+              newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))),
+        newTree(nkReturn, newIdent("s")))
+      let prog: seq[Node] = @[
+        mkProcNode("isEven", "bool", mkFormal("bool", [("n", "int")]),
+          leafBody),
+        mkProcNode("sumEvens", "int", mkFormal("int", []), body),
+        capCall("cap", newTree(nkCall, newIdent("sumEvens"))),
+        capCall("cap", newTree(nkCall, newIdent("sumEvens")))]
+      discard e.runJit(prog)
+      check caps == @[2550'i64, 2550'i64]
+      check findJitForeign(e.script, "sumevens")
+
     test "compileProc API compiles directly":
       let e = newEnv()
       var caps: seq[int64] = @[]
