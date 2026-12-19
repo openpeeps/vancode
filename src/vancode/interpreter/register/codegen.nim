@@ -26,7 +26,6 @@ import std/[macros, options, os, hashes,
 import ../[ast, chunk, errors, sym, value, resolver, policy, manager]
 import pkg/voodoo/extensibles
 
-var globalTypeCounter* {.global.}: int = 0
 
 import ../codegenutils
 export codegenutils
@@ -40,95 +39,381 @@ type
     ## fields (same precedent as CachedOps.arg3). The subtype
     ## marks the backend-exact type from `initCompiler`.
 
-var codegenCache* = CodeGenCache()
-var vanCodeStmtNodeKinds*: seq[NodeKind] = @[nkFor, nkWhile, nkIf, nkBlock]
 
-var classInterfaceMembers* = initTable[string, OrderedTable[string, Sym]]()
+# forward declarations
+#
+# forward declarations
+#
+proc instantiate(gen: CodeGen, sym: Sym, args: seq[Sym],
+                 errorNode: Node): Sym
 
-proc registerMember*(typeName, fieldName: string, fieldSym: Sym) =
-  if not classInterfaceMembers.hasKey(typeName):
-    classInterfaceMembers[typeName] = initOrderedTable[string, Sym]()
-  classInterfaceMembers[typeName][fieldName] = fieldSym
+proc call*(gen: CodeGen, node: Node): Sym 
 
-proc hasMember*(typeName, fieldName: string): bool =
-  classInterfaceMembers.hasKey(typeName) and classInterfaceMembers[typeName].hasKey(fieldName)
+proc collectGenericParams*(gen: CodeGen, genericParams: Node): Option[seq[Sym]] 
 
-proc getMember*(typeName, fieldName: string): Sym =
-  if hasMember(typeName, fieldName):
-    result = classInterfaceMembers[typeName][fieldName]
+proc collectParams*(gen: CodeGen, formalParams: Node,
+              genericParams: Option[seq[Sym]] = none(seq[Sym])): seq[ProcParam] 
 
-proc count*(gen: CodeGen): uint =
-  ## Get the current value of the codegen's counter, and increment it.
-  result = gen.counter
-  inc(gen.counter)
+proc freshAwaitName*(prefix: string): Node
 
-proc error*(node: Node, msg: string) =
-  ## Raise a compile error on the given node.
-  raise (ref CodeGenError)(
-          # file: node.file,
-          ln: node.ln,
-          col: node.col,
-          msg: ErrorFmt % ["", $node.ln, $node.col, msg]
-        )
+proc funcLookup*(gen: CodeGen, id: string): Sym
 
-template checkTypes*(gen: CodeGen): bool =
-  ## Gradual-typing gate: true when static type errors must raise.
-  ## In mixed builds (`-d:features.vancode.gradualTypes`) this reads the
-  ## per-generator `strictTypes` switch; in typed-only builds the
-  ## field doesn't exist and this folds to constant `true`, so
-  ## other languages pay nothing for the untyped path.
-  when defined(features.vancode.gradualTypes):
-    gen.strictTypes
+proc popScope(gen: CodeGen)
+
+proc pushVar(gen: CodeGen, sym: Sym)
+
+proc splitAwaitOperand*(gen: CodeGen, operand: Node): tuple[coro: Node, args: seq[Node]]
+
+proc declareVar*(gen: CodeGen, name: Node, kind: SymKind,
+              ty: Sym, isMagic = false, varExport = false): Sym {.discardable.}
+
+proc pushDefault(gen: CodeGen, ty: Sym)
+
+proc popVar(gen: CodeGen, name: Node)
+
+proc lookup(gen: CodeGen, symName: Node, quiet = false): Sym
+
+proc lookup(gen: CodeGen, symName: Node, quiet = false): Sym =
+  # Look up the symbol with the given ``name``. If ``quiet`` is true,
+  # an error will not be raised on undefined reference
+  var name: Node
+  case symName.kind
+  of nkIdent:
+    name = symName     # regular ident
+  of nkCall:
+    name = symName[0]  # function call
+  of nkDot:
+    # `alias.Type` names a type from an aliased import, which the bare-name
+    # path below cannot reach.
+    let qualified = gen.lookupQualifiedType(symName)
+    if qualified != nil:
+      return qualified
+    name = unwrapBaseIdent(symName)
+  of nkVarTy:
+    name = symName.varType
+  of nkIndex:
+    if symName[0].kind == nkIndex:
+      # Left-nested application `f[a][b]`: resolve the inner first, then
+      # apply the outer args when the result is still generic. No
+      # frontend produces this shape today (nesting associates right),
+      # so this is a backstop for hand-built ASTs, not a tested path.
+      let inner = gen.lookup(symName[0], quiet)
+      if inner == nil or not inner.isGeneric:
+        return inner
+      var genericParams: seq[Sym]
+      for param in symName[1..^1]:
+        genericParams.add(gen.lookup(param))
+      return gen.instantiate(inner, genericParams, errorNode = symName)
+    name = symName[0]  # generic instantiation
+  of nkBracket:
+    name = unwrapBaseIdent(symName)
+  else: discard
+  
+  if name == nil or name.kind != nkIdent:
+    # invalid symbol name
+    symName.error(ErrInvalidSymName % symName.render)
+
+  let id = gen.normName(name.ident)
+
+  # A bare name that only the imports could satisfy, and where two imports
+  # disagree about it, is an error rather than a coin flip. This is caught
+  # before `typeLookup` so the local-declaration path stays unaffected: a file
+  # that declares `Veg` itself still resolves to its own `Veg` even when the
+  # name is also visible from an import.
+  if not gen.hasOwnType(id):
+    let candidates = gen.module.importedTypesCandidates(id)
+    # Distinct symbols only: the same module reached through two layers is not
+    # ambiguous.
+    var distinctSyms: seq[Sym]
+    for layer in candidates:
+      let sym = layer.types[id]
+      if sym notin distinctSyms:
+        distinctSyms.add(sym)
+    if distinctSyms.len > 1:
+      # dedup by hand: the same module can be reachable through more than one
+      # layer, and listing a file twice reads like two separate declarations.
+      var seenPaths: seq[string]
+      for layer in candidates:
+        if layer.path notin seenPaths:
+          seenPaths.add(layer.path)
+      name.error(ErrAmbiguousType % [id, seenPaths.join(", ")])
+
+  # try find the symbol in the types table
+  result = gen.typeLookup(id)
+  
+  # try find the symbol in the variables table
+  if result == nil: result = gen.varLookup(id)
+
+  # try find the symbol in the functions table
+  if result == nil:
+    result = gen.funcLookup(id)
+
+  if result == nil:
+    if not quiet:
+      when not defined(features.vancode.strictUndeclared):
+        if not gen.checkTypes:
+          # gradual mode: unknown names degrade to `any` so untyped
+          # languages can reference values the checker cannot see.
+          # JS-like frontends opt out with
+          # `-d:features.vancode.strictUndeclared` (undeclared reads
+          # and calls throw instead, like a ReferenceError).
+          let anySym = gen.module.sym"any"
+          if anySym != nil:
+            return anySym
+      name.error(ErrUndefinedReference % $name)
+      return
+
+  if symName.kind == nkIndex:
+    if result.isGeneric:
+      var genericParams: seq[Sym]
+      if symName.kind == nkIndex:
+        for param in symName[1..^1]:
+          genericParams.add(gen.lookup(param))
+      result = gen.instantiate(result, genericParams, errorNode = name)
+    else:
+      name.error(ErrNotGeneric % name.render)
+
+proc genScript*(program: Ast, includePath: Option[string], emitHalt: static bool = true) {.codegen.}
+
+proc genExpr*(node: Node, varUnwrap = true): Sym {.codegen.}
+
+proc genDynSetField(fieldName: string, value: Node): Sym {.codegen.}
+
+
+proc genDynOp*(node: Node): Sym {.codegen.}
+
+proc genPatOp*(node: Node): Sym {.codegen.}
+
+proc genBlock*(node: Node, isStmt: bool): Sym {.codegen.}
+
+proc genStmt*(node: Node) {.codegen.}
+
+proc genAwait*(node: Node): Sym {.codegen.} =
+  ## Generate code for an ``await`` expression.
+  ##
+  ## Drives the awaited coroutine to completion and evaluates to its return
+  ## value. Inside a coroutine, every intermediate ``yield`` of the awaited
+  ## coroutine is forwarded as a ``yield`` of the enclosing coroutine, which is
+  ## what makes streamed values pass through. Equivalent source:
+  ##
+  ##     let c = <coro>
+  ##     var v = resume(c)
+  ##     while status(c) != "csCompleted":
+  ##       yield v
+  ##       v = resume(c)
+  ##     v
+  ##
+  ## The loop is built as AST and run through the normal expression and
+  ## statement paths rather than emitted by hand, so `resume` and `status`
+  ## keep going through the compiler intrinsics that intercept them.
+  let
+    coroName = freshAwaitName("__await_coro")
+    valName = freshAwaitName("__await_val")
+  let operand = gen.splitAwaitOperand(node[0])
+
+  # let c = <coro>
+  let coroDefs = newNode(nkIdentDefs)
+  coroDefs.add(newTree(nkAssign, coroName, newEmpty(), operand.coro))
+  gen.genStmt(newTree(nkLet, coroDefs))
+
+  # var v = resume(c, args...)  -- arguments bind on the first resume only
+  let firstResume = newCall(newIdent"resume", awaitIdent(coroName))
+  for arg in operand.args:
+    firstResume.add(arg)
+  let valBind = newNode(nkIdentDefs)
+  valBind.add(newTree(nkAssign, valName, newEmpty(), firstResume))
+  gen.genStmt(newTree(nkVar, valBind))
+
+  # while status(c) != "csCompleted": ...
+  let cond = newTree(nkInfix, newIdent"!=",
+    newCall(newIdent"status", awaitIdent(coroName)),
+    newStringLit("csCompleted"))
+
+  let body = newNode(nkBlock)
+  if gen.kind == gkCoroutine:
+    # forward the awaited coroutine's yield to our own resumer
+    body.add(newTree(nkYield, awaitIdent(valName)))
   else:
-    true
+    # nothing to forward to outside a coroutine, so drop it
+    body.add(newTree(nkDiscard, awaitIdent(valName)))
+  body.add(newTree(nkInfix, newIdent"=", awaitIdent(valName),
+    newCall(newIdent"resume", awaitIdent(coroName))))
+  gen.genStmt(newTree(nkWhile, cond, body))
 
-template normName*(gen: CodeGen, s: string): string =
-  ## Canonical symbol-name form: tim-like languages are case-insensitive
-  ## (first letter kept, rest lowered); case-sensitive frontends (JS)
-  ## keep the spelling. Folds to today's expression in typed-only builds.
-  when defined(features.vancode.gradualTypes):
-    if gen.caseSensitive: s
-    else: lowerName(s)
+  # the awaited coroutine's return value is the value of the expression
+  let valSym = gen.lookup(awaitIdent(valName))
+  if valSym != nil: gen.pushVar(valSym)
+  else: gen.pushDefault(gen.module.sym"any")
+  if valSym != nil and valSym.varTy != nil: result = valSym.varTy
+  else: result = gen.module.sym"any"
+
+proc genThen*(node: Node): Sym {.codegen.} =
+  ## Generate code for ``await coroExpr then proc(args)``.
+  ##
+  ## A sequential continuation: awaits `node[0]`, then calls `node[1]` (a
+  ## direct call to a named proc) with the awaited result substituted for its
+  ## first argument. The value of the expression is the continuation's
+  ## return value.
+  let awaited = node[0]
+  var call = newNode(nkCall)
+  for child in node[1]:
+    call.add(child)
+  if call.len > 1:
+    # replace the awaited expression the parser left in argument position
+    call[1] = awaited
   else:
-    lowerName(s)
+    call.add(awaited)
+  result = gen.genExpr(call)
 
-template normLower*(gen: CodeGen, s: string): string =
-  ## Fully-lowered variant of `normName` (for forward-declaration keys).
-  when defined(features.vancode.gradualTypes):
-    if gen.caseSensitive: s
-    else: s.toLowerAscii()
+proc genProc*(node: Node, isInstantiation = false): Sym {.codegen.}
+
+proc genObject*(node: Node, isInstantiation = false): Sym {.codegen.} =
+  # Process an object declaration, and add the new type into the current
+  # module or scope.
+  #
+  # Supported shapes:
+  #   object Name[T] { ... }   -> [name, genericParams, recFields]
+  #   type Name = object ...   -> [name, recFields]
+
+  var
+    nameNode = node[0]
+    genericNode = ast.newEmpty()
+    recFieldsNode: Node
+    exportType = false
+
+  if node.len >= 3:
+    # legacy/full object declaration shape
+    genericNode = node[1]
+    recFieldsNode = node[^1]
+  elif node.len == 2 and node[1].kind == nkRecFields:
+    # type Alias = object ...
+    recFieldsNode = node[1]
   else:
-    s.toLowerAscii()
+    node.error("Invalid object declaration shape: " & node.render)
 
-template sensitive*(gen: CodeGen): bool =
-  ## True when symbol names keep their spelling (case-sensitive
-  ## frontend). Folds to constant `false` in typed-only builds.
-  when defined(features.vancode.gradualTypes):
-    gen.caseSensitive
-  else:
-    false
+  # `type Name* = object` marks the type exported, matching `func f*()`. The
+  # marker is a postfix wrapper, the same shape `newProc` reads.
+  if nameNode.kind == nkPostfix:
+    exportType = nameNode[0].kind == nkIdent and nameNode[0].ident == "*"
+    nameNode = nameNode[1]
 
-when not defined(wasm):
-  import std/terminal
-proc warn(node: Node, msg: string) =
-  # Output a warning message on the given node.
-  when not defined(wasm):
-    stdout.styledWriteLine(fgYellow, styleBright, "Warning ",
-        resetStyle, fgDefault, ErrorFmt % ["", $node.ln, $node.col, msg])
-  else:
-    discard
+  # create a new type for the object. `newType` stamps it with this file and a
+  # per-file ordinal, which is what tells an object named `Veg` in one file
+  # apart from a `Veg` declared in another.
+  result = newType(ttyObject, name = nameNode, impl = node,
+                   src = some(gen.chunk.file))
+  result.impl = node
+  result.typeExport = exportType
 
-proc allocCtx*(allocator: ContextAllocator): Context =
-  ## Allocate a new context
-  while result in allocator.occupied:
-    result = Context(result.int + 1)
-  allocator.occupied.add(result)
+  # check if the object is generic
+  if not isInstantiation and genericNode.kind == nkGenericParams:
+    gen.pushScope()
+    result.genericParams = gen.collectGenericParams(genericNode)
 
-proc freeCtx*(allocator: ContextAllocator, ctx: Context) =
-  ## Free a context
-  let index = allocator.occupied.find(ctx)
-  assert index != -1, "freeCtx called on a context more than one time"
-  allocator.occupied.del(index)
+  # process object fields. `objectId` is the VM's runtime type tag and stays a
+  # separate global counter; `stamp` (assigned by `newType`) is the
+  # compile-time identity. Id 0 belongs to the built-in `object` top type
+  # (see `sameType`), so the first declaration skips it the same way
+  # `genEnumDef` does; otherwise it would be indistinguishable from it.
+  if globalTypeCounter == 0: inc(globalTypeCounter)
+  result.objectId = globalTypeCounter
+  inc(globalTypeCounter)
+
+  for fields in recFieldsNode:
+    let fieldsTy = gen.lookup(fields[^2])
+    var fieldImplSym: Sym = nil
+    if fields[^1].kind != nkEmpty:
+      fieldImplSym = newSym(
+        skConst,
+        newIdent("__field_default_" & $gen.count()),
+        impl = fields[^1]
+      )
+
+    # create all fields declared in this ident-defs group
+    for name in fields[0..^3]:
+      result.objectFields[name.ident] = (
+        id: result.objectFields.len,
+        name: name,
+        ty: fieldsTy,
+        implVal: fieldImplSym
+      )
+
+  # if object had generic params, pop their scope
+  if not isInstantiation and result.isGeneric:
+    gen.popScope()
+  gen.addSym(result)
+
+proc genIterator*(node: Node, isInstantiation = false): Sym {.codegen.} =
+  ## Process an iterator declaration,
+  ## and add it into the current module or scope.
+  var iterExport: bool
+  let identNode: Node = 
+    case node[0].kind
+    of nkPostfix:
+      assert node[0][0].ident == "*"
+      iterExport = true
+      node[0][1]
+    else:
+      node[0]
+      
+  # create a new symbol for the iterator
+  result = newSym(skIterator, name = identNode, impl = node)
+
+  # collect the generic params from the iterator into a new, temporary scope
+  if not isInstantiation and node[1].kind != nkEmpty:
+    gen.pushScope()
+    result.genericParams = gen.collectGenericParams(node[1])
+
+  # get some metadata about its params
+  let
+    formalParams = node[2]
+    params = gen.collectParams(formalParams, result.genericParams)
+
+  # get the yield type
+  if formalParams[0].kind == nkEmpty:
+    node.error(ErrIterMustHaveYieldType)
+
+  let yieldTy = gen.lookup(formalParams[0])
+  if yieldTy.kind == skType and yieldTy.tyKind == ttyVoid:
+    node.error(ErrIterMustHaveYieldType)
+
+  # fill in the iterator
+  result.iterParams = params
+  result.iterYieldTy = yieldTy
+  result.iterExport = iterExport
+
+  # remove the generic param scope
+  if not isInstantiation and result.isGeneric:
+    gen.popScope()
+
+  # add the resulting iterator to the current scope
+  gen.addSym(result)
+
+proc genObjectStorage*(node: Node, isInstantiation = false): Sym {.codegen.}
+
+proc genArray*(node: Node, isInstantiation = false): Sym {.codegen.}
+
+proc genTuple*(node: Node): Sym {.codegen.}
+
+proc genGetField*(node: Node): Sym {.codegen.}
+
+proc genTypeDef*(node: Node): Sym {.codegen.} =
+  # Generates code for a type definition
+  for defNode in node:
+    extendableCase "codeGenTypeDef":
+      case defNode.kind
+      of nkObject:
+        discard gen.genObject(defNode)
+      else: discard # todo
+
+proc genFor*(node: Node) {.codegen.}
+
+proc procCall*(node: Node, procSym: Sym): Sym {.codegen.}
+
+injectCodeAt("CodeGenForwardDecl")
+
+let callBuiltinEcho = ast.newCall(ast.newIdent"echo")
+  # some cached nodes for codegen optimizations
 
 proc initCodeGen*(script: Script, module: Module, chunk: Chunk,
         kind = gkToplevel, ctxAllocator: ContextAllocator = nil,
@@ -144,14 +429,7 @@ proc initCodeGen*(script: Script, module: Module, chunk: Chunk,
     parserCallback: parserCallback,
     policy: policy,
   )
-  # `strictTypes` defaults to true at the field level; callers wanting
-  # untyped mode assign it post-construction (see `withStrictTypes`).
-  if ctxAllocator == nil:
-    result.ctxAllocator = ContextAllocator()
-    result.context = result.ctxAllocator.allocCtx()
-  result.resolver = initResolver()
-  if manager != nil:
-    result.resolver = manager.resolver
+  initCodeGenBase(result, ctxAllocator, manager)
 
 when defined(features.vancode.gradualTypes):
   proc withStrictTypes*(gen: CodeGen, v: bool): CodeGen {.discardable, inline.} =
@@ -189,81 +467,11 @@ proc clone(gen: CodeGen, kind: GenKind): CodeGen =
     result.strictTypes = gen.strictTypes
     result.caseSensitive = gen.caseSensitive
 
-template genGuard(body) =
-  # Wraps ``body`` in a "guard" used for code generation. The guard sets the
-  # line* information in the target chunk. This is a helper used by {.codegen.}.
-  when declared(node):
-    let
-      oldFile = gen.chunk.file
-      oldLn = gen.chunk.ln
-      oldCol = gen.chunk.col
-    # gen.chunk.file = node.file
-    gen.chunk.ln = node.ln
-    gen.chunk.col = node.col
-  body
-  when declared(node):
-    gen.chunk.file = oldFile
-    gen.chunk.ln = oldLn
-    gen.chunk.col = oldCol
-
-macro codegen(theProc: untyped): untyped =
-  # Wrap ``theProc``'s body in a call to ``genGuard``.
-  theProc.params.insert(1,
-    newIdentDefs(ident"gen", ident"CodeGen"))
-  if theProc[6].kind != nnkEmpty:
-    theProc[6] = newCall("genGuard", theProc[6])
-  result = theProc
-
-#
-# forward declarations
-#
-proc declareVar*(gen: CodeGen, name: Node, kind: SymKind,
-              ty: Sym, isMagic = false, varExport = false): Sym {.discardable.}
-proc varLookup(gen: CodeGen, id: string): Sym
-proc pushDefault(gen: CodeGen, ty: Sym)
-proc popVar(gen: CodeGen, name: Node)
-proc lookup(gen: CodeGen, symName: Node, quiet = false): Sym
-proc genScript*(program: Ast, includePath: Option[string], emitHalt: static bool = true) {.codegen.}
-proc genExpr*(node: Node, varUnwrap = true): Sym {.codegen.}
-proc genDynSetField(fieldName: string, value: Node): Sym {.codegen.}
-proc genDynOp*(node: Node): Sym {.codegen.}
-proc genPatOp*(node: Node): Sym {.codegen.}
-proc genBlock*(node: Node, isStmt: bool): Sym {.codegen.}
-proc genStmt*(node: Node) {.codegen.}
-proc genAwait*(node: Node): Sym {.codegen.}
-proc genThen*(node: Node): Sym {.codegen.}
-proc genProc*(node: Node, isInstantiation = false): Sym {.codegen.}
-proc genIterator*(node: Node, isInstantiation = false): Sym {.codegen.}
-proc genObject*(node: Node, isInstantiation = false): Sym {.codegen.}
-proc genObjectStorage*(node: Node, isInstantiation = false): Sym {.codegen.}
-proc genArray*(node: Node, isInstantiation = false): Sym {.codegen.}
-proc genTuple*(node: Node): Sym {.codegen.}
-proc genGetField*(node: Node): Sym {.codegen.}
-proc genTypeDef*(node: Node): Sym {.codegen.}
-proc genFor*(node: Node) {.codegen.}
-proc procCall*(node: Node, procSym: Sym): Sym {.codegen.}
-
-injectCodeAt("CodeGenForwardDecl")
-
-let callBuiltinEcho = ast.newCall(ast.newIdent"echo")
-  # some cached nodes for codegen optimizations
-
-proc varCount(scope: Scope): int =
-  # Count the number of variables in a scope.
-  len(scope.variables)
 
 proc varCount(gen: CodeGen, bottom = 0): int =
   # Count the number of variables in all of the codegen's scopes.
   for scope in gen.scopes[bottom..^1]:
     result += scope.varCount
-
-proc currentScope(gen: CodeGen): Scope =
-  # Returns the current scope.
-  result = gen.scopes[^1]
-
-proc pushScope(gen: CodeGen) =
-  # Push a new scope.
-  gen.scopes.add(Scope(context: gen.context))
 
 proc popScope(gen: CodeGen) =
   # Pop the top scope, discarding its variables. Register backend: no
@@ -445,117 +653,6 @@ proc genDefaultInto(gen: CodeGen, p: ProcParam, dst: int) =
       gen.pushDefault(ty)                 # fallback by type
   gen.moveExprTo(dst)
 
-proc scope(gen: CodeGen, index: int): Scope =
-  ## Gets the local scope at level ``index``.
-  ## This treats -1 as the global scope.
-  result =
-    if index == -1: gen.module # returns the global scope
-    else: gen.scopes[index] # returns the local scope at index
-
-proc addSym(gen: CodeGen, sym: Sym,
-        lookupName: Node = nil, scopeOffset = 0) =
-  ## Add a symbol to a scope. If ``name.len != 0``, ``$name`` is used as the
-  ## symbol's lookup name instead of ``$sym.name``.
-  let name: Node =
-    if lookupName != nil: lookupName
-    else: sym.name
-  if gen.scopes.len > 0:
-    # local sym
-    if not gen.scope(gen.scopes.high - scopeOffset).add(sym, name):
-      name.error(ErrLocalRedeclaration % [$name])
-  else:
-    # global sym
-    if not gen.module.add(sym, name):
-      name.error(ErrGlobalRedeclaration % [$name])
-
-proc newProc*(script: Script, name, impl: Node,
-        params: seq[ProcParam], returnTy: Sym,
-        kind: ProcKind, exported = false,
-        genKind: GenKind = gkToplevel,
-        caseSensitive = false): (Sym, Proc) =
-  ## Creates a procedure for the given script. Returns its symbol and Proc
-  ## object. This does not add the procedure to the script!
-  ## `caseSensitive` keeps the declared spelling (JS-like frontends);
-  ## otherwise names mangle to first-letter case as before.
-  var
-    exported = exported
-    identName: Node
-  if name.kind == nkIdent:
-    # when name is nkIdent we create a named proc
-    identName = name
-  elif name.kind == nkEmpty:
-    # when name is nkEmpty we create an anonymous proc
-    identName = ast.newNode(nkIdent)
-    identName.ident = "anonymous:" & $script.procs.len
-  else:
-    # when name is a postfix node, we create a named proc
-    # and mark it as exported if the marker is `*` (other markers,
-    # e.g. `generator` from JS-like frontends, only wrap the name)
-    exported = name.kind == nkPostfix and name[0].kind == nkIdent and name[0].ident == "*"
-    assert name.kind == nkPostfix, "Invalid postfix node for function identifier"
-    identName = name[1] # returns the function ident name
-
-  if identName.ident.len > 0 and not caseSensitive:
-    identName.ident = lowerName(identName.ident)
-  
-  if genKind != gkToplevel and exported:
-    # if the proc is not a top-level proc, it cannot be exported
-    identName.error(ErrExportOnlyTopLevel)
-  let
-    id = script.procs.len.uint16
-    hasReturnType =
-      if returnTy.kind == skType:
-        returnTy.tyKind != ttyVoid
-      else:
-        returnTy.kind == skGenericParam
-    theProc =
-      Proc(
-        name: identName.ident, kind: kind,
-        paramCount: params.len,
-        hasResult: hasReturnType,
-        jitReturnBool: returnTy.kind == skType and returnTy.tyKind == ttyBool,
-        jitReturnFloat: returnTy.kind == skType and returnTy.tyKind == ttyFloat,
-        jitReturnString: returnTy.kind == skType and returnTy.tyKind == ttyString,
-        jitReturnRef: returnTy.kind == skType and returnTy.tyKind notin
-          {ttyVoid, ttyBool, ttyString, ttyInt, ttyFloat}
-      )
-    sym = newSym(skProc, identName, impl)
-  # Assign the final procId here (callers repeat the same value when they
-  # append): the JIT param-kind table registered below keys on it, so it
-  # must be set before registration, not after.
-  theProc.procId = id.int
-  var paramKinds = newSeq[int32](params.len)
-  for i, p in params:
-    paramKinds[i] =
-      if p.ty != nil and p.ty.kind == skType:
-        case p.ty.tyKind
-        of ttyInt: tyInt.int32
-        of ttyBool: tyBool.int32
-        of ttyFloat: tyFloat.int32
-        else: tyAny.int32
-      else:
-        tyAny.int32
-  setProcParamKinds(theProc, paramKinds)
-  sym.procId = id
-  sym.src = some(script.mainChunk.file)
-  sym.procParams = params
-  sym.procReturnTy = returnTy
-  sym.procExport = exported
-  result = (sym, theProc)
-
-const currentContext = Context(high(uint16))
-
-proc pushFlowBlock(gen: CodeGen, kind: FlowBlockKind,
-                   context = currentContext) =
-  # Push a new flow block. This creates a new scope for the flow block.
-  let fblock = FlowBlock(kind: kind, bottomScope: gen.scopes.len)
-  if context == currentContext:
-    fblock.context = gen.context
-  else:
-    fblock.context = context
-  gen.flowBlocks.add(fblock)
-  gen.pushScope()
-
 proc breakFlowBlock(gen: CodeGen, fblock: FlowBlock) =
   # Break a code block: generate a jump past the block. Register backend:
   # no discard needed (locals are frame slots, temps belong to the
@@ -569,15 +666,6 @@ proc popFlowBlock(gen: CodeGen) =
   for brk in gen.flowBlocks[^1].breaks:
     gen.chunk.patchHole(brk)
   discard gen.flowBlocks.pop()
-
-proc findFlowBlock(gen: CodeGen, kinds: set[FlowBlockKind]): FlowBlock =
-  # Find the topmost flow block, with the given kind, and defined in the same
-  # context as ``gen``'s current context.
-  # Returns ``nil`` if a matching flow block can't be found.
-  for i in countdown(gen.flowBlocks.len - 1, 0):
-    let fblock = gen.flowBlocks[i]
-    if fblock.context == gen.context and fblock.kind in kinds:
-      return fblock
 
 proc declareVar*(gen: CodeGen, name: Node, kind: SymKind, ty: Sym,
                 isMagic = false, varExport = false): Sym {.discardable.} =
@@ -732,21 +820,7 @@ proc inferGenericArgs(gen: CodeGen, sym: Sym,
     result.add(if genericParam in types: some(types[genericParam])
                else: Sym.none)
 
-template sameScope(): untyped =
-  (gen.scopes[i].context == gen.context or gen.scopes[i].context == gen.iterForCtx)
-
-proc varLookup(gen: CodeGen, id: string): Sym =
-  # Look up the symbol with the given `name`.
-  if gen.scopes.len > 0:
-    for i in countdown(gen.scopes.high, 0):
-      if sameScope() and id in gen.scopes[i].variables:
-        return gen.scopes[i].variables[id]
-
-  # try to find a global symbol if no local symbol was found
-  if result == nil and id in gen.module.variables:
-    return gen.module.variables[id]
-
-proc funcLookup(gen: CodeGen, id: string): Sym =
+proc funcLookup*(gen: CodeGen, id: string): Sym =
   # Look up the symbol with the given `name`.
   if gen.scopes.len > 0:
     for i in countdown(gen.scopes.high, 0):
@@ -768,217 +842,6 @@ when defined(features.vancode.gradualTypes):
     result = gen.varLookup(id)
     if result == nil:
       result = gen.funcLookup(id)
-
-proc hasOwnType(gen: CodeGen, id: string): bool =
-  ## Whether ``id`` names a type declared in this module or an enclosing local
-  ## scope, as opposed to one that only an import can supply.
-  if gen.scopes.len > 0:
-    for i in countdown(gen.scopes.high, 0):
-      if sameScope() and id in gen.scopes[i].typeDefs:
-        return true
-  id in gen.module.typeDefs
-
-proc typeLookup(gen: CodeGen, id: string): Sym =
-  # Look up the symbol with the given `name`.
-  #
-  # Order matters: innermost scope, then this module's own declarations, then
-  # import layers. A file that declares `Veg` must get its own `Veg` even when
-  # it also imports a module with a `Veg`, which the old flat table could not
-  # guarantee since whichever module loaded first claimed the name.
-  if gen.scopes.len > 0:
-    for i in countdown(gen.scopes.high, 0):
-      if sameScope() and id in gen.scopes[i].typeDefs:
-        return gen.scopes[i].typeDefs[id]
-
-  # this module's own declarations win over anything imported
-  if id in gen.module.typeDefs:
-    return gen.module.typeDefs[id]
-
-  # then imports, in import order
-  for layer in gen.module.importedTypes:
-    if id in layer.types:
-      return layer.types[id]
-
-proc unwrapBaseIdent(n: Node): Node =
-  # Extract left-most identifier from nested bracket/dot expressions
-  var cur = n
-  while cur != nil:
-    case cur.kind
-    of nkIdent:
-      return cur
-    of nkBracket, nkDot:
-      if cur.len == 0: return nil
-      cur = cur[0]
-    else:
-      return nil
-
-proc lookupQualifiedType*(gen: CodeGen, symName: Node): Sym =
-  # Resolve `alias.Type`, where `alias` came from `import "x" as alias`.
-  #
-  # This is the escape hatch for a name that genuinely exists in two imported
-  # files: without it, two same-named types from two imports make the bare name
-  # permanently ambiguous with no way to say which one is meant.
-  if symName.kind != nkDot: return nil
-  if symName.len < 2: return nil
-  let (aliasNode, nameNode) = (symName[0], symName[1])
-  if aliasNode.kind != nkIdent or nameNode.kind != nkIdent: return nil
-  if not gen.module.importAlias(gen.normName(aliasNode.ident)): return nil
-  gen.module.importedTypeByAlias(gen.normName(aliasNode.ident),
-                                 gen.normName(nameNode.ident))
-
-proc lookupAliasModule*(gen: CodeGen, aliasNode: Node): Module =
-  ## The imported module bound to `import "x" as alias`, or nil.
-  ## A real variable with the same name shadows the alias, so callers
-  ## must check `varLookup` first and only use this when no value
-  ## binding exists.
-  if aliasNode == nil or aliasNode.kind != nkIdent: return nil
-  let alias = gen.normName(aliasNode.ident)
-  if not gen.module.importAlias(alias): return nil
-  var path = ""
-  for layer in gen.module.importedTypes:
-    if layer.alias == alias:
-      path = layer.path
-      break
-  if path.len == 0: return nil
-  if path in gen.module.modules:
-    return gen.module.modules[path]
-  nil
-
-proc lookupAliasProc*(gen: CodeGen, aliasNode, procNameNode: Node): Sym =
-  ## A proc exported by the module bound to `alias`, or nil.
-  ## Handles overload choices: returns the skChoice aggregating them,
-  ## so callers resolve via `findOverload` as usual.
-  if procNameNode == nil or procNameNode.kind != nkIdent: return nil
-  let imporMod = gen.lookupAliasModule(aliasNode)
-  if imporMod == nil: return nil
-  let pname = gen.normName(procNameNode.ident)
-  if pname in imporMod.functions:
-    return imporMod.functions[pname]
-  if pname in imporMod.exportFunctions:
-    return imporMod.exportFunctions[pname]
-  # Tables are keyed by canonical ident, but be lenient: linear scan
-  # covers any frontend that stored the raw spelling.
-  for k, v in imporMod.functions:
-    if gen.normName(k) == pname: return v
-  for k, v in imporMod.exportFunctions:
-    if gen.normName(k) == pname: return v
-  nil
-
-proc lookupAliasVar*(gen: CodeGen, aliasNode, varNameNode: Node): Sym =
-  ## A variable exported by the aliased module, or nil.
-  if varNameNode == nil or varNameNode.kind != nkIdent: return nil
-  let imporMod = gen.lookupAliasModule(aliasNode)
-  if imporMod == nil: return nil
-  let vname = gen.normName(varNameNode.ident)
-  if vname in imporMod.variables:
-    return imporMod.variables[vname]
-  if vname in imporMod.exportVariables:
-    return imporMod.exportVariables[vname]
-  for k, v in imporMod.variables:
-    if gen.normName(k) == vname: return v
-  for k, v in imporMod.exportVariables:
-    if gen.normName(k) == vname: return v
-  nil
-
-proc lookup(gen: CodeGen, symName: Node, quiet = false): Sym =
-  # Look up the symbol with the given ``name``. If ``quiet`` is true,
-  # an error will not be raised on undefined reference
-  var name: Node
-  case symName.kind
-  of nkIdent:
-    name = symName     # regular ident
-  of nkCall:
-    name = symName[0]  # function call
-  of nkDot:
-    # `alias.Type` names a type from an aliased import, which the bare-name
-    # path below cannot reach.
-    let qualified = gen.lookupQualifiedType(symName)
-    if qualified != nil:
-      return qualified
-    name = unwrapBaseIdent(symName)
-  of nkVarTy:
-    name = symName.varType
-  of nkIndex:
-    if symName[0].kind == nkIndex:
-      # Left-nested application `f[a][b]`: resolve the inner first, then
-      # apply the outer args when the result is still generic. No
-      # frontend produces this shape today (nesting associates right),
-      # so this is a backstop for hand-built ASTs, not a tested path.
-      let inner = gen.lookup(symName[0], quiet)
-      if inner == nil or not inner.isGeneric:
-        return inner
-      var genericParams: seq[Sym]
-      for param in symName[1..^1]:
-        genericParams.add(gen.lookup(param))
-      return gen.instantiate(inner, genericParams, errorNode = symName)
-    name = symName[0]  # generic instantiation
-  of nkBracket:
-    name = unwrapBaseIdent(symName)
-  else: discard
-  
-  if name == nil or name.kind != nkIdent:
-    # invalid symbol name
-    symName.error(ErrInvalidSymName % symName.render)
-
-  let id = gen.normName(name.ident)
-
-  # A bare name that only the imports could satisfy, and where two imports
-  # disagree about it, is an error rather than a coin flip. This is caught
-  # before `typeLookup` so the local-declaration path stays unaffected: a file
-  # that declares `Veg` itself still resolves to its own `Veg` even when the
-  # name is also visible from an import.
-  if not gen.hasOwnType(id):
-    let candidates = gen.module.importedTypesCandidates(id)
-    # Distinct symbols only: the same module reached through two layers is not
-    # ambiguous.
-    var distinctSyms: seq[Sym]
-    for layer in candidates:
-      let sym = layer.types[id]
-      if sym notin distinctSyms:
-        distinctSyms.add(sym)
-    if distinctSyms.len > 1:
-      # dedup by hand: the same module can be reachable through more than one
-      # layer, and listing a file twice reads like two separate declarations.
-      var seenPaths: seq[string]
-      for layer in candidates:
-        if layer.path notin seenPaths:
-          seenPaths.add(layer.path)
-      name.error(ErrAmbiguousType % [id, seenPaths.join(", ")])
-
-  # try find the symbol in the types table
-  result = gen.typeLookup(id)
-  
-  # try find the symbol in the variables table
-  if result == nil: result = gen.varLookup(id)
-
-  # try find the symbol in the functions table
-  if result == nil:
-    result = gen.funcLookup(id)
-
-  if result == nil:
-    if not quiet:
-      when not defined(features.vancode.strictUndeclared):
-        if not gen.checkTypes:
-          # gradual mode: unknown names degrade to `any` so untyped
-          # languages can reference values the checker cannot see.
-          # JS-like frontends opt out with
-          # `-d:features.vancode.strictUndeclared` (undeclared reads
-          # and calls throw instead, like a ReferenceError).
-          let anySym = gen.module.sym"any"
-          if anySym != nil:
-            return anySym
-      name.error(ErrUndefinedReference % $name)
-      return
-
-  if symName.kind == nkIndex:
-    if result.isGeneric:
-      var genericParams: seq[Sym]
-      if symName.kind == nkIndex:
-        for param in symName[1..^1]:
-          genericParams.add(gen.lookup(param))
-      result = gen.instantiate(result, genericParams, errorNode = name)
-    else:
-      name.error(ErrNotGeneric % name.render)
 
 proc popVar(gen: CodeGen, name: Node) =
   # Store the current expression result into the variable ``name`` and
@@ -1085,19 +948,6 @@ proc pushDefault(gen: CodeGen, ty: Sym) =
     return  # unreachable
   gen.setExpr(dst, erkTemp)
 
-proc getDefaultSym*(gen: CodeGen, kind: NodeKind): Sym =
-  ## Returns the default type for the given node kind.
-  case kind
-  of nkBool:   result = gen.module.sym"bool"
-  of nkInt:    result = gen.module.sym"int"
-  of nkFloat:  result = gen.module.sym"float"
-  of nkString: result = gen.module.sym"string"
-  of nkRegex:  result = gen.module.sym"string"
-  of nkArray:  result = gen.module.sym"array"
-  of nkNil:    result = gen.module.sym"nil"
-  of nkObjectStorage: result = gen.module.sym"object"
-  else: discard
-
 proc pushConst*(node: Node): Sym {.codegen.} =
   ## Load a constant value into a fresh temp.
   case node.kind
@@ -1144,76 +994,6 @@ proc pushConst*(node: Node): Sym {.codegen.} =
     gen.setExpr(dst, erkTemp)
     result = gen.module.sym"nil"
   else: discard
-
-proc findOverload*(sym: Sym, args: seq[Sym],
-          errorNode: Node = nil, quiet = false): Sym {.codegen.} =
-  ## Finds the correct overload for ``sym``, given the parameter types.
-  case sym.kind:
-  of skProc:
-    # if we don't have multiple choices, we just
-    # check if the param lists are compatible
-    result =
-      # todo
-      # if sym.procType == ProcType.procTypeMacro:
-      #   if sym.sameParams(args[0..^2]): sym
-      #   else: nil
-      # else:
-      if sym.sameParams(args): sym
-      else: nil
-  of skIterator:
-    # same as above, but for iterators
-    result =
-      if sym.sameParams(args): sym
-      else: nil
-  of skChoice:
-    # otherwise, we find a matching overload by iterating through the list of
-    # choices. this isn't the most efficient solution and can be optimized to use
-    # a table for O(1) lookups, but time will tell if that's necessary.
-    for choice in sym.choices:
-      case choice.kind:
-      of skProc:
-        if choice.procType == ProcType.procTypeMacro:
-          if choice.kind in skCallable and choice.sameParams(args[0..^2]):
-            result = choice
-            break
-        else:
-          if choice.kind in skCallable and choice.sameParams(args):
-            result = choice
-            break
-      of skIterator:
-        if choice.kind in skCallable and choice.sameParams(args):
-          result = choice
-          break
-      else: discard
-  else: discard
-
-  # if we failed to find an appropriate overload,
-  # we give a nice error message to the user
-  if (errorNode != nil and result == nil) and quiet == false:
-    if not gen.checkTypes:
-      # gradual mode: no overload matched; fall back to the declared
-      # proc (or first callable choice) best-effort instead of raising.
-      case sym.kind
-      of skProc, skIterator: result = sym
-      of skChoice:
-        for choice in sym.choices:
-          if choice.kind in skCallable:
-            result = choice
-            break
-      else: discard
-  if (errorNode != nil and result == nil) and quiet == false:
-    # <T, U, ...>
-    var paramList = args.mapIt($it).join(", ")
-    # possible overloads
-    var overloadList: string
-    let overloads =
-      if sym.kind == skChoice: sym.choices
-      else: @[sym]
-    for overload in overloads:
-      if overload.kind in skCallable:
-        overloadList.add("\n  " & $overload)
-    # the error
-    errorNode.error(ErrTypeMismatchChoice % [paramList, overloadList])
 
 template withBlock*(node: Node, isStmt: bool = false, body: untyped) =
   gen.pushScope()
@@ -2093,7 +1873,7 @@ proc objConstr*(node: Node, ty: Sym, constructFromIdent = false): Sym {.codegen.
     gen.freeTemp(argBase + i)
   gen.setExpr(dst, erkTemp)
 
-proc makeCoroType(gen: CodeGen, resultTy: Sym): Sym =
+proc makeCoroType*(gen: CodeGen, resultTy: Sym): Sym =
   ## Create a Coroutine[T] type symbol from a result type.
   let base = gen.module.sym"coroutine"
   if base != nil and resultTy != nil:
@@ -2107,14 +1887,10 @@ proc makeCoroType(gen: CodeGen, resultTy: Sym): Sym =
 
 var awaitCounter = 0
 
-proc freshAwaitName(prefix: string): Node =
+proc freshAwaitName*(prefix: string): Node =
   ## A compiler-generated identifier for `await`'s internal temporaries.
   inc awaitCounter
   newIdent(prefix & "_" & $awaitCounter)
-
-proc awaitIdent(name: Node): Node =
-  ## A fresh lookup node for a generated `await` temporary.
-  newIdent(name.ident)
 
 proc genDispatch*(node: Node): Sym {.codegen.} =
   ## Codegen for the `dispatch` intrinsic.
@@ -3422,9 +3198,6 @@ proc genIf*(node: Node, isStmt: bool): Sym {.codegen.} =
   else:
     gen.setExpr(joinReg, erkTemp)
 
-proc genParam(name: Node, ty: Sym, sym: Sym = nil, isMut, isOpt = false): ProcParam =
-  (name, ty, sym, isMut, isOpt)
-
 proc collectParams*(formalParams: Node,
               genericParams: Option[seq[Sym]] = none(seq[Sym])): seq[ProcParam] {.codegen.} =
   # Helper used to collect parameters from an
@@ -3702,103 +3475,6 @@ proc genProc*(node: Node, isInstantiation = false): Sym {.codegen.} =
   if not isInstantiation and sym.isGeneric:
     gen.popScope()
   result = sym
-
-proc genTypeDef*(node: Node): Sym {.codegen.} =
-  # Generates code for a type definition
-  for defNode in node:
-    extendableCase "codeGenTypeDef":
-      case defNode.kind
-      of nkObject:
-        discard gen.genObject(defNode)
-      else: discard # todo
-
-proc namedArgName*(arg: Node): string =
-  ## Name of an `nkColon` named argument (`name=value`), else "".
-  if arg.kind == nkColon and arg.len >= 2 and arg[0].kind == nkIdent:
-    return arg[0].ident
-
-proc paramNameList*(sym: Sym): seq[string] =
-  ## Ordered parameter names of a callable symbol.
-  if sym.kind == skProc:
-    for p in sym.procParams:
-      if p.name.kind == nkIdent:
-        result.add(p.name.ident)
-      elif p.name.kind == nkPostfix and p.name.len > 1 and p.name[1].kind == nkIdent:
-        result.add(p.name[1].ident)
-  elif sym.kind == skIterator:
-    for p in sym.iterParams:
-      if p.name.kind == nkIdent:
-        result.add(p.name.ident)
-      elif p.name.kind == nkPostfix and p.name.len > 1 and p.name[1].kind == nkIdent:
-        result.add(p.name[1].ident)
-
-proc matchNamedOverload*(sym: Sym, posCount: int, names: seq[string],
-                          errorNode: Node = nil): Sym =
-  ## Resolve the overload whose parameters cover all `names` and fit
-  ## `posCount` positionals. Reports unknown names; returns nil when
-  ## nothing matches.
-  var cands: seq[Sym]
-  if sym.kind in {skProc, skIterator}:
-    cands = @[sym]
-  elif sym.kind == skChoice:
-    cands = sym.choices
-  else:
-    return nil
-  # Single candidate: unknown names are reported precisely.
-  if cands.len == 1 and cands[0].kind in {skProc, skIterator}:
-    let pn = paramNameList(cands[0])
-    for n in names:
-      var found = false
-      for p in pn:
-        if p == n or lowerName(p) == lowerName(n):
-          found = true
-          break
-      if not found:
-        if errorNode != nil:
-          errorNode.error("unknown parameter: " & n)
-        return nil
-  for c in cands:
-    if c.kind notin {skProc, skIterator}:
-      continue
-    let pn = paramNameList(c)
-    if posCount > pn.len:
-      continue
-    var ok = true
-    for n in names:
-      var found = false
-      for p in pn:
-        if p == n or lowerName(p) == lowerName(n):
-          found = true
-          break
-      if not found:
-        ok = false
-        break
-    if ok:
-      return c
-  return nil
-
-proc defaultArgNode*(target: Sym, paramName: string): Node =
-  ## Default value node for `paramName` from the proc's declaration, or nil.
-  let impl = target.impl
-  if impl == nil or impl.len < 3:
-    return nil
-  let fp = impl[2]
-  if fp.kind != nkFormalParams:
-    return nil
-  for defs in fp[1..^1]:
-    if defs.len < 3:
-      continue
-    for i in 0 .. defs.len - 3:
-      var n = defs[i]
-      if n.kind == nkPostfix and n.len > 1:
-        n = n[1]
-      if n.kind == nkIdent and
-         (n.ident == paramName or lowerName(n.ident) == lowerName(paramName)):
-        let d = defs[^1]
-        if d.kind != nkEmpty:
-          return d
-        return nil
-  return nil
 
 proc reorderNamedArgs*(node: Node, target: Sym, errorNode: Node = nil): seq[Node] =
   ## Reorder call arguments with `nkColon` named args into declaration
@@ -4233,7 +3909,7 @@ proc genWhile*(node: Node) {.codegen.} =
   # finish the loop by popping its outer flow block.
   gen.popFlowBlock()
 
-proc declarePatternNames(gen: CodeGen, pat: Node, anyTy: Sym) =
+proc declarePatternNames*(gen: CodeGen, pat: Node, anyTy: Sym) =
   ## Declare the idents bound by a destructuring pattern as `any`
   ## (gradual-mode loop variables and skipped declarations).
   case pat.kind
@@ -4251,7 +3927,7 @@ proc declarePatternNames(gen: CodeGen, pat: Node, anyTy: Sym) =
         discard gen.declareVar(f[1], skLet, anyTy)
   else: discard
 
-proc declareAnyLoopVar(gen: CodeGen, decl: Node, anyTy: Sym) =
+proc declareAnyLoopVar*(gen: CodeGen, decl: Node, anyTy: Sym) =
   ## Declare for-loop variable(s) as `any` for gradual-mode loops.
   ## Handles bare idents, tuple brackets, decl wrappers
   ## (nkVar/nkLet/nkConst over nkIdentDefs), and leading
@@ -4526,7 +4202,7 @@ proc genReturn*(node: Node) {.codegen.} =
     gen.chunk.emit(opcRReturnVoid)
   gen.clearExpr()
 
-proc splitAwaitOperand(gen: CodeGen, operand: Node): tuple[coro: Node, args: seq[Node]] =
+proc splitAwaitOperand*(gen: CodeGen, operand: Node): tuple[coro: Node, args: seq[Node]] =
   ## Decide what an `await` operand means.
   ##
   ## `await coroValue` drives an existing coroutine. `await coroFunc(args)`
@@ -4545,83 +4221,6 @@ proc splitAwaitOperand(gen: CodeGen, operand: Node): tuple[coro: Node, args: seq
         result.args.add(arg)
       return
   result.coro = operand
-
-proc genAwait*(node: Node): Sym {.codegen.} =
-  ## Generate code for an ``await`` expression.
-  ##
-  ## Drives the awaited coroutine to completion and evaluates to its return
-  ## value. Inside a coroutine, every intermediate ``yield`` of the awaited
-  ## coroutine is forwarded as a ``yield`` of the enclosing coroutine, which is
-  ## what makes streamed values pass through. Equivalent source:
-  ##
-  ##     let c = <coro>
-  ##     var v = resume(c)
-  ##     while status(c) != "csCompleted":
-  ##       yield v
-  ##       v = resume(c)
-  ##     v
-  ##
-  ## The loop is built as AST and run through the normal expression and
-  ## statement paths rather than emitted by hand, so `resume` and `status`
-  ## keep going through the compiler intrinsics that intercept them.
-  let
-    coroName = freshAwaitName("__await_coro")
-    valName = freshAwaitName("__await_val")
-  let operand = gen.splitAwaitOperand(node[0])
-
-  # let c = <coro>
-  let coroDefs = newNode(nkIdentDefs)
-  coroDefs.add(newTree(nkAssign, coroName, newEmpty(), operand.coro))
-  gen.genStmt(newTree(nkLet, coroDefs))
-
-  # var v = resume(c, args...)  -- arguments bind on the first resume only
-  let firstResume = newCall(newIdent"resume", awaitIdent(coroName))
-  for arg in operand.args:
-    firstResume.add(arg)
-  let valBind = newNode(nkIdentDefs)
-  valBind.add(newTree(nkAssign, valName, newEmpty(), firstResume))
-  gen.genStmt(newTree(nkVar, valBind))
-
-  # while status(c) != "csCompleted": ...
-  let cond = newTree(nkInfix, newIdent"!=",
-    newCall(newIdent"status", awaitIdent(coroName)),
-    newStringLit("csCompleted"))
-
-  let body = newNode(nkBlock)
-  if gen.kind == gkCoroutine:
-    # forward the awaited coroutine's yield to our own resumer
-    body.add(newTree(nkYield, awaitIdent(valName)))
-  else:
-    # nothing to forward to outside a coroutine, so drop it
-    body.add(newTree(nkDiscard, awaitIdent(valName)))
-  body.add(newTree(nkInfix, newIdent"=", awaitIdent(valName),
-    newCall(newIdent"resume", awaitIdent(coroName))))
-  gen.genStmt(newTree(nkWhile, cond, body))
-
-  # the awaited coroutine's return value is the value of the expression
-  let valSym = gen.lookup(awaitIdent(valName))
-  if valSym != nil: gen.pushVar(valSym)
-  else: gen.pushDefault(gen.module.sym"any")
-  if valSym != nil and valSym.varTy != nil: result = valSym.varTy
-  else: result = gen.module.sym"any"
-
-proc genThen*(node: Node): Sym {.codegen.} =
-  ## Generate code for ``await coroExpr then proc(args)``.
-  ##
-  ## A sequential continuation: awaits `node[0]`, then calls `node[1]` (a
-  ## direct call to a named proc) with the awaited result substituted for its
-  ## first argument. The value of the expression is the continuation's
-  ## return value.
-  let awaited = node[0]
-  var call = newNode(nkCall)
-  for child in node[1]:
-    call.add(child)
-  if call.len > 1:
-    # replace the awaited expression the parser left in argument position
-    call[1] = awaited
-  else:
-    call.add(awaited)
-  result = gen.genExpr(call)
 
 proc genYield*(node: Node) {.codegen.} =
   ## Generate code for a ``yield`` statement.
@@ -4792,128 +4391,6 @@ proc genObjectStorage*(node: Node, isInstantiation = false): Sym {.codegen.} =
   for i in 0..<node.children.len:
     gen.freeTemp(argBase + i)
   gen.setExpr(dst, erkTemp)
-
-proc genObject*(node: Node, isInstantiation = false): Sym {.codegen.} =
-  # Process an object declaration, and add the new type into the current
-  # module or scope.
-  #
-  # Supported shapes:
-  #   object Name[T] { ... }   -> [name, genericParams, recFields]
-  #   type Name = object ...   -> [name, recFields]
-
-  var
-    nameNode = node[0]
-    genericNode = ast.newEmpty()
-    recFieldsNode: Node
-    exportType = false
-
-  if node.len >= 3:
-    # legacy/full object declaration shape
-    genericNode = node[1]
-    recFieldsNode = node[^1]
-  elif node.len == 2 and node[1].kind == nkRecFields:
-    # type Alias = object ...
-    recFieldsNode = node[1]
-  else:
-    node.error("Invalid object declaration shape: " & node.render)
-
-  # `type Name* = object` marks the type exported, matching `func f*()`. The
-  # marker is a postfix wrapper, the same shape `newProc` reads.
-  if nameNode.kind == nkPostfix:
-    exportType = nameNode[0].kind == nkIdent and nameNode[0].ident == "*"
-    nameNode = nameNode[1]
-
-  # create a new type for the object. `newType` stamps it with this file and a
-  # per-file ordinal, which is what tells an object named `Veg` in one file
-  # apart from a `Veg` declared in another.
-  result = newType(ttyObject, name = nameNode, impl = node,
-                   src = some(gen.chunk.file))
-  result.impl = node
-  result.typeExport = exportType
-
-  # check if the object is generic
-  if not isInstantiation and genericNode.kind == nkGenericParams:
-    gen.pushScope()
-    result.genericParams = gen.collectGenericParams(genericNode)
-
-  # process object fields. `objectId` is the VM's runtime type tag and stays a
-  # separate global counter; `stamp` (assigned by `newType`) is the
-  # compile-time identity. Id 0 belongs to the built-in `object` top type
-  # (see `sameType`), so the first declaration skips it the same way
-  # `genEnumDef` does; otherwise it would be indistinguishable from it.
-  if globalTypeCounter == 0: inc(globalTypeCounter)
-  result.objectId = globalTypeCounter
-  inc(globalTypeCounter)
-
-  for fields in recFieldsNode:
-    let fieldsTy = gen.lookup(fields[^2])
-    var fieldImplSym: Sym = nil
-    if fields[^1].kind != nkEmpty:
-      fieldImplSym = newSym(
-        skConst,
-        newIdent("__field_default_" & $gen.count()),
-        impl = fields[^1]
-      )
-
-    # create all fields declared in this ident-defs group
-    for name in fields[0..^3]:
-      result.objectFields[name.ident] = (
-        id: result.objectFields.len,
-        name: name,
-        ty: fieldsTy,
-        implVal: fieldImplSym
-      )
-
-  # if object had generic params, pop their scope
-  if not isInstantiation and result.isGeneric:
-    gen.popScope()
-  gen.addSym(result)
-
-proc genIterator*(node: Node, isInstantiation = false): Sym {.codegen.} =
-  ## Process an iterator declaration,
-  ## and add it into the current module or scope.
-  var iterExport: bool
-  let identNode: Node = 
-    case node[0].kind
-    of nkPostfix:
-      assert node[0][0].ident == "*"
-      iterExport = true
-      node[0][1]
-    else:
-      node[0]
-      
-  # create a new symbol for the iterator
-  result = newSym(skIterator, name = identNode, impl = node)
-
-  # collect the generic params from the iterator into a new, temporary scope
-  if not isInstantiation and node[1].kind != nkEmpty:
-    gen.pushScope()
-    result.genericParams = gen.collectGenericParams(node[1])
-
-  # get some metadata about its params
-  let
-    formalParams = node[2]
-    params = gen.collectParams(formalParams, result.genericParams)
-
-  # get the yield type
-  if formalParams[0].kind == nkEmpty:
-    node.error(ErrIterMustHaveYieldType)
-
-  let yieldTy = gen.lookup(formalParams[0])
-  if yieldTy.kind == skType and yieldTy.tyKind == ttyVoid:
-    node.error(ErrIterMustHaveYieldType)
-
-  # fill in the iterator
-  result.iterParams = params
-  result.iterYieldTy = yieldTy
-  result.iterExport = iterExport
-
-  # remove the generic param scope
-  if not isInstantiation and result.isGeneric:
-    gen.popScope()
-
-  # add the resulting iterator to the current scope
-  gen.addSym(result)
 
 proc genCoroutineDecl*(node: Node, isInstantiation = false): Sym {.codegen.} =
   ## Process and compile a coroutine declaration.
@@ -5463,19 +4940,6 @@ proc genBlock*(node: Node, isStmt: bool): Sym {.codegen.} =
     # all the time, but it should warn when node has no 
     # node.warn(WarnEmptyStmt)
 
-macro astSupportForwardDecl*(program: Ast): bool =
-  ## Compile-time check if the AST type supports forward declarations.
-  ## Needed because `Ast` is extensible via `extendObject` and `forwardDecl`
-  ## may or may not be present depending on which parser extensions are loaded.
-  ##
-  ## Usage:
-  ##   when astSupportForwardDecl(program):
-  ##     gen.fwdDecl = program.forwardDecl
-  when compiles(Ast().forwardDecl):
-    result = newLit(true)
-  else:
-    result = newLit(false)
-
 proc genScript*(program: Ast, includePath: Option[string],
                   emitHalt: static bool = true) {.codegen.} =
   ## Generates the code for a full script.
@@ -5489,16 +4953,6 @@ proc genScript*(program: Ast, includePath: Option[string],
     gen.chunk.emit(
       if gen.stmtResultReg >= 0: gen.stmtResultReg.uint16
       else: 0xFFFF'u16)
-
-proc hashIdentity(id: string): Hash {.inline.} =
-  let id = id[0] & id[1..^1].toLowerAscii
-  hashIgnoreStyle(id, 1, id.high)
-
-proc addIterator*(script: Script, module: Module, name: string) =
-  ## Add a foreign iterator into the specified module.
-  discard # todo
-  ## Add a foreign iterator into the specified module.
-  discard # todo
 
 proc initCompiler*(script: Script, module: Module,
           chunk: Chunk, manager: ModuleManager = nil,
