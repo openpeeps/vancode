@@ -683,12 +683,19 @@ proc emitRange(vm: Vm, jit: var NimJit, theProc: Proc, isMain: bool,
         if lbl2 < 0: bail()
         njumpBack(jit.a, lbl2)
       of opcRJumpIfFalse, opcRJumpIfTrue:
-        flushCache()
         let tgtC = cached.jumpTargets[pc]
         let lbl3 = labelOf(tgtC)
         if lbl3 < 0 or tgtC <= pc: bail()
         let condReg = cached.regDst(pc)
-        pushReg(condReg)
+        if cachedSlot == condReg:
+          # Condition already sits on the operand stack top as the
+          # cached value: the conditional consumes it directly
+          # (fallthrough pushes it back, the ndiscard below drops
+          # it) — no store/reload round-trip.
+          cachedSlot = -1
+        else:
+          flushCache()
+          pushReg(condReg)
         let ck = kindOf(pc, condReg)
         if oc == opcRJumpIfFalse:
           if ck in {skInt, skBool}:
@@ -1757,12 +1764,15 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
           if lbl2 < 0: bail()
           njumpBack(jit.a, lbl2)
         of opcRJumpIfFalse, opcRJumpIfTrue:
-          flushCache()
           let tgtC = cached.jumpTargets[pc]
           let lbl3 = exitLblFor.getOrDefault(tgtC, labelOf(tgtC))
           if lbl3 < 0 or tgtC <= pc: bail()
           let condReg = cached.regDst(pc)
-          pushReg(condReg)
+          if cachedSlot == condReg:
+            cachedSlot = -1
+          else:
+            flushCache()
+            pushReg(condReg)
           let ck = kindOf(pc, condReg)
           if oc == opcRJumpIfFalse:
             if ck in {skInt, skBool}:
