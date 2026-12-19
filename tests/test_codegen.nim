@@ -4,6 +4,19 @@ import ../src/vancode/interpreter/[ast, codegen, chunk, value, vm, sym, policy]
 import ../src/vancode/interpreter/stdlib/syslib
 import ../src/vancode/interpreter/stdlib/utils
 
+# Backend opcode-name aliases: presence assertions below spell the stack
+# names; in register builds they map to the corresponding register ops
+# (same reachability semantics). Discard has no register counterpart and
+# is branched at its sites.
+when defined(features.vancode.registerVm):
+  const opcJumpFwdF = opcRJumpIfFalse
+  const opcJumpFwdT = opcRJumpIfTrue
+  const opcJumpFwd = opcRJump
+  const opcJumpBack = opcRJumpBack
+  const opcGreaterI = opcRGreaterI
+  const opcIncL = opcRInc
+  const opcDecL = opcRDec
+
 # ---------------------------------------------------------------------------
 # helpers – AST builders without a parser
 # ---------------------------------------------------------------------------
@@ -89,7 +102,8 @@ suite "codegen: control flow – if":
     let n = newTree(nkIf, newBoolLit(true), thenBlk)
     discard e.run(@[n])
     check hasOpcode(e.chunk, opcJumpFwdF)
-    check hasOpcode(e.chunk, opcDiscard)
+    when not defined(features.vancode.registerVm):
+      check hasOpcode(e.chunk, opcDiscard)
     check hasOpcode(e.chunk, opcJumpFwd)
 
   test "if with else emits two JumpFwd holes":
@@ -177,7 +191,8 @@ suite "codegen: control flow – if":
     let comma = newTree(nkInfix, newIdent(","),
       newTree(nkCall, newIdent("anyVal")), newIntLit(3))
     discard e.run(@[mkVar("b","int", comma)])
-    check hasOpcode(e.chunk, opcDiscard)
+    when not defined(features.vancode.registerVm):
+      check hasOpcode(e.chunk, opcDiscard)
     # the leaked left must not surface as the completion.
     let e2 = newEnv("commaAnyFile")
     e2.script.addProc(e2.module, "anyVal", @[], ttyAny,
@@ -194,7 +209,8 @@ suite "codegen: control flow – if":
     let tup = newTree(nkTuple, newTree(nkCall, newIdent("anyVal")),
       newIntLit(3))
     discard e.run(@[mkVar("b","int", tup)])
-    check hasOpcode(e.chunk, opcDiscard)
+    when not defined(features.vancode.registerVm):
+      check hasOpcode(e.chunk, opcDiscard)
     let e2 = newEnv("tupleFile")
     e2.script.addProc(e2.module, "anyVal", @[], ttyAny,
       impl = proc (args: StackView, argc: int): Value = initValue(7))
@@ -216,7 +232,8 @@ suite "codegen: control flow – if":
       newIntLit(3))
     let v = e.run(@[tup])
     check v != nil and v.typeId == tyInt and v.intVal == 3
-    check hasOpcode(e.chunk, opcDiscard)
+    when not defined(features.vancode.registerVm):
+      check hasOpcode(e.chunk, opcDiscard)
 
   test "break outside loop raises CodeGenError":
     let e = newEnv()

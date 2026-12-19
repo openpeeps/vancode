@@ -1,0 +1,298 @@
+# Register-backend suite: hand-emitted register bytecode (mirror of the
+# stack suites' low-level tests) plus AST-driven semantics that the
+# dual-mode test_codegen suite does not pin down (try/catch routing,
+# coroutines, tail calls, indexed/field mutation).
+#
+# Run with: nim c -r -d:features.vancode.registerVm tests/test_register.nim
+# (clue test cannot pass --features; direct nim c is the precedent set by
+# test_dynflags.nim). In stack builds the whole file skips.
+
+import unittest
+import std/[options, strutils]
+import ../src/vancode/interpreter/[ast, codegen, chunk, value, vm, sym]
+import ../src/vancode/interpreter/stdlib/syslib
+import ../src/vancode/interpreter/stdlib/utils
+
+when not defined(features.vancode.registerVm):
+  suite "register backend":
+    test "skipped in stack builds":
+      skip()
+else:
+  proc newEnv(file = "regtest"): tuple[script: Script, module: Module, chunk: Chunk, gen: CodeGen] =
+    let c = newChunk(file)
+    let s = newScript(c)
+    let m = newModule(file, some(file))
+    m.initSystemTypes()
+    s.initSystemOps(m)
+    let g = initCompiler(s, m, c, nil, nil)
+    (s, m, c, g)
+
+  proc run(p: auto, nodes: seq[Node]): Value =
+    let ast = Ast(sourcePath: "regtest", nodes: nodes)
+    p.gen.genScript(ast, none(string))
+    newVm().interpret(p.script, p.chunk)
+
+  proc mkVar(name: string, typ: string, val: Node): Node =
+    let ty = if typ.len == 0: newEmpty() else: newIdent(typ)
+    newTree(nkVar, newTree(nkBlock, newIdentDefs([newIdent(name)], ty, val)))
+
+  proc mkFormal(ret: string, params: openArray[tuple[name, typ: string]]): Node =
+    let r = if ret.len == 0: newEmpty() else: newIdent(ret)
+    result = newTree(nkFormalParams, r)
+    for (n, t) in params: result.add(newIdentDefs([newIdent(n)], newIdent(t), newEmpty()))
+
+  proc mkProcNode(name, ret: string, formal: Node, body: Node): Node =
+    newTree(nkProc, newIdent(name), newEmpty(), formal, body)
+
+  proc raiseBoom(args: StackView, argc: int): Value =
+    raise newException(CatchableError, "kaboom")
+
+  proc foreignProc(script: Script, name: string, impl: ForeignProc): uint16 =
+    script.procs.add(Proc(name: name, kind: pkForeign, foreign: impl,
+      paramCount: 0, hasResult: true))
+    (script.procs.len - 1).uint16
+
+  suite "register hand-emit":
+    test "arithmetic + halt":
+      var pc = newChunk("t")
+      let scr = newScript(pc)
+      pc.emit(opcRLoadI); pc.emit(40'u16); pc.emit(2'i64)
+      pc.emit(opcRLoadI); pc.emit(41'u16); pc.emit(3'i64)
+      pc.emit(opcRAddI); pc.emit(42'u16); pc.emit(40'u16); pc.emit(41'u16)
+      pc.emit(opcRHalt); pc.emit(42'u16)
+      scr.procs.add(Proc(name: "f", kind: pkNative, chunk: pc, paramCount: 0,
+        hasResult: true, procId: 0))
+      let machine = newVm()
+      check machine.getCachedOps(pc).frameSize == 43
+      check machine.interpret(scr, pc).intVal == 5
+
+    test "native call + foreign echo":
+      var main = newChunk("app")
+      let scr = newScript(main)
+      let mdl = newModule("app", some("app"))
+      mdl.initSystemTypes()
+      scr.initSystemOps(mdl)
+      var addChunk = newChunk("app")
+      addChunk.emit(opcRAddI); addChunk.emit(2'u16); addChunk.emit(0'u16); addChunk.emit(1'u16)
+      addChunk.emit(opcRReturnVal); addChunk.emit(2'u16)
+      let addId = scr.procs.len
+      scr.procs.add(Proc(name: "add", kind: pkNative, chunk: addChunk, paramCount: 2,
+        hasResult: true, procId: addId))
+      var echoed = -1'i64
+      scr.addProc(mdl, "echo", @[paramDef("x", ttyInt)], ttyVoid,
+        proc (args: StackView, argc: int): Value =
+          echoed = args[0].intVal
+          Value(typeId: tyNil))
+      var echoId = -1
+      for i, p in scr.procs:
+        if p.name == "echo": echoId = i
+      main.emit(opcRLoadI); main.emit(0'u16); main.emit(20'i64)
+      main.emit(opcRLoadI); main.emit(1'u16); main.emit(22'i64)
+      main.emit(opcRCallD); main.emit(2'u16); main.emit(0'u16); main.emit(2'u8)
+      main.emit(main.getString("app")); main.emit(addId.uint16)
+      main.emit(opcRCallD); main.emit(5'u16); main.emit(2'u16); main.emit(1'u8)
+      main.emit(main.getString("app")); main.emit(echoId.uint16)
+      main.emit(opcRHalt); main.emit(2'u16)
+      let machine = newVm()
+      let r = machine.interpret(scr, main)
+      check r.intVal == 42
+      check echoed == 42
+
+    test "loop sum with JumpBack":
+      var main = newChunk("loop")
+      let scr = newScript(main)
+      main.emit(opcRLoadI); main.emit(0'u16); main.emit(1'i64)
+      main.emit(opcRLoadI); main.emit(1'u16); main.emit(0'i64)
+      main.emit(opcRLoadI); main.emit(2'u16); main.emit(101'i64)
+      main.emit(opcRLoadI); main.emit(3'u16); main.emit(1'i64)
+      let loopStart = main.code.len
+      main.emit(opcRLessI); main.emit(4'u16); main.emit(0'u16); main.emit(2'u16)
+      main.emit(opcRJumpIfFalse); main.emit(4'u16)
+      let exitHole = main.emitHole(2)
+      main.emit(opcRAddI); main.emit(1'u16); main.emit(1'u16); main.emit(0'u16)
+      main.emit(opcRAddI); main.emit(0'u16); main.emit(0'u16); main.emit(3'u16)
+      main.emit(opcRJumpBack)
+      main.emit(uint16(main.code.len - loopStart - 1))
+      main.fillHole(exitHole, uint16(main.code.len - exitHole + 1))
+      main.emit(opcRHalt); main.emit(1'u16)
+      check newVm().interpret(scr, main).intVal == 5050
+
+    test "explicit throw is caught by the top handler":
+      var main = newChunk("t1")
+      let scr = newScript(main)
+      main.emit(opcRTryBegin)
+      let toCatch = main.emitHole(2)
+      main.emit(opcRLoadS); main.emit(0'u16); main.emit(main.getString("boom"))
+      main.emit(opcRThrow); main.emit(0'u16)
+      main.emit(opcRTryEnd)
+      main.emit(opcRJump)
+      let toEnd = main.emitHole(2)
+      main.patchHole(toCatch)
+      # catch body: completion is the routed value in R1.
+      main.emit(opcRCatchValue); main.emit(1'u16)
+      main.emit(opcRHalt); main.emit(1'u16)
+      main.patchHole(toEnd)
+      let res = newVm().interpret(scr, main)
+      check res.typeId == tyString
+      check strFlat(res) == "boom"
+
+    test "converted host defect is caught as its message":
+      var main = newChunk("t2")
+      let scr = newScript(main)
+      let boomId = foreignProc(scr, "boom", raiseBoom)
+      main.emit(opcRTryBegin)
+      let toCatch = main.emitHole(2)
+      main.emit(opcRCallD); main.emit(0'u16); main.emit(1'u16); main.emit(0'u8)
+      main.emit(main.getString("t2")); main.emit(boomId)
+      main.emit(opcRTryEnd)
+      main.emit(opcRJump)
+      let toEnd = main.emitHole(2)
+      main.patchHole(toCatch)
+      main.emit(opcRCatchValue); main.emit(2'u16)
+      main.emit(opcRHalt); main.emit(2'u16)
+      main.patchHole(toEnd)
+      let res = newVm().interpret(scr, main)
+      check res.typeId == tyString
+      check strFlat(res) == "kaboom"
+
+    test "coroutine yield + resume delivers values in order":
+      var main = newChunk("co")
+      let scr = newScript(main)
+      var pc = newChunk("co")
+      pc.emit(opcRLoadI); pc.emit(0'u16); pc.emit(10'i64)
+      pc.emit(opcRCoroYield); pc.emit(0'u16)
+      pc.emit(opcRLoadI); pc.emit(0'u16); pc.emit(20'i64)
+      pc.emit(opcRReturnVal); pc.emit(0'u16)
+      scr.procs.add(Proc(name: "gen", kind: pkNative, chunk: pc, paramCount: 0,
+        hasResult: true, procId: 0))
+      main.emit(opcRCreateCoro); main.emit(0'u16); main.emit(0'u16)
+      main.emit(opcRCoroResume); main.emit(1'u16); main.emit(0'u16); main.emit(1'u16); main.emit(0'u8)
+      main.emit(opcRCoroResume); main.emit(2'u16); main.emit(0'u16); main.emit(1'u16); main.emit(0'u8)
+      main.emit(opcRHalt); main.emit(2'u16)
+      check newVm().interpret(scr, main).intVal == 20
+
+    test "stepCoroutine API yields then completes":
+      var ch = newChunk("test")
+      let scr = newScript(ch)
+      var pc = newChunk("test")
+      pc.emit(opcRLoadI); pc.emit(0'u16); pc.emit(1'i64)
+      pc.emit(opcRCoroYield); pc.emit(0'u16)
+      pc.emit(opcRLoadI); pc.emit(0'u16); pc.emit(2'i64)
+      pc.emit(opcRReturnVal); pc.emit(0'u16)
+      scr.procs.add(Proc(name: "y", kind: pkNative, chunk: pc, paramCount: 0,
+        hasResult: true, procId: 0))
+      let machine = newVm()
+      let coro = Coroutine(state: csCreated, callee: scr.procs[0], script: scr)
+      let r1 = stepCoroutine(machine, coro)
+      check r1.kind == crYielded and r1.yieldedValue.intVal == 1
+      check coro.state == csSuspended
+      let r2 = stepCoroutine(machine, coro)
+      check r2.kind == crCompleted and r2.resultValue.intVal == 2
+
+  suite "register AST semantics":
+    test "try/catch/finally via nkTry: catch binds, finally runs":
+      let e = newEnv()
+      var capStr = ""
+      var capFlag = -1'i64
+      e.script.addProc(e.module, "capStr", @[paramDef("v", ttyString)], ttyVoid,
+        proc (a: StackView, c: int): Value = capStr = strFlat(a[0]))
+      e.script.addProc(e.module, "capInt", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = capFlag = a[0].intVal)
+      let tryNode = newTree(nkTry,
+        newTree(nkBlock, newTree(nkThrow, newStringLit("boom"))),
+        newIdent("e"),
+        newTree(nkBlock, newTree(nkCall, newIdent("capStr"), newIdent("e"))),
+        newTree(nkBlock,
+          newTree(nkInfix, newIdent("="), newIdent("flag"), newIntLit(1)),
+          newTree(nkCall, newIdent("capInt"), newIdent("flag"))))
+      discard e.run(@[mkVar("flag", "int", newIntLit(0)), tryNode])
+      check capStr == "boom"
+      check capFlag == 1
+
+    test "finally without catch rethrows to the outer handler":
+      let e = newEnv()
+      var capStr = ""
+      var finallyRan = false
+      e.script.addProc(e.module, "capStr", @[paramDef("v", ttyString)], ttyVoid,
+        proc (a: StackView, c: int): Value = capStr = strFlat(a[0]))
+      e.script.addProc(e.module, "markFinally", @[], ttyVoid,
+        proc (a: StackView, c: int): Value = finallyRan = true; Value(typeId: tyNil))
+      let inner = newTree(nkTry,
+        newTree(nkBlock, newTree(nkThrow, newStringLit("deep"))),
+        newEmpty(),
+        newEmpty(),
+        newTree(nkBlock, newTree(nkCall, newIdent("markFinally"))))
+      let outer = newTree(nkTry,
+        newTree(nkBlock, inner),
+        newIdent("e"),
+        newTree(nkBlock, newTree(nkCall, newIdent("capStr"), newIdent("e"))),
+        newEmpty())
+      discard e.run(@[outer])
+      check finallyRan
+      check capStr == "deep"
+
+    test "coroutine via AST intrinsics: createCoro/resume/yield":
+      let e = newEnv()
+      # Intrinsics intercept by name in `call`; hosts register stub procs
+      # so the names resolve (they are never invoked as foreign calls).
+      e.script.addProc(e.module, "createCoro", @[paramDef("f", ttyProc)], ttyAny)
+      e.script.addProc(e.module, "resume", @[paramDef("c", ttyAny)], ttyAny)
+      e.script.addProc(e.module, "status", @[paramDef("c", ttyAny)], ttyString)
+      let formal = mkFormal("int", [("n", "int")])
+      let body = newTree(nkBlock,
+        newTree(nkYield, newIntLit(5)),
+        newTree(nkReturn, newIdent("n")))
+      let coroNode = newTree(nkCoroutine, newIdent("gen"), newEmpty(), formal, body)
+      var cap = -1'i64
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = cap = a[0].intVal)
+      let prog: seq[Node] = @[
+        coroNode,
+        mkVar("c", "", newTree(nkCall, newIdent("createCoro"), newIdent("gen"))),
+        newTree(nkDiscard, newTree(nkCall, newIdent("resume"), newIdent("c"), newIntLit(42))),
+        newTree(nkCall, newIdent("cap"),
+          newTree(nkCall, newIdent("resume"), newIdent("c")))]
+      discard e.run(prog)
+      check cap == 42
+
+    test "tail-recursive countdown stays correct at depth":
+      let e = newEnv()
+      let formal = mkFormal("int", [("n", "int"), ("acc", "int")])
+      let body = newTree(nkBlock,
+        newTree(nkIf,
+          newTree(nkInfix, newIdent("=="), newIdent("n"), newIntLit(0)),
+          newTree(nkBlock, newTree(nkReturn, newIdent("acc"))),
+          newTree(nkBlock, newTree(nkReturn,
+            newTree(nkCall, newIdent("count"),
+              newTree(nkInfix, newIdent("-"), newIdent("n"), newIntLit(1)),
+              newTree(nkInfix, newIdent("+"), newIdent("acc"), newIntLit(1)))))))
+      let procNode = mkProcNode("count", "int", formal, body)
+      var cap = -1'i64
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = cap = a[0].intVal)
+      discard e.run(@[procNode,
+        newTree(nkCall, newIdent("cap"),
+          newTree(nkCall, newIdent("count"), newIntLit(5000), newIntLit(0)))])
+      check cap == 5000
+
+    test "array index mutation and object field mutation":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+      var arr = newTree(nkArray, newIntLit(10), newIntLit(20), newIntLit(30))
+      let obj = newTree(nkObjectStorage,
+        newTree(nkColon, newIdent("x"), newIntLit(1)))
+      let prog: seq[Node] = @[
+        mkVar("a", "", arr),
+        mkVar("o", "", obj),
+        newTree(nkInfix, newIdent("="),
+          newTree(nkBracket, newIdent("a"), newIntLit(1)), newIntLit(99)),
+        newTree(nkInfix, newIdent("="),
+          newTree(nkDot, newIdent("o"), newIdent("x")), newIntLit(42)),
+        newTree(nkCall, newIdent("cap"),
+          newTree(nkBracket, newIdent("a"), newIntLit(1))),
+        newTree(nkCall, newIdent("cap"),
+          newTree(nkDot, newIdent("o"), newIdent("x")))]
+      discard e.run(prog)
+      check caps == @[99'i64, 42'i64]

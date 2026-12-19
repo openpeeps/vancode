@@ -16,18 +16,97 @@ when not defined(wasm):
 import pkg/voodoo/extensibles
 import ./value
 
+when defined(features.vancode.registerVm) and defined(vancodeJitNim):
+  static: doAssert false, "features.vancode.registerVm conflicts with " &
+    "vancodeJitNim: the JIT consumes stack bytecode. Build with only one."
+
+const useRegisterVm* = defined(features.vancode.registerVm)
+  ## True when this binary was compiled with the register backend
+  ## (`-d:features.vancode.registerVm`). The stack backend is the default.
+
 ## This module defines the Chunk type, which represents a chunk of bytecode. It also
 ## defines the Script type, which represents a script being executed by the interpreter.
 ## 
 ## This module provides utilities for emitting bytecode into a chunk, as well as for
 ## managing line information for error reporting
 
-type
-  Opcode* {.extensible.} = enum
-    ## An opcode, used for execution.
+when defined(features.vancode.registerVm):
+  # Register backend opcodes. Registered with Voodoo before the `Opcode`
+  # declaration below so the `{.extensible.}` macro appends them when the
+  # enum is processed; stack builds never see these values (existing
+  # ordinals and host extensions are unaffected). Layouts are documented
+  # in `register/vm.nim` (decoder) and `register/codegen.nim` (emitter).
+  # Operands are u16 register indexes unless noted.
+  extendEnum Opcode:
+    opcRLoadTrue = "rLoadTrue"        ## reg := true
+    opcRLoadFalse = "rLoadFalse"      ## reg := false
+    opcRLoadNil = "rLoadNil"          ## reg := nil-object (u16 type id follows)
+    opcRLoadJNil = "rLoadJNil"        ## reg := JSON null (u16 type id follows)
+    opcRLoadI = "rLoadI"              ## reg := int64 immediate
+    opcRLoadF = "rLoadF"              ## reg := float64 immediate
+    opcRLoadS = "rLoadS"              ## reg := string (u16 string id follows)
+    opcRLoadG = "rLoadG"              ## reg := global (u16 string id follows)
+    opcRLoadProc = "rLoadProc"        ## reg := proc value (u16 file id, u16 proc id)
+    opcRLoadPointer = "rLoadPointer"  ## reg := pointer value (u16 type id follows)
+    opcRMove = "rMove"                ## dst := src
+    opcRStoreG = "rStoreG"            ## global (u16 string id) := src
+    opcRAddI = "rAddI"                ## dst := a + b (ints)
+    opcRSubI = "rSubI"                ## dst := a - b (ints)
+    opcRMultI = "rMultI"              ## dst := a * b (ints)
+    opcRDivI = "rDivI"                ## dst := a div b (ints)
+    opcRModI = "rModI"                ## dst := a mod b (ints)
+    opcRNegI = "rNegI"                ## dst := -a (int)
+    opcRAddF = "rAddF"                ## dst := a + b (floats, ints promoted)
+    opcRSubF = "rSubF"                ## dst := a - b (floats, ints promoted)
+    opcRMultF = "rMultF"              ## dst := a * b (floats, ints promoted)
+    opcRDivF = "rDivF"                ## dst := a / b (floats, ints promoted)
+    opcRNegF = "rNegF"                ## dst := -a (float)
+    opcRInvB = "rInvB"                ## dst := not a (bool)
+    opcREqB = "rEqB"                  ## dst := a == b (bools)
+    opcREqI = "rEqI"                  ## dst := a == b (ints)
+    opcRLessI = "rLessI"              ## dst := a < b (ints)
+    opcRGreaterI = "rGreaterI"        ## dst := a > b (ints)
+    opcREqF = "rEqF"                  ## dst := a == b (floats, ints promoted)
+    opcRLessF = "rLessF"              ## dst := a < b (floats, ints promoted)
+    opcRGreaterF = "rGreaterF"        ## dst := a > b (floats, ints promoted)
+    opcREqS = "rEqS"                  ## dst := a == b (strings)
+    opcRConcatStr = "rConcatStr"      ## dst := a & b (strings)
+    opcRInc = "rInc"                  ## reg := reg + 1 (int, in place)
+    opcRDec = "rDec"                  ## reg := reg - 1 (int, in place)
+    opcRGetF = "rGetF"                ## dst := recv.field (u16 field id)
+    opcRSetF = "rSetF"                ## recv.field := val (u16 field id)
+    opcRGetI = "rGetI"                ## dst := recv[idx]
+    opcRSetI = "rSetI"                ## recv[idx] := val
+    opcRConstrArray = "rConstrArray"  ## dst := [first..first+count) (u16 count)
+    opcRConstrObj = "rConstrObj"      ## dst := {keys: first..first+count) (u16 count, u16 keys)
+    opcRGetJ = "rGetJ"                ## dst := recv[key] (JSON)
+    opcRSetJ = "rSetJ"                ## recv[key] := val (JSON)
+    opcRGetDyn = "rGetDyn"            ## dst := recv[key] (dynamic, nil-safe)
+    opcRSetDyn = "rSetDyn"            ## dst := recv[key] := val (dynamic)
+    opcRDynOp = "rDynOp"              ## dst := dynOp(a, b) (u8 DynOpId; b=0xFFFF unary)
+    opcRPatOp = "rPatOp"              ## dst := patOp(a, b) (u8 PatOpId)
+    opcRJump = "rJump"                ## jump (u16 distance)
+    opcRJumpIfTrue = "rJumpIfTrue"    ## if reg: jump (u16 distance)
+    opcRJumpIfFalse = "rJumpIfFalse"  ## unless reg: jump (u16 distance)
+    opcRJumpBack = "rJumpBack"        ## jump back (u16 distance)
+    opcRCallD = "rCallD"              ## dst := call(file, procId, args at argBase..)
+    opcRCallI = "rCallI"              ## dst := call(calleeReg, args at argBase..)
+    opcRReturnVal = "rReturnVal"      ## return reg
+    opcRReturnVoid = "rReturnVoid"    ## return void
+    opcRTryBegin = "rTryBegin"        ## push handler (u16 catch distance)
+    opcRTryEnd = "rTryEnd"            ## pop one handler
+    opcRThrow = "rThrow"              ## throw reg
+    opcRCatchValue = "rCatchValue"    ## dst := value routed to this handler
+    opcRImportModule = "rImportModule" ## run imported main chunk (u16 string id)
+    opcRHalt = "rHalt"                ## halt; completion := reg (0xFFFF = nil)
+    opcRCreateCoro = "rCreateCoro"    ## dst := coroutine(procId u16)
+    opcRCoroResume = "rCoroResume"    ## dst := resume(coroReg, args at argBase..)
+    opcRCoroYield = "rCoroYield"      ## yield reg
 
-    opcNoop = "noop"
-
+else:
+  # Stack backend opcodes (the default): every pre-existing opcode in its
+  # original order, so stack ordinals are unchanged from before the split.
+  extendEnum Opcode:
     # stack
     opcPushTrue = "pushTrue"
     opcPushFalse = "pushFalse"
@@ -147,6 +226,15 @@ type
     opcTryBegin = "tryBegin"  ## push handler (u16 catch-entry distance)
     opcTryEnd = "tryEnd"      ## pop one handler
     opcThrow = "throw"        ## pop value, unwind to top handler
+
+when defined(features.vancode.registerVm):
+  type Opcode* {.extensible.} = enum
+    opcRNoop = "rNoop"  ## register-backend noop (ordinal 0 pad byte)
+else:
+  type Opcode* {.extensible.} = enum
+    opcNoop = "noop"  ## stack-backend noop (ordinal 0 pad byte)
+
+type
 
   Script* {.acyclic.} = ref object
     stdpos*: int
@@ -287,7 +375,7 @@ proc getString*(chunk: var Chunk, str: sink string): uint16 =
 
 proc emit*(chunk: var Chunk, opc: Opcode) =
   ## Emit an opcode. This ignores noop opcodes.
-  if opc != opcNoop:
+  if opc.int != 0:  # ordinal 0 is the backend noop (opcNoop/opcRNoop)
     chunk.addLineInfo(1)
     chunk.code.add(opc.uint8)
 

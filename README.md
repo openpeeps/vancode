@@ -26,6 +26,7 @@ It's also pretty flexible so you can easily extend it with your own custom nodes
 - [x] Support for multiple data types and operations
 - [x] FFI for calling Nim code or external libraries
 - [x] JIT (Just-In-Time) compilation for improved performance
+- [x] Choice of stack or register VM backend at compile time (`-d:features.vancode.registerVm`)
 - [x] Written in Nim language
 
 > [!NOTE]
@@ -164,6 +165,49 @@ Available anchors: `astHashCase` (ast); `codeGenStmt`, `codeGenExpr`,
 `codegenInfixExpr`, `codegenGetField`, `codeGenTypeDef` (codegen);
 `vmParseChunkCase`, `vmInterpretCase` (vm); `vmJitNimAllowCase`,
 `vmJitNimEmitCase`, `vmJitNimTraceEmitCase` (JIT).
+
+### VM backends: stack (default) and register
+
+VanCode ships two interchangeable backends behind the same API: the
+original **stack VM** (the default) and a **register VM** with
+three-address instructions over a frame register file (params at
+R0.., then locals, then temps). Choosing is compile-time only, in the
+host program:
+
+```sh
+# Direct nim build:
+nim c -d:features.vancode.registerVm your_main.nim
+
+# clue consumers: declare the feature on the dependency, or in your
+# project's config.nims:
+#   requires "vancode [registerVm]"
+#   switch("define", "features.vancode.registerVm")
+```
+
+What stays identical across backends: import paths
+(`vancode/interpreter/[codegen, vm]` resolve through shims to
+`stack/` or `register/`), `initCompiler`/`gen*` signatures,
+`interpret`, and the `ForeignProc`/`StackView` FFI contract (register
+calls pass arguments in consecutive registers, zero-copy).
+
+What differs:
+
+- **Bytecode is backend-specific** (register dumps show `r*` opcodes);
+  chunks are not interchangeable between backends.
+- **JIT is stack-only.** Combining `-d:features.vancode.registerVm`
+  with `-d:vancodeJitNim` is a compile-time error.
+- **Voodoo custom opcodes/snippets are unsupported in register mode**
+  for now (host code that raw-emits stack opcodes must target the
+  stack backend, or wait for dual-mode emit helpers).
+- **Performance:** on arithmetic/control-heavy loops the register
+  interpreter measured ~3.5x the stack interpreter with JIT off
+  (`tests/bench_backends.nim`); the JIT remains the larger win where
+  it applies. Measure with your workload before choosing.
+
+Tests: `clue test` (stack, default) and
+`clue test -d:features.vancode.registerVm` (register) both run the
+full dual-mode suite; hand-emitted stack suites skip in register
+mode, with equivalents in `tests/test_register.nim`.
 
 ### Standard library: adding a `std/` module
 

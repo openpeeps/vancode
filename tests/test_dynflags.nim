@@ -6,6 +6,11 @@ import ../src/vancode/interpreter/stdlib/utils
 when defined(vancodeJitNim):
   import ../src/vancode/interpreter/jit/jit as jitmod
 
+when defined(features.vancode.registerVm):
+  const opcGetF = opcRGetF
+  const opcSetF = opcRSetF
+  const opcGetDyn = opcRGetDyn
+
 # Regression tests for the compile-time feature flags
 # `features.vancode.dynGetField`, `features.vancode.disableUFCS` and
 # `features.vancode.discardAny`.
