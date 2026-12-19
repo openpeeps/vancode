@@ -3222,7 +3222,9 @@ proc nsetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
         arch x64
         # Runtime-resolved int fast path: pop value (r11, kept intact
         # for the slow path and the stored-value push), key (r12) and
-        # container (rsi); resolve the value payload into r13.
+        # container (rsi); resolve the value payload into rdx (r13
+        # would clobber a callee-saved register the prologue does not
+        # save; rdx is unused by the rest of the stage).
         pop r11
         pop r12
         pop rsi
@@ -3246,12 +3248,12 @@ proc nsetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
         mov rax, [r9]
         cmp rax, tyInt
         jne fwd(slowLbl)
-        mov r13, [r9 + offValObj]
+        mov rdx, [r9 + offValObj]
         jmp fwd(sdVO)
       a.localLabel(sdVR)
       dynasm a:
         arch x64
-        mov r13, r11
+        mov rdx, r11
       a.localLabel(sdVO)
       dynasm a:
         arch x64
@@ -3296,7 +3298,7 @@ proc nsetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
         add r10, blockDataOff
         mov rax, tyInt
         mov [r10], rax
-        mov [r10 + offVsInt], r13
+        mov [r10 + offVsInt], rdx
         push r11
         jmp fwd(doneLbl)
       a.localLabel(slowLbl)

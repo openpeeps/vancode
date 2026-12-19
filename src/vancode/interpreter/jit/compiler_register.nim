@@ -294,6 +294,126 @@ proc analyzeLeaf(cc: CachedOps, seed: seq[SlotKind]): seq[seq[int]] =
     result[pc] = snap
     transferKinds(cc.opcodes[pc], cc, pc, st, nil)
 
+proc computeFloatRisky(cached: CachedOps, lo, hi: int,
+    callTps: seq[Proc], frameSize: int, seedRisky: seq[bool]): seq[bool] =
+  ## Slots in lo..hi that may hold raw float bits at runtime
+  ## (float-lane/dynop-arith producers write raw bits; bridges
+  ## reinterpret raw slots by baked kind, reading `tyAny` raws as
+  ## ints). dopAdd excluded: its results travel raw-int or tagged,
+  ## never as raw float bits.
+  result = newSeq[bool](frameSize)
+  for i in 0 ..< min(seedRisky.len, frameSize):
+    result[i] = seedRisky[i]
+  for opc2 in lo ..< min(hi + 1, cached.opcodes.len):
+    var riskyDst = -1
+    case cached.opcodes[opc2]
+    of opcRLoadF, opcRNegF, opcRAddF, opcRSubF, opcRMultF, opcRDivF:
+      riskyDst = cached.regDst(opc2)
+    of opcRDynOp:
+      if DynOpId(cached.arg2[opc2].int) in {dopSub, dopMul,
+          dopDiv, dopMod, dopPow, dopNeg, dopPos}:
+        riskyDst = cached.regDst(opc2)
+    of opcRCallD:
+      if opc2 < callTps.len and callTps[opc2] != nil and
+          callTps[opc2].hasResult and
+          resultKindOf(callTps[opc2]) == skFloat:
+        riskyDst = cached.regDst(opc2)
+    else: discard
+    if riskyDst >= 0 and riskyDst < frameSize:
+      result[riskyDst] = true
+  # Risk propagates through moves (loop-carried slots fed by mov
+  # chains from float producers): iterate to a fixpoint over the
+  # range so back-edge cycles settle.
+  var changed = true
+  var passes = 0
+  while changed and passes < hi - lo + 2:
+    changed = false
+    inc passes
+    for opc2 in lo ..< min(hi + 1, cached.opcodes.len):
+      if cached.opcodes[opc2] == opcRMove:
+        let d = cached.regDst(opc2)
+        let s = cached.regA(opc2)
+        if d >= 0 and d < frameSize and s >= 0 and s < frameSize and
+            result[s] and not result[d]:
+          result[d] = true
+          changed = true
+
+proc regLapBodyMayRoot(vm: Vm, cached: CachedOps, lo, hi: int,
+    states: seq[seq[int]], callTps: seq[Proc], theProc: Proc): bool =
+  ## Whether loop body pcs lo..hi can root ring temporaries (bridge
+  ## calls, ref-producing ops), mirroring the stack frontend's
+  ## lapBodyMayRoot gate: numeric lane-only bodies skip compaction
+  ## (their operands never root), everything else compacts per lap
+  ## so the 16384-entry ring cannot wrap onto live tagged slots.
+  proc numKind(pc, slot: int): bool =
+    slot >= 0 and pc < states.len and slot < states[pc].len and
+      SlotKind(states[pc][slot]) in {skInt, skBool, skFloat}
+  for pc in lo .. hi:
+    case cached.opcodes[pc]
+    of opcRCallD:
+      var tp: Proc = nil
+      if pc < callTps.len: tp = callTps[pc]
+      if tp != nil:
+        let (okI, ccI, _) = inlineEligible(vm, tp, theProc)
+        if okI:
+          var seeds: seq[SlotKind]
+          let aBase = cached.regA(pc)
+          let aCnt = (cached.arg3[pc] and 0xFF).int
+          for ai in 0 ..< aCnt:
+            seeds.add(kindAt(states[pc], aBase + ai))
+          let sub = analyzeLeaf(ccI, seeds)
+          if regLapBodyMayRoot(vm, ccI, 0, ccI.opcodes.len - 1, sub,
+              @[], theProc):
+            return true
+          continue
+      return true
+    of opcRGetDyn, opcRSetDyn, opcRGetI, opcRSetI, opcRGetF, opcRSetF,
+       opcRGetJ, opcRSetJ, opcREqS, opcRConcatStr, opcRPatOp,
+       opcRConstrArray, opcRConstrObj, opcRLoadG, opcRLoadS, opcRLoadNil,
+       opcRLoadJNil, opcRLoadPointer, opcRLoadProc:
+      return true
+    of opcRDynOp:
+      let opId = DynOpId(cached.arg2[pc].int)
+      # Only string-producing dynops root ring temporaries on their
+      # common paths (string-add lane results, typeof strings);
+      # arithmetic/comparison/bitwise lanes and their slow bridges
+      # pack raw numerics/bools without rooting.
+      if opId == dopTypeof:
+        return true
+      if opId == dopAdd:
+        let bothNum = numKind(pc, cached.regA(pc)) and
+          numKind(pc, cached.regB(pc))
+        if not bothNum: return true
+    else: discard
+  false
+
+proc computeLapSites(vm: Vm, cached: CachedOps, lo, hi: int,
+    states: seq[seq[int]], callTps: seq[Proc], theProc: Proc):
+    tuple[sites: Table[int, int32], backs: Table[int, int32]] =
+  ## Lap-compaction sites for back-edges in lo..hi whose body may
+  ## root ring temporaries. Self-calling procs skip (their ring use
+  ## is checkpoint-bounded; lap marks would corrupt ancestors).
+  result = (initTable[int, int32](), initTable[int, int32]())
+  if theProc != nil:
+    for pc in lo .. hi:
+      if cached.opcodes[pc] == opcRCallD and pc < callTps.len and
+          callTps[pc] == theProc:
+        return
+  for pc in lo .. hi:
+    let oc = cached.opcodes[pc]
+    if oc notin {opcRJumpBack, opcRJump}: continue
+    let tgt = cached.jumpTargets[pc]
+    if tgt < lo or tgt >= pc: continue
+    if oc == opcRJump and tgt notin result.sites and
+        not regLapBodyMayRoot(vm, cached, tgt, pc, states, callTps, theProc):
+      continue
+    if oc == opcRJumpBack and
+        not regLapBodyMayRoot(vm, cached, tgt, pc, states, callTps, theProc):
+      continue
+    if tgt notin result.sites:
+      result.sites[tgt] = jitAllocLapSite()
+    result.backs[pc] = result.sites[tgt]
+
 macro defineEmitRanges(def: untyped): untyped =
   ## Emit the emitter proc below twice: `emitRange` as written
   ## (whole-proc anchor jitEmit) and `emitRangeTrace`, a
@@ -326,7 +446,9 @@ defineEmitRanges:
       callTps: seq[Proc], labelFor: Table[int, int],
       frameSize: int, inlineBase: int, emitOffset: int, laneTag: string,
       selfHoles: var seq[int], skipReturnAt: var int,
-      pcLo: int, pcHi: int) =
+      pcLo: int, pcHi: int, seedRisky: seq[bool] = @[],
+      lapSites: Table[int, int32] = initTable[int, int32](),
+      lapBackEdges: Table[int, int32] = initTable[int, int32]()) =
     ## Emit native code for pcs pcLo..<pcHi of `cached`. Slot indexes
     ## are remapped by `emitOffset` (0 for the compiled proc body,
     ## the inline scratch base for inlined leaf bodies). The operand
@@ -345,6 +467,23 @@ defineEmitRanges:
     proc labelOf(t: int): int =
       labelFor.getOrDefault(t, -1)
     var cachedSlot = -1
+    # Slots that may hold raw float bits (float-lane/dynop-arith
+    # producers): bridges bake operand kinds and reinterpret raw
+    # slots by kind (`tyAny` raws read as ints), so an unknown-kind
+    # risky slot at a bridge site must bail to the interpreter
+    # rather than misread float bits as a huge int. Guarded lanes
+    # resolve by tag/exponent and stay sound.
+    var floatRisky = computeFloatRisky(cached, pcLo, pcHi - 1, callTps,
+      frameSize, seedRisky)
+    template guardFloat(pc: int, slot: int) =
+      # Reached pcs only: dead epilogue returns sit past an analysis
+      # sink (kind kBottom) and never execute.
+      if pc < inStates.len and slot >= 0 and slot < inStates[pc].len and
+          inStates[pc][slot] != kBottom and
+          kindOf(pc, slot) == skUnknown and
+          slot < floatRisky.len and floatRisky[slot]:
+        raise newException(RegBail, "float-risk bridge slot " & $slot &
+          " pc " & $pc)
     for pc in pcLo ..< pcHi:
       let oc = cached.opcodes[pc]
       template pushReg(r: int) =
@@ -355,14 +494,25 @@ defineEmitRanges:
         if cachedSlot >= 0:
           ntosStoreLocal(jit.a, cachedSlot + emitOffset)
           cachedSlot = -1
+      template setCached(dst: int) =
+        # Point the cache at a new slot whose value is in rax, storing
+        # the previous dirty slot first: aliased moves (rMove dst=src
+        # with the value already in rax) otherwise lose the source
+        # slot's value when the cache later moves on, and a subsequent
+        # memory read of that slot returns stale frame contents.
+        if cachedSlot >= 0 and cachedSlot != dst:
+          ntosStoreLocal(jit.a, cachedSlot + emitOffset)
+        cachedSlot = dst
       template refillCache(dst: int) =
         ntosRefill(jit.a)
-        cachedSlot = dst
+        setCached(dst)
       template loadTos(r: int) =
         ntosLoadLocal(jit.a, r + emitOffset)
       if emitOffset == 0 and pc in labelFor:
         flushCache()
         ndefLabel(jit.a, labelFor[pc])
+        if pc in lapSites:
+          nringLapMark(jit.a, cast[pointer](jitRingMarkLap), lapSites[pc])
       extendableCase "jitEmit":
         case oc
         of opcRNoop:
@@ -370,11 +520,11 @@ defineEmitRanges:
         of opcRLoadTrue:
           flushCache()
           ntosLoadTrue(jit.a)
-          cachedSlot = cached.regDst(pc)
+          setCached(cached.regDst(pc))
         of opcRLoadFalse:
           flushCache()
           ntosLoadFalse(jit.a)
-          cachedSlot = cached.regDst(pc)
+          setCached(cached.regDst(pc))
         of opcRLoadNil:
           flushCache()
           npushNil(jit.a, cast[pointer](jitNilTag))
@@ -403,7 +553,7 @@ defineEmitRanges:
           else:
             npushI(jit.a, immI.int)
             ntosRefill(jit.a)
-          cachedSlot = cached.regDst(pc)
+          setCached(cached.regDst(pc))
         of opcRLoadF:
           flushCache()
           npushF(jit.a, cached.arg2[pc])
@@ -425,11 +575,11 @@ defineEmitRanges:
           let srcM = cached.regA(pc)
           if dstM != srcM:
             if cachedSlot == srcM:
-              cachedSlot = dstM
+              setCached(dstM)
             else:
               flushCache()
               loadTos(srcM)
-              cachedSlot = dstM
+              setCached(dstM)
         of opcRStoreG:
           flushCache()
           pushReg(cached.regDst(pc))
@@ -482,7 +632,7 @@ defineEmitRanges:
             pushReg(aRegI)
             loadTos(bRegI)
             emitTosOp()
-          cachedSlot = cached.regDst(pc)
+          setCached(cached.regDst(pc))
         of opcRAddF, opcRSubF, opcRMultF, opcRDivF,
            opcREqF, opcRLessF, opcRGreaterF:
           requireKinds(pc, cached.regA(pc),
@@ -537,8 +687,9 @@ defineEmitRanges:
             flushCache()
             loadTos(cached.regA(pc))
           ntosNeg(jit.a)
-          cachedSlot = cached.regDst(pc)
+          setCached(cached.regDst(pc))
         of opcRNegF:
+          guardFloat(pc, cached.regA(pc))
           requireKinds(pc, cached.regA(pc),
             {skInt, skBool, skFloat, skUnknown})
           if cachedSlot != cached.regA(pc):
@@ -554,8 +705,10 @@ defineEmitRanges:
             flushCache()
             loadTos(cached.regA(pc))
           ntosInv(jit.a)
-          cachedSlot = cached.regDst(pc)
+          setCached(cached.regDst(pc))
         of opcREqS:
+          guardFloat(pc, cached.regA(pc))
+          guardFloat(pc, cached.regB(pc))
           flushCache()
           pushReg(cached.regA(pc))
           pushReg(cached.regB(pc))
@@ -564,6 +717,8 @@ defineEmitRanges:
           nbridge3(jit.a, cast[pointer](jitEqStrSlow))
           refillCache(cached.regDst(pc))
         of opcRConcatStr:
+          guardFloat(pc, cached.regA(pc))
+          guardFloat(pc, cached.regB(pc))
           flushCache()
           pushReg(cached.regA(pc))
           pushReg(cached.regB(pc))
@@ -572,6 +727,8 @@ defineEmitRanges:
           nbridge3(jit.a, cast[pointer](jitConcatStrSlow))
           refillCache(cached.regDst(pc))
         of opcRGetJ:
+          guardFloat(pc, cached.regA(pc))
+          guardFloat(pc, cached.arg2[pc].int)
           flushCache()
           pushReg(cached.regA(pc))
           pushReg(cached.arg2[pc].int)
@@ -580,6 +737,9 @@ defineEmitRanges:
           nbridge3(jit.a, cast[pointer](jitGetJsonSlow))
           refillCache(cached.regDst(pc))
         of opcRSetJ:
+          guardFloat(pc, cached.regDst(pc))
+          guardFloat(pc, cached.regA(pc))
+          guardFloat(pc, cached.arg2[pc].int)
           flushCache()
           pushReg(cached.regDst(pc))
           pushReg(cached.regA(pc))
@@ -590,6 +750,7 @@ defineEmitRanges:
           nbridge4(jit.a, cast[pointer](jitSetJsonSlow))
           ndiscard(jit.a, 1)
         of opcRGetF:
+          guardFloat(pc, cached.regA(pc))
           flushCache()
           pushReg(cached.regA(pc))
           ngetF(jit.a, jitGetFieldSlow,
@@ -597,6 +758,8 @@ defineEmitRanges:
                 cached.arg2[pc].int, pc)
           refillCache(cached.regDst(pc))
         of opcRSetF:
+          guardFloat(pc, cached.regDst(pc))
+          guardFloat(pc, cached.regA(pc))
           flushCache()
           pushReg(cached.regDst(pc))
           pushReg(cached.regA(pc))
@@ -605,6 +768,8 @@ defineEmitRanges:
                 (kindOf(pc, cached.regA(pc)).kindToTypeId shl 8),
                 cached.arg2[pc].int, pc)
         of opcRGetI:
+          guardFloat(pc, cached.regA(pc))
+          guardFloat(pc, cached.arg2[pc].int)
           flushCache()
           pushReg(cached.regA(pc))
           pushReg(cached.arg2[pc].int)
@@ -613,6 +778,9 @@ defineEmitRanges:
                 (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8), pc)
           refillCache(cached.regDst(pc))
         of opcRSetI:
+          guardFloat(pc, cached.regDst(pc))
+          guardFloat(pc, cached.regA(pc))
+          guardFloat(pc, cached.arg2[pc].int)
           flushCache()
           pushReg(cached.regDst(pc))
           pushReg(cached.regA(pc))
@@ -622,6 +790,8 @@ defineEmitRanges:
                 (kindOf(pc, cached.regA(pc)).kindToTypeId shl 8) or
                 (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 16), pc)
         of opcRGetDyn:
+          guardFloat(pc, cached.regA(pc))
+          guardFloat(pc, cached.arg2[pc].int)
           flushCache()
           pushReg(cached.regA(pc))
           pushReg(cached.arg2[pc].int)
@@ -631,6 +801,9 @@ defineEmitRanges:
                   cast[pointer](jitBoxByteStr))
           refillCache(cached.regDst(pc))
         of opcRSetDyn:
+          guardFloat(pc, cached.regA(pc))
+          guardFloat(pc, cached.regB(pc))
+          guardFloat(pc, cached.arg2[pc].int)
           flushCache()
           pushReg(cached.regA(pc))
           pushReg(cached.regB(pc))
@@ -695,6 +868,8 @@ defineEmitRanges:
               else: cast[pointer](jitDynOpGt)
             emitDynFloatLane(jit.a, laneOp, laneFn, kindsPacked, pc, laneTag)
           else:
+            guardFloat(pc, aRegD)
+            if dynIsBin: guardFloat(pc, bRegD)
             nDynOp(jit.a, jitDynOpSlow, dynOpId, kindsPacked, pc)
           refillCache(cached.regDst(pc))
         of opcRPatOp:
@@ -702,7 +877,9 @@ defineEmitRanges:
           pushReg(cached.regA(pc))
           var kb2 = skInt
           let bPat = cached.regB(pc)
+          guardFloat(pc, cached.regA(pc))
           if bPat != 0xFFFF:
+            guardFloat(pc, bPat)
             kb2 = kindOf(pc, bPat)
             pushReg(bPat)
           nPatOp(jit.a, jitPatOpSlow, cached.arg2[pc].int32,
@@ -753,12 +930,19 @@ defineEmitRanges:
           else:
             let lbl = labelOf(tgtJ)
             if lbl < 0: bail()
-            if tgtJ <= pc: njumpBack(jit.a, lbl)
+            if tgtJ <= pc:
+              if pc in lapBackEdges:
+                nringLapCompact(jit.a, cast[pointer](jitRingCompactLap),
+                  lapBackEdges[pc], frameSize)
+              njumpBack(jit.a, lbl)
             else: njumpFwd(jit.a, lbl)
         of opcRJumpBack:
           flushCache()
           let lbl2 = labelOf(cached.jumpTargets[pc])
           if lbl2 < 0: bail()
+          if pc in lapBackEdges:
+            nringLapCompact(jit.a, cast[pointer](jitRingCompactLap),
+              lapBackEdges[pc], frameSize)
           njumpBack(jit.a, lbl2)
         of opcRJumpIfFalse, opcRJumpIfTrue:
           let tgtC = cached.jumpTargets[pc]
@@ -768,9 +952,12 @@ defineEmitRanges:
           let ck = kindOf(pc, condReg)
           if ck in {skInt, skBool} and cachedSlot == condReg:
             # Condition is TOS-live: test the register directly, no
-            # stack traffic. The slot goes stale (condition temps
-            # are dead after the jump by codegen discipline, same
-            # contract as the previous stack-top cache).
+            # stack traffic. Store the slot first: the taken edge
+            # lands on code that may read the condition slot from
+            # memory (e.g. `&&` join registers are live after the
+            # short-circuit jump), and the fallthrough cache state
+            # at the join must match memory on every edge.
+            ntosStoreLocal(jit.a, condReg + emitOffset)
             cachedSlot = -1
             if oc == opcRJumpIfFalse:
               ntosJumpFwdF(jit.a, lbl3)
@@ -848,17 +1035,23 @@ defineEmitRanges:
             var seedKinds: seq[SlotKind]
             for i in 0 ..< argc:
               seedKinds.add(kindAt(inStates[pc], argBase + i))
+            var inlSeeds: seq[bool]
+            for ai in 0 ..< argc:
+              let aSlot = argBase + ai
+              inlSeeds.add(kindOf(pc, aSlot) == skUnknown and
+                aSlot < floatRisky.len and floatRisky[aSlot])
             let inlStates = analyzeLeaf(inlCached, seedKinds)
             emitRange(vm, jit, theProc, false, inlCached, tp.chunk,
               ownerScript, frag, exitLblFor, inlStates,
               newSeq[Proc](inlCached.opcodes.len),
               labelFor, frameSize, inlineBase, inlineBase, "i" & $pc,
               selfHoles,
-              skipReturnAt, 0, inlEnd - 1)
+              skipReturnAt, 0, inlEnd - 1, inlSeeds,
+              initTable[int, int32](), initTable[int, int32]())
             if tp.hasResult:
               ntosLoadLocal(jit.a,
                 inlineBase + inlCached.regDst(inlEnd - 1))
-              cachedSlot = cached.regDst(pc)
+              setCached(cached.regDst(pc))
           elif tp == theProc and not isMain and isTailShape and
              pc notin labelFor and (pc + 1) notin labelFor:
             # Self tail call: reuse the frame as a loop. Convert args
@@ -872,6 +1065,7 @@ defineEmitRanges:
                 if ai < tailPkinds.len: tailPkinds[ai] else: tyAny.int32
               let haveT = argKinds[ai]
               if wantT != haveT:
+                guardFloat(pc, argBase + ai)
                 when jitArm64:
                   nconvertArgAt(jit.a, (argc - 1 - ai) * 16,
                     cast[pointer](jitConvertSlot), wantT, haveT)
@@ -897,6 +1091,7 @@ defineEmitRanges:
                 if ai < selfPkinds.len: selfPkinds[ai] else: tyAny.int32
               let have = argKinds[ai]
               if want != have:
+                guardFloat(pc, argBase + ai)
                 when jitArm64:
                   nconvertArgAt(jit.a, (argc - 1 - ai) * 16,
                     cast[pointer](jitConvertSlot), want, have)
@@ -917,6 +1112,8 @@ defineEmitRanges:
                 if argc > 0: jitCallFrameDropBytes(frameSize, argc)
                 else: 0)
           else:
+            for gi in 0 ..< argc:
+              guardFloat(pc, argBase + gi)
             if argc > 0:
               emitCallArgsNim(jit.a, argc)
             else:
@@ -935,6 +1132,7 @@ defineEmitRanges:
             skipReturnAt = -1
           else:
             let retReg = cached.regDst(pc)
+            guardFloat(pc, retReg)
             if cachedSlot == retReg:
               ntosFlush(jit.a)
               cachedSlot = -1
@@ -1089,6 +1287,8 @@ proc compileProcRegister*(vm: Vm, theProc: Proc,
             inStates[succ] = merged
             changed = true
 
+  let (lapSites, lapBackEdges) = computeLapSites(vm, cached, 0, n - 1,
+    inStates, callTps, theProc)
   let origFrameSize = frameSize
   var allocFrameSize = frameSize
   for pc in 0 ..< n:
@@ -1134,7 +1334,7 @@ proc compileProcRegister*(vm: Vm, theProc: Proc,
     emitRange(vm, jit, theProc, isMain, cached, chunk, ownerScript,
       nil, initTable[int, int](), inStates,
       callTps, labelFor, allocFrameSize, origFrameSize, 0, "", selfHoles,
-      skipReturnAt, 0, n)
+      skipReturnAt, 0, n, @[], lapSites, lapBackEdges)
 
   except RegBail as e:
     when defined(features.vancode.jitLog):
@@ -1433,6 +1633,11 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
   # content always unroots correctly, so unknown sources
   # (globals, fields) are fine for int/bool slots; precise wrong
   # kinds are not.
+  var fragSeeds = newSeq[bool](frameSize)
+  for i in 0 ..< min(frag.kinds.len, frameSize):
+    fragSeeds[i] = frag.kinds[i] == tyFloat.int32
+  let fragRisky = computeFloatRisky(cached, frag.topPc, frag.backPc,
+    callTps, frameSize, fragSeeds)
   let liveIn = fragLiveIn(cached, frameSize)
   for pc in frag.topPc .. frag.backPc:
     let oc = cached.opcodes[pc]
@@ -1446,14 +1651,22 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
         let sampled = frag.kinds[i]
         let ak = if i < st.len and st[i] >= 0: SlotKind(st[i])
                  else: skUnknown
-        let bad = case sampled
+        var bad = case sampled
           of tyInt.int32: ak in {skBool, skFloat, skRef}
           of tyBool.int32: ak in {skInt, skFloat, skRef}
           of tyFloat.int32: ak in {skInt, skBool, skRef}
           of tyNil.int32: ak notin {skRef}
           else: ak in {skBool, skFloat}
+        # Unknown+risky slots may hold raw float bits: writeback by
+        # sampled kind would reinterpret them (int/bool/any decode
+        # wrong); only a float-sampled slot decodes bits correctly.
+        if not bad and ak == skUnknown and sampled != tyFloat.int32 and
+            fragRisky[i]:
+          bad = true
         if bad: return nil
 
+  let (fragLapSites, fragLapBacks) = computeLapSites(vm, cached,
+    frag.topPc, frag.backPc, inStates, callTps, nil)
   var jit = initNimJit()
   try:
     var labelFor = initTable[int, int]()
@@ -1479,7 +1692,7 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
     emitRangeTrace(vm, jit, nil, false, cached, chunk, script,
       addr frag, exitLblFor, inStates, callTps, labelFor,
       allocFrameSize, frameSize, 0, "", fragHoles, fragSkip,
-      frag.topPc, frag.backPc + 1)
+      frag.topPc, frag.backPc + 1, fragSeeds, fragLapSites, fragLapBacks)
     # Side-exit stubs: each exit edge jumps to its stub with any
     # condition consumed; report that exit pc and return.
     for ep in frag.exitPcs:
