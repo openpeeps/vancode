@@ -1412,8 +1412,13 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
         npopL(jit.a, r)
       template flushCache() =
         if cachedSlot >= 0:
-          npopL(jit.a, cachedSlot)
+          ntosStoreLocal(jit.a, cachedSlot)
           cachedSlot = -1
+      template refillCache(dst: int) =
+        ntosRefill(jit.a)
+        cachedSlot = dst
+      template loadTos(r: int) =
+        ntosLoadLocal(jit.a, r)
       if pc in labelFor:
         flushCache()
         ndefLabel(jit.a, labelFor[pc])
@@ -1423,24 +1428,24 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
           discard
         of opcRLoadTrue:
           flushCache()
-          npushTrue(jit.a)
+          ntosLoadTrue(jit.a)
           cachedSlot = cached.regDst(pc)
         of opcRLoadFalse:
           flushCache()
-          npushFalse(jit.a)
+          ntosLoadFalse(jit.a)
           cachedSlot = cached.regDst(pc)
         of opcRLoadNil:
           flushCache()
           npushNil(jit.a, cast[pointer](jitNilTag))
-          cachedSlot = cached.regDst(pc)
+          refillCache(cached.regDst(pc))
         of opcRLoadJNil:
           flushCache()
           npushG(jit.a, nil, cast[pointer](jitBridgeJNil))
-          cachedSlot = cached.regDst(pc)
+          refillCache(cached.regDst(pc))
         of opcRLoadPointer:
           flushCache()
           npushG(jit.a, nil, cast[pointer](jitBridgeNilPointer))
-          cachedSlot = cached.regDst(pc)
+          refillCache(cached.regDst(pc))
         of opcRLoadProc:
           flushCache()
           npushI(jit.a,
@@ -1448,27 +1453,32 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
               chunk.strings[cached.arg2[pc].uint16])))
           npushI(jit.a, cached.arg3[pc].int)
           nbridge2(jit.a, cast[pointer](jitPushProcSlow))
-          cachedSlot = cached.regDst(pc)
+          refillCache(cached.regDst(pc))
         of opcRLoadI:
           flushCache()
-          npushI(jit.a, cached.arg2[pc].int)
+          let immI = cached.arg2[pc]
+          if immI >= int32.low.int64 and immI <= int32.high.int64:
+            ntosLoadImm(jit.a, immI.int)
+          else:
+            npushI(jit.a, immI.int)
+            ntosRefill(jit.a)
           cachedSlot = cached.regDst(pc)
         of opcRLoadF:
           flushCache()
           npushF(jit.a, cached.arg2[pc])
-          cachedSlot = cached.regDst(pc)
+          refillCache(cached.regDst(pc))
         of opcRLoadS:
           flushCache()
           npushS(jit.a,
             jitImmortalStr(chunk.strings[cached.arg2[pc].uint16]),
             cast[pointer](jitBridgePushStr))
-          cachedSlot = cached.regDst(pc)
+          refillCache(cached.regDst(pc))
         of opcRLoadG:
           flushCache()
           npushG(jit.a,
             jitImmortalStr(chunk.strings[cached.arg2[pc].uint16]),
             cast[pointer](jitBridgePushG))
-          cachedSlot = cached.regDst(pc)
+          refillCache(cached.regDst(pc))
         of opcRMove:
           let dstM = cached.regDst(pc)
           let srcM = cached.regA(pc)
@@ -1477,7 +1487,7 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
               cachedSlot = dstM
             else:
               flushCache()
-              pushReg(srcM)
+              loadTos(srcM)
               cachedSlot = dstM
         of opcRStoreG:
           flushCache()
@@ -1504,21 +1514,29 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
           requireKinds(pc, cached.regB(pc), {skInt, skBool, skUnknown})
           let aRegI = cached.regA(pc)
           let bRegI = cached.regB(pc)
-          let aCachedI = cachedSlot == aRegI and aRegI != bRegI
-          if cachedSlot >= 0 and not aCachedI:
-            flushCache()
-          if not aCachedI:
+          template emitTosOp() =
+            case oc
+            of opcRAddI: ntosAdd(jit.a)
+            of opcRSubI: ntosSub(jit.a)
+            of opcRMultI: ntosMul(jit.a)
+            of opcRDivI: ntosDiv(jit.a)
+            of opcRModI: ntosMod(jit.a)
+            of opcREqB, opcREqI: ntosEq(jit.a)
+            of opcRLessI: ntosLess(jit.a)
+            else: ntosGreater(jit.a)
+          if cachedSlot == bRegI and aRegI != bRegI:
             pushReg(aRegI)
-          pushReg(bRegI)
-          case oc
-          of opcRAddI: naddI(jit.a)
-          of opcRSubI: nsubI(jit.a)
-          of opcRMultI: nmulI(jit.a)
-          of opcRDivI: ndivI(jit.a)
-          of opcRModI: nmodI(jit.a)
-          of opcREqB, opcREqI: neqI(jit.a)
-          of opcRLessI: nlessI(jit.a)
-          else: ngreaterI(jit.a)
+            emitTosOp()
+          elif cachedSlot == aRegI:
+            ntosFlush(jit.a)
+            if aRegI != bRegI:
+              loadTos(bRegI)
+            emitTosOp()
+          else:
+            flushCache()
+            pushReg(aRegI)
+            loadTos(bRegI)
+            emitTosOp()
           cachedSlot = cached.regDst(pc)
         of opcRAddF, opcRSubF, opcRMultF, opcRDivF,
            opcREqF, opcRLessF, opcRGreaterF:
@@ -1528,12 +1546,6 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
             {skInt, skBool, skFloat, skUnknown})
           let aRegF = cached.regA(pc)
           let bRegF = cached.regB(pc)
-          let aCachedF = cachedSlot == aRegF and aRegF != bRegF
-          if cachedSlot >= 0 and not aCachedF:
-            flushCache()
-          if not aCachedF:
-            pushReg(aRegF)
-          pushReg(bRegF)
           let laneOpT = case oc
             of opcRAddF: 5'i32
             of opcRSubF: 0'i32
@@ -1550,32 +1562,47 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
             of opcREqF: cast[pointer](jitFloatEq)
             of opcRLessF: cast[pointer](jitFloatLess)
             else: cast[pointer](jitFloatGreater)
-          emitDynFloatLane(jit.a, laneOpT, laneFnT,
-            kindOf(pc, cached.regA(pc)).kindToTypeId or
-            (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8), pc)
-          cachedSlot = cached.regDst(pc)
+          let kindsF = kindOf(pc, aRegF).kindToTypeId or
+            (kindOf(pc, bRegF).kindToTypeId shl 8)
+          if cachedSlot == bRegF and aRegF != bRegF:
+            pushReg(aRegF)
+            emitDynFloatLane(jit.a, laneOpT, laneFnT, kindsF, pc,
+              "", topInReg = true)
+          elif cachedSlot == aRegF:
+            ntosFlush(jit.a)
+            if aRegF != bRegF:
+              loadTos(bRegF)
+            emitDynFloatLane(jit.a, laneOpT, laneFnT, kindsF, pc,
+              "", topInReg = true)
+          else:
+            flushCache()
+            pushReg(aRegF)
+            pushReg(bRegF)
+            emitDynFloatLane(jit.a, laneOpT, laneFnT, kindsF, pc)
+          refillCache(cached.regDst(pc))
         of opcRNegI:
           requireKinds(pc, cached.regA(pc), {skInt, skBool, skUnknown})
           if cachedSlot != cached.regA(pc):
             flushCache()
-            pushReg(cached.regA(pc))
-          nnegI(jit.a)
+            loadTos(cached.regA(pc))
+          ntosNeg(jit.a)
           cachedSlot = cached.regDst(pc)
         of opcRNegF:
           requireKinds(pc, cached.regA(pc),
             {skInt, skBool, skFloat, skUnknown})
           if cachedSlot != cached.regA(pc):
             flushCache()
-            pushReg(cached.regA(pc))
+            loadTos(cached.regA(pc))
           nfloatNeg(jit.a, cast[pointer](jitFloatNeg),
-                    kindOf(pc, cached.regA(pc)).kindToTypeId)
-          cachedSlot = cached.regDst(pc)
+                    kindOf(pc, cached.regA(pc)).kindToTypeId,
+                    topInReg = true)
+          refillCache(cached.regDst(pc))
         of opcRInvB:
           requireKinds(pc, cached.regA(pc), {skInt, skBool, skUnknown})
           if cachedSlot != cached.regA(pc):
             flushCache()
-            pushReg(cached.regA(pc))
-          ninvB(jit.a)
+            loadTos(cached.regA(pc))
+          ntosInv(jit.a)
           cachedSlot = cached.regDst(pc)
         of opcREqS:
           flushCache()
@@ -1584,7 +1611,7 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
           npushI(jit.a, (kindOf(pc, cached.regA(pc)).kindToTypeId or
             (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8)).int)
           nbridge3(jit.a, cast[pointer](jitEqStrSlow))
-          popReg(cached.regDst(pc))
+          refillCache(cached.regDst(pc))
         of opcRConcatStr:
           flushCache()
           pushReg(cached.regA(pc))
@@ -1592,7 +1619,7 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
           npushI(jit.a, (kindOf(pc, cached.regA(pc)).kindToTypeId or
             (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8)).int)
           nbridge3(jit.a, cast[pointer](jitConcatStrSlow))
-          popReg(cached.regDst(pc))
+          refillCache(cached.regDst(pc))
         of opcRGetJ:
           flushCache()
           pushReg(cached.regA(pc))
@@ -1600,7 +1627,7 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
           npushI(jit.a, (kindOf(pc, cached.regA(pc)).kindToTypeId or
             (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8)).int)
           nbridge3(jit.a, cast[pointer](jitGetJsonSlow))
-          popReg(cached.regDst(pc))
+          refillCache(cached.regDst(pc))
         of opcRSetJ:
           flushCache()
           pushReg(cached.regDst(pc))
@@ -1617,7 +1644,7 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
           ngetF(jit.a, jitGetFieldSlow,
                 kindOf(pc, cached.regA(pc)).kindToTypeId,
                 cached.arg2[pc].int, pc)
-          popReg(cached.regDst(pc))
+          refillCache(cached.regDst(pc))
         of opcRSetF:
           flushCache()
           pushReg(cached.regDst(pc))
@@ -1633,7 +1660,7 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
           ngetI(jit.a, jitGetItemSlow,
                 kindOf(pc, cached.regA(pc)).kindToTypeId or
                 (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8), pc)
-          popReg(cached.regDst(pc))
+          refillCache(cached.regDst(pc))
         of opcRSetI:
           flushCache()
           pushReg(cached.regDst(pc))
@@ -1651,7 +1678,7 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
                   kindOf(pc, cached.regA(pc)).kindToTypeId or
                   (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8), pc,
                   cast[pointer](jitBoxByteStr))
-          popReg(cached.regDst(pc))
+          refillCache(cached.regDst(pc))
         of opcRSetDyn:
           flushCache()
           pushReg(cached.regA(pc))
@@ -1661,7 +1688,7 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
                   kindOf(pc, cached.regA(pc)).kindToTypeId or
                   (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8) or
                   (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 16), pc)
-          popReg(cached.regDst(pc))
+          refillCache(cached.regDst(pc))
         of opcRCallD:
           flushCache()
           let tp = callTps[pc]
@@ -1696,7 +1723,8 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
               labelFor, allocFrameSize, frameSize, frameSize,
               "i" & $pc, inlHoles, inlSkipReturn, 0, inlEnd - 1)
             if tp.hasResult:
-              npushL(jit.a, frameSize + inlCached.regDst(inlEnd - 1))
+              ntosLoadLocal(jit.a,
+                frameSize + inlCached.regDst(inlEnd - 1))
               cachedSlot = cached.regDst(pc)
           else:
             if argc > 0:
@@ -1708,7 +1736,7 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
               cast[pointer](tp))
             if tp.hasResult:
               ncallFinish(jit.a, jitCallDropBytes(argc))
-              popReg(cached.regDst(pc))
+              refillCache(cached.regDst(pc))
             else:
               ncallFinishVoid(jit.a, jitCallDropBytes(argc))
         of opcRDynOp:
@@ -1736,7 +1764,7 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
           elif dynOpId in {dopSub.int32, dopMul.int32, dopDiv.int32,
               dopLt.int32, dopGt.int32, dopMod.int32}:
             # Guarded float lane (mirrors the stack frontend; no
-            # provenance/TOS shortcuts in this frontend).
+            # provenance shortcuts in this frontend).
             let laneOp = case DynOpId(dynOpId)
               of dopSub: 0'i32
               of dopMul: 1'i32
@@ -1754,7 +1782,7 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
             emitDynFloatLane(jit.a, laneOp, laneFn, kindsPacked, pc)
           else:
             nDynOp(jit.a, jitDynOpSlow, dynOpId, kindsPacked, pc)
-          cachedSlot = cached.regDst(pc)
+          refillCache(cached.regDst(pc))
         of opcRPatOp:
           flushCache()
           pushReg(cached.regA(pc))
@@ -1766,7 +1794,7 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
           nPatOp(jit.a, jitPatOpSlow, cached.arg2[pc].int32,
                  kindOf(pc, cached.regA(pc)).kindToTypeId or
                  (kb2.kindToTypeId shl 8), pc)
-          popReg(cached.regDst(pc))
+          refillCache(cached.regDst(pc))
         of opcRConstrArray:
           flushCache()
           let cntA = cached.arg2[pc].int
@@ -1782,7 +1810,7 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
           ncallInvokeTyped(jit.a, cntA, cntA,
             cast[pointer](jitConstrArrayFlat), jitImmortalTypes(ck), nil)
           ncallFinish(jit.a, jitCallDropBytes(cntA))
-          popReg(cached.regDst(pc))
+          refillCache(cached.regDst(pc))
         of opcRConstrObj:
           flushCache()
           let cntO = cached.arg2[pc].int
@@ -1802,7 +1830,7 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
             cast[pointer](jitConstrObjFlat),
             cast[pointer](jitImmortalConstrMeta(ck2, keys)), nil)
           ncallFinish(jit.a, jitCallDropBytes(cntO))
-          popReg(cached.regDst(pc))
+          refillCache(cached.regDst(pc))
         of opcRJump:
           flushCache()
           let tgtJ = cached.jumpTargets[pc]
@@ -1823,25 +1851,33 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
           let lbl3 = exitLblFor.getOrDefault(tgtC, labelOf(tgtC))
           if lbl3 < 0 or tgtC <= pc: bail()
           let condReg = cached.regDst(pc)
-          if cachedSlot == condReg:
-            cachedSlot = -1
-          else:
-            flushCache()
-            pushReg(condReg)
           let ck = kindOf(pc, condReg)
-          if oc == opcRJumpIfFalse:
-            if ck in {skInt, skBool}:
-              njumpFwdF(jit.a, lbl3)
+          if ck in {skInt, skBool} and cachedSlot == condReg:
+            cachedSlot = -1
+            if oc == opcRJumpIfFalse:
+              ntosJumpFwdF(jit.a, lbl3)
             else:
-              njumpFwdF(jit.a, lbl3, cast[pointer](jitJumpCond),
-                        ck.kindToTypeId)
+              ntosJumpFwdT(jit.a, lbl3)
           else:
-            if ck in {skInt, skBool}:
-              njumpFwdT(jit.a, lbl3)
+            if cachedSlot == condReg:
+              ntosFlush(jit.a)
+              cachedSlot = -1
             else:
-              njumpFwdT(jit.a, lbl3, cast[pointer](jitJumpCond),
-                        ck.kindToTypeId)
-          ndiscard(jit.a, 1)
+              flushCache()
+              pushReg(condReg)
+            if oc == opcRJumpIfFalse:
+              if ck in {skInt, skBool}:
+                njumpFwdF(jit.a, lbl3)
+              else:
+                njumpFwdF(jit.a, lbl3, cast[pointer](jitJumpCond),
+                          ck.kindToTypeId)
+            else:
+              if ck in {skInt, skBool}:
+                njumpFwdT(jit.a, lbl3)
+              else:
+                njumpFwdT(jit.a, lbl3, cast[pointer](jitJumpCond),
+                          ck.kindToTypeId)
+            ndiscard(jit.a, 1)
         else:
           flushCache()
           # No lowering for this opcode: host branches admitted
@@ -1851,6 +1887,8 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
 
     # Side-exit stubs: each exit edge jumps to its stub with any
     # condition consumed; report that exit pc and return.
+    if cachedSlot >= 0:
+      ntosStoreLocal(jit.a, cachedSlot)
     for ep in frag.exitPcs:
       ndefLabel(jit.a, exitLblFor[ep])
       npushI(jit.a, ep)
