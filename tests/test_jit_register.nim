@@ -603,6 +603,45 @@ else:
           ranNative = true
       check ranNative
 
+    test "loop with leaf call inlines into fragment":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+      # isEven is a tiny native leaf: inside the hot main-chunk loop
+      # it must inline into the fragment (see vancodeJitLog run),
+      # not bridge. s = sum of evens 2..100 = 2550.
+      let leafBody = newTree(nkBlock,
+        newTree(nkReturn,
+          newTree(nkInfix, newIdent("=="),
+            newTree(nkInfix, newIdent("%"), newIdent("n"), newIntLit(2)),
+            newIntLit(0))))
+      let prog: seq[Node] = @[
+        mkProcNode("isEven", "bool", mkFormal("bool", [("n", "int")]),
+          leafBody),
+        mkVar("s", "int", newIntLit(0)),
+        mkVar("i", "int", newIntLit(1)),
+        newTree(nkWhile,
+          newTree(nkInfix, newIdent("<="), newIdent("i"), newIntLit(100)),
+          newTree(nkBlock,
+            newTree(nkIf,
+              newTree(nkCall, newIdent("isEven"), newIdent("i")),
+              newTree(nkBlock,
+                newTree(nkInfix, newIdent("="), newIdent("s"),
+                  newTree(nkInfix, newIdent("+"), newIdent("s"),
+                    newIdent("i"))))),
+            newTree(nkInfix, newIdent("="), newIdent("i"),
+              newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))),
+        capCall("cap", newIdent("s"))]
+      let (_, machine) = e.runJitLoop(prog)
+      check caps == @[2550'i64]
+      check machine.loopFragments.len >= 1
+      var ranNative = false
+      for frag in machine.loopFragments.values:
+        if frag.fn != nil and not frag.failed:
+          ranNative = true
+      check ranNative
+
     test "tiny leaf callee inlines into compiled caller":
       let e = newEnv()
       var caps: seq[int64] = @[]

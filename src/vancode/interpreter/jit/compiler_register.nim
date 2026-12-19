@@ -1189,6 +1189,9 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
   if frag.backPc >= n or frag.exitPc >= n: return nil
   let frameSize = frag.frameSize
   if frameSize <= 0: return nil
+  var allocFrameSize = frameSize
+    ## Fragment frame plus inline scratch region (sized in the
+    ## prescan below; pack/unpack still cover only frameSize).
   var callTps = newSeq[Proc](n)
   for pc in frag.topPc .. frag.backPc:
     let oc = cached.opcodes[pc]
@@ -1207,6 +1210,9 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
       let tp = resolveFragmentCall(vm, script, chunk, cached, pc)
       if tp == nil: return nil
       callTps[pc] = tp
+      let (okI, ccI, _) = inlineEligible(vm, tp, nil)
+      if okI:
+        allocFrameSize = max(allocFrameSize, frameSize + ccI.frameSize)
 
   # Kind analysis over the range, seeded from sampled kinds at the
   # top and merged around the back-edge to a fixpoint.
@@ -1297,6 +1303,8 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
         " op " & $cached.opcodes[pc])
   try:
     var cachedSlot = -1
+    var inlHoles: seq[int] = @[]
+    var inlSkipReturn = -1
     var labelFor = initTable[int, int]()
     labelFor[frag.topPc] = 0
     var nextLbl = 2
@@ -1580,18 +1588,43 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
             pushReg(argBase + i)
             argKinds[i] = kindOf(pc, argBase + i).kindToTypeId
           let typesPtr = jitImmortalTypes(argKinds)
-          if argc > 0:
-            emitCallArgsNim(jit.a, argc)
+          let (inlOk, inlCached, inlEnd) = inlineEligible(vm, tp, nil)
+          if inlOk:
+            when defined(vancodeJitLog):
+              stderr.writeLine "[jit-register] inlined ", tp.name,
+                " in fragment at pc=", pc
+            # Leaf inlining inside the fragment: args pop into the
+            # scratch region above the fragment frame, the leaf
+            # body emits via the shared emitRange (its return is
+            # excluded by the range), result lands as the call
+            # dst's cached value. Scratch never publishes: the
+            # closure packs/unpacks only the fragment window.
+            for ai in countdown(argc - 1, 0):
+              npopL(jit.a, frameSize + ai)
+            var seedKinds: seq[SlotKind]
+            for i in 0 ..< argc:
+              seedKinds.add(kindAt(inStates[pc], argBase + i))
+            let inlStates = analyzeLeaf(inlCached, seedKinds)
+            emitRange(vm, jit, nil, false, inlCached, tp.chunk,
+              inlStates, newSeq[Proc](inlCached.opcodes.len),
+              labelFor, allocFrameSize, frameSize, frameSize,
+              "i" & $pc, inlHoles, inlSkipReturn, 0, inlEnd - 1)
+            if tp.hasResult:
+              npushL(jit.a, frameSize + inlCached.regDst(inlEnd - 1))
+              cachedSlot = cached.regDst(pc)
           else:
-            ncallAlloc(jit.a, 0)
-          ncallInvokeTyped(jit.a, argc, procId,
-            cast[pointer](jitCallProcBridgeFlatProc), typesPtr,
-            cast[pointer](tp))
-          if tp.hasResult:
-            ncallFinish(jit.a, jitCallDropBytes(argc))
-            popReg(cached.regDst(pc))
-          else:
-            ncallFinishVoid(jit.a, jitCallDropBytes(argc))
+            if argc > 0:
+              emitCallArgsNim(jit.a, argc)
+            else:
+              ncallAlloc(jit.a, 0)
+            ncallInvokeTyped(jit.a, argc, procId,
+              cast[pointer](jitCallProcBridgeFlatProc), typesPtr,
+              cast[pointer](tp))
+            if tp.hasResult:
+              ncallFinish(jit.a, jitCallDropBytes(argc))
+              popReg(cached.regDst(pc))
+            else:
+              ncallFinishVoid(jit.a, jitCallDropBytes(argc))
         of opcRDynOp:
           flushCache()
           let dynOpId = cached.arg2[pc].int32
@@ -1748,10 +1781,13 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
   let codePtr = cast[pointer](codeBuf.mem)
   let kindsCopy = frag.kinds
   let frameSizeF = frameSize
+  let allocFrameSizeF = allocFrameSize
   let exitPcF = frag.exitPc
   result = proc (args: StackView, argc: int): Value {.closure.} =
-    # Entry guard + pack, by sampled kind per slot.
-    var flat = newSeq[int64](frameSizeF)
+    # Entry guard + pack, by sampled kind per slot. The buffer is
+    # allocFrameSizeF wide (fragment window + inline scratch);
+    # only the window slots are packed/unpacked.
+    var flat = newSeq[int64](allocFrameSizeF)
     for i in 0 ..< frameSizeF:
       let v = args[i]
       let actual = if v == nil: tyNil.int32 else: v.typeId.int32
