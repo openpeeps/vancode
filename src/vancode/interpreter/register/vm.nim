@@ -133,6 +133,19 @@ type
     dstReg*: int
       ## Resume-site result register in the resumer frame (-1 = none).
 
+  LoopFragment* = object
+    ## A validated straight-line loop fragment: pcs
+    ## topPc..backPc executed in order, one forward conditional
+    ## exit to exitPc, JumpBack at backPc returning to topPc.
+    ## `kinds` samples each frame slot's TypeId at loop top on the
+    ## recorded lap (the entry guard for later compilation).
+    topPc*: int
+    backPc*: int
+    exitPc*: int
+    exitIsTrue*: bool
+    frameSize*: int
+    kinds*: seq[int32]
+
   CoroutineResultKind* = enum
     crYielded
     crCompleted
@@ -216,6 +229,14 @@ type
       ## drives hot-loop promotion to whole-proc JIT compilation
       ## (the register analogue of the stack VM's trace recording
       ## trigger; the compiled unit is the enclosing proc).
+    loopFragments*: Table[(int, int), LoopFragment]
+      ## Validated straight-line loop fragments recorded at hot
+      ## loop tops, keyed by (chunk identity, top pc). Compilation
+      ## and guarded execution are layered on this table.
+    loopFragmentBad*: Table[(int, int), bool]
+      ## Loop tops whose recorded shape is structurally unfit for
+      ## fragmentation (calls, branches, returns inside the body);
+      ## never re-recorded.
     procArgProfiles*: Table[pointer, ProcArgProfile]
 
     preferences: VMPreferences
@@ -1196,6 +1217,17 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
     activationDst = -1
       ## dst register of the resumer activation `restoreCoroActivation`
       ## just popped.
+    recPendingTop = -1
+      ## Loop-top pc armed by the back-edge counter; recording
+      ## starts when execution next reaches it.
+    recActive = false
+    recTop = -1
+    recNext = -1
+    recExitPc = -1
+    recExitIsTrue = false
+    recKinds: seq[int32] = @[]
+      ## Fragment recording state (straight-line laps only; see
+      ## `LoopFragment`).
 
   proc ensureRegs(n: int) =
     if regs.len < n:
@@ -1499,6 +1531,52 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
     # it had inline (`result` still binds to the enclosing proc).
     if pcIdx < 0 or pcIdx >= co.opcodes.len: break
     let oc = co.opcodes[pcIdx]
+
+    # Fragment recording (validation only; execution unchanged).
+    # Arms at a hot loop top, then requires one straight-line lap
+    # back to the same JumpBack with at most one forward exit.
+    if recPendingTop >= 0 and not recActive and
+       pcIdx == recPendingTop and currentChunk != nil:
+      recActive = true
+      recTop = pcIdx
+      recNext = pcIdx
+      recExitPc = -1
+      recPendingTop = -1
+      recKinds = newSeq[int32](co.frameSize)
+      for ri in 0 ..< co.frameSize:
+        let rv = regs[frameBase + ri]
+        recKinds[ri] = if rv == nil: tyNil.int32 else: rv.typeId.int32
+    if recActive:
+      if pcIdx != recNext:
+        if pcIdx != recExitPc:
+          vm.loopFragmentBad[(cast[int](currentChunk), recTop)] = true
+        recActive = false
+      else:
+        recNext = pcIdx + 1
+        case oc
+        of opcRJumpIfTrue, opcRJumpIfFalse:
+          if recExitPc >= 0 or co.jumpTargets[pcIdx] <= pcIdx:
+            vm.loopFragmentBad[(cast[int](currentChunk), recTop)] = true
+            recActive = false
+          else:
+            recExitPc = co.jumpTargets[pcIdx]
+            recExitIsTrue = oc == opcRJumpIfTrue
+        of opcRJumpBack:
+          if co.jumpTargets[pcIdx] == recTop and recExitPc > pcIdx:
+            vm.loopFragments[(cast[int](currentChunk), recTop)] =
+              LoopFragment(topPc: recTop, backPc: pcIdx,
+                exitPc: recExitPc, exitIsTrue: recExitIsTrue,
+                frameSize: co.frameSize, kinds: recKinds)
+          else:
+            vm.loopFragmentBad[(cast[int](currentChunk), recTop)] = true
+          recActive = false
+        of opcRJump, opcRCallD, opcRCallI, opcRReturnVal, opcRReturnVoid,
+           opcRHalt, opcRTryBegin, opcRThrow, opcRCoroYield,
+           opcRCoroResume, opcRCreateCoro, opcRImportModule:
+          vm.loopFragmentBad[(cast[int](currentChunk), recTop)] = true
+          recActive = false
+        else:
+          discard
 
     # Main opcode dispatch. The `vmInterpretCase` anchor mirrors the
     # stack backend: host branches see `oc`, `co`, `regs`,
@@ -1809,6 +1887,12 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                     cast[pointer](currentChunk))
                   if mainFn != nil and script.mainProc != nil:
                     script.mainProc.jitForeign = mainFn
+                # Arm fragment recording for the next lap at this top
+                # (validated straight-line laps only; see LoopFragment).
+                let fragKey = (cast[int](currentChunk), tgt)
+                if not vm.loopFragments.hasKey(fragKey) and
+                   not vm.loopFragmentBad.getOrDefault(fragKey):
+                  recPendingTop = tgt
       of opcRTryBegin:
         # Push a handler: resolve the u16 catch distance to an op index
         # (binary search over ascending byte offsets).

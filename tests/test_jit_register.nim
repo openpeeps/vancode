@@ -9,7 +9,7 @@
 # In stack builds the whole file skips (stack JIT has its own suites).
 
 import unittest
-import std/[options, math, json, strutils]
+import std/[options, math, json, strutils, tables]
 import ../src/vancode/interpreter/[ast, codegen, chunk, value, vm, sym]
 import ../src/vancode/interpreter/stdlib/syslib
 import ../src/vancode/interpreter/stdlib/utils
@@ -510,6 +510,53 @@ else:
       check capSs == @["abcd", "abcd"]
       check pAdd.jitForeign != nil and pMul.jitForeign != nil and
         pCat.jitForeign != nil
+
+    test "straight-line hot loop records a validated fragment":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+      let prog: seq[Node] = @[
+        mkVar("s", "int", newIntLit(0)),
+        mkVar("i", "int", newIntLit(1)),
+        newTree(nkWhile,
+          newTree(nkInfix, newIdent("<="), newIdent("i"), newIntLit(100)),
+          newTree(nkBlock,
+            newTree(nkInfix, newIdent("="), newIdent("s"),
+              newTree(nkInfix, newIdent("+"), newIdent("s"), newIdent("i"))),
+            newTree(nkInfix, newIdent("="), newIdent("i"),
+              newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))),
+        capCall("cap", newIdent("s"))]
+      let (_, machine) = e.runJitLoop(prog)
+      check caps == @[5050'i64]
+      check machine.loopFragments.len >= 1
+      var found = false
+      for frag in machine.loopFragments.values:
+        if frag.topPc < frag.backPc and frag.exitPc > frag.backPc and
+           frag.kinds.len == frag.frameSize and frag.frameSize > 0:
+          found = true
+      check found
+
+    test "loop with call in body is marked unfit, stays exact":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+      let prog: seq[Node] = @[
+        mkVar("s", "int", newIntLit(0)),
+        mkVar("i", "int", newIntLit(1)),
+        newTree(nkWhile,
+          newTree(nkInfix, newIdent("<="), newIdent("i"), newIntLit(100)),
+          newTree(nkBlock,
+            newTree(nkInfix, newIdent("="), newIdent("s"),
+              newTree(nkInfix, newIdent("+"), newIdent("s"), newIdent("i"))),
+            capCall("cap", newIdent("s")),
+            newTree(nkInfix, newIdent("="), newIdent("i"),
+              newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1)))))]
+      let (_, machine) = e.runJitLoop(prog)
+      check caps.len == 100 and caps[^1] == 5050
+      check machine.loopFragments.len == 0
+      check machine.loopFragmentBad.len >= 1
 
     test "compileProc API compiles directly":
       let e = newEnv()
