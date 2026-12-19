@@ -1,0 +1,145 @@
+# Custom-opcode extension test (Voodoo): one host-defined opcode
+# `opcSum3` (dst := a + b + c in register mode; pop3/push-sum in
+# stack mode) declared with `extendEnum Opcode` and wired through
+# the same `vmParseChunkCase` / `vmInterpretCase` anchors in both
+# backends. The injected bodies are backend-specific (register
+# packing vs operand stack), exactly like a real host extension.
+#
+# Also proves the JIT anchors in register mode: a
+# `vmJitNimAllowCase` branch admits the opcode and a
+# `vmJitNimEmitCase` branch emits it, so a proc using it JITs.
+
+import unittest
+import pkg/voodoo/extensibles
+
+block extendVancode:
+  extendEnum Opcode:
+    opcSum3 = "sum3"
+
+  extendCaseStmt "vmParseChunkCase":
+    case oc
+    of opcSum3:
+      when defined(features.vancode.registerVm):
+        let d = readArg[uint16](pc).int
+        let a = readArg[uint16](pc).int
+        let b = readArg[uint16](pc).int
+        let c = readArg[uint16](pc).int
+        touch(d)
+        touch(a)
+        touch(b)
+        touch(c)
+        addOp(oc, pack3(d, a, b), c.int64)
+      else:
+        addOp(oc)
+
+  extendCaseStmt "vmInterpretCase":
+    case oc
+    of opcSum3:
+      when defined(features.vancode.registerVm):
+        regs[frameBase + co.regDst(pcIdx)] = initValue(
+          regs[frameBase + co.regA(pcIdx)].intVal +
+          regs[frameBase + co.regB(pcIdx)].intVal +
+          regs[frameBase + co.arg2[pcIdx].int].intVal)
+      else:
+        let c3 = stack.pop()
+        let b3 = stack.pop()
+        let a3 = stack.pop()
+        stack.push(initValue(a3.intVal + b3.intVal + c3.intVal))
+
+when defined(features.vancode.registerVm) and defined(vancodeJitNim):
+  extendCaseStmt "vmJitNimAllowCase":
+    case oc
+    of opcSum3:
+      result = true
+
+  extendCaseStmt "vmJitNimEmitCase":
+    case oc
+    of opcSum3:
+      npushL(jit.a, ins.a)
+      npushL(jit.a, ins.b)
+      npushL(jit.a, ins.c)
+      naddI(jit.a)
+      naddI(jit.a)
+      npopL(jit.a, ins.dst)
+      handled = true
+
+import ../src/vancode/interpreter/[chunk, value, vm]
+when defined(features.vancode.registerVm):
+  import ../src/vancode/interpreter/jit/jit
+else:
+  import ../src/vancode/interpreter/jit/ir
+  import std/sequtils
+
+suite "custom opcode via voodoo anchors":
+  test "interpreted custom opcode executes in this backend":
+    when defined(features.vancode.registerVm):
+      var main = newChunk("cust")
+      let scr = newScript(main)
+      main.emit(opcRLoadI); main.emit(0'u16); main.emit(1'i64)
+      main.emit(opcRLoadI); main.emit(1'u16); main.emit(2'i64)
+      main.emit(opcRLoadI); main.emit(2'u16); main.emit(3'i64)
+      main.emit(opcSum3)
+      main.emit(3'u16); main.emit(0'u16); main.emit(1'u16); main.emit(2'u16)
+      main.emit(opcRHalt); main.emit(3'u16)
+      scr.procs.add(Proc(name: "f", kind: pkNative, chunk: main,
+        paramCount: 0, hasResult: true, procId: 0))
+      check newVm().interpret(scr, main).intVal == 6
+    else:
+      var main = newChunk("cust")
+      let scr = newScript(main)
+      main.emit(opcPushI); main.emit(1'i64)
+      main.emit(opcPushI); main.emit(2'i64)
+      main.emit(opcPushI); main.emit(3'i64)
+      main.emit(opcSum3)
+      main.emit(opcHalt)
+      scr.procs.add(Proc(name: "f", kind: pkNative, chunk: main,
+        paramCount: 0, hasResult: true, procId: 0))
+      check newVm().interpret(scr, main).intVal == 6
+
+  test "ir stack lowering normalises push/pop into 3-address form":
+    when not defined(features.vancode.registerVm):
+      var main = newChunk("irls")
+      let scr = newScript(main)
+      main.emit(opcPushI); main.emit(1'i64)
+      main.emit(opcPushI); main.emit(2'i64)
+      main.emit(opcAddI)
+      main.emit(opcHalt)
+      scr.procs.add(Proc(name: "f", kind: pkNative, chunk: main,
+        paramCount: 0, hasResult: true, procId: 0))
+      let machine = newVm()
+      let prog = lowerStack(machine.getCachedOps(main), main)
+      check prog.ok
+      check prog.instrs.mapIt(it.op) ==
+        @[irLoadInt, irLoadInt, irAddI, irHalt]
+      check prog.instrs[0].immI == 1 and prog.instrs[1].immI == 2
+      check prog.frameSize >= 3
+    else:
+      skip()
+
+  test "custom opcode proc JIT-compiles in register mode":
+    when defined(features.vancode.registerVm) and defined(vancodeJitNim):
+      var main = newChunk("custjit")
+      let scr = newScript(main)
+      var pc = newChunk("custjit")
+      pc.emit(opcSum3)
+      pc.emit(3'u16); pc.emit(0'u16); pc.emit(1'u16); pc.emit(2'u16)
+      pc.emit(opcRReturnVal); pc.emit(3'u16)
+      let p = Proc(name: "sum3p", kind: pkNative, chunk: pc,
+        paramCount: 3, hasResult: true, procId: 0)
+      scr.procs.add(p)
+      main.emit(opcRLoadI); main.emit(0'u16); main.emit(10'i64)
+      main.emit(opcRLoadI); main.emit(1'u16); main.emit(20'i64)
+      main.emit(opcRLoadI); main.emit(2'u16); main.emit(12'i64)
+      main.emit(opcRCallD); main.emit(3'u16); main.emit(0'u16)
+      main.emit(3'u8)
+      main.emit(main.getString("custjit")); main.emit(0'u16)
+      main.emit(opcRHalt); main.emit(3'u16)
+      let prefs = VMPreferences(enableHotCodeDetection: true,
+        hotProcThreshold: 2)
+      let machine = newVirtualMachine(prefs)
+      machine.installJit()
+      check machine.interpret(scr, main).intVal == 42
+      check machine.interpret(scr, main).intVal == 42
+      check p.jitForeign != nil
+    else:
+      skip()

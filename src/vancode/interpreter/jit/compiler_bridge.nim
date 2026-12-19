@@ -2594,6 +2594,7 @@ proc jitImmortalFloat*(f: float64): pointer =
 var jitStrConsts = initTable[string, pointer]()
 
 var jitTypesTable = initTable[string, pointer]()
+var jitConstrMetaTable = initTable[string, pointer]()
 
 proc jitImmortalStr*(s: string): pointer =
   ## Immortal C string cache for baking string constants into JIT code.
@@ -2830,6 +2831,9 @@ proc resetJitState*() =
   for _, p in jitTypesTable:
     deallocShared(p)
   jitTypesTable.clear()
+  for _, p in jitConstrMetaTable:
+    deallocShared(p)
+  jitConstrMetaTable.clear()
   for _, p in jitStrConsts:
     deallocShared(p)
   jitStrConsts.clear()
@@ -4005,6 +4009,72 @@ proc jitBridgeConstrObj*(count: int32, flatArgs: ptr int64): int64 {.cdecl, expo
   else:
     result = cast[int64](Value(typeId: tyArrayObject, objectVal:
       Object(isForeign: false, arrKind: arrEmpty)))
+
+proc jitImmortalConstrMeta*(kinds: openArray[int32],
+    keys: openArray[string]): pointer =
+  ## Immortal metadata blob for the register constructor bridges:
+  ## `kinds` (int32[count]) followed by 8-byte alignment, then
+  ## `keys` as immortal C string pointers. Content-deduplicated
+  ## like `jitImmortalTypes`; freed at `resetJitState`.
+  if kinds.len == 0: return nil
+  var key = newStringOfCap(kinds.len * 4 + 16)
+  for k in kinds:
+    key.add(cast[char](k and 0xFF))
+    key.add(cast[char]((k shr 8) and 0xFF))
+    key.add(cast[char]((k shr 16) and 0xFF))
+    key.add(cast[char]((k shr 24) and 0xFF))
+  key.add('\x01')
+  for k in keys:
+    key.add(k)
+    key.add('\x01')
+  if key in jitConstrMetaTable: return jitConstrMetaTable[key]
+  let keysOff = (kinds.len * 4 + 7) and not 7
+  let p = allocShared0(keysOff + keys.len * 8)
+  copyMem(p, unsafeAddr kinds[0], kinds.len * 4)
+  let ptrs = cast[ptr UncheckedArray[pointer]](cast[int](p) + keysOff)
+  for i in 0 ..< keys.len:
+    ptrs[i] = jitImmortalStr(keys[i])
+  jitConstrMetaTable[key] = p
+  result = p
+
+proc jitConstrArrayFlat*(count: int64, flatArgs: ptr int64,
+    argc: int32, kindsPtr: ptr int32): int64 {.cdecl, exportc.} =
+  ## Register-constructor bridge (`irConstrArray`): build an array
+  ## from flat native slots resolved through the baked kind tags.
+  ## Same ABI shape as the typed call bridge (count in the proc
+  ## slot, kinds in the types slot) so `emitCallArgsNim` +
+  ## `ncallInvokeTyped` drive it unchanged.
+  let n = count.int
+  if n <= 0:
+    return jitRootValue(initArray(0))
+  let arr = cast[ptr UncheckedArray[int64]](flatArgs)
+  let kinds = cast[ptr UncheckedArray[int32]](kindsPtr)
+  var resultArr = initArray(n)
+  for i in 0 ..< n:
+    resultArr.objectVal.fields[i] =
+      jitSlotToValue(arr[i], kinds[i]).toStorage
+  arrKindRecompute(resultArr.objectVal)
+  jitRootValue(resultArr)
+
+proc jitConstrObjFlat*(count: int64, flatArgs: ptr int64,
+    argc: int32, meta: ptr int32): int64 {.cdecl, exportc.} =
+  ## Register-constructor bridge (`irConstrObj`): like the array
+  ## bridge, plus keys from the metadata blob (`jitImmortalConstrMeta`).
+  let n = count.int
+  if n <= 0:
+    return jitRootValue(initObject(tyObjectStorage, 0))
+  let arr = cast[ptr UncheckedArray[int64]](flatArgs)
+  let kinds = cast[ptr UncheckedArray[int32]](meta)
+  let keysOff = (n * 4 + 7) and not 7
+  let keyPtrs = cast[ptr UncheckedArray[pointer]](
+    cast[int](meta) + keysOff)
+  var resultObj = initObject(tyObjectStorage, n)
+  for i in 0 ..< n:
+    resultObj.objectVal.keys.add($cast[cstring](keyPtrs[i]))
+    resultObj.objectVal.fields[i] =
+      jitSlotToValue(arr[i], kinds[i]).toStorage
+  arrKindRecompute(resultObj.objectVal)
+  jitRootValue(resultObj)
 
 proc jitBridgePushProc*(scriptPath: cstring, procId: int32): int64 {.cdecl, exportc.} =
   ## JIT bridge: create a tyProc Value from scriptPath and procId

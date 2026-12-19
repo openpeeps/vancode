@@ -138,59 +138,6 @@ proc jitNimSupported*(oc: Opcode): bool =
     else:
       result = false
 
-type SlotKind = enum
-  ## Abstract type of one native-stack slot, tracked by both JIT compilers
-  ## over the linear op stream. Decides inline-vs-bridge lowering (SetI
-  ## value stores, `CallD` arg boxes) so guards stay sound: ints/bools are
-  ## exact, everything else takes the slow bridge with full semantics.
-  ## NOTE: a raw slot is ambiguous (int and bool share the encoding), so
-  ## `skUnknown` holding a bool boxes as `tyInt` on slow paths — the same
-  ## convention as the untyped `CallD` bridge (`jitUnpackArg`).
-  skInt
-  skBool
-  skFloat
-  skRef
-  skUnknown
-
-proc kindToTypeId*(k: SlotKind): int32 =
-  ## Box tag baked per `CallD` arg / slow-bridge slot (`tyAny` = unpack).
-  case k
-  of skInt: tyInt.int32
-  of skBool: tyBool.int32
-  of skFloat: tyFloat.int32
-  else: tyAny.int32
-
-proc kindFromTypeId*(t: int32): SlotKind =
-  ## Inverse for inlined call args (conservative: anything exotic is
-  ## unknown; slow paths stay sound through resolve-first).
-  case t
-  of tyInt.int32: skInt
-  of tyBool.int32: skBool
-  of tyFloat.int32: skFloat
-  else: skUnknown
-
-proc dynOpResultKind*(op: DynOpId): SlotKind =
-  ## Walk kind of an `opcDynOp` result: the declared result type,
-  ## exactly like a `CallD` to a typed host proc. The bridge packs to
-  ## match (raw float bits / raw 0-1 bools / raw ints; strings tagged
-  ## refs). `dopAdd` stays unknown (int, float, or string by runtime
-  ## types) so its consumers keep the resolve-first slow paths.
-  case op
-  of dopSub, dopMul, dopDiv, dopMod, dopPow, dopNeg, dopPos: skFloat
-  of dopEq, dopNe, dopLt, dopLe, dopGt, dopGe, dopNot: skBool
-  of dopBitAnd, dopBitOr, dopBitXor, dopShl, dopShr, dopUshr,
-      dopBitNot: skInt
-  of dopTypeof: skRef
-  of dopAdd: skUnknown
-
-proc patOpResultKind*(op: PatOpId, operandKind: SlotKind): SlotKind =
-  ## Walk kind of an `opcPatOp` result: roots pass the operand kind
-  ## through, `isArray` is bool, shape copies are refs.
-  case op
-  of popRootObj, popRootArr: operandKind
-  of popIsArray, popDeleteProp: skBool
-  else: skRef
-
 proc procResultKind*(tp: Proc): SlotKind =
   ## Abstract result type from the callee's static return flags
   ## (set by codegen). All-false = int, matching the JIT closures.

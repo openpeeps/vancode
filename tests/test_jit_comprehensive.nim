@@ -5,7 +5,8 @@ import ../src/vancode/interpreter/stdlib/syslib
 import ../src/vancode/interpreter/stdlib/utils
 when defined(vancodeJitNim):
   import ../src/vancode/interpreter/jit/jit as jitmod
-  import ../src/vancode/interpreter/jit/compiler_nim as cnim
+  when not defined(features.vancode.registerVm):
+    import ../src/vancode/interpreter/jit/compiler_nim as cnim
   import ../src/vancode/interpreter/jit/compiler as comp
 
 # helpers ---------------------------------------------------------------

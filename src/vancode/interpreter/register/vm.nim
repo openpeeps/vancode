@@ -18,8 +18,13 @@
 ## (create/resume/yield), an FFI bridge for foreign functions (arguments in
 ## consecutive registers, passed zero-copy as a `StackView`), tail-call
 ## optimization for self-recursive calls, and a module import system.
-## JIT compilation is not supported in this backend (the JIT consumes
-## stack bytecode); combining both defines is a compile-time error.
+## The Voodoo extension points mirror the stack backend
+## (`vmParseChunkCase`, `vmInterpretCase`): host-defined opcodes
+## decode into the same `CachedOps` packing (registers in `arg1`,
+## immediates/extra register in `arg2`/`arg3`) and execute against
+## the register file. JIT compilation is supported through the
+## shared IR frontend (`jit/compiler_register.nim`, opt-in via
+## `vancodeJitNim`).
 
 import std/[strutils, tables, critbits,
           json, options, hashes, math, unicode]
@@ -206,6 +211,11 @@ type
     # Consumed by guarded entry compilation (Phase 2/3); profiling
     # itself never changes execution.
     loopKindProfiles*: Table[(Hash, int), LoopKindProfile]
+    loopHotCounts*: Table[(int, int), int]
+      ## Back-edge executions per (chunk identity, loop-top pc):
+      ## drives hot-loop promotion to whole-proc JIT compilation
+      ## (the register analogue of the stack VM's trace recording
+      ## trigger; the compiled unit is the enclosing proc).
     procArgProfiles*: Table[pointer, ProcArgProfile]
 
     preferences: VMPreferences
@@ -710,194 +720,195 @@ proc parseChunk(currentChunk: Chunk): CachedOps =
     let opByteOffset = cast[int](pc) - base
     let oc = Opcode(pc[0])
     inc(pc)
-    case oc
-    of opcRNoop, opcRTryEnd, opcRReturnVoid:
-      addOp(oc)
-    of opcRLoadTrue, opcRLoadFalse:
-      let d = readArg[uint16](pc).int
-      touch(d)
-      addOp(oc, d.int64)
-    of opcRLoadNil, opcRLoadJNil, opcRLoadPointer:
-      let d = readArg[uint16](pc).int
-      let t = readArg[uint16](pc).int
-      touch(d)
-      addOp(oc, d.int64, t.int64, 0, akInt)
-    of opcRLoadI:
-      let d = readArg[uint16](pc).int
-      let v = readArg[int64](pc)
-      touch(d)
-      addOp(oc, d.int64, v, 0, akInt)
-    of opcRLoadF:
-      let d = readArg[uint16](pc).int
-      let v = readArg[float64](pc)
-      touch(d)
-      addOp(oc, d.int64, cast[int64](v), 0, akFloat)
-    of opcRLoadS, opcRLoadG:
-      let d = readArg[uint16](pc).int
-      let sid = readArg[uint16](pc).int
-      touch(d)
-      addOp(oc, d.int64, sid.int64, 0, akString)
-    of opcRLoadProc:
-      let d = readArg[uint16](pc).int
-      let fid = readArg[uint16](pc).int
-      let pid = readArg[uint16](pc).int
-      touch(d)
-      addOp(oc, d.int64, fid.int64, pid.int64, akString, akInt)
-    of opcRMove:
-      let d = readArg[uint16](pc).int
-      let s = readArg[uint16](pc).int
-      touch(d); touch(s)
-      addOp(oc, pack2(d, s))
-    of opcRStoreG:
-      let s = readArg[uint16](pc).int
-      let sid = readArg[uint16](pc).int
-      touch(s)
-      addOp(oc, s.int64, sid.int64, 0, akString)
-    of opcRAddI, opcRSubI, opcRMultI, opcRDivI, opcRModI,
-       opcRAddF, opcRSubF, opcRMultF, opcRDivF,
-       opcREqB, opcREqI, opcRLessI, opcRGreaterI,
-       opcREqF, opcRLessF, opcRGreaterF, opcREqS, opcRConcatStr:
-      let d = readArg[uint16](pc).int
-      let a = readArg[uint16](pc).int
-      let b = readArg[uint16](pc).int
-      touch(d); touch(a); touch(b)
-      addOp(oc, pack3(d, a, b))
-    of opcRNegI, opcRNegF, opcRInvB:
-      let d = readArg[uint16](pc).int
-      let a = readArg[uint16](pc).int
-      touch(d); touch(a)
-      addOp(oc, pack2(d, a))
-    of opcRInc, opcRDec:
-      let r = readArg[uint16](pc).int
-      touch(r)
-      addOp(oc, r.int64)
-    of opcRGetF:
-      let d = readArg[uint16](pc).int
-      let recv = readArg[uint16](pc).int
-      let fld = readArg[uint16](pc).int
-      touch(d); touch(recv)
-      addOp(oc, pack2(d, recv), fld.int64)
-    of opcRSetF:
-      let recv = readArg[uint16](pc).int
-      let val = readArg[uint16](pc).int
-      let fld = readArg[uint16](pc).int
-      touch(recv); touch(val)
-      addOp(oc, pack2(recv, val), fld.int64)
-    of opcRGetI:
-      let d = readArg[uint16](pc).int
-      let recv = readArg[uint16](pc).int
-      let idx = readArg[uint16](pc).int
-      touch(d); touch(recv); touch(idx)
-      addOp(oc, pack2(d, recv), idx.int64)
-    of opcRSetI:
-      let recv = readArg[uint16](pc).int
-      let idx = readArg[uint16](pc).int
-      let val = readArg[uint16](pc).int
-      touch(recv); touch(idx); touch(val)
-      addOp(oc, pack2(recv, idx), val.int64)
-    of opcRConstrArray:
-      let d = readArg[uint16](pc).int
-      let first = readArg[uint16](pc).int
-      let cnt = readArg[uint16](pc).int
-      touch(d)
-      if cnt > 0: touch(first + cnt - 1)
-      addOp(oc, pack2(d, first), cnt.int64)
-    of opcRConstrObj:
-      let d = readArg[uint16](pc).int
-      let first = readArg[uint16](pc).int
-      let cnt = readArg[uint16](pc).int
-      touch(d)
-      if cnt > 0: touch(first + cnt - 1)
-      addOp(oc, pack2(d, first), cnt.int64)
-      var keys: seq[uint16]
-      for i in 0..<cnt:
-        keys.add(readArg[uint16](pc))
-      strKeys[^1] = keys
-    of opcRGetJ:
-      let d = readArg[uint16](pc).int
-      let recv = readArg[uint16](pc).int
-      let key = readArg[uint16](pc).int
-      touch(d); touch(recv); touch(key)
-      addOp(oc, pack2(d, recv), key.int64)
-    of opcRSetJ:
-      let recv = readArg[uint16](pc).int
-      let key = readArg[uint16](pc).int
-      let val = readArg[uint16](pc).int
-      touch(recv); touch(key); touch(val)
-      addOp(oc, pack2(recv, key), val.int64)
-    of opcRGetDyn:
-      let d = readArg[uint16](pc).int
-      let recv = readArg[uint16](pc).int
-      let key = readArg[uint16](pc).int
-      touch(d); touch(recv); touch(key)
-      addOp(oc, pack2(d, recv), key.int64)
-    of opcRSetDyn:
-      let d = readArg[uint16](pc).int
-      let recv = readArg[uint16](pc).int
-      let key = readArg[uint16](pc).int
-      let val = readArg[uint16](pc).int
-      touch(d); touch(recv); touch(key); touch(val)
-      addOp(oc, pack3(d, recv, key), val.int64)
-    of opcRDynOp, opcRPatOp:
-      let d = readArg[uint16](pc).int
-      let a = readArg[uint16](pc).int
-      let b = readArg[uint16](pc).int
-      let op = readArg[uint8](pc).int
-      if b != 0xFFFF: touch(b)
-      touch(d); touch(a)
-      addOp(oc, pack3(d, a, b), op.int64)
-    of opcRJump, opcRJumpBack, opcRTryBegin:
-      let dist = readArg[uint16](pc).int
-      addOp(oc, 0, dist.int64)
-    of opcRJumpIfTrue, opcRJumpIfFalse:
-      let r = readArg[uint16](pc).int
-      let dist = readArg[uint16](pc).int
-      touch(r)
-      addOp(oc, r.int64, dist.int64)
-    of opcRCallD:
-      let d = readArg[uint16](pc).int
-      let argBase = readArg[uint16](pc).int
-      let argc = readArg[uint8](pc).int
-      let fid = readArg[uint16](pc).int
-      let pid = readArg[uint16](pc).int
-      touch(d)
-      if argc > 0: touch(argBase + argc - 1)
-      addOp(oc, pack2(d, argBase), pid.int64,
-            argc.int64 or (fid.int64 shl 16))
-    of opcRCallI:
-      let d = readArg[uint16](pc).int
-      let callee = readArg[uint16](pc).int
-      let argBase = readArg[uint16](pc).int
-      let argc = readArg[uint8](pc).int
-      touch(d); touch(callee)
-      if argc > 0: touch(argBase + argc - 1)
-      addOp(oc, pack2(d, callee), argBase.int64, argc.int64)
-    of opcRReturnVal, opcRThrow, opcRCoroYield, opcRCatchValue:
-      let r = readArg[uint16](pc).int
-      touch(r)
-      addOp(oc, r.int64)
-    of opcRImportModule:
-      let sid = readArg[uint16](pc).int
-      addOp(oc, 0, sid.int64, 0, akString)
-    of opcRHalt:
-      let src = readArg[uint16](pc).int
-      if src != 0xFFFF: touch(src)
-      addOp(oc, src.int64)
-    of opcRCreateCoro:
-      let d = readArg[uint16](pc).int
-      let pid = readArg[uint16](pc).int
-      touch(d)
-      addOp(oc, d.int64, pid.int64)
-    of opcRCoroResume:
-      let d = readArg[uint16](pc).int
-      let coroR = readArg[uint16](pc).int
-      let argBase = readArg[uint16](pc).int
-      let argc = readArg[uint8](pc).int
-      touch(d); touch(coroR)
-      if argc > 0: touch(argBase + argc - 1)
-      addOp(oc, pack2(d, coroR), argBase.int64, argc.int64)
-    else:
-      addOp(oc)
+    extendableCase "vmParseChunkCase":
+      case oc
+      of opcRNoop, opcRTryEnd, opcRReturnVoid:
+        addOp(oc)
+      of opcRLoadTrue, opcRLoadFalse:
+        let d = readArg[uint16](pc).int
+        touch(d)
+        addOp(oc, d.int64)
+      of opcRLoadNil, opcRLoadJNil, opcRLoadPointer:
+        let d = readArg[uint16](pc).int
+        let t = readArg[uint16](pc).int
+        touch(d)
+        addOp(oc, d.int64, t.int64, 0, akInt)
+      of opcRLoadI:
+        let d = readArg[uint16](pc).int
+        let v = readArg[int64](pc)
+        touch(d)
+        addOp(oc, d.int64, v, 0, akInt)
+      of opcRLoadF:
+        let d = readArg[uint16](pc).int
+        let v = readArg[float64](pc)
+        touch(d)
+        addOp(oc, d.int64, cast[int64](v), 0, akFloat)
+      of opcRLoadS, opcRLoadG:
+        let d = readArg[uint16](pc).int
+        let sid = readArg[uint16](pc).int
+        touch(d)
+        addOp(oc, d.int64, sid.int64, 0, akString)
+      of opcRLoadProc:
+        let d = readArg[uint16](pc).int
+        let fid = readArg[uint16](pc).int
+        let pid = readArg[uint16](pc).int
+        touch(d)
+        addOp(oc, d.int64, fid.int64, pid.int64, akString, akInt)
+      of opcRMove:
+        let d = readArg[uint16](pc).int
+        let s = readArg[uint16](pc).int
+        touch(d); touch(s)
+        addOp(oc, pack2(d, s))
+      of opcRStoreG:
+        let s = readArg[uint16](pc).int
+        let sid = readArg[uint16](pc).int
+        touch(s)
+        addOp(oc, s.int64, sid.int64, 0, akString)
+      of opcRAddI, opcRSubI, opcRMultI, opcRDivI, opcRModI,
+         opcRAddF, opcRSubF, opcRMultF, opcRDivF,
+         opcREqB, opcREqI, opcRLessI, opcRGreaterI,
+         opcREqF, opcRLessF, opcRGreaterF, opcREqS, opcRConcatStr:
+        let d = readArg[uint16](pc).int
+        let a = readArg[uint16](pc).int
+        let b = readArg[uint16](pc).int
+        touch(d); touch(a); touch(b)
+        addOp(oc, pack3(d, a, b))
+      of opcRNegI, opcRNegF, opcRInvB:
+        let d = readArg[uint16](pc).int
+        let a = readArg[uint16](pc).int
+        touch(d); touch(a)
+        addOp(oc, pack2(d, a))
+      of opcRInc, opcRDec:
+        let r = readArg[uint16](pc).int
+        touch(r)
+        addOp(oc, r.int64)
+      of opcRGetF:
+        let d = readArg[uint16](pc).int
+        let recv = readArg[uint16](pc).int
+        let fld = readArg[uint16](pc).int
+        touch(d); touch(recv)
+        addOp(oc, pack2(d, recv), fld.int64)
+      of opcRSetF:
+        let recv = readArg[uint16](pc).int
+        let val = readArg[uint16](pc).int
+        let fld = readArg[uint16](pc).int
+        touch(recv); touch(val)
+        addOp(oc, pack2(recv, val), fld.int64)
+      of opcRGetI:
+        let d = readArg[uint16](pc).int
+        let recv = readArg[uint16](pc).int
+        let idx = readArg[uint16](pc).int
+        touch(d); touch(recv); touch(idx)
+        addOp(oc, pack2(d, recv), idx.int64)
+      of opcRSetI:
+        let recv = readArg[uint16](pc).int
+        let idx = readArg[uint16](pc).int
+        let val = readArg[uint16](pc).int
+        touch(recv); touch(idx); touch(val)
+        addOp(oc, pack2(recv, idx), val.int64)
+      of opcRConstrArray:
+        let d = readArg[uint16](pc).int
+        let first = readArg[uint16](pc).int
+        let cnt = readArg[uint16](pc).int
+        touch(d)
+        if cnt > 0: touch(first + cnt - 1)
+        addOp(oc, pack2(d, first), cnt.int64)
+      of opcRConstrObj:
+        let d = readArg[uint16](pc).int
+        let first = readArg[uint16](pc).int
+        let cnt = readArg[uint16](pc).int
+        touch(d)
+        if cnt > 0: touch(first + cnt - 1)
+        addOp(oc, pack2(d, first), cnt.int64)
+        var keys: seq[uint16]
+        for i in 0..<cnt:
+          keys.add(readArg[uint16](pc))
+        strKeys[^1] = keys
+      of opcRGetJ:
+        let d = readArg[uint16](pc).int
+        let recv = readArg[uint16](pc).int
+        let key = readArg[uint16](pc).int
+        touch(d); touch(recv); touch(key)
+        addOp(oc, pack2(d, recv), key.int64)
+      of opcRSetJ:
+        let recv = readArg[uint16](pc).int
+        let key = readArg[uint16](pc).int
+        let val = readArg[uint16](pc).int
+        touch(recv); touch(key); touch(val)
+        addOp(oc, pack2(recv, key), val.int64)
+      of opcRGetDyn:
+        let d = readArg[uint16](pc).int
+        let recv = readArg[uint16](pc).int
+        let key = readArg[uint16](pc).int
+        touch(d); touch(recv); touch(key)
+        addOp(oc, pack2(d, recv), key.int64)
+      of opcRSetDyn:
+        let d = readArg[uint16](pc).int
+        let recv = readArg[uint16](pc).int
+        let key = readArg[uint16](pc).int
+        let val = readArg[uint16](pc).int
+        touch(d); touch(recv); touch(key); touch(val)
+        addOp(oc, pack3(d, recv, key), val.int64)
+      of opcRDynOp, opcRPatOp:
+        let d = readArg[uint16](pc).int
+        let a = readArg[uint16](pc).int
+        let b = readArg[uint16](pc).int
+        let op = readArg[uint8](pc).int
+        if b != 0xFFFF: touch(b)
+        touch(d); touch(a)
+        addOp(oc, pack3(d, a, b), op.int64)
+      of opcRJump, opcRJumpBack, opcRTryBegin:
+        let dist = readArg[uint16](pc).int
+        addOp(oc, 0, dist.int64)
+      of opcRJumpIfTrue, opcRJumpIfFalse:
+        let r = readArg[uint16](pc).int
+        let dist = readArg[uint16](pc).int
+        touch(r)
+        addOp(oc, r.int64, dist.int64)
+      of opcRCallD:
+        let d = readArg[uint16](pc).int
+        let argBase = readArg[uint16](pc).int
+        let argc = readArg[uint8](pc).int
+        let fid = readArg[uint16](pc).int
+        let pid = readArg[uint16](pc).int
+        touch(d)
+        if argc > 0: touch(argBase + argc - 1)
+        addOp(oc, pack2(d, argBase), pid.int64,
+              argc.int64 or (fid.int64 shl 16))
+      of opcRCallI:
+        let d = readArg[uint16](pc).int
+        let callee = readArg[uint16](pc).int
+        let argBase = readArg[uint16](pc).int
+        let argc = readArg[uint8](pc).int
+        touch(d); touch(callee)
+        if argc > 0: touch(argBase + argc - 1)
+        addOp(oc, pack2(d, callee), argBase.int64, argc.int64)
+      of opcRReturnVal, opcRThrow, opcRCoroYield, opcRCatchValue:
+        let r = readArg[uint16](pc).int
+        touch(r)
+        addOp(oc, r.int64)
+      of opcRImportModule:
+        let sid = readArg[uint16](pc).int
+        addOp(oc, 0, sid.int64, 0, akString)
+      of opcRHalt:
+        let src = readArg[uint16](pc).int
+        if src != 0xFFFF: touch(src)
+        addOp(oc, src.int64)
+      of opcRCreateCoro:
+        let d = readArg[uint16](pc).int
+        let pid = readArg[uint16](pc).int
+        touch(d)
+        addOp(oc, d.int64, pid.int64)
+      of opcRCoroResume:
+        let d = readArg[uint16](pc).int
+        let coroR = readArg[uint16](pc).int
+        let argBase = readArg[uint16](pc).int
+        let argc = readArg[uint8](pc).int
+        touch(d); touch(coroR)
+        if argc > 0: touch(argBase + argc - 1)
+        addOp(oc, pack2(d, coroR), argBase.int64, argc.int64)
+      else:
+        addOp(oc)
 
   # Precompute jump targets (same byte-distance algebra as the stack
   # decoder; conditional jumps carry their condition register first).
@@ -1227,6 +1238,22 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
     stepping.state = csRunning
   ensureRegs(frameBase + co.frameSize)
 
+  when defined(vancodeJitNim):
+    # Main-chunk JIT, mirroring the stack VM: run natively instead of
+    # interpreting when the host enabled it (compileMainHook +
+    # getOutput) and this entry ran hot. Nil = interpret normally.
+    if stepping == nil and vm.preferences.enableHotCodeDetection:
+      vm.markHot(startChunk)
+      markHotChunkGlobal(startChunk)
+    if stepping == nil and vm.jit.compileMainHook != nil and
+        vm.preferences.enableHotCodeDetection and
+        getGlobalHotChunkCount(startChunk) >=
+          vm.preferences.hotChunkThreshold:
+      let mainFn = vm.jit.compileMainHook(cast[pointer](vm),
+        cast[pointer](script), cast[pointer](startChunk))
+      if mainFn != nil:
+        return mainFn(nil, 0)
+
   template storeFrame(dstR: int) =
     callStack.add(
       (
@@ -1376,6 +1403,35 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
     ## native dispatch (the callee frame becomes current); foreign calls
     ## fall through with the result written to `dst`.
     vm.markHotProc(p)
+    when defined(vancodeJitNim):
+      # JIT dispatch (whole-proc register compiler, `jit/jit.nim`):
+      # compile once at the hot threshold, then run natively through
+      # the same `ForeignProc` contract as a foreign call. Checked
+      # before the tail-call shape so a compiled self-recursive proc
+      # runs its whole tail loop natively.
+      if p.kind == pkNative and p.jitForeign == nil and
+         vm.jit.compileProcHook != nil and
+         vm.preferences.enableHotCodeDetection and
+         p.jitCallCount == vm.preferences.hotProcThreshold:
+        let hookFn = vm.jit.compileProcHook(cast[pointer](vm),
+          cast[pointer](p))
+        if hookFn != nil:
+          p.jitForeign = hookFn
+      if p.kind == pkNative and p.jitForeign != nil:
+        let jitResult =
+          if argc > 0:
+            p.jitForeign(cast[StackView](addr regs[frameBase + argBase]),
+              argc)
+          else:
+            p.jitForeign(nil, 0)
+        if p.hasResult:
+          regs[frameBase + dst] = jitResult
+        # Step over the call (the loop-bottom increment would land on
+        # the result-consuming instruction): `continue` at the next
+        # opcode, which for tail position is the `opcRReturnVal`
+        # reading `dst` — same discipline as the stack VM's JIT path.
+        inc(pcIdx)
+        continue
     # Tail-call optimization: reuse the current frame when the call is
     # immediately returned (self-recursive shape, as in the stack VM).
     if p.kind == pkNative and p.chunk == currentChunk and
@@ -1440,522 +1496,544 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
     if pcIdx < 0 or pcIdx >= co.opcodes.len: break
     let oc = co.opcodes[pcIdx]
 
-    # Main opcode dispatch (register backend: no Voodoo vmInterpretCase
-    # anchor in v1; host custom opcodes are unsupported in this backend).
-    case oc
-    #
-    # Loads
-    #
-    of opcRNoop:
-      discard
-    of opcRLoadTrue:
-      regs[frameBase + co.regDst(pcIdx)] = initValue(true)
-    of opcRLoadFalse:
-      regs[frameBase + co.regDst(pcIdx)] = initValue(false)
-    of opcRLoadNil:
-      regs[frameBase + co.regDst(pcIdx)] =
-        initObject(co.arg2[pcIdx].uint16, nilObject)
-    of opcRLoadJNil:
-      regs[frameBase + co.regDst(pcIdx)] = initValue(newJNull())
-    of opcRLoadI:
-      regs[frameBase + co.regDst(pcIdx)] = initValue(co.arg2[pcIdx])
-    of opcRLoadF:
-      regs[frameBase + co.regDst(pcIdx)] =
-        initValue(cast[float64](co.arg2[pcIdx]))
-    of opcRLoadS:
-      regs[frameBase + co.regDst(pcIdx)] =
-        initValue(co.getArg2Str(pcIdx, currentChunk))
-    of opcRLoadPointer:
-      regs[frameBase + co.regDst(pcIdx)] =
-        initValue(cast[pointer](0), "")
-    of opcRLoadG:
-      regs[frameBase + co.regDst(pcIdx)] =
-        vm.globals[co.getArg2Str(pcIdx, currentChunk)]
-    of opcRStoreG:
-      vm.globals[co.getArg2Str(pcIdx, currentChunk)] =
-        regs[frameBase + co.regDst(pcIdx)]
-    of opcRLoadProc:
-      regs[frameBase + co.regDst(pcIdx)] =
-        initValue(co.arg3[pcIdx].int, co.getArg2Str(pcIdx, currentChunk))
-    of opcRMove:
-      regs[frameBase + co.regDst(pcIdx)] =
-        regs[frameBase + co.regA(pcIdx)]
-    #
-    # Arithmetic (int lanes read `.intVal` directly, like the stack VM;
-    # float lanes promote ints, like the stack VM)
-    #
-    of opcRAddI, opcRSubI, opcRMultI, opcRDivI, opcRModI:
-      let aAI = regs[frameBase + co.regA(pcIdx)].intVal
-      let bAI = regs[frameBase + co.regB(pcIdx)].intVal
-      let rAI = case oc
-        of opcRAddI: aAI + bAI
-        of opcRSubI: aAI - bAI
-        of opcRMultI: aAI * bAI
-        of opcRDivI: aAI div bAI
-        of opcRModI: aAI mod bAI
-        else: 0
-      regs[frameBase + co.regDst(pcIdx)] = initValue(rAI)
-    of opcRAddF, opcRSubF, opcRMultF, opcRDivF:
-      let aAF = regs[frameBase + co.regA(pcIdx)]
-      let bAF = regs[frameBase + co.regB(pcIdx)]
-      let av = if aAF.typeId == tyInt: aAF.intVal.float else: aAF.floatVal
-      let bv = if bAF.typeId == tyInt: bAF.intVal.float else: bAF.floatVal
-      let rAF = case oc
-        of opcRAddF: av + bv
-        of opcRSubF: av - bv
-        of opcRMultF: av * bv
-        of opcRDivF: av / bv
-        else: 0.0
-      regs[frameBase + co.regDst(pcIdx)] = initValue(rAF)
-    of opcRNegI:
-      regs[frameBase + co.regDst(pcIdx)] =
-        initValue(-regs[frameBase + co.regA(pcIdx)].intVal)
-    of opcRNegF:
-      regs[frameBase + co.regDst(pcIdx)] =
-        initValue(-regs[frameBase + co.regA(pcIdx)].floatVal)
-    of opcRInvB:
-      regs[frameBase + co.regDst(pcIdx)] =
-        initValue(not regs[frameBase + co.regA(pcIdx)].boolVal)
-    of opcRInc:
-      let r = frameBase + co.regDst(pcIdx)
-      regs[r] = initValue(regs[r].intVal + 1)
-    of opcRDec:
-      let r = frameBase + co.regDst(pcIdx)
-      regs[r] = initValue(regs[r].intVal - 1)
-    #
-    # Comparisons / strings
-    #
-    of opcREqB:
-      regs[frameBase + co.regDst(pcIdx)] = initValue(
-        regs[frameBase + co.regA(pcIdx)].boolVal ==
-        regs[frameBase + co.regB(pcIdx)].boolVal)
-    of opcREqI:
-      regs[frameBase + co.regDst(pcIdx)] = initValue(
-        regs[frameBase + co.regA(pcIdx)].intVal ==
-        regs[frameBase + co.regB(pcIdx)].intVal)
-    of opcRLessI:
-      regs[frameBase + co.regDst(pcIdx)] = initValue(
-        regs[frameBase + co.regA(pcIdx)].intVal <
-        regs[frameBase + co.regB(pcIdx)].intVal)
-    of opcRGreaterI:
-      regs[frameBase + co.regDst(pcIdx)] = initValue(
-        regs[frameBase + co.regA(pcIdx)].intVal >
-        regs[frameBase + co.regB(pcIdx)].intVal)
-    of opcREqF, opcRLessF, opcRGreaterF:
-      let aCF = regs[frameBase + co.regA(pcIdx)]
-      let bCF = regs[frameBase + co.regB(pcIdx)]
-      let av = if aCF.typeId == tyInt: aCF.intVal.float else: aCF.floatVal
-      let bv = if bCF.typeId == tyInt: bCF.intVal.float else: bCF.floatVal
-      let rCF = case oc
-        of opcREqF: av == bv
-        of opcRLessF: av < bv
-        else: av > bv
-      regs[frameBase + co.regDst(pcIdx)] = initValue(rCF)
-    of opcREqS:
-      regs[frameBase + co.regDst(pcIdx)] = initValue(
-        strFlat(regs[frameBase + co.regA(pcIdx)]) ==
-        strFlat(regs[frameBase + co.regB(pcIdx)]))
-    of opcRConcatStr:
-      let aCS = regs[frameBase + co.regA(pcIdx)]
-      let bCS = regs[frameBase + co.regB(pcIdx)]
-      var resultCS = strConcatValues(aCS, bCS)
-      if aCS != nil and bCS != nil and aCS.typeId == tyString and
-         bCS.typeId == tyString:
-        strCombineMeta(resultCS, aCS, bCS)
-      regs[frameBase + co.regDst(pcIdx)] = resultCS
-    #
-    # Arrays / objects / JSON / dynamic shapes
-    #
-    of opcRConstrArray:
-      let count = co.arg2[pcIdx].int
-      var arr = initArray(count)
-      if count > 0:
-        let first = frameBase + co.regA(pcIdx)
-        for i in 0..<count:
-          arr.objectVal.fields[i] = regs[first + i].toStorage
-        arrKindRecompute(arr.objectVal)
-      regs[frameBase + co.regDst(pcIdx)] = arr
-    of opcRConstrObj:
-      let count = co.arg2[pcIdx].int
-      var obj = initObject(tyObjectStorage, count)
-      if count > 0:
-        let first = frameBase + co.regA(pcIdx)
-        let keys = co.strKeys[pcIdx]
-        for i in 0 ..< count:
-          if i < keys.len:
-            obj.objectVal.keys.add(currentChunk.strings[keys[i]])
-          obj.objectVal.fields[i] = regs[first + i].toStorage
-        arrKindRecompute(obj.objectVal)
-      regs[frameBase + co.regDst(pcIdx)] = obj
-    of opcRGetF:
-      let recvGF = regs[frameBase + co.regA(pcIdx)]
-      regs[frameBase + co.regDst(pcIdx)] =
-        recvGF.objectVal.fields[co.arg2[pcIdx].int].toValue
-    of opcRSetF:
-      storeFieldValue(regs[frameBase + co.regDst(pcIdx)], co.arg2[pcIdx].int,
-                      regs[frameBase + co.regA(pcIdx)])
-    of opcRGetI:
-      let idxGI = regs[frameBase + co.arg2[pcIdx].int].intVal
-      let recvGI = regs[frameBase + co.regA(pcIdx)]
-      regs[frameBase + co.regDst(pcIdx)] =
-        recvGI.objectVal.fields[idxGI].toValue
-    of opcRSetI:
-      let idxSI = regs[frameBase + co.regA(pcIdx)].intVal
-      storeFieldValue(regs[frameBase + co.regDst(pcIdx)], idxSI.int,
-                      regs[frameBase + co.arg2[pcIdx].int])
-    of opcRGetJ:
-      let keyGJ = regs[frameBase + co.arg2[pcIdx].int]
-      let objGJ = regs[frameBase + co.regA(pcIdx)]
-      var jsonValue: JsonNode
-      case keyGJ.typeId
-      of tyInt:
-        jsonValue = objGJ.jsonVal[keyGJ.intVal.int]
-      of tyString:
-        jsonValue = objGJ.jsonVal[strFlat(keyGJ)]
-      else: discard
-      regs[frameBase + co.regDst(pcIdx)] = initValue(jsonValue)
-    of opcRSetJ:
-      let valSJ = regs[frameBase + co.arg2[pcIdx].int]
-      let keySJ = regs[frameBase + co.regA(pcIdx)]
-      let recvSJ = regs[frameBase + co.regDst(pcIdx)]
-      if recvSJ == nil or recvSJ.typeId != tyJsonStorage or
-         recvSJ.jsonVal == nil:
-        raise newException(FieldDefect, "opcRSetJ on non-JSON value")
-      let jv = recvSJ.jsonVal
-      if jv.kind == JObject:
-        let (ok, k) = dynObjectKey(keySJ)
-        if not ok:
-          raise newException(FieldDefect, "opcRSetJ: invalid object key")
-        jv[k] = jsonOfValue(valSJ)
-      elif jv.kind == JArray:
-        let (ok, n) = dynArrayPos(keySJ)
-        if not ok or n < 0 or n >= jv.len:
-          raise newException(IndexDefect,
-            "opcRSetJ: array index out of range")
-        jv.elems[n.int] = jsonOfValue(valSJ)
-      else:
-        raise newException(FieldDefect, "opcRSetJ on non-container JSON")
-    of opcRGetDyn:
-      regs[frameBase + co.regDst(pcIdx)] = dynGetProp(
-        regs[frameBase + co.regA(pcIdx)],
-        regs[frameBase + co.arg2[pcIdx].int])
-    of opcRSetDyn:
-      regs[frameBase + co.regDst(pcIdx)] = dynSetProp(
-        regs[frameBase + co.regA(pcIdx)],
-        regs[frameBase + co.regB(pcIdx)],
-        regs[frameBase + co.arg2[pcIdx].int])
-    of opcRDynOp:
-      let opId = DynOpId(co.arg2[pcIdx].int)
-      if opId.int < dopNeg.int:
-        regs[frameBase + co.regDst(pcIdx)] = dynBinaryOp(opId,
+    # Main opcode dispatch. The `vmInterpretCase` anchor mirrors the
+    # stack backend: host branches see `oc`, `co`, `regs`,
+    # `frameBase` and the register packing templates.
+    extendableCase "vmInterpretCase":
+      case oc
+      #
+      # Loads
+      #
+      of opcRNoop:
+        discard
+      of opcRLoadTrue:
+        regs[frameBase + co.regDst(pcIdx)] = initValue(true)
+      of opcRLoadFalse:
+        regs[frameBase + co.regDst(pcIdx)] = initValue(false)
+      of opcRLoadNil:
+        regs[frameBase + co.regDst(pcIdx)] =
+          initObject(co.arg2[pcIdx].uint16, nilObject)
+      of opcRLoadJNil:
+        regs[frameBase + co.regDst(pcIdx)] = initValue(newJNull())
+      of opcRLoadI:
+        regs[frameBase + co.regDst(pcIdx)] = initValue(co.arg2[pcIdx])
+      of opcRLoadF:
+        regs[frameBase + co.regDst(pcIdx)] =
+          initValue(cast[float64](co.arg2[pcIdx]))
+      of opcRLoadS:
+        regs[frameBase + co.regDst(pcIdx)] =
+          initValue(co.getArg2Str(pcIdx, currentChunk))
+      of opcRLoadPointer:
+        regs[frameBase + co.regDst(pcIdx)] =
+          initValue(cast[pointer](0), "")
+      of opcRLoadG:
+        regs[frameBase + co.regDst(pcIdx)] =
+          vm.globals[co.getArg2Str(pcIdx, currentChunk)]
+      of opcRStoreG:
+        vm.globals[co.getArg2Str(pcIdx, currentChunk)] =
+          regs[frameBase + co.regDst(pcIdx)]
+      of opcRLoadProc:
+        regs[frameBase + co.regDst(pcIdx)] =
+          initValue(co.arg3[pcIdx].int, co.getArg2Str(pcIdx, currentChunk))
+      of opcRMove:
+        regs[frameBase + co.regDst(pcIdx)] =
+          regs[frameBase + co.regA(pcIdx)]
+      #
+      # Arithmetic (int lanes read `.intVal` directly, like the stack VM;
+      # float lanes promote ints, like the stack VM)
+      #
+      of opcRAddI, opcRSubI, opcRMultI, opcRDivI, opcRModI:
+        let aAI = regs[frameBase + co.regA(pcIdx)].intVal
+        let bAI = regs[frameBase + co.regB(pcIdx)].intVal
+        let rAI = case oc
+          of opcRAddI: aAI + bAI
+          of opcRSubI: aAI - bAI
+          of opcRMultI: aAI * bAI
+          of opcRDivI: aAI div bAI
+          of opcRModI: aAI mod bAI
+          else: 0
+        regs[frameBase + co.regDst(pcIdx)] = initValue(rAI)
+      of opcRAddF, opcRSubF, opcRMultF, opcRDivF:
+        let aAF = regs[frameBase + co.regA(pcIdx)]
+        let bAF = regs[frameBase + co.regB(pcIdx)]
+        let av = if aAF.typeId == tyInt: aAF.intVal.float else: aAF.floatVal
+        let bv = if bAF.typeId == tyInt: bAF.intVal.float else: bAF.floatVal
+        let rAF = case oc
+          of opcRAddF: av + bv
+          of opcRSubF: av - bv
+          of opcRMultF: av * bv
+          of opcRDivF: av / bv
+          else: 0.0
+        regs[frameBase + co.regDst(pcIdx)] = initValue(rAF)
+      of opcRNegI:
+        regs[frameBase + co.regDst(pcIdx)] =
+          initValue(-regs[frameBase + co.regA(pcIdx)].intVal)
+      of opcRNegF:
+        regs[frameBase + co.regDst(pcIdx)] =
+          initValue(-regs[frameBase + co.regA(pcIdx)].floatVal)
+      of opcRInvB:
+        regs[frameBase + co.regDst(pcIdx)] =
+          initValue(not regs[frameBase + co.regA(pcIdx)].boolVal)
+      of opcRInc:
+        let r = frameBase + co.regDst(pcIdx)
+        regs[r] = initValue(regs[r].intVal + 1)
+      of opcRDec:
+        let r = frameBase + co.regDst(pcIdx)
+        regs[r] = initValue(regs[r].intVal - 1)
+      #
+      # Comparisons / strings
+      #
+      of opcREqB:
+        regs[frameBase + co.regDst(pcIdx)] = initValue(
+          regs[frameBase + co.regA(pcIdx)].boolVal ==
+          regs[frameBase + co.regB(pcIdx)].boolVal)
+      of opcREqI:
+        regs[frameBase + co.regDst(pcIdx)] = initValue(
+          regs[frameBase + co.regA(pcIdx)].intVal ==
+          regs[frameBase + co.regB(pcIdx)].intVal)
+      of opcRLessI:
+        regs[frameBase + co.regDst(pcIdx)] = initValue(
+          regs[frameBase + co.regA(pcIdx)].intVal <
+          regs[frameBase + co.regB(pcIdx)].intVal)
+      of opcRGreaterI:
+        regs[frameBase + co.regDst(pcIdx)] = initValue(
+          regs[frameBase + co.regA(pcIdx)].intVal >
+          regs[frameBase + co.regB(pcIdx)].intVal)
+      of opcREqF, opcRLessF, opcRGreaterF:
+        let aCF = regs[frameBase + co.regA(pcIdx)]
+        let bCF = regs[frameBase + co.regB(pcIdx)]
+        let av = if aCF.typeId == tyInt: aCF.intVal.float else: aCF.floatVal
+        let bv = if bCF.typeId == tyInt: bCF.intVal.float else: bCF.floatVal
+        let rCF = case oc
+          of opcREqF: av == bv
+          of opcRLessF: av < bv
+          else: av > bv
+        regs[frameBase + co.regDst(pcIdx)] = initValue(rCF)
+      of opcREqS:
+        regs[frameBase + co.regDst(pcIdx)] = initValue(
+          strFlat(regs[frameBase + co.regA(pcIdx)]) ==
+          strFlat(regs[frameBase + co.regB(pcIdx)]))
+      of opcRConcatStr:
+        let aCS = regs[frameBase + co.regA(pcIdx)]
+        let bCS = regs[frameBase + co.regB(pcIdx)]
+        var resultCS = strConcatValues(aCS, bCS)
+        if aCS != nil and bCS != nil and aCS.typeId == tyString and
+           bCS.typeId == tyString:
+          strCombineMeta(resultCS, aCS, bCS)
+        regs[frameBase + co.regDst(pcIdx)] = resultCS
+      #
+      # Arrays / objects / JSON / dynamic shapes
+      #
+      of opcRConstrArray:
+        let count = co.arg2[pcIdx].int
+        var arr = initArray(count)
+        if count > 0:
+          let first = frameBase + co.regA(pcIdx)
+          for i in 0..<count:
+            arr.objectVal.fields[i] = regs[first + i].toStorage
+          arrKindRecompute(arr.objectVal)
+        regs[frameBase + co.regDst(pcIdx)] = arr
+      of opcRConstrObj:
+        let count = co.arg2[pcIdx].int
+        var obj = initObject(tyObjectStorage, count)
+        if count > 0:
+          let first = frameBase + co.regA(pcIdx)
+          let keys = co.strKeys[pcIdx]
+          for i in 0 ..< count:
+            if i < keys.len:
+              obj.objectVal.keys.add(currentChunk.strings[keys[i]])
+            obj.objectVal.fields[i] = regs[first + i].toStorage
+          arrKindRecompute(obj.objectVal)
+        regs[frameBase + co.regDst(pcIdx)] = obj
+      of opcRGetF:
+        let recvGF = regs[frameBase + co.regA(pcIdx)]
+        regs[frameBase + co.regDst(pcIdx)] =
+          recvGF.objectVal.fields[co.arg2[pcIdx].int].toValue
+      of opcRSetF:
+        storeFieldValue(regs[frameBase + co.regDst(pcIdx)], co.arg2[pcIdx].int,
+                        regs[frameBase + co.regA(pcIdx)])
+      of opcRGetI:
+        let idxGI = regs[frameBase + co.arg2[pcIdx].int].intVal
+        let recvGI = regs[frameBase + co.regA(pcIdx)]
+        regs[frameBase + co.regDst(pcIdx)] =
+          recvGI.objectVal.fields[idxGI].toValue
+      of opcRSetI:
+        let idxSI = regs[frameBase + co.regA(pcIdx)].intVal
+        storeFieldValue(regs[frameBase + co.regDst(pcIdx)], idxSI.int,
+                        regs[frameBase + co.arg2[pcIdx].int])
+      of opcRGetJ:
+        let keyGJ = regs[frameBase + co.arg2[pcIdx].int]
+        let objGJ = regs[frameBase + co.regA(pcIdx)]
+        var jsonValue: JsonNode
+        case keyGJ.typeId
+        of tyInt:
+          jsonValue = objGJ.jsonVal[keyGJ.intVal.int]
+        of tyString:
+          jsonValue = objGJ.jsonVal[strFlat(keyGJ)]
+        else: discard
+        regs[frameBase + co.regDst(pcIdx)] = initValue(jsonValue)
+      of opcRSetJ:
+        let valSJ = regs[frameBase + co.arg2[pcIdx].int]
+        let keySJ = regs[frameBase + co.regA(pcIdx)]
+        let recvSJ = regs[frameBase + co.regDst(pcIdx)]
+        if recvSJ == nil or recvSJ.typeId != tyJsonStorage or
+           recvSJ.jsonVal == nil:
+          raise newException(FieldDefect, "opcRSetJ on non-JSON value")
+        let jv = recvSJ.jsonVal
+        if jv.kind == JObject:
+          let (ok, k) = dynObjectKey(keySJ)
+          if not ok:
+            raise newException(FieldDefect, "opcRSetJ: invalid object key")
+          jv[k] = jsonOfValue(valSJ)
+        elif jv.kind == JArray:
+          let (ok, n) = dynArrayPos(keySJ)
+          if not ok or n < 0 or n >= jv.len:
+            raise newException(IndexDefect,
+              "opcRSetJ: array index out of range")
+          jv.elems[n.int] = jsonOfValue(valSJ)
+        else:
+          raise newException(FieldDefect, "opcRSetJ on non-container JSON")
+      of opcRGetDyn:
+        regs[frameBase + co.regDst(pcIdx)] = dynGetProp(
           regs[frameBase + co.regA(pcIdx)],
-          regs[frameBase + co.regB(pcIdx)])
-      else:
-        regs[frameBase + co.regDst(pcIdx)] = dynUnaryOp(opId,
-          regs[frameBase + co.regA(pcIdx)])
-    of opcRPatOp:
-      let opId = PatOpId(co.arg2[pcIdx].int)
-      if opId.int < popArrTail.int:
-        regs[frameBase + co.regDst(pcIdx)] = dynPatOp(opId,
-          regs[frameBase + co.regA(pcIdx)], nil)
-      else:
-        regs[frameBase + co.regDst(pcIdx)] = dynPatOp(opId,
+          regs[frameBase + co.arg2[pcIdx].int])
+      of opcRSetDyn:
+        regs[frameBase + co.regDst(pcIdx)] = dynSetProp(
           regs[frameBase + co.regA(pcIdx)],
-          regs[frameBase + co.regB(pcIdx)])
-    #
-    # Modules
-    #
-    of opcRImportModule:
-      let chunkPath = co.getArg2Str(pcIdx, currentChunk)
-      let other = script.scripts[chunkPath]
-      storeFrame(-1)
-      let importedBase = frameBase + co.frameSize
-      inc(vm.lvl) # increase module import level
-      reloadChunk(other.mainChunk, other)
-      ensureRegs(importedBase + co.frameSize)
-      frameBase = importedBase
-      continue # jump to new chunk
-    #
-    # Control flow
-    #
-    of opcRJump:
-      let tgt = co.jumpTargets[pcIdx]
-      if tgt >= 0: pcIdx = tgt - 1
-    of opcRJumpIfTrue:
-      let val = regs[frameBase + co.regDst(pcIdx)]
-      let cond =
-        if val == nil: false
+          regs[frameBase + co.regB(pcIdx)],
+          regs[frameBase + co.arg2[pcIdx].int])
+      of opcRDynOp:
+        let opId = DynOpId(co.arg2[pcIdx].int)
+        if opId.int < dopNeg.int:
+          regs[frameBase + co.regDst(pcIdx)] = dynBinaryOp(opId,
+            regs[frameBase + co.regA(pcIdx)],
+            regs[frameBase + co.regB(pcIdx)])
         else:
-          case val.typeId
-          of tyBool: val.boolVal
-          of tyJsonStorage:
-            val.jsonVal != nil and val.jsonVal.kind == JBool and val.jsonVal.bVal
-          else: false
-      if cond:
+          regs[frameBase + co.regDst(pcIdx)] = dynUnaryOp(opId,
+            regs[frameBase + co.regA(pcIdx)])
+      of opcRPatOp:
+        let opId = PatOpId(co.arg2[pcIdx].int)
+        if opId.int < popArrTail.int:
+          regs[frameBase + co.regDst(pcIdx)] = dynPatOp(opId,
+            regs[frameBase + co.regA(pcIdx)], nil)
+        else:
+          regs[frameBase + co.regDst(pcIdx)] = dynPatOp(opId,
+            regs[frameBase + co.regA(pcIdx)],
+            regs[frameBase + co.regB(pcIdx)])
+      #
+      # Modules
+      #
+      of opcRImportModule:
+        let chunkPath = co.getArg2Str(pcIdx, currentChunk)
+        let other = script.scripts[chunkPath]
+        storeFrame(-1)
+        let importedBase = frameBase + co.frameSize
+        inc(vm.lvl) # increase module import level
+        reloadChunk(other.mainChunk, other)
+        ensureRegs(importedBase + co.frameSize)
+        frameBase = importedBase
+        continue # jump to new chunk
+      #
+      # Control flow
+      #
+      of opcRJump:
         let tgt = co.jumpTargets[pcIdx]
-        if tgt >= 0:
-          pcIdx = tgt - 1
-    of opcRJumpIfFalse:
-      let val = regs[frameBase + co.regDst(pcIdx)]
-      let cond =
-        if val == nil: false
-        else:
-          case val.typeId
-          of tyBool: val.boolVal
-          of tyJsonStorage:
-            val.jsonVal != nil and val.jsonVal.kind == JBool and val.jsonVal.bVal
-          else: false
-      if not cond:
-        let tgt = co.jumpTargets[pcIdx]
-        if tgt >= 0:
-          pcIdx = tgt - 1
-    of opcRJumpBack:
-      let tgt = co.jumpTargets[pcIdx]
-      if tgt >= 0:
-        pcIdx = tgt - 1
-    of opcRTryBegin:
-      # Push a handler: resolve the u16 catch distance to an op index
-      # (binary search over ascending byte offsets).
-      let dist = co.arg2[pcIdx].int
-      let targetByte = co.byteOffsets[pcIdx] + 1 + (dist - 1)
-      var targetOp = -1
-      var loB = 0
-      var hiB = co.byteOffsets.len - 1
-      while loB <= hiB:
-        let midB = (loB + hiB) shr 1
-        if co.byteOffsets[midB] == targetByte:
-          targetOp = midB
-          break
-        elif co.byteOffsets[midB] < targetByte:
-          loB = midB + 1
-        else:
-          hiB = midB - 1
-      if targetOp < 0:
-        raise newException(ValueError, "opcRTryBegin: bad catch target")
-      tryHandlers.add((catchOp: targetOp, stackLen: 0,
-        callDepth: callStack.len, stackBottom: frameBase,
-        chunk: currentChunk, script: script))
-    of opcRTryEnd:
-      # Codegen balances every begin; tolerate strays.
-      if tryHandlers.len > 0:
-        discard tryHandlers.pop()
-    of opcRThrow:
-      let thrownVal = regs[frameBase + co.regDst(pcIdx)]
-      if not unwindToHandler(thrownVal):
-        captureVmTrace()
-        raise newException(CatchableError,
-          throwDisplay(thrownVal) & vmTraceSuffix())
-    of opcRCatchValue:
-      regs[frameBase + co.regDst(pcIdx)] = routedValue
-    #
-    # Calls
-    #
-    of opcRCallD:
-      let dst = co.regDst(pcIdx)
-      let argBase = co.regA(pcIdx)
-      let argc = (co.arg3[pcIdx] and 0xFF).int
-      let procId = co.arg2[pcIdx].int
-      var targetScript: Script
-      var p: Proc
-      if co.callSites[pcIdx].resolved:
-        targetScript = co.callSites[pcIdx].target
-        p = co.callSites[pcIdx].targetProc
-      else:
-        let chunkPath = currentChunk.strings[(co.arg3[pcIdx] shr 16).uint16]
-        targetScript =
-          if chunkPath == currentChunk.file: script
+        if tgt >= 0: pcIdx = tgt - 1
+      of opcRJumpIfTrue:
+        let val = regs[frameBase + co.regDst(pcIdx)]
+        let cond =
+          if val == nil: false
           else:
-            if chunkPath in script.scripts:
-              script.scripts[chunkPath]
+            case val.typeId
+            of tyBool: val.boolVal
+            of tyJsonStorage:
+              val.jsonVal != nil and val.jsonVal.kind == JBool and val.jsonVal.bVal
+            else: false
+        if cond:
+          let tgt = co.jumpTargets[pcIdx]
+          if tgt >= 0:
+            pcIdx = tgt - 1
+      of opcRJumpIfFalse:
+        let val = regs[frameBase + co.regDst(pcIdx)]
+        let cond =
+          if val == nil: false
+          else:
+            case val.typeId
+            of tyBool: val.boolVal
+            of tyJsonStorage:
+              val.jsonVal != nil and val.jsonVal.kind == JBool and val.jsonVal.bVal
+            else: false
+        if not cond:
+          let tgt = co.jumpTargets[pcIdx]
+          if tgt >= 0:
+            pcIdx = tgt - 1
+      of opcRJumpBack:
+        let tgt = co.jumpTargets[pcIdx]
+        if tgt >= 0:
+          pcIdx = tgt - 1
+          when defined(vancodeJitNim):
+            # Hot-loop promotion: count back-edges; at the threshold,
+            # compile the enclosing proc natively (dispatch happens
+            # at the next call). The current frame keeps interpreting,
+            # so results are exact by construction.
+            if vm.preferences.enableHotCodeDetection and
+               vm.jit.compileProcHook != nil:
+              let key = (cast[int](currentChunk), tgt)
+              vm.loopHotCounts[key] =
+                vm.loopHotCounts.getOrDefault(key) + 1
+              if vm.loopHotCounts[key] ==
+                  vm.preferences.hotLoopThreshold:
+                for p in script.procs:
+                  if p.kind == pkNative and
+                     p.chunk == currentChunk and p.jitForeign == nil:
+                    let fn = vm.jit.compileProcHook(
+                      cast[pointer](vm), cast[pointer](p))
+                    if fn != nil:
+                      p.jitForeign = fn
+                    break
+      of opcRTryBegin:
+        # Push a handler: resolve the u16 catch distance to an op index
+        # (binary search over ascending byte offsets).
+        let dist = co.arg2[pcIdx].int
+        let targetByte = co.byteOffsets[pcIdx] + 1 + (dist - 1)
+        var targetOp = -1
+        var loB = 0
+        var hiB = co.byteOffsets.len - 1
+        while loB <= hiB:
+          let midB = (loB + hiB) shr 1
+          if co.byteOffsets[midB] == targetByte:
+            targetOp = midB
+            break
+          elif co.byteOffsets[midB] < targetByte:
+            loB = midB + 1
+          else:
+            hiB = midB - 1
+        if targetOp < 0:
+          raise newException(ValueError, "opcRTryBegin: bad catch target")
+        tryHandlers.add((catchOp: targetOp, stackLen: 0,
+          callDepth: callStack.len, stackBottom: frameBase,
+          chunk: currentChunk, script: script))
+      of opcRTryEnd:
+        # Codegen balances every begin; tolerate strays.
+        if tryHandlers.len > 0:
+          discard tryHandlers.pop()
+      of opcRThrow:
+        let thrownVal = regs[frameBase + co.regDst(pcIdx)]
+        if not unwindToHandler(thrownVal):
+          captureVmTrace()
+          raise newException(CatchableError,
+            throwDisplay(thrownVal) & vmTraceSuffix())
+      of opcRCatchValue:
+        regs[frameBase + co.regDst(pcIdx)] = routedValue
+      #
+      # Calls
+      #
+      of opcRCallD:
+        let dst = co.regDst(pcIdx)
+        let argBase = co.regA(pcIdx)
+        let argc = (co.arg3[pcIdx] and 0xFF).int
+        let procId = co.arg2[pcIdx].int
+        var targetScript: Script
+        var p: Proc
+        if co.callSites[pcIdx].resolved:
+          targetScript = co.callSites[pcIdx].target
+          p = co.callSites[pcIdx].targetProc
+        else:
+          let chunkPath = currentChunk.strings[(co.arg3[pcIdx] shr 16).uint16]
+          targetScript =
+            if chunkPath == currentChunk.file: script
             else:
-              if chunkPath in vm.importedModules:
-                vm.importedModules[chunkPath]
-              elif procId >= 0 and procId < script.procs.len:
-                script
+              if chunkPath in script.scripts:
+                script.scripts[chunkPath]
               else:
-                raise newException(ValueError,
-                  "opcRCallD: target module not found: " & chunkPath)
-        if procId < 0 or procId >= targetScript.procs.len:
-          raise newException(ValueError,
-            "opcRCallD: proc " & $procId & " not found in '" & chunkPath &
-            "' (" & $targetScript.procs.len & " procs)")
-        p = targetScript.procs[procId]
-        co.callSites[pcIdx].target = targetScript
-        co.callSites[pcIdx].targetProc = p
-        if p.kind == pkNative and p.chunk != nil:
-          co.callSites[pcIdx].calleeOps = vm.getCachedOps(p.chunk)
-        co.callSites[pcIdx].resolved = true
-      execCall(p, targetScript, dst, argBase, argc)
-    of opcRCallI:
-      let dst = co.regDst(pcIdx)
-      let calleeReg = co.regA(pcIdx)
-      let argBase = co.arg2[pcIdx].int
-      let argc = co.arg3[pcIdx].int
-      let procVal = regs[frameBase + calleeReg]
-      if procVal.typeId != tyProc:
-        raise newException(ValueError, "opcRCallI: expected a proc value")
-      let pId = procVal.procVal.procId
-      let pScript = procVal.procVal.procScript
-      var targetScript: Script = nil
-      if pScript == currentChunk.file: targetScript = script
-      elif pScript in script.scripts: targetScript = script.scripts[pScript]
-      elif pScript in vm.importedModules: targetScript = vm.importedModules[pScript]
-      elif pId >= 0 and pId < script.procs.len:
-        targetScript = script
-      if targetScript == nil or pId < 0 or pId >= targetScript.procs.len:
-        raise newException(ValueError, "opcRCallI: target proc not found")
-      let p = targetScript.procs[pId]
-      execCall(p, targetScript, dst, argBase, argc)
-    of opcRReturnVal:
-      let rv = regs[frameBase + co.regDst(pcIdx)]
-      if stepping != nil:
-        stepping.state = csCompleted
-        stepping.result = rv
-        return rv
-      if callStack.len == 0:
-        if vm.activeCoroutine != nil:
+                if chunkPath in vm.importedModules:
+                  vm.importedModules[chunkPath]
+                elif procId >= 0 and procId < script.procs.len:
+                  script
+                else:
+                  raise newException(ValueError,
+                    "opcRCallD: target module not found: " & chunkPath)
+          if procId < 0 or procId >= targetScript.procs.len:
+            raise newException(ValueError,
+              "opcRCallD: proc " & $procId & " not found in '" & chunkPath &
+              "' (" & $targetScript.procs.len & " procs)")
+          p = targetScript.procs[procId]
+          co.callSites[pcIdx].target = targetScript
+          co.callSites[pcIdx].targetProc = p
+          if p.kind == pkNative and p.chunk != nil:
+            co.callSites[pcIdx].calleeOps = vm.getCachedOps(p.chunk)
+          co.callSites[pcIdx].resolved = true
+        execCall(p, targetScript, dst, argBase, argc)
+      of opcRCallI:
+        let dst = co.regDst(pcIdx)
+        let calleeReg = co.regA(pcIdx)
+        let argBase = co.arg2[pcIdx].int
+        let argc = co.arg3[pcIdx].int
+        let procVal = regs[frameBase + calleeReg]
+        if procVal.typeId != tyProc:
+          raise newException(ValueError, "opcRCallI: expected a proc value")
+        let pId = procVal.procVal.procId
+        let pScript = procVal.procVal.procScript
+        var targetScript: Script = nil
+        if pScript == currentChunk.file: targetScript = script
+        elif pScript in script.scripts: targetScript = script.scripts[pScript]
+        elif pScript in vm.importedModules: targetScript = vm.importedModules[pScript]
+        elif pId >= 0 and pId < script.procs.len:
+          targetScript = script
+        if targetScript == nil or pId < 0 or pId >= targetScript.procs.len:
+          raise newException(ValueError, "opcRCallI: target proc not found")
+        let p = targetScript.procs[pId]
+        execCall(p, targetScript, dst, argBase, argc)
+      of opcRReturnVal:
+        let rv = regs[frameBase + co.regDst(pcIdx)]
+        if stepping != nil:
+          stepping.state = csCompleted
+          stepping.result = rv
+          return rv
+        if callStack.len == 0:
+          if vm.activeCoroutine != nil:
+            let coro = vm.activeCoroutine
+            coro.state = csCompleted
+            coro.result = rv
+            restoreCoroActivation()
+            if activationDst >= 0:
+              regs[frameBase + activationDst] = rv
+          else:
+            return rv
+        else:
+          restoreFrame()
+          if restoredDst >= 0:
+            regs[frameBase + restoredDst] = rv
+      of opcRReturnVoid:
+        if stepping != nil:
+          stepping.state = csCompleted
+          stepping.result = Value(typeId: tyNil)
+          return Value(typeId: tyNil)
+        if callStack.len == 0 and vm.activeCoroutine != nil:
           let coro = vm.activeCoroutine
           coro.state = csCompleted
-          coro.result = rv
+          coro.result = Value(typeId: tyNil)
           restoreCoroActivation()
           if activationDst >= 0:
-            regs[frameBase + activationDst] = rv
+            regs[frameBase + activationDst] = Value(typeId: tyNil)
+        elif callStack.len == 0:
+          return Value(typeId: tyNil)
         else:
-          return rv
-      else:
-        restoreFrame()
-        if restoredDst >= 0:
-          regs[frameBase + restoredDst] = rv
-    of opcRReturnVoid:
-      if stepping != nil:
-        stepping.state = csCompleted
-        stepping.result = Value(typeId: tyNil)
-        return Value(typeId: tyNil)
-      if callStack.len == 0 and vm.activeCoroutine != nil:
+          restoreFrame()
+      #
+      # Coroutines
+      #
+      of opcRCreateCoro:
+        let pid = co.arg2[pcIdx].int
+        if pid < 0 or pid >= script.procs.len:
+          raise newException(ValueError,
+            "opcRCreateCoro: invalid proc id " & $pid)
+        let p = script.procs[pid]
+        if p.kind != pkNative:
+          raise newException(ValueError,
+            "opcRCreateCoro: only native procs can be used as coroutines")
+        let coro = Coroutine(state: csCreated, callee: p, script: script)
+        regs[frameBase + co.regDst(pcIdx)] =
+          initValue[Coroutine](tyCoroutine, coro)
+      of opcRCoroResume:
+        let dst = co.regDst(pcIdx)
+        let coroR = co.regA(pcIdx)
+        let argBase = co.arg2[pcIdx].int
+        let argc = co.arg3[pcIdx].int
+        let coroVal = regs[frameBase + coroR]
+        if coroVal.typeId != tyCoroutine:
+          raise newException(ValueError,
+            "opcRCoroResume: expected a coroutine value, got typeId " & $coroVal.typeId)
+        if coroVal.objectVal == nil or coroVal.objectVal.foreign.data == nil:
+          raise newException(ValueError,
+            "opcRCoroResume: invalid coroutine value")
+        let coro = cast[Coroutine](coroVal.objectVal.foreign.data)
+        case coro.state
+        of csCreated:
+          let paramCount = coro.callee.paramCount
+          if argc < paramCount:
+            raise newException(ValueError,
+              "opcRCoroResume: not enough arguments for coroutine" &
+              " (need " & $paramCount & ", have " & $argc & ")")
+          pushCoroActivation(regs[0..<frameBase + argBase], dst)
+          vm.activeCoroutine = coro
+          var coroRegs = newSeqOfCap[Value](VMInitialPreallocatedStackSize)
+          for i in 0..<paramCount:
+            coroRegs.add(regs[frameBase + argBase + i])
+          regs = coroRegs
+          frameBase = 0
+          callStack = newSeqOfCap[CallFrame](256)
+          let p = coro.callee
+          script = coro.script
+          currentChunk = p.chunk
+          cached = vm.getCachedOps(currentChunk)
+          co = cached
+          ensureRegs(co.frameSize)
+          pcIdx = 0
+          coro.state = csRunning
+          continue
+        of csSuspended:
+          pushCoroActivation(regs, dst)
+          regs = coro.savedStack
+          callStack = coro.savedCallStack
+          pcIdx = coro.savedPcIdx
+          currentChunk = coro.savedChunk
+          co = coro.savedCachedOps
+          cached = co
+          frameBase = coro.savedStackBottom
+          script = coro.script
+          vm.activeCoroutine = coro
+          coro.state = csRunning
+          continue
+        of csRunning:
+          raise newException(ValueError,
+            "opcRCoroResume: coroutine is already running")
+        of csCompleted, csErrored:
+          raise newException(ValueError,
+            "opcRCoroResume: coroutine is already completed")
+      of opcRCoroYield:
+        let val = regs[frameBase + co.regDst(pcIdx)]
+        if stepping != nil:
+          stepping.savedStack = regs
+          stepping.savedCallStack = callStack
+          stepping.savedPcIdx = pcIdx + 1
+          stepping.savedChunk = currentChunk
+          stepping.savedCachedOps = co
+          stepping.savedStackBottom = frameBase
+          stepping.state = csSuspended
+          stepping.result = val
+          return val
+        if vm.activeCoroutine == nil:
+          raise newException(ValueError,
+            "opcRCoroYield: yield outside of a coroutine")
         let coro = vm.activeCoroutine
-        coro.state = csCompleted
-        coro.result = Value(typeId: tyNil)
+        coro.savedStack = regs
+        coro.savedCallStack = callStack
+        coro.savedPcIdx = pcIdx + 1
+        coro.savedChunk = currentChunk
+        coro.savedCachedOps = co
+        coro.savedStackBottom = frameBase
+        coro.state = csSuspended
         restoreCoroActivation()
         if activationDst >= 0:
-          regs[frameBase + activationDst] = Value(typeId: tyNil)
-      elif callStack.len == 0:
-        return Value(typeId: tyNil)
-      else:
-        restoreFrame()
-    #
-    # Coroutines
-    #
-    of opcRCreateCoro:
-      let pid = co.arg2[pcIdx].int
-      if pid < 0 or pid >= script.procs.len:
-        raise newException(ValueError,
-          "opcRCreateCoro: invalid proc id " & $pid)
-      let p = script.procs[pid]
-      if p.kind != pkNative:
-        raise newException(ValueError,
-          "opcRCreateCoro: only native procs can be used as coroutines")
-      let coro = Coroutine(state: csCreated, callee: p, script: script)
-      regs[frameBase + co.regDst(pcIdx)] =
-        initValue[Coroutine](tyCoroutine, coro)
-    of opcRCoroResume:
-      let dst = co.regDst(pcIdx)
-      let coroR = co.regA(pcIdx)
-      let argBase = co.arg2[pcIdx].int
-      let argc = co.arg3[pcIdx].int
-      let coroVal = regs[frameBase + coroR]
-      if coroVal.typeId != tyCoroutine:
-        raise newException(ValueError,
-          "opcRCoroResume: expected a coroutine value, got typeId " & $coroVal.typeId)
-      if coroVal.objectVal == nil or coroVal.objectVal.foreign.data == nil:
-        raise newException(ValueError,
-          "opcRCoroResume: invalid coroutine value")
-      let coro = cast[Coroutine](coroVal.objectVal.foreign.data)
-      case coro.state
-      of csCreated:
-        let paramCount = coro.callee.paramCount
-        if argc < paramCount:
-          raise newException(ValueError,
-            "opcRCoroResume: not enough arguments for coroutine" &
-            " (need " & $paramCount & ", have " & $argc & ")")
-        pushCoroActivation(regs[0..<frameBase + argBase], dst)
-        vm.activeCoroutine = coro
-        var coroRegs = newSeqOfCap[Value](VMInitialPreallocatedStackSize)
-        for i in 0..<paramCount:
-          coroRegs.add(regs[frameBase + argBase + i])
-        regs = coroRegs
-        frameBase = 0
-        callStack = newSeqOfCap[CallFrame](256)
-        let p = coro.callee
-        script = coro.script
-        currentChunk = p.chunk
-        cached = vm.getCachedOps(currentChunk)
-        co = cached
-        ensureRegs(co.frameSize)
-        pcIdx = 0
-        coro.state = csRunning
-        continue
-      of csSuspended:
-        pushCoroActivation(regs, dst)
-        regs = coro.savedStack
-        callStack = coro.savedCallStack
-        pcIdx = coro.savedPcIdx
-        currentChunk = coro.savedChunk
-        co = coro.savedCachedOps
-        cached = co
-        frameBase = coro.savedStackBottom
-        script = coro.script
-        vm.activeCoroutine = coro
-        coro.state = csRunning
-        continue
-      of csRunning:
-        raise newException(ValueError,
-          "opcRCoroResume: coroutine is already running")
-      of csCompleted, csErrored:
-        raise newException(ValueError,
-          "opcRCoroResume: coroutine is already completed")
-    of opcRCoroYield:
-      let val = regs[frameBase + co.regDst(pcIdx)]
-      if stepping != nil:
-        stepping.savedStack = regs
-        stepping.savedCallStack = callStack
-        stepping.savedPcIdx = pcIdx + 1
-        stepping.savedChunk = currentChunk
-        stepping.savedCachedOps = co
-        stepping.savedStackBottom = frameBase
-        stepping.state = csSuspended
-        stepping.result = val
-        return val
-      if vm.activeCoroutine == nil:
-        raise newException(ValueError,
-          "opcRCoroYield: yield outside of a coroutine")
-      let coro = vm.activeCoroutine
-      coro.savedStack = regs
-      coro.savedCallStack = callStack
-      coro.savedPcIdx = pcIdx + 1
-      coro.savedChunk = currentChunk
-      coro.savedCachedOps = co
-      coro.savedStackBottom = frameBase
-      coro.state = csSuspended
-      restoreCoroActivation()
-      if activationDst >= 0:
-        regs[frameBase + activationDst] = val
-    of opcRHalt:
-      let src = co.regDst(pcIdx)
-      let hv =
-        if src == 0xFFFF: Value(typeId: tyNil)
-        else: regs[frameBase + src]
-      if stepping != nil:
-        stepping.state = csCompleted
-        stepping.result = hv
-        return hv
-      if vm.lvl == 0:
-        haltResult = hv
-        hasHalt = true
-        break # top-level halt
-      else:
-        restoreFrame()
-        dec(vm.lvl)
-    else: discard # unhandled opcode (should not happen if parser is correct)
+          regs[frameBase + activationDst] = val
+      of opcRHalt:
+        let src = co.regDst(pcIdx)
+        let hv =
+          if src == 0xFFFF: Value(typeId: tyNil)
+          else: regs[frameBase + src]
+        if stepping != nil:
+          stepping.state = csCompleted
+          stepping.result = hv
+          return hv
+        if vm.lvl == 0:
+          haltResult = hv
+          hasHalt = true
+          break # top-level halt
+        else:
+          restoreFrame()
+          dec(vm.lvl)
+      else: discard # unhandled opcode (should not happen if parser is correct)
     inc(pcIdx)
 
   # Main execution loop. Dispatch lives in `interpretStep` so the guarded

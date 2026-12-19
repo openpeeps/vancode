@@ -16,10 +16,6 @@ when not defined(wasm):
 import pkg/voodoo/extensibles
 import ./value
 
-when defined(features.vancode.registerVm) and defined(vancodeJitNim):
-  static: doAssert false, "features.vancode.registerVm conflicts with " &
-    "vancodeJitNim: the JIT consumes stack bytecode. Build with only one."
-
 const useRegisterVm* = defined(features.vancode.registerVm)
   ## True when this binary was compiled with the register backend
   ## (`-d:features.vancode.registerVm`). The stack backend is the default.

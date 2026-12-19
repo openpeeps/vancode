@@ -1359,7 +1359,7 @@ proc splitCall*(ast: Node): tuple[callee: Sym, args: seq[Node]] {.codegen.} =
   var
     callee: Node
     args: seq[Node]
-  
+
   if ast.kind notin splittableCallKinds:
     # the AST node must be one of the following kinds
     ast.error("Cannot split call for node kind: " & $ast.kind)
@@ -1414,7 +1414,7 @@ proc splitCall*(ast: Node): tuple[callee: Sym, args: seq[Node]] {.codegen.} =
     # assert ast[0].kind == nkIdent, "Expected an identifier for array access, got " & $ast[0].kind
     let calleeLookup = gen.lookup(ast[0])
     assert calleeLookup.kind in skVars, "Expected a variable, got " & $calleeLookup.kind
-    
+  
     if calleeLookup.varTy.tyKind in {ttyArray, ttyJson}:
       callee = newIdent("items") # the built-in items() iterator
       args = @[ast]
@@ -1432,7 +1432,7 @@ proc splitCall*(ast: Node): tuple[callee: Sym, args: seq[Node]] {.codegen.} =
     callee = newIdent("items")
     args = @[ast]
   else: discard
-  
+
   assert callee != nil
   result = (gen.lookup(callee), args)
 
@@ -1488,7 +1488,7 @@ proc callProc*(procSym: Sym, argTypes: seq[Sym],
         gen.clearExpr()
         return gen.module.sym"any"
       errorNode.error(ErrSymKindMismatch % [$skProc, $theProc.kind])
-  
+
     # resolve generic params
     gen.resolveGenerics(theProc, argTypes, errorNode)
 
@@ -2762,7 +2762,9 @@ proc genDynOp*(node: Node): Sym {.codegen.} =
   else:
     node.error("dynamic operator '$1' takes 1 or 2 operands" % opName)
   let preHookName = hostName
-  # (No "dynFallbackName" Voodoo anchor in the register backend v1.)
+  extendableCase "dynFallbackName":
+    case opName
+    else: discard
   when defined(features.vancode.dynOps):
     var ops: seq[tuple[reg: int, kind: ExprKind]]
     for i in 1 ..< node.len:
@@ -2852,7 +2854,9 @@ proc genPatOp*(node: Node): Sym {.codegen.} =
   else:
     node.error("unknown pattern operation '$1'" % opName)
   let preHookName = hostName
-  # (No "patFallbackName" Voodoo anchor in the register backend v1.)
+  extendableCase "patFallbackName":
+    case opName
+    else: discard
   when defined(features.vancode.patOps):
     var ops: seq[tuple[reg: int, kind: ExprKind]]
     for i in 1 ..< node.len:
@@ -2901,7 +2905,9 @@ proc genPatOp*(node: Node): Sym {.codegen.} =
   result = gen.call(callN)
 
 proc genGetField*(node: Node): Sym {.codegen.} =
-  # (No "codegenGetField" Voodoo anchor in the register backend v1.)
+  extendableCase "codegenGetField":
+    case node.kind
+    else: discard
 
   # Qualified `alias.proc` / `alias.proc(...)`: `import "x" as alias`
   # binds the module under a name. A real variable shadows the alias,
@@ -3357,7 +3363,7 @@ proc genArrayAccess*(node: Node): Sym {.codegen.} =
   let idxOp = gen.takeExpr()
   # unwrap value type if it's a variable
   if valTy.kind in skVars:  valTy = valTy.varTy
-  
+
   # unwrap index type if it's a variable
   if indexTy.kind in skVars: indexTy = indexTy.varTy
 
@@ -3656,7 +3662,7 @@ proc genProc*(node: Node, isInstantiation = false): Sym {.codegen.} =
         gen.lookup(formalParams[0])
       else:
         gen.module.sym"void"
-  
+
   # forward declaration: register symbol but don't compile body
   if body.kind == nkEmpty:
     var (sym, theProc) =
@@ -3817,12 +3823,12 @@ proc genProc*(node: Node, isInstantiation = false): Sym {.codegen.} =
 
 proc genTypeDef*(node: Node): Sym {.codegen.} =
   # Generates code for a type definition
-  # (No "codeGenTypeDef" Voodoo anchor in the register backend v1.)
   for defNode in node:
-    case defNode.kind
-    of nkObject:
-      discard gen.genObject(defNode)
-    else: discard # todo
+    extendableCase "codeGenTypeDef":
+      case defNode.kind
+      of nkObject:
+        discard gen.genObject(defNode)
+      else: discard # todo
 
 proc namedArgName*(arg: Node): string =
   ## Name of an `nkColon` named argument (`name=value`), else "".
@@ -4004,120 +4010,124 @@ when not declared(procCallOverwrite):
 
 proc genExpr*(node: Node, varUnwrap = true): Sym {.codegen.} =
   # Generates code for an expression.
-  case node.kind
-  of nkBool, nkInt, nkFloat, nkString, nkRegex, nkNil:  # constants
-    result = gen.pushConst(node)
-  of nkIdent:                     # variables
-    var symNode = gen.lookup(node)
-    when defined(vancodeGradualTypes):
-      if not gen.checkTypes and symNode != nil and symNode.kind == skType and
-         symNode.tyKind != ttyAny:
-        # gradual mode: a value binding shadows a same-named type.
-        let vSym = gen.lookupValueFirst(node)
-        if vSym != nil: symNode = vSym
-    if not gen.checkTypes and symNode != nil and symNode.kind == skType and symNode.tyKind != ttyObject:
-      # gradual mode: a bare type name in value position (e.g. an
-      # undeclared JS global shadowing a type name like `array`).
-      # Object construction above stays; everything else degrades
-      # to the `any` default (reading `.varTy` below would crash).
-      gen.pushDefault(gen.module.sym"any")
-      return gen.module.sym"any"
-    if not gen.checkTypes and symNode != nil and symNode.kind == skType and symNode.tyKind == ttyAny:
-      # gradual mode: reading an undeclared name yields the `any`
-      # default value instead of falling through to the no-push
-      # `else` in `pushVar` below (which would unbalance the stack).
-      gen.pushDefault(symNode)
-      return symNode
-    case symNode.kind:
-      of skType:
-        case symNode.tyKind
-          of ttyObject:
-            # object construction from type identifier
-            return gen.objConstr(node, symNode, constructFromIdent = true)
-          else: discard
-      else: discard
-    # push the variable's value onto the stack
-    gen.pushVar(symNode)
-    if symNode.kind == skProc:
-      return symNode
-    return (
-      if varUnwrap: symNode.varTy
-      else: symNode
-    )
-  of nkAwait: result = gen.genAwait(node)
-  of nkThen: result = gen.genThen(node)
-  of nkPrefix:
-    result = gen.prefix(node)
-  of nkInfix:
-    result = gen.infix(node)
-  of nkDot:
-    # handle field access using dot notation `$a.b`
-    result = gen.genGetField(node)
-  of nkBracket:
-    # handle array access using square brackets `$a[0]`
-    result = gen.genArrayAccess(node)
-  of nkCall:                      # calls and object construction
-    result = gen.call(node)
-  of nkIf:                        # if expressions
-    result = gen.genIf(node, isStmt = false)
-  of nkArray:
-    result = gen.genArray(node)        # array declaration
-  of nkTuple:
-    result = gen.genTuple(node)        # tuple/sequence expression
-  of nkDynOp:
-    result = gen.genDynOp(node)        # dynamic operator expression
-  of nkPatOp:
-    result = gen.genPatOp(node)        # pattern shape operation
-  of nkObjectStorage:
-    result = gen.genObjectStorage(node)
-  of nkObject:
-    result = gen.genObject(node)
-    gen.clearExpr()
-  of nkProc:
-    result = gen.genProc(node)
-    gen.clearExpr()
-  of nkPostfix:
-    # `x++` / `x--`: in-place inc/dec produces no value (like `=`),
-    # so this returns `void` and works both as a statement and as
-    # an assignment RHS (where the checker then applies).
-    let op = if node.len == 2 and node[0].kind == nkIdent: node[0].ident else: ""
-    if node.len == 2 and node[1].kind == nkIdent and op in ["++", "--"]:
-      let sym = gen.lookup(node[1], quiet = true)
-      if sym != nil and sym.kind == skVar and sym.varLocal:
-        let vty = sym.varTy
-        if vty != nil and vty.kind == skType and vty.tyKind == ttyInt:
-          if op == "++":
-            gen.chunk.emit(opcRInc)
-            gen.chunk.emit(sym.varStackPos.uint16)
-          else:
-            gen.chunk.emit(opcRDec)
-            gen.chunk.emit(sym.varStackPos.uint16)
-          gen.clearExpr()
-          return gen.module.sym"void"
-    if not gen.checkTypes:
-      # gradual mode: non-int or unknown operand; evaluate for
-      # effects, drop the value, no result.
-      discard gen.genExpr(node[1])
-      gen.discardExpr()
-      gen.clearExpr()
-      return gen.module.sym"void"
-    if node.len == 2 and node[1].kind == nkIdent:
-      # strict: surface unknown names precisely before the void error.
-      discard gen.lookup(node[1])
-    debugEcho "Unsupported node kind in genExpr: " & $node.kind
-    node.error(ErrValueIsVoid)
-  else:
-    # handle statement-like nodes used as lazy-injected macro bodies
-    if node.kind in vanCodeStmtNodeKinds:
-      # emit the statement into the current chunk (this will produce the
-      # code the macro expects as the default 'body' param)
-      discard gen.genBlock(node, isStmt = true)
-      if gen.module.sym"stmt".isNil:
+  extendableCase "codeGenExpr":
+    case node.kind
+    of nkBool, nkInt, nkFloat, nkString, nkRegex, nkNil:  # constants
+      result = gen.pushConst(node)
+    of nkIdent:                     # variables
+      var symNode = gen.lookup(node)
+      when defined(vancodeGradualTypes):
+        if not gen.checkTypes and symNode != nil and symNode.kind == skType and
+           symNode.tyKind != ttyAny:
+          # gradual mode: a value binding shadows a same-named type.
+          let vSym = gen.lookupValueFirst(node)
+          if vSym != nil: symNode = vSym
+      if not gen.checkTypes and symNode != nil and symNode.kind == skType and symNode.tyKind != ttyObject:
+        # gradual mode: a bare type name in value position (e.g. an
+        # undeclared JS global shadowing a type name like `array`).
+        # Object construction above stays; everything else degrades
+        # to the `any` default (reading `.varTy` below would crash).
+        gen.pushDefault(gen.module.sym"any")
         return gen.module.sym"any"
-      return gen.module.sym"stmt"
+      if not gen.checkTypes and symNode != nil and symNode.kind == skType and symNode.tyKind == ttyAny:
+        # gradual mode: reading an undeclared name yields the `any`
+        # default value instead of falling through to the no-push
+        # `else` in `pushVar` below (which would unbalance the stack).
+        gen.pushDefault(symNode)
+        return symNode
+      case symNode.kind:
+        of skType:
+          case symNode.tyKind
+            of ttyObject:
+              # object construction from type identifier
+              return gen.objConstr(node, symNode, constructFromIdent = true)
+            else: discard
+        else: discard
+      # push the variable's value onto the stack
+      gen.pushVar(symNode)
+      if symNode.kind == skProc:
+        return symNode
+      return (
+        if varUnwrap: symNode.varTy
+        else: symNode
+      )
+    of nkAwait: result = gen.genAwait(node)
+    of nkThen: result = gen.genThen(node)
+    of nkPrefix:
+      result = gen.prefix(node)
+    of nkInfix:
+      extendableCase "codegenInfixExpr":
+        case node[0].ident:
+        else:
+          result = gen.infix(node)
+    of nkDot:
+      # handle field access using dot notation `$a.b`
+      result = gen.genGetField(node)
+    of nkBracket:
+      # handle array access using square brackets `$a[0]`
+      result = gen.genArrayAccess(node)
+    of nkCall:                      # calls and object construction
+      result = gen.call(node)
+    of nkIf:                        # if expressions
+      result = gen.genIf(node, isStmt = false)
+    of nkArray:
+      result = gen.genArray(node)        # array declaration
+    of nkTuple:
+      result = gen.genTuple(node)        # tuple/sequence expression
+    of nkDynOp:
+      result = gen.genDynOp(node)        # dynamic operator expression
+    of nkPatOp:
+      result = gen.genPatOp(node)        # pattern shape operation
+    of nkObjectStorage:
+      result = gen.genObjectStorage(node)
+    of nkObject:
+      result = gen.genObject(node)
+      gen.clearExpr()
+    of nkProc:
+      result = gen.genProc(node)
+      gen.clearExpr()
+    of nkPostfix:
+      # `x++` / `x--`: in-place inc/dec produces no value (like `=`),
+      # so this returns `void` and works both as a statement and as
+      # an assignment RHS (where the checker then applies).
+      let op = if node.len == 2 and node[0].kind == nkIdent: node[0].ident else: ""
+      if node.len == 2 and node[1].kind == nkIdent and op in ["++", "--"]:
+        let sym = gen.lookup(node[1], quiet = true)
+        if sym != nil and sym.kind == skVar and sym.varLocal:
+          let vty = sym.varTy
+          if vty != nil and vty.kind == skType and vty.tyKind == ttyInt:
+            if op == "++":
+              gen.chunk.emit(opcRInc)
+              gen.chunk.emit(sym.varStackPos.uint16)
+            else:
+              gen.chunk.emit(opcRDec)
+              gen.chunk.emit(sym.varStackPos.uint16)
+            gen.clearExpr()
+            return gen.module.sym"void"
+      if not gen.checkTypes:
+        # gradual mode: non-int or unknown operand; evaluate for
+        # effects, drop the value, no result.
+        discard gen.genExpr(node[1])
+        gen.discardExpr()
+        gen.clearExpr()
+        return gen.module.sym"void"
+      if node.len == 2 and node[1].kind == nkIdent:
+        # strict: surface unknown names precisely before the void error.
+        discard gen.lookup(node[1])
+      debugEcho "Unsupported node kind in genExpr: " & $node.kind
+      node.error(ErrValueIsVoid)
+    else:
+      # handle statement-like nodes used as lazy-injected macro bodies
+      if node.kind in vanCodeStmtNodeKinds:
+        # emit the statement into the current chunk (this will produce the
+        # code the macro expects as the default 'body' param)
+        discard gen.genBlock(node, isStmt = true)
+        if gen.module.sym"stmt".isNil:
+          return gen.module.sym"any"
+        return gen.module.sym"stmt"
 
-    debugEcho "Unsupported node kind in genExpr: " & $node.kind
-    node.error(ErrValueIsVoid)
+      debugEcho "Unsupported node kind in genExpr: " & $node.kind
+      node.error(ErrValueIsVoid)
 
 proc tryElideWhile*(node: Node): bool {.codegen.} =
   ## Tries to elide a simple monotonic while-loop into O(1) code.
@@ -5480,68 +5490,68 @@ proc genTry*(node: Node): Sym {.codegen.} =
 
 proc genStmt*(node: Node) {.codegen.} =
   ## Generate code for a statement.
-  ## (No "codeGenStmt" Voodoo anchor in the register backend v1.)
   gen.clearExpr()
-  case node.kind:
-  of nkVar, nkLet, nkConst: gen.genVar(node)    # variable declaration
-  of nkBlock: discard gen.genBlock(node, true)  # block statement
-  of nkIf: discard gen.genIf(node, true)        # if statement
-  of nkWhile: gen.genWhile(node)                # while loop
-  of nkFor: gen.genFor(node)                    # for loop
-  of nkBreak: gen.genBreak(node)                # break statement
-  of nkDiscard: gen.genDiscard(node)             # discard statement
-  of nkContinue: gen.genContinue(node)          # continue statement
-  of nkReturn: gen.genReturn(node)              # return statement
-  of nkYield: gen.genYield(node)                # yield statement
-  of nkTry: discard gen.genTry(node)            # try/catch/finally
-  of nkThrow:                                  # throw statement
-    discard gen.genExpr(node[0])
-    gen.chunk.emit(opcRThrow)
-    gen.chunk.emit(max(gen.exprReg, 0).uint16)
-    gen.clearExpr()
-  of nkTryEnd: gen.chunk.emit(opcRTryEnd)        # pop one handler
-  of nkProc: discard gen.genProc(node)          # procedure declaration
-  of nkIterator: discard gen.genIterator(node)  # iterator declaration
-  of nkCoroutine: discard gen.genCoroutineDecl(node)  # coroutine declaration
-  of nkObjectStorage:
-    discard gen.genObjectStorage(node)      # object declaration
-    gen.discardExpr()
-  of nkObject: discard gen.genObject(node)
-  of nkTypeDef: discard gen.genTypeDef(node)    # type definition
-  of nkImport, nkInclude: gen.genImport(node) # import statement
-  of nkDocComment: gen.genComment(node) # generate HTML comment
-  else:                                         # expression statement
-    let ty = gen.genExpr(node)
-    # if ty != gen.module.sym"void":
-    var needsDiscard = not ty.sameType(gen.module.sym"void")
-    var anyDiscard = false
-    when defined(features.vancode.discardAny):
-      # JS discardable completions: an `any`-typed statement drops its
-      # value like any other non-void one. Without this, `any` matches
-      # `void` in `sameType` (any matches anything), so dynamic calls,
-      # subscripts, and other `any` expressions leak one stack slot per
-      # statement in file mode — and whatever lands on top at halt
-      # surfaces as the program's completion. `any` statements never
-      # raised the strict unused-value error, so their discards bypass
-      # `checkTypes` too.
-      if not needsDiscard and ty != nil and ty.kind == skType and
-          ty.tyKind == ttyAny:
-        anyDiscard = true
-        needsDiscard = true
-    if gen.exprKind != erkNone:
-      # Completion candidate for `opcRHalt`: REPL results, plus the
-      # stack backend's leak-to-halt quirk (any-typed statements whose
-      # value survives to halt in file mode). A held temp stays
-      # allocated until the script halts.
-      gen.stmtResultReg = gen.exprReg
-    if needsDiscard and not gen.allowExprResult:
-      if anyDiscard or not gen.checkTypes:
-        # gradual mode: JS allows value-dropping expression
-        # statements (`'use strict';`, `a + b;`).
-        gen.discardExpr()
-        gen.stmtResultReg = -1
-      else:
-        node.error(ErrUseOrDiscard % [node.render, $ty.name])
+  extendableCase "codeGenStmt":
+    case node.kind:
+    of nkVar, nkLet, nkConst: gen.genVar(node)    # variable declaration
+    of nkBlock: discard gen.genBlock(node, true)  # block statement
+    of nkIf: discard gen.genIf(node, true)        # if statement
+    of nkWhile: gen.genWhile(node)                # while loop
+    of nkFor: gen.genFor(node)                    # for loop
+    of nkBreak: gen.genBreak(node)                # break statement
+    of nkDiscard: gen.genDiscard(node)             # discard statement
+    of nkContinue: gen.genContinue(node)          # continue statement
+    of nkReturn: gen.genReturn(node)              # return statement
+    of nkYield: gen.genYield(node)                # yield statement
+    of nkTry: discard gen.genTry(node)            # try/catch/finally
+    of nkThrow:                                  # throw statement
+      discard gen.genExpr(node[0])
+      gen.chunk.emit(opcRThrow)
+      gen.chunk.emit(max(gen.exprReg, 0).uint16)
+      gen.clearExpr()
+    of nkTryEnd: gen.chunk.emit(opcRTryEnd)        # pop one handler
+    of nkProc: discard gen.genProc(node)          # procedure declaration
+    of nkIterator: discard gen.genIterator(node)  # iterator declaration
+    of nkCoroutine: discard gen.genCoroutineDecl(node)  # coroutine declaration
+    of nkObjectStorage:
+      discard gen.genObjectStorage(node)      # object declaration
+      gen.discardExpr()
+    of nkObject: discard gen.genObject(node)
+    of nkTypeDef: discard gen.genTypeDef(node)    # type definition
+    of nkImport, nkInclude: gen.genImport(node) # import statement
+    of nkDocComment: gen.genComment(node) # generate HTML comment
+    else:                                         # expression statement
+      let ty = gen.genExpr(node)
+      # if ty != gen.module.sym"void":
+      var needsDiscard = not ty.sameType(gen.module.sym"void")
+      var anyDiscard = false
+      when defined(features.vancode.discardAny):
+        # JS discardable completions: an `any`-typed statement drops its
+        # value like any other non-void one. Without this, `any` matches
+        # `void` in `sameType` (any matches anything), so dynamic calls,
+        # subscripts, and other `any` expressions leak one stack slot per
+        # statement in file mode — and whatever lands on top at halt
+        # surfaces as the program's completion. `any` statements never
+        # raised the strict unused-value error, so their discards bypass
+        # `checkTypes` too.
+        if not needsDiscard and ty != nil and ty.kind == skType and
+            ty.tyKind == ttyAny:
+          anyDiscard = true
+          needsDiscard = true
+      if gen.exprKind != erkNone:
+        # Completion candidate for `opcRHalt`: REPL results, plus the
+        # stack backend's leak-to-halt quirk (any-typed statements whose
+        # value survives to halt in file mode). A held temp stays
+        # allocated until the script halts.
+        gen.stmtResultReg = gen.exprReg
+      if needsDiscard and not gen.allowExprResult:
+        if anyDiscard or not gen.checkTypes:
+          # gradual mode: JS allows value-dropping expression
+          # statements (`'use strict';`, `a + b;`).
+          gen.discardExpr()
+          gen.stmtResultReg = -1
+        else:
+          node.error(ErrUseOrDiscard % [node.render, $ty.name])
 
 proc genBlock*(node: Node, isStmt: bool): Sym {.codegen.} =
   ## Generate a block of code. Every block creates a new scope

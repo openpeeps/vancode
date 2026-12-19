@@ -187,18 +187,30 @@ nim c -d:features.vancode.registerVm your_main.nim
 What stays identical across backends: import paths
 (`vancode/interpreter/[codegen, vm]` resolve through shims to
 `stack/` or `register/`), `initCompiler`/`gen*` signatures,
-`interpret`, and the `ForeignProc`/`StackView` FFI contract (register
-calls pass arguments in consecutive registers, zero-copy).
+`interpret`, the `ForeignProc`/`StackView` FFI contract (register
+calls pass arguments in consecutive registers, zero-copy), the
+**Voodoo extension points** (`vmParseChunkCase`, `vmInterpretCase`,
+`codeGenStmt`, `codeGenExpr`, `codegenInfixExpr`, `codegenGetField`,
+`codeGenTypeDef`, `dynFallbackName`, `patFallbackName`, plus the JIT
+anchors), and **JIT support** (opt-in via `-d:vancodeJitNim` in both
+modes; the register frontend compiles through the shared IR in
+`jit/ir.nim`). Host-defined opcodes work in both backends: the
+injected parse/interpret branches are written against the active
+dialect (operand stack vs register packing), and a procs using them
+JIT-compiles when `vmJitNimAllowCase` admits the opcode and
+`vmJitNimEmitCase` emits it (`tests/test_custom_opcode.nim` proves
+the full path in both modes).
 
 What differs:
 
 - **Bytecode is backend-specific** (register dumps show `r*` opcodes);
-  chunks are not interchangeable between backends.
-- **JIT is stack-only.** Combining `-d:features.vancode.registerVm`
-  with `-d:vancodeJitNim` is a compile-time error.
-- **Voodoo custom opcodes/snippets are unsupported in register mode**
-  for now (host code that raw-emits stack opcodes must target the
-  stack backend, or wait for dual-mode emit helpers).
+  chunks are not interchangeable between backends, and injected
+  Voodoo branches must use the active backend's operand conventions.
+- **JIT coverage is not identical yet.** The stack frontend keeps its
+  trace JIT and optimisation ladder; the register frontend is
+  whole-proc (call-threshold + hot-loop back-edge promotion) with
+  bail-to-interpreter for shapes it cannot prove (try/catch,
+  coroutines, JSON access, string equality/concat lanes).
 - **Performance:** on arithmetic/control-heavy loops the register
   interpreter measured ~3.5x the stack interpreter with JIT off
   (`tests/bench_backends.nim`); the JIT remains the larger win where
@@ -206,8 +218,10 @@ What differs:
 
 Tests: `clue test` (stack, default) and
 `clue test -d:features.vancode.registerVm` (register) both run the
-full dual-mode suite; hand-emitted stack suites skip in register
-mode, with equivalents in `tests/test_register.nim`.
+full dual-mode suite (JIT define on in both, via `tests/config.nims`);
+hand-emitted stack suites skip in register mode, with equivalents in
+`tests/test_register.nim`, `tests/test_jit_register.nim` and
+`tests/test_custom_opcode.nim`.
 
 ### Standard library: adding a `std/` module
 
