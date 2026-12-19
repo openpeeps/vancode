@@ -394,6 +394,11 @@ proc genTuple*(node: Node): Sym {.codegen.}
 
 proc genGetField*(node: Node): Sym {.codegen.}
 
+# Forward-declaration injection point: frontend-injected decls
+# (e.g. dfkup's `genEnumDef`, Carne's `genClassDef`) must be visible
+# to hooks inside `genTypeDef` below, so this sits above its body.
+injectCodeAt("CodeGenForwardDecl")
+
 proc genTypeDef*(node: Node): Sym {.codegen.} =
   # Generates code for a type definition
   for defNode in node:
@@ -406,8 +411,6 @@ proc genTypeDef*(node: Node): Sym {.codegen.} =
 proc genFor*(node: Node) {.codegen.}
 
 proc procCall*(node: Node, procSym: Sym): Sym {.codegen.}
-
-injectCodeAt("CodeGenForwardDecl")
 
 let callBuiltinEcho = ast.newCall(ast.newIdent"echo")
   # some cached nodes for codegen optimizations
@@ -1737,7 +1740,9 @@ proc call*(node: Node): Sym {.codegen.} =
       # mirroring `callProc`, or `faker.password()` would underflow
       # the stack (CallI has no callee-side default handling).
       if sym.kind in skVars and sym.varTy != nil and
-          sym.varTy.kind in {skProc, skChoice}:
+          (sym.varTy.kind in {skProc, skChoice} or
+           (not gen.checkTypes and sym.varTy.kind == skType and
+            sym.varTy.tyKind == ttyAny)):
         discard gen.genExpr(node[0])
         var argTypes: seq[Sym] = @[]
         for arg in node[1..^1]:

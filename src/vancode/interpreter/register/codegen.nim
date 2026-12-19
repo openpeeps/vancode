@@ -397,6 +397,11 @@ proc genTuple*(node: Node): Sym {.codegen.}
 
 proc genGetField*(node: Node): Sym {.codegen.}
 
+# Forward-declaration injection point: frontend-injected decls
+# (e.g. dfkup's `genEnumDef`, Carne's `genClassDef`) must be visible
+# to hooks inside `genTypeDef` below, so this sits above its body.
+injectCodeAt("CodeGenForwardDecl")
+
 proc genTypeDef*(node: Node): Sym {.codegen.} =
   # Generates code for a type definition
   for defNode in node:
@@ -409,8 +414,6 @@ proc genTypeDef*(node: Node): Sym {.codegen.} =
 proc genFor*(node: Node) {.codegen.}
 
 proc procCall*(node: Node, procSym: Sym): Sym {.codegen.}
-
-injectCodeAt("CodeGenForwardDecl")
 
 let callBuiltinEcho = ast.newCall(ast.newIdent"echo")
   # some cached nodes for codegen optimizations
@@ -527,16 +530,18 @@ proc allocBlockTop(gen: CodeGen, n: int): int =
   ## never reuses a hole below a live temp: the callee frame
   ## window starts at the arg block and extends upward by the
   ## callee's frame size (unknown at this call site), so any
-  ## live caller temp in that span would be overwritten.
-  if n <= 0:
-    result = gen.regBase()
-    return
+  ## live caller temp in that span would be overwritten. The
+  ## zero-arg case still returns the first slot above every live
+  ## temp: the callee window starts there even with no arguments,
+  ## and live temps at `regBase` would otherwise be overwritten.
   var highest = gen.regBase() - 1
   for i in countdown(gen.regUsed.len - 1, gen.regBase()):
     if gen.regUsed[i]:
       highest = i
       break
   result = highest + 1
+  if n <= 0:
+    return
   if result + n > gen.regUsed.len:
     gen.regUsed.setLen(result + n)
   for j in result ..< result + n:
@@ -1221,14 +1226,26 @@ proc callProc*(procSym: Sym, argTypes: seq[Sym],
     result = theProc.procReturnTy
 
   elif procSym.kind in skVars:
-    if not gen.checkTypes:
-      # gradual mode: call through a variable of unknown type (the
-      # TODO above); arguments were already generated, so drop them
-      # and degrade to `any`.
-      freePending()
-      gen.clearExpr()
-      return gen.module.sym"any"
-    discard # TODO: call through reference in variable
+    # Call through a variable (gradual `any` params/vars holding proc
+    # values): pack the pending args and emit an indirect call. The
+    # callee window binds the last paramCount args (see execCall), so
+    # this matches the stack backend's CallI binding for typed vars.
+    let calleeReg = procSym.varStackPos
+    let argBase = gen.allocBlockTop(callArgs.len)
+    for i in 0..<callArgs.len:
+      gen.emitMove(argBase + i, callArgs[i])
+      if i < callTemps.len and callTemps[i]:
+        gen.freeTemp(callArgs[i])
+    let dst = gen.allocTemp()
+    gen.chunk.emit(opcRCallI)
+    gen.chunk.emit(dst.uint16)
+    gen.chunk.emit(calleeReg.uint16)
+    gen.chunk.emit(argBase.uint16)
+    gen.chunk.emit(callArgs.len.uint8)
+    for i in 0..<callArgs.len:
+      gen.freeTemp(argBase + i)
+    gen.setExpr(dst, erkTemp)
+    return gen.module.sym"any"
   # elif procSym.kind == skHtmlType:
   #   var theProc = gen.findOverload(procSym, argTypes, errorNode)
   #   gen.chunk.emit(opcCallD)
@@ -3125,7 +3142,7 @@ proc genIf*(node: Node, isStmt: bool): Sym {.codegen.} =
   # branch result into one phi register (`joinReg`); statement form
   # needs no value at all.
   var jumpsToEnd: seq[int]
-  let joinReg = if not isStmt: gen.allocTemp() else: -1
+  var joinReg = if not isStmt: gen.allocTemp() else: -1
   for i in countup(0, branches.len - 1, 2):
     # first, we compile the condition and check its type
     let
@@ -3145,6 +3162,12 @@ proc genIf*(node: Node, isStmt: bool): Sym {.codegen.} =
       branchTy = gen.genBlock(branch, isStmt)
     if not isStmt:
       gen.moveExprTo(joinReg)
+    elif gen.stmtResultReg >= 0:
+      # Statement-form completion candidate: join branch values so the
+      # halt completion follows the taken branch, mirroring the stack
+      # backend's leftover-slot semantics.
+      if joinReg < 0: joinReg = gen.allocTemp()
+      gen.emitMove(joinReg, gen.stmtResultReg)
 
     # if the ``if`` is an expression, check its type
     if not isStmt:
@@ -3168,6 +3191,9 @@ proc genIf*(node: Node, isStmt: bool): Sym {.codegen.} =
       elseTy = gen.genBlock(elseBranch, isStmt)
     if not isStmt:
       gen.moveExprTo(joinReg)
+    elif gen.stmtResultReg >= 0:
+      if joinReg < 0: joinReg = gen.allocTemp()
+      gen.emitMove(joinReg, gen.stmtResultReg)
     # check its type
     if not isStmt and gen.checkTypes and elseTy != result:
       elseBranch.error(ErrTypeMismatch % [$elseTy.name, $result.name])
@@ -3193,7 +3219,14 @@ proc genIf*(node: Node, isStmt: bool): Sym {.codegen.} =
 
   # if the 'if' is an expression, its value is the join register
   if isStmt:
-    gen.clearExpr()
+    if joinReg >= 0:
+      # Joined completion candidate: record it as the statement result
+      # (genStmt's completion tail only runs for expression statements).
+      # The temp stays allocated until halt, like other candidates.
+      gen.stmtResultReg = joinReg
+      gen.setExpr(joinReg, erkTemp)
+    else:
+      gen.clearExpr()
     result = gen.module.sym"void"
   else:
     gen.setExpr(joinReg, erkTemp)

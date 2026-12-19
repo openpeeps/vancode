@@ -319,3 +319,114 @@ else:
           newTree(nkDot, newIdent("o"), newIdent("x")))]
       discard e.run(prog)
       check caps == @[99'i64, 42'i64]
+
+    test "if statement completion follows the taken branch":
+      # Statement-form if must join branch completion candidates like
+      # the stack backend's leftover-slot semantics: the halt value is
+      # the taken branch's last statement value, not the last-compiled
+      # branch's register.
+      proc ifProg(xv: int64): seq[Node] =
+        @[mkVar("x", "int", newIntLit(xv)),
+          newTree(nkIf,
+            newTree(nkInfix, newIdent("=="), newIdent("x"), newIntLit(0)),
+            newTree(nkBlock, newIntLit(1)),
+            newTree(nkBlock, newIntLit(2)))]
+      let e1 = newEnv()
+      e1.gen.allowExprResult = true
+      check e1.run(ifProg(0)).intVal == 1
+      let e2 = newEnv()
+      e2.gen.allowExprResult = true
+      check e2.run(ifProg(1)).intVal == 2
+
+    test "return inside try delivers its value":
+      let e = newEnv()
+      var cap = -1'i64
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = cap = a[0].intVal)
+      let formal = mkFormal("int", [])
+      let body = newTree(nkBlock,
+        newTree(nkTry,
+          newTree(nkBlock, newTree(nkReturn, newIntLit(7))),
+          newIdent("e"),
+          newTree(nkBlock, newTree(nkReturn, newIntLit(9))),
+          newEmpty()))
+      discard e.run(@[mkProcNode("f", "int", formal, body),
+        newTree(nkCall, newIdent("cap"), newTree(nkCall, newIdent("f")))])
+      check cap == 7
+
+    test "return inside try delivers its value (gradual, any return)":
+      let e = newEnv()
+      when compiles(e.gen.withStrictTypes(false)):
+        discard e.gen.withStrictTypes(false)
+      var cap = ""
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyString)], ttyVoid,
+        proc (a: StackView, c: int): Value = cap = strFlat(a[0]))
+      let formal = mkFormal("any", [])
+      let body = newTree(nkBlock,
+        newTree(nkTry,
+          newTree(nkBlock, newTree(nkReturn, newStringLit("a"))),
+          newIdent("e"),
+          newTree(nkBlock, newTree(nkReturn, newStringLit("b"))),
+          newEmpty()))
+      discard e.run(@[mkProcNode("f", "any", formal, body),
+        newTree(nkCall, newIdent("cap"), newTree(nkCall, newIdent("f")))])
+      check cap == "a"
+
+    test "dynop left operand survives zero-arg call on the right":
+      # Regression: allocBlockTop(0) returned regBase, so the callee
+      # frame window of a zero-arg call overwrote the live left
+      # operand temp at regBase.
+      when not defined(features.vancode.dynOps) or
+          not defined(features.vancode.gradualTypes):
+        skip()
+      else:
+        let e = newEnv()
+        when compiles(e.gen.withStrictTypes(false)):
+          discard e.gen.withStrictTypes(false)
+        e.gen.allowExprResult = true
+        proc anyFn(name: string, body: Node): Node =
+          mkProcNode(name, "any", mkFormal("any", []), body)
+        let fBody = newTree(nkBlock,
+          newTree(nkTry,
+            newTree(nkBlock, newTree(nkReturn, newStringLit("a"))),
+            newIdent("e"),
+            newTree(nkBlock, newTree(nkReturn, newStringLit("b"))),
+            newEmpty()))
+        let hBody = newTree(nkBlock,
+          newTree(nkTry,
+            newTree(nkBlock, newTree(nkThrow, newIntLit(1))),
+            newIdent("e"),
+            newTree(nkBlock, newTree(nkReturn, newStringLit("c"))),
+            newEmpty()))
+        let res = e.run(@[anyFn("f", fBody), anyFn("h", hBody),
+          newTree(nkDynOp, newIdent("+"),
+            newTree(nkCall, newIdent("f")),
+            newTree(nkCall, newIdent("h")))])
+        check strFlat(res) == "ac"
+
+    test "indirect call through any-typed parameter":
+      # Regression: callProc's skVars branch was a TODO stub that
+      # emitted no call in gradual mode.
+      when not defined(features.vancode.gradualTypes):
+        skip()
+      else:
+        let e = newEnv()
+        when compiles(e.gen.withStrictTypes(false)):
+          discard e.gen.withStrictTypes(false)
+        var cap = -1'i64
+        e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+          proc (a: StackView, c: int): Value = cap = a[0].intVal)
+        let applyFormal = mkFormal("any",
+          [("f", "any"), ("x", "any"), ("y", "any")])
+        let applyBody = newTree(nkBlock, newTree(nkReturn,
+          newTree(nkCall, newIdent("f"), newIdent("x"), newIdent("y"))))
+        let dblFormal = mkFormal("any", [("x", "any"), ("y", "any")])
+        let dblBody = newTree(nkBlock,
+          newTree(nkReturn, newIdent("y")))
+        discard e.run(@[
+          mkProcNode("dbl", "any", dblFormal, dblBody),
+          mkProcNode("apply", "any", applyFormal, applyBody),
+          newTree(nkCall, newIdent("cap"),
+            newTree(nkCall, newIdent("apply"),
+              newIdent("dbl"), newIntLit(3), newIntLit(4)))])
+        check cap == 4

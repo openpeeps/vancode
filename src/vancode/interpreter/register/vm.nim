@@ -909,6 +909,12 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
     ## Shared direct/indirect call sequence. `continue`s the main loop on
     ## native dispatch (the callee frame becomes current); foreign calls
     ## fall through with the result written to `dst`.
+    # Arg binding mirrors the stack VM (`stackBottom = len -
+    # paramCount`): the callee window binds the LAST paramCount
+    # arguments, so a caller-prepended slot (e.g. a receiver `this`)
+    # sits below the window instead of shifting every parameter.
+    let bindOff = max(0, argc - p.paramCount)
+    let bindArgc = argc - bindOff
     vm.markHotProc(p)
     when defined(features.vancode.jit):
       # JIT dispatch (whole-proc register compiler, `jit/jit.nim`):
@@ -926,9 +932,9 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           p.jitForeign = hookFn
       if p.kind == pkNative and p.jitForeign != nil:
         let jitResult =
-          if argc > 0:
-            p.jitForeign(cast[StackView](addr regs[frameBase + argBase]),
-              argc)
+          if bindArgc > 0:
+            p.jitForeign(cast[StackView](addr regs[frameBase + argBase +
+              bindOff]), bindArgc)
           else:
             p.jitForeign(nil, 0)
         if p.hasResult:
@@ -944,10 +950,10 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
     if p.kind == pkNative and p.chunk == currentChunk and
        pcIdx + 1 < co.opcodes.len and co.opcodes[pcIdx + 1] == opcRReturnVal and
        co.regDst(pcIdx + 1) == dst:
-      var tailArgs = newSeq[Value](argc)
-      for i in 0..<argc:
-        tailArgs[i] = regs[frameBase + argBase + i]
-      for i in 0..<argc:
+      var tailArgs = newSeq[Value](bindArgc)
+      for i in 0..<bindArgc:
+        tailArgs[i] = regs[frameBase + argBase + bindOff + i]
+      for i in 0..<bindArgc:
         regs[frameBase + i] = tailArgs[i]
       ensureRegs(frameBase + max(co.frameSize, p.paramCount))
       pcIdx = 0
@@ -955,7 +961,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
     case p.kind
     of pkNative:
       storeFrame(dst)
-      let calleeBase = frameBase + argBase
+      let calleeBase = frameBase + argBase + bindOff
       script = targetScript
       currentChunk = p.chunk
       cached = vm.getCachedOps(currentChunk)
@@ -966,8 +972,9 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
       continue
     of pkForeign:
       let callResult =
-        if argc > 0:
-          p.foreign(cast[StackView](addr regs[frameBase + argBase]), argc)
+        if bindArgc > 0:
+          p.foreign(cast[StackView](addr regs[frameBase + argBase +
+            bindOff]), bindArgc)
         else:
           p.foreign(nil, 0)
       if vm.pendingCallback != nil:
@@ -985,7 +992,8 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           let cbProc = cbScript.procs[cbId]
           if cbProc.kind == pkNative:
             storeFrame(dst)
-            let cbBase = frameBase + argBase
+            let cbBase = frameBase + argBase +
+              max(0, argc - cbProc.paramCount)
             script = cbScript
             currentChunk = cbProc.chunk
             cached = vm.getCachedOps(currentChunk)
