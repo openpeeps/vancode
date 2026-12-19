@@ -530,10 +530,10 @@ else:
         capCall("cap", newIdent("s"))]
       let (_, machine) = e.runJitLoop(prog)
       check caps == @[5050'i64]
-      check machine.loopFragments.len >= 1
+      check cast[RegisterVm](machine).loopFragments.len >= 1
       var found = false
       var ranNative = false
-      for frag in machine.loopFragments.values:
+      for frag in cast[RegisterVm](machine).loopFragments.values:
         if frag.topPc < frag.backPc and frag.exitPcs.len >= 1 and
            frag.kinds.len == frag.frameSize and frag.frameSize > 0:
           found = true
@@ -562,10 +562,10 @@ else:
               newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1)))))]
       let (_, machine) = e.runJitLoop(prog)
       check caps.len == 100 and caps[^1] == 5050
-      check machine.loopFragments.len >= 1
-      check machine.loopFragmentBad.len == 0
+      check cast[RegisterVm](machine).loopFragments.len >= 1
+      check cast[RegisterVm](machine).loopFragmentBad.len == 0
       var ranNative = false
-      for frag in machine.loopFragments.values:
+      for frag in cast[RegisterVm](machine).loopFragments.values:
         if frag.fn != nil and not frag.failed:
           ranNative = true
       check ranNative
@@ -597,9 +597,9 @@ else:
         capCall("cap", newIdent("s"))]
       let (_, machine) = e.runJitLoop(prog)
       check caps == @[2550'i64]
-      check machine.loopFragments.len >= 1
+      check cast[RegisterVm](machine).loopFragments.len >= 1
       var ranNative = false
-      for frag in machine.loopFragments.values:
+      for frag in cast[RegisterVm](machine).loopFragments.values:
         if frag.fn != nil and not frag.failed:
           ranNative = true
       check ranNative
@@ -636,9 +636,9 @@ else:
         capCall("cap", newIdent("s"))]
       let (_, machine) = e.runJitLoop(prog)
       check caps == @[2550'i64]
-      check machine.loopFragments.len >= 1
+      check cast[RegisterVm](machine).loopFragments.len >= 1
       var ranNative = false
-      for frag in machine.loopFragments.values:
+      for frag in cast[RegisterVm](machine).loopFragments.values:
         if frag.fn != nil and not frag.failed:
           ranNative = true
       check ranNative
@@ -706,9 +706,9 @@ else:
         capCall("cap", newIdent("s"))]
       let (_, machine) = e.runJitLoop(prog)
       check caps == @[3025'i64]
-      check machine.loopFragments.len >= 1
+      check cast[RegisterVm](machine).loopFragments.len >= 1
       var ranNative = false
-      for frag in machine.loopFragments.values:
+      for frag in cast[RegisterVm](machine).loopFragments.values:
         if frag.fn != nil and not frag.failed:
           ranNative = true
       check ranNative
@@ -737,7 +737,7 @@ else:
       let (_, machine) = e.runJitLoop(prog)
       check caps == @[3160'i64]
       var ranNative = false
-      for frag in machine.loopFragments.values:
+      for frag in cast[RegisterVm](machine).loopFragments.values:
         if frag.fn != nil and not frag.failed:
           ranNative = true
       check ranNative
@@ -860,7 +860,7 @@ else:
       discard machine.interpret(e.script, main)
       check capIs == @[5050'i64]
       var ranNative = false
-      for frag in machine.loopFragments.values:
+      for frag in cast[RegisterVm](machine).loopFragments.values:
         if frag.fn != nil and not frag.failed:
           ranNative = true
       check ranNative

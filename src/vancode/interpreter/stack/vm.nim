@@ -42,200 +42,25 @@ macro conditionalPlaceholder(id: static string, blockScope: static bool = true) 
   else:
     result = newStmtList()
 
+import ../vmutils
+export vmutils
+
 type
-  VMPreferences* = object
-    ## Preferences for configuring the VM's behavior. These can be set when creating a new VM instance
-    enableHotCodeDetection*: bool
-    hotProcThreshold*: int = 10
-    hotChunkThreshold*: int = 100
-    hotLoopThreshold*: int = 500
-    captureStackTraces*: bool = false
-      ## Opt-in stack traces: when true, error routing (explicit
-      ## `opcThrow` and converted engine defects) snapshots the call
-      ## stack into `Vm.lastTrace`, and uncaught errors carry a
-      ## formatted trace suffix. Zero cost when false.
-
-  VmControlError* = object of CatchableError
-    ## Control-flow exceptions: never converted to handler values, even
-    ## with an active `try` region (re-raised by the dispatch guard).
-    ## Languages mark their own control flow (early exit, coroutines)
-    ## by inheriting this; JIT-internal retries (`RetryBoxed`,
-    ## `RetryGuarded`) already do.
-
-  TryHandler* = tuple
-    ## One active `try` region: catch-entry op, value-stack depth,
-    ## call-stack depth, frame base, and the chunk+script to restore.
-    catchOp: int
-    stackLen: int
-    callDepth: int
-    stackBottom: int
-    chunk: Chunk
-    script: Script
-
-  VmTraceFrame* = tuple
-    ## One snapshotted call-stack frame: proc name, source file+position.
-    procName: string
-    file: string
-    ln: int
-    col: int
-
-  CallFrame* = tuple
-    ## Represents a call frame for function/procedure calls.
-    currentChunk: Chunk
-    cachedOps: CachedOps
-    pcIdx: int
-    stackBottom: int
-    script: Script
-
-  CoroutineState* = enum
-    csCreated
-    csSuspended
-    csRunning
-    csCompleted
-    csErrored
-
-  Coroutine* {.acyclic.} = ref object
-    state*: CoroutineState
-    callee*: Proc
-    script*: Script
-    savedStack*: seq[Value]
-    savedCallStack*: seq[CallFrame]
-    savedPcIdx*: int
-    savedChunk*: Chunk
-    savedCachedOps*: CachedOps
-    savedStackBottom*: int
-    result*: Value
-
-  CoroFrame* = object
-    ## One suspended coroutine activation. Holds the interpreter state to
-    ## restore when the suspended coroutine is resumed, plus the coroutine
-    ## that resumed it (`resumer`), so a coroutine resumed from inside
-    ## another coroutine hands control back to the right place.
-    ## `resumer` is nil when the resumer is the toplevel activation.
-    resumer*: Coroutine
-    stack*: seq[Value]
-    callStack*: seq[CallFrame]
-    pcIdx*: int
-    chunk*: Chunk
-    co*: CachedOps
-    stackBottom*: int
-    script*: Script
-
-  CoroutineResultKind* = enum
-    crYielded
-    crCompleted
-    crErrored
-
-  CoroutineResult* = object
-    case kind*: CoroutineResultKind
-    of crYielded: yieldedValue*: Value
-    of crCompleted: resultValue*: Value
-    of crErrored: errorMsg*: string
-
-  ArgKind = enum
-    akNone, akInt, akFloat, akString
-
-  CallSite = object
-    ## Resolved opcCallD target, cached per (chunk, pc). Chunk bytecode is
-    ## immutable and module mappings are fixed once compilation finishes,
-    ## so a successful resolution never goes stale within a run. Only
-    ## populated on success — resolution failures raise before caching.
-
-    resolved*: bool
-    target*: Script
-    targetProc*: Proc
-    calleeOps*: CachedOps
-      ## CachedOps for `targetProc.chunk` (native procs only), so repeated
-      ## calls skip the `getCachedOps` hash lookup per activation.
-
-  LoopKindProfile* = object
-    ## Phase-1 kind profiling for speculative compilation: observed
-    ## slot kinds at one loop header (`JumpBack` target), sampled over
-    ## interpreted laps. Profiling never changes execution; guarded
-    ## entry compilation (Phase 2) consumes `slots` once `stableLaps`
-    ## passes the threshold.
-    slots*: seq[int32]
-      ## Last observed local kind ids (`tyInt`/`tyBool`/`tyFloat`/`tyAny`).
-    stableLaps*: int
-      ## Consecutive laps matching `slots`.
-    totalLaps*: int
-
-  ProcArgProfile* = object
-    ## Observed argument kinds for one proc over the warmup window
-    ## (frozen after `2 * hotProcThreshold` calls — exactly what method
-    ## entry guards, Phase 3, need). Keyed by raw pointer with the same
-    ## (procId, name, paramCount) validation as `procParamKinds`, since
-    ## ids are not unique across modules or VM generations.
-    procId*: int
-    name*: string
-    paramCount*: int
-    kinds*: seq[int32]
-    stable*: int
-
-  CachedOps* = ref object
-    opcodes*: seq[Opcode]
-    arg1*: seq[int64]
-    arg2*: seq[int64]
-    flags*: seq[int16]
-    byteOffsets*: seq[int]
-    jumpTargets*: seq[int]
-    strKeys*: seq[seq[uint16]]
-    callSites*: seq[CallSite]
-
-  Vm* {.acyclic.} = ref object
-    ## The main VM object that holds the execution state and caches
-    lvl: int
-    opCache: Table[Hash, CachedOps]
-    hotCounts*: Table[string, int]
-    hotProcCounts*: Table[string, int]
-    # Phase-1 kind profiling (speculative JIT): observed slot kinds at
-    # loop headers and per-proc arg kinds over the warmup window.
-    # Consumed by guarded entry compilation (Phase 2/3); profiling
-    # itself never changes execution.
-    loopKindProfiles*: Table[(Hash, int), LoopKindProfile]
-    procArgProfiles*: Table[pointer, ProcArgProfile]
-
-    preferences: VMPreferences
-    importedModules*: Table[string, Script]
-    activeCoroutine*: Coroutine
-    coroFrames: seq[CoroFrame]
-      ## Stack of suspended activations, innermost last. Every `resume` of a
-      ## coroutine pushes a frame, every yield/completion pops one. This is
-      ## what makes coroutines nestable.
-    globals*: Table[string, Value]
-    jit*: JitHooks
-    pendingCallback*: Value
-    traceCache*: TraceCache
-    lastTrace*: seq[VmTraceFrame]
-      ## Most recent routed-error call-stack snapshot (only when
-      ## `captureStackTraces` is on; cleared at each `interpret` entry).
-    onDefectValue*: proc (name, msg: string): Value {.closure.}
-      ## Optional language hook: synthesize the handler value for a
-      ## converted engine defect (`name` is a suggested error kind like
-      ## "Error", `msg` the Nim message). Nil (default) yields the
-      ## message as a plain string.
-    onRoutedError*: proc (v: Value) {.closure.}
-      ## Optional language hook: invoked with the handler value each
-      ## time an error routes to a `try` handler (after the `lastTrace`
-      ## snapshot, which the hook may read off the Vm). Languages use
-      ## it to attach surface (e.g. an Error `stack` property). Must be
-      ## total: raising inside the dispatch guard corrupts routing.
+  StackVm* {.acyclic.} = ref object of Vm
+    ## Stack-backend VM. All execution state lives on the shared
+    ## `Vm` base (hot-loop trace state is inside `traceCache`);
+    ## the subtype marks the backend-exact type produced by
+    ## `newVirtualMachine`/`newVm` and leaves room for
+    ## backend-only fields.
 
 # Host-injected helper procs (registered via voodoo `extendProc
 # "interpreter/vm.nim"`). Types above are visible to them; they must be
 # self-contained module-level procs (no access to interpret() locals).
 injectHandles()
 
-const
-  VMInitialPreallocatedStackSize* {.intdefine.} = 64
-    ## initial size of the VM's evaluation stack. this is just an optimization to avoid
-    ## frequent resizing during execution of small chunks. it can grow dynamically if needed.
-  VMPreallocatedStackSize* {.intdefine.} = 16
-    ## number of stack slots to preallocate when growing the stack. this is just an optimization to avoid
-    ## frequent resizing during execution of small chunks. it can grow dynamically if needed.
 
 proc newVm*(): Vm =
-  result = Vm(traceCache: newTraceCache())
+  result = StackVm(traceCache: newTraceCache())
 
 proc getHotProcCount*(vm: Vm, procName: string): int =
   vm.hotProcCounts.getOrDefault(procName)
@@ -246,7 +71,7 @@ proc getHotChunkCount*(vm: Vm, chunk: Chunk): int =
 proc newVirtualMachine*(prefs: VMPreferences): Vm =
   ## Create a new VM instance with optional preferences. If preferences are not
   ## provided, defaults will be used.
-  result = VM(preferences: prefs, traceCache: newTraceCache())
+  result = StackVm(preferences: prefs, traceCache: newTraceCache())
 
 when defined(vancodeP0Profile):
   ## P0 value-range profiler (JSC-lite spec phase). Gated, zero effect
@@ -1095,7 +920,8 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         cachedOps: co,
         pcIdx: pcIdx,
         stackBottom: stackBottom,
-        script: script
+        script: script,
+        dstReg: -1
       )
     )
   

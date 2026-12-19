@@ -183,7 +183,7 @@ suite "custom opcode via voodoo anchors":
       discard machine.interpret(scr, main)
       check cap == 600
       var ranNative = false
-      for frag in machine.loopFragments.values:
+      for frag in cast[RegisterVm](machine).loopFragments.values:
         if frag.fn != nil and not frag.failed:
           ranNative = true
       check ranNative
