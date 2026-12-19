@@ -543,7 +543,7 @@ else:
       # the remaining laps natively (kinds stable ints here).
       check ranNative
 
-    test "loop with call in body is marked unfit, stays exact":
+    test "loop with call in body fragments via bridge call":
       let e = newEnv()
       var caps: seq[int64] = @[]
       e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
@@ -561,8 +561,47 @@ else:
               newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1)))))]
       let (_, machine) = e.runJitLoop(prog)
       check caps.len == 100 and caps[^1] == 5050
-      check machine.loopFragments.len == 0
-      check machine.loopFragmentBad.len >= 1
+      check machine.loopFragments.len >= 1
+      check machine.loopFragmentBad.len == 0
+      var ranNative = false
+      for frag in machine.loopFragments.values:
+        if frag.fn != nil and not frag.failed:
+          ranNative = true
+      check ranNative
+
+    test "diamond loop fragments and runs both arms":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+      # s = sum of evens 2..100 = 2550; diamond inside the loop body.
+      let evenCond = newTree(nkInfix, newIdent("=="),
+        newTree(nkInfix, newIdent("%"), newIdent("i"), newIntLit(2)),
+        newIntLit(0))
+      let ifNode = newTree(nkIf, evenCond,
+        newTree(nkBlock,
+          newTree(nkInfix, newIdent("="), newIdent("s"),
+            newTree(nkInfix, newIdent("+"), newIdent("s"), newIdent("i")))),
+        newTree(nkBlock,
+          newTree(nkInfix, newIdent("="), newIdent("s"),
+            newTree(nkInfix, newIdent("+"), newIdent("s"), newIntLit(0)))))
+      let prog: seq[Node] = @[
+        mkVar("s", "int", newIntLit(0)),
+        mkVar("i", "int", newIntLit(1)),
+        newTree(nkWhile,
+          newTree(nkInfix, newIdent("<="), newIdent("i"), newIntLit(100)),
+          newTree(nkBlock, ifNode,
+            newTree(nkInfix, newIdent("="), newIdent("i"),
+              newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))),
+        capCall("cap", newIdent("s"))]
+      let (_, machine) = e.runJitLoop(prog)
+      check caps == @[2550'i64]
+      check machine.loopFragments.len >= 1
+      var ranNative = false
+      for frag in machine.loopFragments.values:
+        if frag.fn != nil and not frag.failed:
+          ranNative = true
+      check ranNative
 
     test "compileProc API compiles directly":
       let e = newEnv()

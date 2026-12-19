@@ -914,6 +914,28 @@ proc compileMainRegister*(vm: Vm, script: Script,
   script.mainProc = fake
   compileProcRegister(vm, fake, true)
 
+proc resolveFragmentCall(vm: Vm, script: Script, chunk: Chunk,
+    cached: CachedOps, pc: int): Proc =
+  ## Callee for a direct call inside a fragment: same resolution as
+  ## the register VM's `opcRCallD`, against the fragment's script.
+  let procId = cached.arg2[pc].int
+  let file = chunk.strings[(cached.arg3[pc] shr 16).uint16]
+  var owner: Script = nil
+  if file == chunk.file:
+    owner = script
+  elif file in vm.importedModules:
+    owner = vm.importedModules[file]
+  else:
+    for _, s2 in vm.importedModules:
+      if procId >= 0 and procId < s2.procs.len and
+         s2.procs[procId].chunk != nil and
+         s2.procs[procId].chunk.file == file:
+        owner = s2
+        break
+  if owner != nil and procId >= 0 and procId < owner.procs.len:
+    return owner.procs[procId]
+  nil
+
 proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
     fragPtr: pointer): ForeignProc =
   ## Compile a recorded straight-line loop fragment to native code.
@@ -935,13 +957,24 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
   if frag.backPc >= n or frag.exitPc >= n: return nil
   let frameSize = frag.frameSize
   if frameSize <= 0: return nil
+  var callTps = newSeq[Proc](n)
   for pc in frag.topPc .. frag.backPc:
     let oc = cached.opcodes[pc]
     if oc in unsupportedRegOps or
-       oc in {opcRCallD, opcRCallI, opcRReturnVal, opcRReturnVoid,
-              opcRHalt, opcRJump}:
+       oc in {opcRCallI, opcRReturnVal, opcRReturnVoid, opcRHalt}:
       return nil
     if not jitRegAdmitted(oc): return nil
+    if oc == opcRJump:
+      let t = cached.jumpTargets[pc]
+      if t <= pc or t > frag.backPc: return nil
+    if oc in {opcRJumpIfTrue, opcRJumpIfFalse}:
+      let t = cached.jumpTargets[pc]
+      if t <= pc or (t > frag.backPc and t != frag.exitPc): return nil
+    if oc == opcRJumpBack and pc != frag.backPc: return nil
+    if oc == opcRCallD:
+      let tp = resolveFragmentCall(vm, script, chunk, cached, pc)
+      if tp == nil: return nil
+      callTps[pc] = tp
 
   # Kind analysis over the range, seeded from sampled kinds at the
   # top and merged around the back-edge to a fixpoint.
@@ -952,36 +985,42 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
       entry[i] = (if i < frag.kinds.len: kindFromTypeId(frag.kinds[i])
                   else: skUnknown).ord
     inStates[frag.topPc] = entry
+  proc fragSuccessors(pc: int): seq[int] =
+    let oc = cached.opcodes[pc]
+    let tgt = cached.jumpTargets[pc]
+    case oc
+    of opcRJump:
+      if tgt >= frag.topPc and tgt <= frag.backPc: result.add(tgt)
+    of opcRJumpBack:
+      if tgt == frag.topPc: result.add(tgt)
+    of opcRJumpIfTrue, opcRJumpIfFalse:
+      if pc + 1 <= frag.backPc: result.add(pc + 1)
+      if tgt >= frag.topPc and tgt <= frag.backPc: result.add(tgt)
+    else:
+      if pc + 1 <= frag.backPc: result.add(pc + 1)
   var changed = true
   var passes = 0
   while changed and passes < 64:
     changed = false
     inc passes
-    var st = inStates[frag.topPc]
     for pc in frag.topPc .. frag.backPc:
-      if pc > frag.topPc:
-        if inStates[pc].len == 0:
-          inStates[pc] = st
+      if inStates[pc].len == 0: continue
+      var st = inStates[pc]
+      transferKinds(cached.opcodes[pc], cached, pc, st,
+        if cached.opcodes[pc] == opcRCallD: callTps[pc] else: nil)
+      for succ in fragSuccessors(pc):
+        if inStates[succ].len == 0:
+          inStates[succ] = st
+          changed = true
         else:
-          var merged = inStates[pc]
+          var merged = inStates[succ]
           for i in 0 ..< frameSize:
             let sv = if i < st.len: st[i] else: kBottom
             let m = meetKind(merged[i], sv)
             if m != merged[i]:
               merged[i] = m
               changed = true
-          inStates[pc] = merged
-          st = merged
-      transferKinds(cached.opcodes[pc], cached, pc, st, nil)
-      if pc == frag.backPc:
-        var topMerged = inStates[frag.topPc]
-        for i in 0 ..< frameSize:
-          let sv = if i < st.len: st[i] else: kBottom
-          let m = meetKind(topMerged[i], sv)
-          if m != topMerged[i]:
-            topMerged[i] = m
-            changed = true
-        inStates[frag.topPc] = topMerged
+          inStates[succ] = merged
 
   var jit = initNimJit()
   let theProc: Proc = nil
@@ -996,8 +1035,19 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
         " op " & $cached.opcodes[pc])
   try:
     var cachedSlot = -1
+    var labelFor = initTable[int, int]()
+    labelFor[frag.topPc] = 0
+    var nextLbl = 2
+    for q in frag.topPc .. frag.backPc:
+      let qoc = cached.opcodes[q]
+      if qoc in {opcRJump, opcRJumpIfTrue, opcRJumpIfFalse}:
+        let t = cached.jumpTargets[q]
+        if t >= frag.topPc and t <= frag.backPc and t notin labelFor:
+          labelFor[t] = nextLbl
+          inc nextLbl
+    proc labelOf(t: int): int =
+      labelFor.getOrDefault(t, -1)
     nprologue(jit.a)
-    ndefLabel(jit.a, 0)
     for pc in frag.topPc .. frag.backPc:
       let oc = cached.opcodes[pc]
       template pushReg(r: int) =
@@ -1008,6 +1058,9 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
         if cachedSlot >= 0:
           npopL(jit.a, cachedSlot)
           cachedSlot = -1
+      if pc in labelFor:
+        flushCache()
+        ndefLabel(jit.a, labelFor[pc])
       extendableCase "vmJitNimTraceEmitCase":
         case oc
         of opcRNoop:
@@ -1245,6 +1298,30 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
                   (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8) or
                   (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 16), pc)
           popReg(cached.regDst(pc))
+        of opcRCallD:
+          flushCache()
+          let tp = callTps[pc]
+          if tp == nil: bail()
+          let argBase = cached.regA(pc)
+          let argc = (cached.arg3[pc] and 0xFF).int
+          let procId = cached.arg2[pc].int
+          var argKinds = newSeq[int32](argc)
+          for i in 0 ..< argc:
+            pushReg(argBase + i)
+            argKinds[i] = kindOf(pc, argBase + i).kindToTypeId
+          let typesPtr = jitImmortalTypes(argKinds)
+          if argc > 0:
+            emitCallArgsNim(jit.a, argc)
+          else:
+            ncallAlloc(jit.a, 0)
+          ncallInvokeTyped(jit.a, argc, procId,
+            cast[pointer](jitCallProcBridgeFlatProc), typesPtr,
+            cast[pointer](tp))
+          if tp.hasResult:
+            ncallFinish(jit.a, jitCallDropBytes(argc))
+            popReg(cached.regDst(pc))
+          else:
+            ncallFinishVoid(jit.a, jitCallDropBytes(argc))
         of opcRDynOp:
           flushCache()
           let dynOpId = cached.arg2[pc].int32
@@ -1337,6 +1414,12 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
             cast[pointer](jitImmortalConstrMeta(ck2, keys)), nil)
           ncallFinish(jit.a, jitCallDropBytes(cntO))
           popReg(cached.regDst(pc))
+        of opcRJump:
+          flushCache()
+          let lblJ = labelOf(cached.jumpTargets[pc])
+          if lblJ < 0: bail()
+          if cached.jumpTargets[pc] <= pc: njumpBack(jit.a, lblJ)
+          else: njumpFwd(jit.a, lblJ)
         of opcRJumpBack:
           flushCache()
           let lbl2 = 0
@@ -1345,7 +1428,7 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
         of opcRJumpIfFalse, opcRJumpIfTrue:
           flushCache()
           let tgtC = cached.jumpTargets[pc]
-          let lbl3 = 1
+          let lbl3 = if tgtC == frag.exitPc: 1 else: labelOf(tgtC)
           if lbl3 < 0 or tgtC <= pc: bail()
           let condReg = cached.regDst(pc)
           pushReg(condReg)

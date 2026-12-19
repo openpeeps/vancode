@@ -217,6 +217,10 @@ type
     frameSize*: int
       ## Register backend only: frame high-water mark (max touched
       ## register + 1) computed by the decoder.
+    fragTops*: seq[int]
+      ## Register backend only: loop-top pcs with a recorded
+      ## fragment for this chunk. Empty in the common case, so the
+      ## per-step fragment probe is a length check, not a hash.
 
   Vm* {.acyclic.} = ref object
     ## The main VM object that holds the execution state and caches
@@ -1223,16 +1227,13 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
       ## dst register of the resumer activation `restoreCoroActivation`
       ## just popped.
     recPendingTop = -1
-      ## Loop-top pc armed by the back-edge counter; recording
-      ## starts when execution next reaches it.
-    recActive = false
-    recTop = -1
-    recNext = -1
-    recExitPc = -1
-    recExitIsTrue = false
-    recKinds: seq[int32] = @[]
-      ## Fragment recording state (straight-line laps only; see
-      ## `LoopFragment`).
+    recPendingBack = -1
+    recPendingChunk = -1
+    recPendingDepth = -1
+      ## Fragment candidate armed by the back-edge counter: the
+      ## next arrival at recPendingTop in the armed chunk/depth
+      ## validates the static pc range top..back and samples slot
+      ## kinds there (see `LoopFragment`).
 
   proc ensureRegs(n: int) =
     if regs.len < n:
@@ -1543,7 +1544,8 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
     # or throws by construction, and a defect inside would lose
     # its pc) and while stepping coroutines.
     if stepping == nil and tryHandlers.len == 0 and
-       vm.jit.compileFragmentHook != nil:
+       vm.jit.compileFragmentHook != nil and co.fragTops.len > 0 and
+       pcIdx in co.fragTops:
       let fragKey = (cast[int](currentChunk), pcIdx)
       if vm.loopFragments.hasKey(fragKey):
         let fragPtr = addr vm.loopFragments[fragKey]
@@ -1562,51 +1564,66 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
 
     let oc = co.opcodes[pcIdx]
 
-    # Fragment recording (validation only; execution unchanged).
-    # Arms at a hot loop top, then requires one straight-line lap
-    # back to the same JumpBack with at most one forward exit.
-    if recPendingTop >= 0 and not recActive and
-       pcIdx == recPendingTop and currentChunk != nil:
-      recActive = true
-      recTop = pcIdx
-      recNext = pcIdx
-      recExitPc = -1
+    # Fragment recording: at an armed loop top, validate the
+    # static pc range and sample slot kinds. Valid shapes:
+    # internal forward jumps only (diamonds included), exactly
+    # one exit target past the back-edge from a conditional,
+    # no inner back-edges, no calls-indirect/returns/try/coroutines.
+    if recPendingTop >= 0 and pcIdx == recPendingTop and
+       currentChunk != nil and
+       cast[int](currentChunk) == recPendingChunk and
+       callStack.len == recPendingDepth:
+      let recTop = recPendingTop
+      let recBack = recPendingBack
+      let recKey = (recPendingChunk, recTop)
+      var fit = recBack > recTop and recBack < co.opcodes.len
+      var exitPc = -1
+      var exitIsTrue = false
+      if fit:
+        for q in recTop .. recBack:
+          let qoc = co.opcodes[q]
+          case qoc
+          of opcRJumpIfTrue, opcRJumpIfFalse:
+            let t = co.jumpTargets[q]
+            if t > recBack:
+              if exitPc < 0:
+                exitPc = t
+                exitIsTrue = qoc == opcRJumpIfTrue
+              elif exitPc != t:
+                fit = false
+                break
+            elif t <= q or t < recTop:
+              fit = false
+              break
+          of opcRJump:
+            let t = co.jumpTargets[q]
+            if t <= q or t > recBack or t < recTop:
+              fit = false
+              break
+          of opcRJumpBack:
+            if q != recBack or co.jumpTargets[q] != recTop:
+              fit = false
+              break
+          of opcRCallI, opcRReturnVal, opcRReturnVoid, opcRHalt,
+             opcRTryBegin, opcRThrow, opcRCoroYield, opcRCoroResume,
+             opcRCreateCoro, opcRImportModule:
+            fit = false
+            break
+          else:
+            discard
       recPendingTop = -1
-      recKinds = newSeq[int32](co.frameSize)
-      for ri in 0 ..< co.frameSize:
-        let rv = regs[frameBase + ri]
-        recKinds[ri] = if rv == nil: tyNil.int32 else: rv.typeId.int32
-    if recActive:
-      if pcIdx != recNext:
-        if pcIdx != recExitPc:
-          vm.loopFragmentBad[(cast[int](currentChunk), recTop)] = true
-        recActive = false
+      if fit and exitPc > recBack:
+        var kinds = newSeq[int32](co.frameSize)
+        for ri in 0 ..< co.frameSize:
+          let rv = regs[frameBase + ri]
+          kinds[ri] = if rv == nil: tyNil.int32 else: rv.typeId.int32
+        vm.loopFragments[recKey] =
+          LoopFragment(topPc: recTop, backPc: recBack, exitPc: exitPc,
+            exitIsTrue: exitIsTrue, frameSize: co.frameSize, kinds: kinds)
+        if recTop notin co.fragTops:
+          co.fragTops.add(recTop)
       else:
-        recNext = pcIdx + 1
-        case oc
-        of opcRJumpIfTrue, opcRJumpIfFalse:
-          if recExitPc >= 0 or co.jumpTargets[pcIdx] <= pcIdx:
-            vm.loopFragmentBad[(cast[int](currentChunk), recTop)] = true
-            recActive = false
-          else:
-            recExitPc = co.jumpTargets[pcIdx]
-            recExitIsTrue = oc == opcRJumpIfTrue
-        of opcRJumpBack:
-          if co.jumpTargets[pcIdx] == recTop and recExitPc > pcIdx:
-            vm.loopFragments[(cast[int](currentChunk), recTop)] =
-              LoopFragment(topPc: recTop, backPc: pcIdx,
-                exitPc: recExitPc, exitIsTrue: recExitIsTrue,
-                frameSize: co.frameSize, kinds: recKinds)
-          else:
-            vm.loopFragmentBad[(cast[int](currentChunk), recTop)] = true
-          recActive = false
-        of opcRJump, opcRCallD, opcRCallI, opcRReturnVal, opcRReturnVoid,
-           opcRHalt, opcRTryBegin, opcRThrow, opcRCoroYield,
-           opcRCoroResume, opcRCreateCoro, opcRImportModule:
-          vm.loopFragmentBad[(cast[int](currentChunk), recTop)] = true
-          recActive = false
-        else:
-          discard
+        vm.loopFragmentBad[recKey] = true
 
     # Main opcode dispatch. The `vmInterpretCase` anchor mirrors the
     # stack backend: host branches see `oc`, `co`, `regs`,
@@ -1881,6 +1898,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
             pcIdx = tgt - 1
       of opcRJumpBack:
         let tgt = co.jumpTargets[pcIdx]
+        let backPcInstr = pcIdx
         if tgt >= 0:
           pcIdx = tgt - 1
           when defined(vancodeJitNim):
@@ -1923,6 +1941,9 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                 if not vm.loopFragments.hasKey(fragKey) and
                    not vm.loopFragmentBad.getOrDefault(fragKey):
                   recPendingTop = tgt
+                recPendingBack = backPcInstr
+                recPendingChunk = cast[int](currentChunk)
+                recPendingDepth = callStack.len
       of opcRTryBegin:
         # Push a handler: resolve the u16 catch distance to an op index
         # (binary search over ascending byte offsets).
