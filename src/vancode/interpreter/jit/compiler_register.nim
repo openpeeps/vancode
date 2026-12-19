@@ -290,7 +290,7 @@ proc analyzeLeaf(cc: CachedOps, seed: seq[SlotKind]): seq[seq[int]] =
 proc emitRange(vm: Vm, jit: var NimJit, theProc: Proc, isMain: bool,
     cached: CachedOps, chunk: Chunk, inStates: seq[seq[int]],
     callTps: seq[Proc], labelFor: Table[int, int],
-    frameSize: int, inlineBase: int, emitOffset: int,
+    frameSize: int, inlineBase: int, emitOffset: int, laneTag: string,
     selfHoles: var seq[int], skipReturnAt: var int,
     pcLo: int, pcHi: int) =
   ## Emit native code for pcs pcLo..<pcHi of `cached`. Slot indexes
@@ -438,7 +438,21 @@ proc emitRange(vm: Vm, jit: var NimJit, theProc: Proc, isMain: bool,
         if not aCachedF:
           pushReg(aRegF)
         pushReg(bRegF)
-        let fn = case oc
+        # Guarded float lane (mirrors the stack frontend's else
+        # branch): resolves tagged operands and falls back to the
+        # same intrinsic bridge, but numeric operands run one
+        # hardware op with no call. Op numbering matches
+        # `emitDynFloatLane`: 5=add, 0=sub, 1=mul, 2=div, 6=eq,
+        # 3=lt, 4=gt.
+        let laneOpF = case oc
+          of opcRAddF: 5'i32
+          of opcRSubF: 0'i32
+          of opcRMultF: 1'i32
+          of opcRDivF: 2'i32
+          of opcREqF: 6'i32
+          of opcRLessF: 3'i32
+          else: 4'i32
+        let laneFnF = case oc
           of opcRAddF: cast[pointer](jitFloatAdd)
           of opcRSubF: cast[pointer](jitFloatSub)
           of opcRMultF: cast[pointer](jitFloatMul)
@@ -446,9 +460,9 @@ proc emitRange(vm: Vm, jit: var NimJit, theProc: Proc, isMain: bool,
           of opcREqF: cast[pointer](jitFloatEq)
           of opcRLessF: cast[pointer](jitFloatLess)
           else: cast[pointer](jitFloatGreater)
-        nfloatBinop(jit.a, fn,
+        emitDynFloatLane(jit.a, laneOpF, laneFnF,
           kindOf(pc, cached.regA(pc)).kindToTypeId or
-          (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8))
+          (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8), pc, laneTag)
         cachedSlot = cached.regDst(pc)
       of opcRNegI:
         requireKinds(pc, cached.regA(pc), {skInt, skBool, skUnknown})
@@ -579,7 +593,7 @@ proc emitRange(vm: Vm, jit: var NimJit, theProc: Proc, isMain: bool,
              dynIntLaneKindOk(ka.kindToTypeId) and
              dynIntLaneKindOk(kb.kindToTypeId):
           emitDynOpIntLane(jit.a, dynOpId,
-            cast[pointer](jitDynOpSlow), kindsPacked, pc)
+            cast[pointer](jitDynOpSlow), kindsPacked, pc, laneTag)
         elif dynOpId in {dopSub.int32, dopMul.int32, dopDiv.int32,
             dopLt.int32, dopGt.int32, dopMod.int32}:
           # Guarded float lane (mirrors the stack frontend; no
@@ -598,7 +612,7 @@ proc emitRange(vm: Vm, jit: var NimJit, theProc: Proc, isMain: bool,
             of dopLt: cast[pointer](jitDynOpLt)
             of dopMod: cast[pointer](jitDynOpMod)
             else: cast[pointer](jitDynOpGt)
-          emitDynFloatLane(jit.a, laneOp, laneFn, kindsPacked, pc)
+          emitDynFloatLane(jit.a, laneOp, laneFn, kindsPacked, pc, laneTag)
         else:
           nDynOp(jit.a, jitDynOpSlow, dynOpId, kindsPacked, pc)
         cachedSlot = cached.regDst(pc)
@@ -715,7 +729,8 @@ proc emitRange(vm: Vm, jit: var NimJit, theProc: Proc, isMain: bool,
           let inlStates = analyzeLeaf(inlCached, seedKinds)
           emitRange(vm, jit, theProc, false, inlCached, tp.chunk,
             inlStates, newSeq[Proc](inlCached.opcodes.len),
-            labelFor, frameSize, inlineBase, inlineBase, selfHoles,
+            labelFor, frameSize, inlineBase, inlineBase, "i" & $pc,
+            selfHoles,
             skipReturnAt, 0, inlEnd - 1)
           if tp.hasResult:
             pushReg(inlineBase + inlCached.regDst(inlEnd - 1))
@@ -966,7 +981,7 @@ proc compileProcRegister*(vm: Vm, theProc: Proc,
           inc nextLabel
     nprologue(jit.a)
     emitRange(vm, jit, theProc, isMain, cached, chunk, inStates,
-      callTps, labelFor, allocFrameSize, origFrameSize, 0, selfHoles,
+      callTps, labelFor, allocFrameSize, origFrameSize, 0, "", selfHoles,
       skipReturnAt, 0, n)
 
   except RegBail as e:
@@ -1425,7 +1440,15 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
           if not aCachedF:
             pushReg(aRegF)
           pushReg(bRegF)
-          let fn = case oc
+          let laneOpT = case oc
+            of opcRAddF: 5'i32
+            of opcRSubF: 0'i32
+            of opcRMultF: 1'i32
+            of opcRDivF: 2'i32
+            of opcREqF: 6'i32
+            of opcRLessF: 3'i32
+            else: 4'i32
+          let laneFnT = case oc
             of opcRAddF: cast[pointer](jitFloatAdd)
             of opcRSubF: cast[pointer](jitFloatSub)
             of opcRMultF: cast[pointer](jitFloatMul)
@@ -1433,9 +1456,9 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
             of opcREqF: cast[pointer](jitFloatEq)
             of opcRLessF: cast[pointer](jitFloatLess)
             else: cast[pointer](jitFloatGreater)
-          nfloatBinop(jit.a, fn,
+          emitDynFloatLane(jit.a, laneOpT, laneFnT,
             kindOf(pc, cached.regA(pc)).kindToTypeId or
-            (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8))
+            (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8), pc)
           cachedSlot = cached.regDst(pc)
         of opcRNegI:
           requireKinds(pc, cached.regA(pc), {skInt, skBool, skUnknown})
