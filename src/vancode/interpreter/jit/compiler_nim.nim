@@ -99,9 +99,9 @@ proc jitNimSupported*(oc: Opcode): bool =
   ## Allowlist for the pure-Nim proc compiler: the same opcode set the
   ## Lua backend accepts, so accept/reject decisions stay identical.
   ## Hosts admit their own opcodes via
-  ## `extendCaseStmt "vmJitNimAllowCase"` (separate anchor: injected
+  ## `extendCaseStmt "jitAllow"` (separate anchor: injected
   ## bodies run against the Nim session, not `dasm_State`).
-  extendableCase "vmJitNimAllowCase":
+  extendableCase "jitAllow":
     case oc
     of opcPushI, opcPushTrue, opcPushFalse,
        opcPushL, opcPopL, opcIncL, opcDecL, opcPushNil,
@@ -945,7 +945,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
   let cached = vm.getCachedOps(theProc.chunk)
   let opCount = cached.opcodes.len
   if opCount == 0: return nil
-  when defined(vancodeJitLog):
+  when defined(features.vancode.jitLog):
     var opDump = ""
     for i in 0 ..< opCount:
       opDump.add " " & $cached.opcodes[i]
@@ -958,7 +958,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
 
   for oc in cached.opcodes:
     if not jitNimSupported(oc):
-      when defined(vancodeJitLog):
+      when defined(features.vancode.jitLog):
         var dump = ""
         for o in cached.opcodes: dump.add " " & $o
         stderr.writeLine("[jit] proc ", theProc.name,
@@ -1477,7 +1477,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           okStruct = false; break
       if not okStruct: break verStruct
       verH = sh; verB = sb
-      when defined(vancodeJitLog):
+      when defined(features.vancode.jitLog):
         stderr.writeLine("[jit] version structural candidate ", theProc.name,
           " H=", verH, " B=", verB)
       # Reserve version labels for every base target inside the body.
@@ -1736,7 +1736,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           ntosFlush(jit.a)
           tosLive = false
 
-        extendableCase "vmJitNimEmitCase":
+        extendableCase "jitEmit":
           case oc
           of opcPushI:
             if tosLive:
@@ -2155,7 +2155,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                     cseDivRangeOk(cached, labelForTarget,
                       divCSEDefPc, pc, divCSESlot):
                   divCSEUse = true
-                  when defined(vancodeJitLog):
+                  when defined(features.vancode.jitLog):
                     stderr.writeLine("[jit] divCSE use pc=", pc,
                       " slot=", divCSESlot)
               if divCSEUse:
@@ -2963,7 +2963,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                           cseDivRangeOk(cached, labelForTarget,
                             divCSEDefPc, pc, divCSESlot):
                         divCSEUse = true
-                        when defined(vancodeJitLog):
+                        when defined(features.vancode.jitLog):
                           stderr.writeLine("[jit] divCSE use pc=", pc,
                             " slot=", divCSESlot)
                     if divCSEUse:
@@ -3461,7 +3461,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                                   divCSESpill = inlineHigh
                                   inc inlineHigh
                                   divCSEDefPc = pc
-                                  when defined(vancodeJitLog):
+                                  when defined(features.vancode.jitLog):
                                     stderr.writeLine(
                                       "[jit] divCSE def (dynop) pc=", pc,
                                       " slot=", divCSESlot,
@@ -3584,7 +3584,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                                   inc inlineHigh
                                   divCSEDefPc = pc
                                   divCSEStored = true
-                                  when defined(vancodeJitLog):
+                                  when defined(features.vancode.jitLog):
                                     stderr.writeLine(
                                       "[jit] divCSE def pc=", pc,
                                       " slot=", divCSESlot,
@@ -3976,7 +3976,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
         for k, v in provSlot: hdrProvSlot[k] = v
         hdrProvSlotEnc.clear()
         for k, v in provSlotEnc: hdrProvSlotEnc[k] = v
-        when defined(vancodeJitLog):
+        when defined(features.vancode.jitLog):
           var hdrDbg = ""
           for k, v in hdrProvSlotEnc: hdrDbg.add " " & $k & ":" & $v
           stderr.writeLine("[jit] version preheader ", theProc.name,
@@ -4163,7 +4163,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 hasFloatOp = true; break
           if not hasFloatOp: break verDecide
           verMixedSlot = ms
-          when defined(vancodeJitLog):
+          when defined(features.vancode.jitLog):
             stderr.writeLine("[jit] version approved ", theProc.name,
               " H=", verH, " B=", verB, " mixed=", ms)
           if verP2FloatOnly:
@@ -4213,13 +4213,13 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 if provSlotEnc.getOrDefault(pd, peInvalid) != peFloat:
                   passOk = false; break
             if not passOk:
-              when defined(vancodeJitLog):
+              when defined(features.vancode.jitLog):
                 stderr.writeLine("[jit] version pass provenance failed mode=", verPasses[verPassIx].mode, " ungDeps=", ungDeps, " ungFloatDeps=", ungFloatDeps)
               jit.a.execBuf.destroy()
               raise newException(RetryGuarded, "version pass provenance failed")
           if hasBackEdge and not forceBox and rawFloatSlots.len > 0 and
               sawRiskyUnknown:
-            when defined(vancodeJitLog):
+            when defined(features.vancode.jitLog):
               stderr.writeLine("[jit] version pass risky unknown mode=", verPasses[verPassIx].mode)
             jit.a.execBuf.destroy()
             raise newException(RetryBoxed, "version pass risky unknown")
@@ -4249,7 +4249,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             provOk = false
             break
       if not provOk:
-        when defined(vancodeJitLog):
+        when defined(features.vancode.jitLog):
           stderr.writeLine("[jit] proc ", theProc.name,
             " provenance validation failed")
         jit.a.execBuf.destroy()
@@ -4266,13 +4266,13 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
 
     var codeBuf = nimJitFinish(jit)
     if codeBuf.length == 0:
-      when defined(vancodeJitLog):
+      when defined(features.vancode.jitLog):
         stderr.writeLine("[jit] proc ", theProc.name,
           " empty native buffer (stackDepth=", stackDepth, ")")
       codeBuf.destroy()
       return nil
     patchSelfCalls(codeBuf, selfHoles)
-    when defined(vancodeJitLog):
+    when defined(features.vancode.jitLog):
       stderr.writeLine("[jit] proc compile ", theProc.name, " ok=true")
     result = publishNimCode(theProc, codeBuf, cached.opcodes, cached,
       opCount, vm, isMain, guardMask)
@@ -4281,7 +4281,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
     if inlineHigh > theProc.jitMaxLocal:
       theProc.jitMaxLocal = inlineHigh
   except DynasmError as e:
-    when defined(vancodeJitLog):
+    when defined(features.vancode.jitLog):
       stderr.writeLine "[jit-nim] proc compile failed: ", theProc.name,
         ": ", e.msg
     jit.a.execBuf.destroy()
@@ -4362,7 +4362,7 @@ proc isDynamicFibShape*(vm: Vm, theProc: Proc,
   if theProc.paramCount != 1: return false
   let oc = cached.opcodes
   if oc.len < 15: return false
-  when defined(vancodeJitLog):
+  when defined(features.vancode.jitLog):
     var dbg = ""
     for i, o in oc:
       dbg.add " " & $o
@@ -4514,7 +4514,7 @@ proc isDynamicFibShape*(vm: Vm, theProc: Proc,
     return false
   # No other returns may precede it (the template above consumed the
   # whole body, so anything else would already have failed matching).
-  when defined(vancodeJitLog):
+  when defined(features.vancode.jitLog):
     stderr.writeLine("[jit] fibshape MATCH ", theProc.name)
   result = true
 
@@ -4530,7 +4530,7 @@ proc compileRecursiveIterativeNim*(cached: CachedOps): pointer =
     jitTrackNimBuf(codeBuf)
     result = codeBuf.mem
   except DynasmError as e:
-    when defined(vancodeJitLog):
+    when defined(features.vancode.jitLog):
       stderr.writeLine "[jit-nim] fib compile failed: ", e.msg
     jit.a.execBuf.destroy()
     return nil
@@ -5457,7 +5457,7 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
             if lapSite >= 0 and pc == lapTarget:
               nringLapMark(jit.a, cast[pointer](jitRingMarkLap), lapSite)
 
-          extendableCase "vmJitNimTraceEmitCase":
+          extendableCase "jitTrace":
             case oc
             of opcPushI:
               npushI(jit.a, cached.getArg1Int(pc).int)
@@ -5849,7 +5849,7 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                         trace.spillKinds[gi] == tyBool.int32:
                       skipGuard = true
                   if skipGuard:
-                    when defined(vancodeJitLog):
+                    when defined(features.vancode.jitLog):
                       stderr.writeLine("[jit] trace guard skipped slot=",
                         gi)
                   else:
@@ -5872,7 +5872,7 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                     traceSideLbl, "h" & $pc)
                   needSideExit = true
                 elif traceFullyValidated and not traceHasOpaqueCall:
-                  when defined(vancodeJitLog):
+                  when defined(features.vancode.jitLog):
                     stderr.writeLine("[jit] trace guard skipped hoisted=",
                       trace.hoistedGlobals[gh])
                 else:
@@ -6464,7 +6464,7 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
                         # frame need is the max over inlined sites.
                         inlineMax = max(inlineMax,
                           maxLocalFor(cCached, callee.tp.paramCount))
-                        when defined(vancodeJitLog):
+                        when defined(features.vancode.jitLog):
                           stderr.writeLine("[jit] trace inline ",
                             callee.tp.name, " ops=", cFirstRet - cStart)
                         inlDidInline = true
@@ -6538,7 +6538,7 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
         # cheaper, still-exact intermediate attempt).
         if not forceGuarded and unguardedSites.len > 0 and
             not validateUnguarded():
-          when defined(vancodeJitLog):
+          when defined(features.vancode.jitLog):
             stderr.writeLine("[jit] trace unguarded validation failed")
           trace.failKind = tfShape
           jit.a.execBuf.destroy()
@@ -6554,7 +6554,7 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
           # loop header.
           jit.a.localLabel(traceSideLbl)
           ntraceSideExit(jit.a, cast[pointer](jitTraceSideExitFlag))
-        when defined(vancodeJitLog):
+        when defined(features.vancode.jitLog):
           var guardCount = 0
           for gi in 0 ..< trace.numLocals:
             if gi < trace.initLocalKinds.len and
@@ -6573,14 +6573,14 @@ proc compileTraceNim*(vm: Vm, trace: TraceBuffer): pointer =
         jitTrackCodeBuf(codeBuf.mem, codeBuf.length)
         jitTrackNimBuf(codeBuf)
         trace.inlineFrameMax = inlineMax
-        when defined(vancodeJitLog):
+        when defined(features.vancode.jitLog):
           var opDump = ""
           for p in trace.pcs: opDump.add " " & $cached.opcodes[p]
           stderr.writeLine("[jit] trace ops:", opDump)
         result = codeBuf.mem
       except DynasmError as e:
         trace.failKind = tfResource
-        when defined(vancodeJitLog):
+        when defined(features.vancode.jitLog):
           stderr.writeLine "[jit-nim] trace compile failed: ", e.msg
         jit.a.execBuf.destroy()
         return nil

@@ -6,7 +6,7 @@ when not defined(features.vancode.registerVm):
   import ../src/vancode/interpreter/[ast, codegen, chunk, value, vm, sym, policy]
   import ../src/vancode/interpreter/stdlib/syslib
   import ../src/vancode/interpreter/stdlib/utils
-  when defined(vancodeJitNim):
+  when defined(features.vancode.jit):
     import ../src/vancode/interpreter/jit/jit as jitmod
 
   # Dynamic nil-safe property reads (`opcGetDyn`): unconditionally
@@ -36,7 +36,7 @@ when not defined(features.vancode.registerVm):
     let defs = newIdentDefs([newIdent(name)], ty, val)
     newTree(nkVar, newTree(nkBlock, defs))
 
-  when defined(vancodeJitNim):
+  when defined(features.vancode.jit):
     proc runHot(nodes: seq[Node]): Value =
       ## JIT-enabled runner mirroring test_jit_trace_repro's harness:
       ## hot loops trace-compile exactly like an embedder hot loop.
@@ -131,7 +131,7 @@ when not defined(features.vancode.registerVm):
         newTree(nkBracket, newIdent("o"), newIntLit(0))])
       check v != nil and v.typeId == tyInt and v.intVal == 42
 
-  when defined(vancodeJitNim):
+  when defined(features.vancode.jit):
     suite "dynamic get under JIT":
       test "hot any-typed int-array reads stay exact":
         var lit = newTree(nkArray)

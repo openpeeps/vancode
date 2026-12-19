@@ -6,10 +6,10 @@ import unittest
 import std/tables
 import ../src/vancode/interpreter/[chunk, value, vm]
 
-when defined(vancodeJitNim) and not defined(features.vancode.registerVm):
+when defined(features.vancode.jit) and not defined(features.vancode.registerVm):
   import ../src/vancode/interpreter/jit/compiler_nim as cnim
 
-when defined(vancodeJitNim) and not defined(features.vancode.registerVm):
+when defined(features.vancode.jit) and not defined(features.vancode.registerVm):
   test "bisect3b self recursion patched countdown":
     stderr.writeLine("[bisect3b] build chunk")
     stderr.flushFile()

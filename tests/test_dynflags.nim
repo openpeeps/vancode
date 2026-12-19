@@ -3,7 +3,7 @@ import std/[options, tables, strutils]
 import ../src/vancode/interpreter/[ast, codegen, chunk, value, vm, sym]
 import ../src/vancode/interpreter/stdlib/syslib
 import ../src/vancode/interpreter/stdlib/utils
-when defined(vancodeJitNim):
+when defined(features.vancode.jit):
   import ../src/vancode/interpreter/jit/jit as jitmod
 
 when defined(features.vancode.registerVm):
@@ -16,7 +16,7 @@ when defined(features.vancode.registerVm):
 # `features.vancode.discardAny`.
 # `clue test` cannot pass `--features`, so these assert both sides:
 # legacy behavior by default, flag behavior when compiled with
-# `-d:features.vancode.<flag>` (plus `-d:vancodeGradualTypes`) via
+# `-d:features.vancode.<flag>` (plus `-d:features.vancode.gradualTypes`) via
 # direct `nim c`. Keep both sides green when touching codegen fallbacks.
 
 proc newEnv(file="dynflags"): tuple[script: Script, module: Module, chunk: Chunk, gen: CodeGen] =
@@ -49,7 +49,7 @@ proc runMain(nodes: seq[Node]): Value =
   e.gen.genScript(ast, none(string))
   let prefs = VMPreferences(enableHotCodeDetection: true)
   let vm = newVirtualMachine(prefs)
-  when defined(vancodeJitNim):
+  when defined(features.vancode.jit):
     vm.installJit()
   vm.prewarmScriptOps(e.script)
   vm.interpret(e.script, e.chunk)
@@ -67,7 +67,7 @@ proc runFileMode(nodes: seq[Node]): Value =
 
 suite "compile-time feature flags (dynGetField / disableUFCS)":
   test "unknown field resolves by name with dynGetField, slot 0 without":
-    when not defined(vancodeGradualTypes):
+    when not defined(features.vancode.gradualTypes):
       skip()
     else:
       let obj = newTree(nkObjectStorage, newTree(nkColon, newIdent("a"), newIntLit(1)))
@@ -89,7 +89,7 @@ suite "compile-time feature flags (dynGetField / disableUFCS)":
         check resAny.intVal == 1
 
   test "UFCS binds same-named proc unless disableUFCS":
-    when not defined(vancodeGradualTypes):
+    when not defined(features.vancode.gradualTypes):
       skip()
     else:
       let formal = mkFormal("string", [("o", "any")])
@@ -122,7 +122,7 @@ suite "compile-time feature flags (dynGetField / disableUFCS)":
         check strFlat(resCall) == "hi"
 
   test "bare any-typed statements discard with discardAny, leak without":
-    when not defined(vancodeGradualTypes):
+    when not defined(features.vancode.gradualTypes):
       skip()
     else:
       let obj = newTree(nkObjectStorage, newTree(nkColon, newIdent("a"), newIntLit(1)))
@@ -139,7 +139,7 @@ suite "compile-time feature flags (dynGetField / disableUFCS)":
         check res.intVal == 1
 
   test "unknown field stores via SetDyn with dynSetField, dropped without":
-    when not defined(vancodeGradualTypes):
+    when not defined(features.vancode.gradualTypes):
       skip()
     else:
       let obj = newTree(nkObjectStorage, newTree(nkColon, newIdent("a"), newIntLit(1)))
@@ -157,7 +157,7 @@ suite "compile-time feature flags (dynGetField / disableUFCS)":
         check res == nil or res.typeId == tyNil
 
   test "array growth stores via SetDyn with dynSetField":
-    when not defined(vancodeGradualTypes):
+    when not defined(features.vancode.gradualTypes):
       skip()
     else:
       var lit = newTree(nkArray)
@@ -176,7 +176,7 @@ suite "compile-time feature flags (dynGetField / disableUFCS)":
         check true
 
   test "undeclared reads throw with strictUndeclared, degrade without":
-    when not defined(vancodeGradualTypes):
+    when not defined(features.vancode.gradualTypes):
       skip()
     else:
       when defined(features.vancode.strictUndeclared):
@@ -188,7 +188,7 @@ suite "compile-time feature flags (dynGetField / disableUFCS)":
         check runMain(@[newIdent("nope")]) == nil
 
   test "dynop emits opcDynOp with dynOps, errors without host fallback":
-    when not defined(vancodeGradualTypes):
+    when not defined(features.vancode.gradualTypes):
       skip()
     else:
       let mul = newTree(nkDynOp, newIdent("*"), newIntLit(3), newIntLit(4))
@@ -208,7 +208,7 @@ suite "compile-time feature flags (dynGetField / disableUFCS)":
           newIntLit(1), newIntLit(2))])
 
   test "patop emits opcPatOp with patOps, errors without host fallback":
-    when not defined(vancodeGradualTypes):
+    when not defined(features.vancode.gradualTypes):
       skip()
     else:
       let root = newTree(nkPatOp, newIdent("patRootArr"), newStringLit("ab"))
@@ -231,7 +231,7 @@ suite "compile-time feature flags (dynGetField / disableUFCS)":
     # slot in gradual mode too (writes always did); assigning a
     # differently-shaped object decays the variable to `any` so
     # later reads resolve by name instead of the baked slot.
-    when not defined(vancodeGradualTypes) or
+    when not defined(features.vancode.gradualTypes) or
         not defined(features.vancode.dynGetField):
       skip()
     else:

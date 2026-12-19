@@ -4516,7 +4516,7 @@ proc jitCallProcBridgeFlat*(procId: int32, flatArgs: ptr int64, argc: int32, arg
       cast[Proc](jitProcCache[procId])
     else:
       let p = findProcById(procId.int)
-      when defined(vancodeJitLog):
+      when defined(features.vancode.jitLog):
         if p == nil: stderr.writeLine "[jit] bridge: findProcById(", procId, ") returned nil"
       if p != nil: jitProcCache[procId] = cast[pointer](p)
       p
@@ -4566,7 +4566,7 @@ proc jitCallProcBridgeFlat*(procId: int32, flatArgs: ptr int64, argc: int32, arg
   if argc > 256: return 0
   let arr = cast[ptr UncheckedArray[int64]](flatArgs)
   jitFillTmpBuf(arr, argc, argTypes)
-  when defined(vancodeJitLog):
+  when defined(features.vancode.jitLog):
     stderr.writeLine "[jit] bridge: calling proc " & theProc.name
   let callResult =
     if theProc.jitForeign != nil:

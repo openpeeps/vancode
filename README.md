@@ -163,8 +163,8 @@ and `extendModule "vancode/interpreter/codegen.nim"` injects helper procs
 
 Available anchors: `astHashCase` (ast); `codeGenStmt`, `codeGenExpr`,
 `codegenInfixExpr`, `codegenGetField`, `codeGenTypeDef` (codegen);
-`vmParseChunkCase`, `vmInterpretCase` (vm); `vmJitNimAllowCase`,
-`vmJitNimEmitCase`, `vmJitNimTraceEmitCase` (JIT).
+`vmParseChunkCase`, `vmInterpretCase` (vm); `jitAllow`,
+`jitEmit`, `jitTrace` (JIT).
 
 ### VM backends: stack (default) and register
 
@@ -192,13 +192,14 @@ calls pass arguments in consecutive registers, zero-copy), the
 **Voodoo extension points** (`vmParseChunkCase`, `vmInterpretCase`,
 `codeGenStmt`, `codeGenExpr`, `codegenInfixExpr`, `codegenGetField`,
 `codeGenTypeDef`, `dynFallbackName`, `patFallbackName`, plus the JIT
-anchors), and **JIT support** (opt-in via `-d:vancodeJitNim` in both
-modes; frontends compile each dialect's `CachedOps` directly through
+anchors), and **JIT support** (opt-in via `-d:features.vancode.jit`
+or `--features:vancode.jit` in both modes; frontends compile each
+dialect's `CachedOps` directly through
 the shared emitter). Host-defined opcodes work in both backends: the
 injected parse/interpret branches are written against the active
 dialect (operand stack vs register packing), and a procs using them
-JIT-compiles when `vmJitNimAllowCase` admits the opcode and
-`vmJitNimEmitCase` emits it (`tests/test_custom_opcode.nim` proves
+JIT-compiles when `jitAllow` admits the opcode and
+`jitEmit` emits it (`tests/test_custom_opcode.nim` proves
 the full path in both modes).
 
 What differs:

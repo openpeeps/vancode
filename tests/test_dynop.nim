@@ -6,7 +6,7 @@ when not defined(features.vancode.registerVm):
   import ../src/vancode/interpreter/[ast, codegen, chunk, value, vm, sym, policy]
   import ../src/vancode/interpreter/stdlib/syslib
   import ../src/vancode/interpreter/stdlib/utils
-  when defined(vancodeJitNim):
+  when defined(features.vancode.jit):
     import ../src/vancode/interpreter/jit/jit as jitmod
     import ../src/vancode/interpreter/jit/compiler_nim as cnim
 
@@ -155,7 +155,7 @@ when not defined(features.vancode.registerVm):
       let v3 = e3.runDynUn(dopTypeof, newBoolLit(true))
       check v3 != nil and v3.typeId == tyString and strFlat(v3) == "boolean"
 
-  when defined(vancodeJitNim):
+  when defined(features.vancode.jit):
     suite "dynamic operator under JIT":
       test "hot any-typed loop stays exact (bridge)":
         var lit = newTree(nkArray)

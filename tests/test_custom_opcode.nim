@@ -6,8 +6,8 @@
 # packing vs operand stack), exactly like a real host extension.
 #
 # Also proves the JIT anchors in register mode: a
-# `vmJitNimAllowCase` branch admits the opcode and a
-# `vmJitNimEmitCase` branch emits it, so a proc using it JITs.
+# `jitAllow` branch admits the opcode and a
+# `jitEmit` branch emits it, so a proc using it JITs.
 
 import unittest
 import std/[options, tables, strutils]
@@ -47,13 +47,13 @@ block extendVancode:
         let a3 = stack.pop()
         stack.push(initValue(a3.intVal + b3.intVal + c3.intVal))
 
-when defined(features.vancode.registerVm) and defined(vancodeJitNim):
-  extendCaseStmt "vmJitNimAllowCase":
+when defined(features.vancode.registerVm) and defined(features.vancode.jit):
+  extendCaseStmt "jitAllow":
     case oc
     of opcSum3:
       result = true
 
-  extendCaseStmt "vmJitNimEmitCase":
+  extendCaseStmt "jitEmit":
     case oc
     of opcSum3:
       npushL(jit.a, cached.regA(pc))
@@ -63,7 +63,7 @@ when defined(features.vancode.registerVm) and defined(vancodeJitNim):
       naddI(jit.a)
       npopL(jit.a, cached.regDst(pc))
 
-  extendCaseStmt "vmJitNimTraceEmitCase":
+  extendCaseStmt "jitTrace":
     case oc
     of opcSum3:
       npushL(jit.a, cached.regA(pc))
@@ -105,7 +105,7 @@ suite "custom opcode via voodoo anchors":
       check newVm().interpret(scr, main).intVal == 6
 
   test "custom opcode proc JIT-compiles in register mode":
-    when defined(features.vancode.registerVm) and defined(vancodeJitNim):
+    when defined(features.vancode.registerVm) and defined(features.vancode.jit):
       var main = newChunk("custjit")
       let scr = newScript(main)
       var pc = newChunk("custjit")
@@ -133,9 +133,9 @@ suite "custom opcode via voodoo anchors":
       skip()
 
   test "custom opcode in hot loop fragments via trace anchor":
-    when defined(features.vancode.registerVm) and defined(vancodeJitNim):
+    when defined(features.vancode.registerVm) and defined(features.vancode.jit):
       # Main-chunk loop: sum += Sum3(1, 2, 3) x100 = 600. The loop
-      # fragment compiles through vmJitNimTraceEmitCase (the derived
+      # fragment compiles through jitTrace (the derived
       # trace emitter), proving host branches fire in fragments.
       var cap = -1'i64
       var main = newChunk("custfrag")

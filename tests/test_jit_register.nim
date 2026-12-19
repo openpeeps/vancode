@@ -610,7 +610,7 @@ else:
       e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
         proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
       # isEven is a tiny native leaf: inside the hot main-chunk loop
-      # it must inline into the fragment (see vancodeJitLog run),
+      # it must inline into the fragment (see features.vancode.jitLog run),
       # not bridge. s = sum of evens 2..100 = 2550.
       let leafBody = newTree(nkBlock,
         newTree(nkReturn,

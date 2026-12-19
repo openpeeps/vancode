@@ -24,7 +24,7 @@
 ## immediates/extra register in `arg2`/`arg3`) and execute against
 ## the register file. JIT compilation is supported through the
 ## shared IR frontend (`jit/compiler_register.nim`, opt-in via
-## `vancodeJitNim`).
+## `features.vancode.jit`).
 
 import std/[strutils, tables, critbits,
           json, options, hashes, math, unicode]
@@ -33,7 +33,7 @@ import pkg/voodoo/extensibles
 import ../chunk, ../value
 import ../jit/trace_cache
 
-when defined(hayaVmWriteStackOps):
+when defined(features.vancode.writeStackOps):
   import pkg/kapsis/interactive/prompts
 
 import ../vmutils
@@ -86,7 +86,7 @@ proc newVirtualMachine*(prefs: VMPreferences): Vm =
   ## provided, defaults will be used.
   result = RegisterVm(preferences: prefs, traceCache: newTraceCache())
 
-when defined(vancodeP0Profile) and not defined(features.vancode.registerVm):
+when defined(features.vancode.p0Profile) and not defined(features.vancode.registerVm):
   # Stack-only profiler (consumes stack bytecode positions); never in the
   # register backend.
   ## P0 value-range profiler (JSC-lite spec phase). Gated, zero effect
@@ -741,7 +741,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
     stepping.state = csRunning
   ensureRegs(frameBase + co.frameSize)
 
-  when defined(vancodeJitNim):
+  when defined(features.vancode.jit):
     # Main-chunk JIT, mirroring the stack VM: run natively instead of
     # interpreting when the host enabled it (compileMainHook +
     # getOutput) and this entry ran hot. Nil = interpret normally.
@@ -910,7 +910,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
     ## native dispatch (the callee frame becomes current); foreign calls
     ## fall through with the result written to `dst`.
     vm.markHotProc(p)
-    when defined(vancodeJitNim):
+    when defined(features.vancode.jit):
       # JIT dispatch (whole-proc register compiler, `jit/jit.nim`):
       # compile once at the hot threshold, then run natively through
       # the same `ForeignProc` contract as a foreign call. Checked
@@ -1370,7 +1370,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         let backPcInstr = pcIdx
         if tgt >= 0:
           pcIdx = tgt - 1
-          when defined(vancodeJitNim):
+          when defined(features.vancode.jit):
             # Hot-loop promotion: count back-edges; at the threshold,
             # compile the enclosing proc natively (dispatch happens
             # at the next call). The current frame keeps interpreting,

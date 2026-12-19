@@ -27,7 +27,7 @@ import pkg/voodoo/extensibles
 import ../chunk, ../value
 import ../jit/trace_types, ../jit/trace_cache, ../jit/jit_values
 
-when defined(hayaVmWriteStackOps):
+when defined(features.vancode.writeStackOps):
   import pkg/kapsis/interactive/prompts
 
 import ../vmutils
@@ -55,7 +55,7 @@ proc newVirtualMachine*(prefs: VMPreferences): Vm =
   ## provided, defaults will be used.
   result = StackVm(preferences: prefs, traceCache: newTraceCache())
 
-when defined(vancodeP0Profile):
+when defined(features.vancode.p0Profile):
   ## P0 value-range profiler (JSC-lite spec phase). Gated, zero effect
   ## when off. Aggregates per-PC intermediate value ranges, safe-int
   ## violations, -0/non-finite counts, and per-loop-header live sets +
@@ -523,7 +523,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
   # enabling stateful REPL sessions
   # if vm.globals.len == 0:
   #   vm.globals = Table[string, Value]()
-  when defined(vancodeJitNim):
+  when defined(features.vancode.jit):
     if vm.jit.setGlobalsPtr != nil:
       vm.jit.setGlobalsPtr(addr vm.globals)
 
@@ -532,7 +532,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
     stack.push(initValue(expr))
     
     # additional debug output for stack operations
-    when defined(hayaVmWriteStackOps):
+    when defined(features.vancode.writeStackOps):
       echo "unary op: ", expr, " a=", a
 
   template binary(someVal, op) =
@@ -550,7 +550,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
       stack.push(initValue(op(a.someVal, b.someVal)))
     
     # additional debug output for stack operations
-    when defined(hayaVmWriteStackOps):
+    when defined(features.vancode.writeStackOps):
       echo "binary op: ", op, " a=", a, " b=", b
 
   template binaryInplNumber(someVal, op) =
@@ -564,12 +564,12 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
       stack.push(initValue(`op`(a.someVal, b.someVal)))
     
     # additional debug output for stack operations
-    when defined(hayaVmWriteStackOps):
+    when defined(features.vancode.writeStackOps):
       echo "binary in-place op: ", op, " a=", a, " b=", b
 
   template storeFrame() =
     # additional debug output for stack operations
-    when defined(hayaVmWriteStackOps):
+    when defined(features.vancode.writeStackOps):
       display(span("store_frame:", fgYellow),
           span("pcIdx=" & $pcIdx & " stackBottom=" & $stackBottom &
                " currentChunk=" & $currentChunk))
@@ -635,7 +635,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
     if pcIdx < 0 or pcIdx >= co.opcodes.len:
       pcIdx = co.opcodes.len - 1
 
-    when defined(hayaVmWriteStackOps):
+    when defined(features.vancode.writeStackOps):
       display(span("restore_frame:", fgYellow),
               span("pcIdx=" & $pcIdx & " stackBottom=" & $stackBottom & " currentChunk=" & $currentChunk))
 
@@ -649,7 +649,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
     frameChanged = true
     
     # additional debug output for stack operations
-    when defined(hayaVmWriteStackOps):
+    when defined(features.vancode.writeStackOps):
       echo "Reloaded currentChunk: ", currentChunk, " script=", script, " pcIdx=", pcIdx
 
   proc ensureLocal(idx: int) =
@@ -658,14 +658,14 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
       stack.push(initValue(999)) # placeholder
     
     # additional debug output for stack operations
-    when defined(hayaVmWriteStackOps):
+    when defined(features.vancode.writeStackOps):
       display(span("Ensure local:", fgCyan),
         span("idx=" & $idx & " stackLen=" & $stack.len))
 
   # Voodoo placeholder for injecting custom code at the start of the main loop
   conditionalPlaceholder "VanCodeVMBeforeMainLoop", false
 
-  when defined(vancodeJitNim):
+  when defined(features.vancode.jit):
     # Main-chunk JIT: run natively instead of interpreting when the host
     # enabled it (compileMainHook + getOutput), the entry ran hot, and the
     # chunk compiles. Placed after the snippet so host state (globals,
@@ -683,7 +683,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
       if mainFn != nil:
         return mainFn(nil, 0)
 
-  when defined(vancodeJitNim):
+  when defined(features.vancode.jit):
     template recordNotTakenPath(traceBuf: TraceBuffer, traceNumLocals: var int, co: CachedOps, pcIdx, tgt: int) =
       for p in pcIdx + 1 ..< tgt:
         traceBuf.pcs.add(p)
@@ -785,7 +785,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
     if pcIdx < 0 or pcIdx >= co.opcodes.len: break
     let oc = co.opcodes[pcIdx]
     
-    when defined(vancodeJitNim):
+    when defined(features.vancode.jit):
       if traceState == tsRecording:
         if currentChunk != cast[Chunk](traceBuf.chunk):
           traceState = tsIdle
@@ -806,7 +806,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           if oc notin traceRecordableOps:
             traceState = tsIdle
     # single debug output for opcode/stack at top of loop
-    when defined(hayaVmWriteStackOps):
+    when defined(features.vancode.writeStackOps):
       display(span("OPCODE:", fgMagenta),
               span($oc), span("chunk=" & $currentChunk & " pcIdx=" & $pcIdx & " stack=" & $stack))
     
@@ -1088,7 +1088,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           raise newException(IndexDefect, "stack underflow in opcNegI")
         let sNegI = cast[ptr UncheckedArray[Value]](addr stack[0])
         stack[stack.len - 1] = initValue(-sNegI[stack.len - 1].intVal)
-        when defined(vancodeP0Profile):
+        when defined(features.vancode.p0Profile):
           p0RecordI("c" & $currentChunk.id & "@" & $pcIdx & ":" & $oc,
             stack[stack.len - 1].intVal)
       of opcAddI, opcSubI, opcMultI, opcDivI, opcModI:
@@ -1105,7 +1105,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           of opcDivI: aAI div bAI
           of opcModI: aAI mod bAI
           else: 0
-        when defined(vancodeP0Profile):
+        when defined(features.vancode.p0Profile):
           p0RecordI("c" & $currentChunk.id & "@" & $pcIdx & ":" & $oc, rAI)
         # Operands fully consumed into locals before any store, so
         # div-by-zero/overflow leave the stack untouched, as before.
@@ -1116,7 +1116,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           raise newException(IndexDefect, "stack underflow in opcNegF")
         let sNegF = cast[ptr UncheckedArray[Value]](addr stack[0])
         stack[stack.len - 1] = initValue(-sNegF[stack.len - 1].floatVal)
-        when defined(vancodeP0Profile):
+        when defined(features.vancode.p0Profile):
           p0RecordF("c" & $currentChunk.id & "@" & $pcIdx & ":" & $oc,
             stack[stack.len - 1].floatVal)
       of opcAddF, opcSubF, opcMultF, opcDivF:
@@ -1134,7 +1134,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           of opcMultF: av * bv
           of opcDivF: av / bv
           else: 0.0
-        when defined(vancodeP0Profile):
+        when defined(features.vancode.p0Profile):
           p0RecordF("c" & $currentChunk.id & "@" & $pcIdx & ":" & $oc &
             ":a" & $p0KindChar(aAF) & "b" & $p0KindChar(bAF), rAF)
         stack[nAF - 2] = initValue(rAF)
@@ -1171,7 +1171,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           raise newException(IndexDefect, "stack underflow in opcEqI")
         let sEqI = cast[ptr UncheckedArray[Value]](addr stack[0])
         let nEqI = stack.len
-        when defined(vancodeP0Profile):
+        when defined(features.vancode.p0Profile):
           let p0kEqI = "c" & $currentChunk.id & "@" & $pcIdx & ":" & $oc
           p0RecordI(p0kEqI & ":a", sEqI[nEqI - 2].intVal)
           p0RecordI(p0kEqI & ":b", sEqI[nEqI - 1].intVal)
@@ -1183,7 +1183,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           raise newException(IndexDefect, "stack underflow in opcLessI")
         let sLessI = cast[ptr UncheckedArray[Value]](addr stack[0])
         let nLessI = stack.len
-        when defined(vancodeP0Profile):
+        when defined(features.vancode.p0Profile):
           let p0kLessI = "c" & $currentChunk.id & "@" & $pcIdx & ":" & $oc
           p0RecordI(p0kLessI & ":a", sLessI[nLessI - 2].intVal)
           p0RecordI(p0kLessI & ":b", sLessI[nLessI - 1].intVal)
@@ -1195,7 +1195,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           raise newException(IndexDefect, "stack underflow in opcGreaterI")
         let sGreaterI = cast[ptr UncheckedArray[Value]](addr stack[0])
         let nGreaterI = stack.len
-        when defined(vancodeP0Profile):
+        when defined(features.vancode.p0Profile):
           let p0kGreaterI = "c" & $currentChunk.id & "@" & $pcIdx & ":" & $oc
           p0RecordI(p0kGreaterI & ":a", sGreaterI[nGreaterI - 2].intVal)
           p0RecordI(p0kGreaterI & ":b", sGreaterI[nGreaterI - 1].intVal)
@@ -1212,7 +1212,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         let
           av = if aCmpF.typeId == tyInt: aCmpF.intVal.float else: aCmpF.floatVal
           bv = if bCmpF.typeId == tyInt: bCmpF.intVal.float else: bCmpF.floatVal
-        when defined(vancodeP0Profile):
+        when defined(features.vancode.p0Profile):
           let p0kCmpF = "c" & $currentChunk.id & "@" & $pcIdx & ":" & $oc &
             ":a" & $p0KindChar(aCmpF) & "b" & $p0KindChar(bCmpF)
           p0RecordF(p0kCmpF & ":a", av)
@@ -1245,7 +1245,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         # switch to the imported module's main chunk
         reloadChunk(other.mainChunk, other)
 
-        when defined(hayaVmWriteStackOps):
+        when defined(features.vancode.writeStackOps):
           display(span("import:", fgGreen), span(chunkPath), span($currentChunk))
         
         continue # jump to new chunk
@@ -1269,11 +1269,11 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         if cond:
           let tgt = co.jumpTargets[pcIdx]
           if tgt >= 0:
-            when defined(vancodeJitNim):
+            when defined(features.vancode.jit):
               if traceState == tsRecording:
                 recordNotTakenPath(traceBuf, traceNumLocals, co, pcIdx, tgt)
             pcIdx = tgt - 1
-          when defined(hayaVmWriteStackOps):
+          when defined(features.vancode.writeStackOps):
             echo "JumpFwdT: tgt=", tgt, " cond=", cond
       of opcJumpFwdF:
         # jump if false
@@ -1289,11 +1289,11 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         if not cond:
           let tgt = co.jumpTargets[pcIdx]
           if tgt >= 0:
-            when defined(vancodeJitNim):
+            when defined(features.vancode.jit):
               if traceState == tsRecording:
                 recordNotTakenPath(traceBuf, traceNumLocals, co, pcIdx, tgt)
             pcIdx = tgt - 1
-          when defined(hayaVmWriteStackOps):
+          when defined(features.vancode.writeStackOps):
             echo "JumpFwdF: tgt=", tgt, " cond=", cond
       of opcJumpBack:
         let tgt = co.jumpTargets[pcIdx]
@@ -1302,17 +1302,17 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           # back-edge (bounded slice, zero effect on execution).
           vm.recordLoopKinds((hash(currentChunk), tgt), stack,
             stackBottom, stack.len - stackBottom)
-          when defined(vancodeP0Profile):
+          when defined(features.vancode.p0Profile):
             let p0depth = max(stack.len - stackBottom, 0)
             var p0sig = ""
             for i in 0 ..< min(p0depth, 16):
               p0sig.add(p0KindChar(stack[stackBottom + i]))
             discard p0RecordLoop(currentChunk.id, tgt, pcIdx, p0depth,
               $p0depth & ":" & p0sig, co)
-          when defined(vancodeJitNim):
+          when defined(features.vancode.jit):
             if traceState == tsIdle and vm.preferences.enableHotCodeDetection and vm.traceCache != nil and vm.traceCache.probe(tgt, cast[pointer](currentChunk)) == 1:
               let entry = vm.traceCache.get(tgt, cast[pointer](currentChunk))
-              when defined(vancodeJitLog):
+              when defined(features.vancode.jitLog):
                 stderr.writeLine("[jit] enter anchor=", tgt,
                   " locals=", entry.numLocals)
               let numLocals = entry.numLocals
@@ -1366,7 +1366,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                 # (e.g. an int lap of a value that later became a float).
                 # Its native frame would misinterpret them: keep
                 # interpreting this lap and try again on the next one.
-                when defined(vancodeJitLog):
+                when defined(features.vancode.jitLog):
                   stderr.writeLine("[jit] skip anchor=", tgt,
                     " entry types changed")
                 pcIdx = tgt - 1
@@ -1425,7 +1425,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                   # loop header instead of past it — no trailing-discard
                   # reconcile (that only applies to loop exits).
                   traceSideExitFlag = false
-                  when defined(vancodeJitLog):
+                  when defined(features.vancode.jitLog):
                     stderr.writeLine("[jit] side exit anchor=", tgt)
                   if vm.traceCache.noteTraceExit(tgt,
                       cast[pointer](currentChunk)):
@@ -1612,7 +1612,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                 else:
                   nil
               discard
-              when defined(vancodeJitLog):
+              when defined(features.vancode.jitLog):
                 stderr.writeLine("[jit] compile anchor=", tgt, " code=",
                   code != nil, " fail=", traceBuf.failKind,
                   " pcs=", traceBuf.pcs.len)
@@ -1654,7 +1654,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
               let hotThreshold = 50
               if loopHotCount >= hotThreshold and
                  (vm.traceCache == nil or vm.traceCache.probe(tgt, cast[pointer](currentChunk)) == 0):
-                when defined(vancodeJitLog):
+                when defined(features.vancode.jitLog):
                   stderr.writeLine("[jit] record anchor=", tgt,
                     " chunk=", currentChunk.file)
                 traceState = tsRecording
@@ -1666,7 +1666,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
               pcIdx = tgt - 1
           else:
             pcIdx = tgt - 1
-        when defined(hayaVmWriteStackOps):
+        when defined(features.vancode.writeStackOps):
           stderr.writeLine "jumpBack: pc=", pcIdx, " stack.len=", stack.len
       of opcTryBegin:
         # Push a handler: resolve the u16 catch distance to an op index
@@ -1758,7 +1758,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         # Phase-1 kind profiling: sample argument types for future
         # method entry guards (bounded warmup window, zero effect).
         vm.recordProcArgKinds(p, stack)
-        when defined(vancodeJitNim):
+        when defined(features.vancode.jit):
           if p.kind == pkNative and p.jitForeign == nil and
              atomicLoadN(addr p.jitCodePtr, AtomicAcquire) == nil:
             if traceState == tsRecording:
@@ -1918,7 +1918,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
             inc(pcIdx)
             continue
 
-        when defined(hayaVmWriteStackOps):
+        when defined(features.vancode.writeStackOps):
           display(span("opc:", fgGreen), span("<" & $opcCallD & ">"),
             span(" procId=" & $procId & " name=" & p.name & " paramCount=" & $p.paramCount)) 
         case p.kind
@@ -1932,7 +1932,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           pcIdx = 0
           continue
         of pkForeign:
-          when defined(vancodeP0Profile):
+          when defined(features.vancode.p0Profile):
             let p0Fk = "c" & $currentChunk.id & "@" & $pcIdx & ":callD:" & p.name
           let callResult =
             if p.paramCount > 0:
@@ -1942,14 +1942,14 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           restoreFrame() # after foreign call
           if p.hasResult:
             stack.push(callResult)
-            when defined(vancodeP0Profile):
+            when defined(features.vancode.p0Profile):
               if callResult != nil:
                 case callResult.typeId
                 of tyInt: p0RecordI(p0Fk, callResult.intVal)
                 of tyFloat: p0RecordF(p0Fk, callResult.floatVal)
                 else: p0RecordO(p0Fk)
               else: p0RecordO(p0Fk)
-          when defined(hayaVmWriteStackOps):
+          when defined(features.vancode.writeStackOps):
             if callResult != nil:
               echo "Foreign call result: ", callResult
             else:
@@ -2037,7 +2037,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
             return rv
         else:
           restoreFrame()
-          when defined(vancodeJitNim):
+          when defined(features.vancode.jit):
             if traceState == tsPaused:
               traceState = tsRecording
             elif traceState == tsRecording and traceCurrentProc >= 0:
@@ -2090,7 +2090,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           return Value(typeId: tyNil)
         else:
           restoreFrame()
-        when defined(hayaVmWriteStackOps):
+        when defined(features.vancode.writeStackOps):
           display(span("return:", fgGreen), span("void", fgCyan))
       #
       # Coroutines
@@ -2202,7 +2202,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           else:
             stepping.result = Value(typeId: tyNil)
             return stepping.result
-        when defined(hayaVmWriteStackOps):
+        when defined(features.vancode.writeStackOps):
           if stack.len > 0:
             echo "Warning: stack not empty at halt, contains ", stack.len, " items."
           display(span("*** halt", fgRed), span("lvl=" & $vm.lvl))
@@ -2249,7 +2249,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
 
   if result == nil or result.typeId == tyNil:
     if stack.len > 0:
-      # when defined(vancodeJitNim):
+      # when defined(features.vancode.jit):
       #   stderr.writeLine "DEBUG: stack.len at end = " & $stack.len & " last.typeId = " & $stack[^1].typeId
       return stack[^1]
     else:

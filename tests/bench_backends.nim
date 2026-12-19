@@ -1,14 +1,14 @@
 # Stack-vs-register micro-benchmark: hand-emitted sum loop
 # (1..1000 accumulated 3000 times) in whichever backend this binary was
 # compiled with. The first section isolates the interpreter loop
-# itself (no JIT hooks installed). When built with `-d:vancodeJitNim`
+# itself (no JIT hooks installed). When built with `-d:features.vancode.jit`
 # a second section times the same loop as a proc compiled by the JIT
 # (hot-threshold trigger, then native dispatch per call).
 #
 #   clue build tests/bench_backends.nim -d:release
-#   clue build tests/bench_backends.nim -d:release -d:vancodeJitNim
+#   clue build tests/bench_backends.nim -d:release -d:features.vancode.jit
 #   clue build tests/bench_backends.nim -d:release -d:features.vancode.registerVm
-#   clue build tests/bench_backends.nim -d:release -d:vancodeJitNim -d:features.vancode.registerVm
+#   clue build tests/bench_backends.nim -d:release -d:features.vancode.jit -d:features.vancode.registerVm
 #
 # Reference (Apple M-series dev laptop, Dec 2026), interpreted:
 # stack ~0.70s, register ~0.20s for the same binary-level workload.
@@ -18,7 +18,7 @@ import std/options
 import ../src/vancode/interpreter/[ast, codegen, chunk, value, vm, sym]
 import ../src/vancode/interpreter/stdlib/syslib
 import ../src/vancode/interpreter/stdlib/utils
-when defined(vancodeJitNim):
+when defined(features.vancode.jit):
   import ../src/vancode/interpreter/jit/jit
 
 when not defined(features.vancode.registerVm):
@@ -73,7 +73,7 @@ else:
     acc += machine.interpret(scr, main).intVal
   echo "register sum=", acc, " time=", cpuTime() - t0
 
-when defined(vancodeJitNim):
+when defined(features.vancode.jit):
   # JIT section: sum1000(n) as a native proc called from main.
   # Threshold 2 compiles on the second call; the timed reps then run
   # through the JIT dispatch (one compile inside the timed window's
@@ -164,7 +164,7 @@ when defined(vancodeJitNim):
 
 # ---------------------------------------------------------------------------
 # Workload benches (AST-built procs, both dialects from codegen).
-# Each: interpreted reps on a plain VM, then (with vancodeJitNim)
+# Each: interpreted reps on a plain VM, then (with features.vancode.jit)
 # JIT reps after threshold compilation. Sink foreigners capture the
 # result outside the timed region's assertions (checked in warmup).
 # ---------------------------------------------------------------------------
@@ -213,7 +213,7 @@ proc benchWorkload(label: string, e: BenchEnv, nodes: seq[Node],
     echo "register    ", label, " time=", cpuTime() - t0
   else:
     echo "stack       ", label, " time=", cpuTime() - t0
-  when defined(vancodeJitNim):
+  when defined(features.vancode.jit):
     let prefs = VMPreferences(enableHotCodeDetection: true,
       hotProcThreshold: 2)
     let m2 = newVirtualMachine(prefs)
@@ -422,7 +422,7 @@ block: # DynOp loop (hand-emitted gradual add per iteration)
     for rep in 1..100:
       discard mD.interpret(scrD, mainD)
     echo "stack       dyn1000 time=", cpuTime() - tD
-    when defined(vancodeJitNim):
+    when defined(features.vancode.jit):
       let prefsD = VMPreferences(enableHotCodeDetection: true,
         hotProcThreshold: 2)
       let mjD = newVirtualMachine(prefsD)
@@ -479,7 +479,7 @@ block: # DynOp loop (hand-emitted gradual add per iteration)
     for rep in 1..100:
       discard mD.interpret(scrD, mainD)
     echo "register    dyn1000 time=", cpuTime() - tD
-    when defined(vancodeJitNim):
+    when defined(features.vancode.jit):
       let prefsD = VMPreferences(enableHotCodeDetection: true,
         hotProcThreshold: 2)
       let mjD = newVirtualMachine(prefsD)

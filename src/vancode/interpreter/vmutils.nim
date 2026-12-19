@@ -19,7 +19,7 @@ import std/[tables, hashes, json, options, math]
 import pkg/voodoo/extensibles
 import ./chunk, ./value
 import ./jit/trace_cache
-when defined(hayaVmWriteStackOps):
+when defined(features.vancode.writeStackOps):
   import pkg/kapsis/interactive/prompts
 
 type
@@ -266,12 +266,12 @@ proc push*(stack: var Stack, val: Value) =
   stack[i] = val
   
   # additional debug output for stack operations
-  when defined(hayaVmWriteStackOps):
+  when defined(features.vancode.writeStackOps):
     display(span("push", fgCyan), span($stack))
 
 proc pop*(stack: var Stack): Value =
   # additional debug output for stack operations
-  when defined(hayaVmWriteStackOps):
+  when defined(features.vancode.writeStackOps):
     display(span("pop", fgCyan), span($stack[^1]))
 
   result = stack[^1]
@@ -346,7 +346,7 @@ proc recordLoopKinds*(vm: Vm, key: (Hash, int), stack: seq[Value],
     prof.slots = kinds
     prof.stableLaps = 1
   prof.totalLaps.inc
-  when defined(vancodeJitLog):
+  when defined(features.vancode.jitLog):
     if prof.stableLaps == profileStableThreshold:
       stderr.writeLine("[jit] kinds stable loop=", key[1],
         " kinds=", prof.slots)
@@ -388,7 +388,7 @@ proc recordProcArgKinds*(vm: Vm, p: Proc, stack: seq[Value]) =
     else:
       upd.kinds = kinds
       upd.stable = 1
-    when defined(vancodeJitLog):
+    when defined(features.vancode.jitLog):
       if upd.stable == profileStableThreshold:
         stderr.writeLine("[jit] kinds stable proc=", p.name,
           " kinds=", kinds)
@@ -477,7 +477,7 @@ proc getCachedOpsWith*(vm: Vm, currentChunk: Chunk,
   # let key = cast[pointer](currentChunk)
   let hashed = hash(currentChunk)
   if vm.opCache.contains(hashed):
-    when defined(hayaVmWriteStackOps):
+    when defined(features.vancode.writeStackOps):
       display(span("cached_ops:", fgGreen), span("chunk=" & $currentChunk))
     return vm.opCache[hashed] # already cached
   result = decoder(currentChunk)
@@ -511,7 +511,7 @@ template pushConst*(co: CachedOps, i: int, currentChunk: Chunk, stack: var Stack
   else: discard
   
   # additional debug output for stack operations
-  when defined(hayaVmWriteStackOps):
+  when defined(features.vancode.writeStackOps):
     echo "PushConst: opcode=", oc, " value=", stack[^1]
 
 proc prewarmScriptOpsRecWith*(vm: Vm, s: Script,

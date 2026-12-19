@@ -3,7 +3,7 @@ import std/[options, tables, strutils]
 import ../src/vancode/interpreter/[ast, codegen, chunk, value, vm, sym]
 import ../src/vancode/interpreter/stdlib/syslib
 import ../src/vancode/interpreter/stdlib/utils
-when defined(vancodeJitNim):
+when defined(features.vancode.jit):
   import ../src/vancode/interpreter/jit/jit as jitmod
   import ../src/vancode/interpreter/jit/trace_cache
 
@@ -33,7 +33,7 @@ proc mkFormal(ret: string, params: openArray[tuple[name, typ: string]]): Node =
 proc mkProcNode(name, ret: string, formal: Node, body: Node): Node =
   newTree(nkProc, newIdent(name), newEmpty(), formal, body)
 
-when defined(vancodeJitNim):
+when defined(features.vancode.jit):
   proc plus1host(args: StackView, argc: int): Value {.nimcall.} =
     ## Test-only dynamic `+` (mirrors the jsAdd host carne desugars to):
     ## int+int stays int, anything else goes float.
@@ -57,14 +57,14 @@ when defined(vancodeJitNim):
       else: discard
     initValue(fa + fb)
 
-when defined(vancodeJitNim):
+when defined(features.vancode.jit):
   proc plus1ihost(args: StackView, argc: int): Value {.nimcall.} =
     ## Test-only int `+` (strict int pair).
     if argc < 2 or args[0] == nil or args[1] == nil:
       return initValue(0'i64)
     initValue(args[0].intVal + args[1].intVal)
 
-when defined(vancodeJitNim):
+when defined(features.vancode.jit):
   proc zeroAnyHost(args: StackView, argc: int): Value {.nimcall.} =
     result = initValue(0)
 
@@ -74,13 +74,13 @@ when defined(vancodeJitNim):
     discard dynSetProp(o, initValue("x"), initValue(1))
     result = o
 
-when defined(vancodeJitNim):
+when defined(features.vancode.jit):
   proc nilHost(args: StackView, argc: int): Value {.nimcall.} =
     ## Test-only nil source (mirrors hosts like `optIdx` on a miss):
     ## always returns nil so packing round-trips can be checked.
     nil
 
-when defined(vancodeJitNim):
+when defined(features.vancode.jit):
   proc isNilHost(args: StackView, argc: int): Value {.nimcall.} =
     ## Test-only nil detector: true iff the arg is nil (Nim nil or
     ## `tyNil`), false for every other value including int 0.
@@ -94,7 +94,7 @@ proc runMain(nodes: seq[Node], withPlus1 = false,
   ## Compile main-chunk nodes (REPL-style completion on) and interpret
   ## with the JIT enabled, exactly like an embedder hot loop.
   let e = newEnv("repro")
-  when defined(vancodeJitNim):
+  when defined(features.vancode.jit):
     if withPlus1:
       e.script.addProc(e.module, "plus1",
         @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyFloat,
@@ -103,7 +103,7 @@ proc runMain(nodes: seq[Node], withPlus1 = false,
         @[paramDef("a", ttyInt), paramDef("b", ttyInt)], ttyInt,
         plus1ihost)
   e.gen.allowExprResult = true
-  when defined(vancodeJitNim):
+  when defined(features.vancode.jit):
     if withNilHost:
       e.script.addProc(e.module, "nilHost", @[], ttyAny, nilHost)
       e.script.addProc(e.module, "isNil",
@@ -112,7 +112,7 @@ proc runMain(nodes: seq[Node], withPlus1 = false,
   e.gen.genScript(ast, none(string))
   let prefs = VMPreferences(enableHotCodeDetection: true)
   let vm = newVirtualMachine(prefs)
-  when defined(vancodeJitNim):
+  when defined(features.vancode.jit):
     vm.installJit()
   vm.prewarmScriptOps(e.script)
   vm.interpret(e.script, e.chunk)
@@ -126,7 +126,7 @@ when defined(features.vancode.registerVm):
 else:
   suite "jit trace miscompiles (carne repros)":
     test "native call with used return in hot loop keeps value":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         let bumpBody = newTree(nkBlock,
           newTree(nkReturn,
             newTree(nkInfix, newIdent("+"), newIdent("x"), newIntLit(1))))
@@ -150,7 +150,7 @@ else:
     test "nested int host call inside hot-called proc keeps value":
       # int-only variant (strict-clean): CallD-to-native containing
       # CallD-to-foreign, used return, hot loop.
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         let bumpBody = newTree(nkBlock,
           newTree(nkReturn,
             newTree(nkCall, newIdent("plus1i"),
@@ -175,7 +175,7 @@ else:
     test "nested float host call inside hot-called proc keeps value":
       # float-only variant (strict-clean): every value stays float, so a
       # failure here implicates the call bridge, not int/float flipping.
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         let bumpBody = newTree(nkBlock,
           newTree(nkReturn,
             newTree(nkCall, newIdent("plus1"),
@@ -200,7 +200,7 @@ else:
     test "sequential float host-nested calls stay exact (no loop)":
       # same call shape with no hot loop: isolates method-compiler
       # codegen from trace compilation.
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         let bumpBody = newTree(nkBlock,
           newTree(nkReturn,
             newTree(nkCall, newIdent("plus1"),
@@ -218,7 +218,7 @@ else:
         skip()
 
     test "float object field update in hot loop stays exact":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         let objLit = newTree(nkObjectStorage,
           newTree(nkColon, newIdent("x"), newFloatLit(0.5)))
         let loop = newTree(nkWhile,
@@ -241,7 +241,7 @@ else:
         skip()
 
     test "per-iteration let in hot loop does not crash":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         let loop = newTree(nkWhile,
           newTree(nkInfix, newIdent("<"), newIdent("q"), newIntLit(100)),
           newTree(nkBlock,
@@ -259,7 +259,7 @@ else:
         skip()
 
     test "object field update in hot loop stays exact":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         let objLit = newTree(nkObjectStorage,
           newTree(nkColon, newIdent("x"), newIntLit(0)))
         let loop = newTree(nkWhile,
@@ -285,7 +285,7 @@ else:
       # Method-compiled procs with a declared `any` return travel tagged:
       # callers unroot results with a trusted resolve, so a raw literal
       # would be read as a ring index.
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         let fBody = newTree(nkBlock, newTree(nkReturn, newFloatLit(1.5)))
         let f = mkProcNode("f", "any", mkFormal("any", []), fBody)
         var nodes = @[f]
@@ -299,7 +299,7 @@ else:
         skip()
 
     test "any-return proc boxes raw int result (no loop)":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         let gBody = newTree(nkBlock, newTree(nkReturn, newIntLit(7)))
         let g = mkProcNode("g", "any", mkFormal("any", []), gBody)
         var nodes = @[g]
@@ -316,7 +316,7 @@ else:
       # Trace slots for `t` are raw-float (skFloat); bump declares an
       # `any` parameter, so the proc bridge must re-tag the argument
       # before entering compiled bump (resolve-first then sees a float).
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         let bumpBody = newTree(nkBlock,
           newTree(nkReturn,
             newTree(nkCall, newIdent("plus1"),
@@ -344,7 +344,7 @@ else:
       # made `isNil(nil)` read as `isNil(0)` (false) under the JIT.
       # Straight-line loop body (no branches), mirroring the float-field
       # test: one-sided conditionals never record a compilable window.
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         let objLit = newTree(nkObjectStorage,
           newTree(nkColon, newIdent("tmp"), newBoolLit(false)))
         let loop = newTree(nkWhile,
@@ -371,7 +371,7 @@ else:
       # Same contract for `pushNil`: the native slot must arrive tagged,
       # so the bridge re-boxes nil instead of int 0. `false` would mean
       # the zero slot leaked through as an integer.
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         let objLit = newTree(nkObjectStorage,
           newTree(nkColon, newIdent("tmp"), newBoolLit(false)))
         let loop = newTree(nkWhile,
@@ -401,7 +401,7 @@ else:
       # lists are one shared const now). The loop body's
       # PushS+GetDyn (bracket read on an `any` object) sits in the
       # exit jump's not-taken region, exercising both recorder sites.
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         let e = newEnv("dynrec")
         e.script.addProc(e.module, "mkObj", @[], ttyAny, mkObjHost)
         e.script.addProc(e.module, "zeroAny", @[], ttyAny, zeroAnyHost)
@@ -459,7 +459,7 @@ else:
         skip()
 
     test "trace side-exit budget marks divergent anchors failed":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         let c = newTraceCache()
         let chunk = cast[pointer](0x1234)
         for i in 1 ..< maxConsecutiveTraceExits:
@@ -481,7 +481,7 @@ else:
       # without a nil check; dynGetProp misses push Nim-nil, so
       # `if (a[i])` on an empty/out-of-range read segfaulted the VM.
       # The trace entry/recording samplers had the same hole.
-      when defined(vancodeGradualTypes):
+      when defined(features.vancode.gradualTypes):
         let e = newEnv("nilcond")
         when compiles(e.gen.withStrictTypes(false)):
           discard e.gen.withStrictTypes(false)
@@ -508,7 +508,7 @@ else:
         check plain != nil and plain.typeId == tyInt and plain.intVal == 0
         let prefs = VMPreferences(enableHotCodeDetection: true)
         let vm = newVirtualMachine(prefs)
-        when defined(vancodeJitNim):
+        when defined(features.vancode.jit):
           vm.installJit()
         vm.prewarmScriptOps(e.script)
         let res = vm.interpret(e.script, e.chunk)
@@ -525,7 +525,7 @@ else:
       # per lap. The cap now bounds emitted ops and the hoist scan
       # includes inlined-callee global accesses (kind-checked at the
       # inline PopG sites, retrying unhoisted on mismatch).
-      when defined(vancodeGradualTypes) and
+      when defined(features.vancode.gradualTypes) and
           defined(features.vancode.dynOps):
         proc dynBin(op: string, a, b: Node): Node =
           newTree(nkDynOp, newIdent(op), a, b)
@@ -574,7 +574,7 @@ else:
           if jit:
             vm = newVirtualMachine(VMPreferences(
               enableHotCodeDetection: true))
-            when defined(vancodeJitNim):
+            when defined(features.vancode.jit):
               vm.installJit()
             vm.prewarmScriptOps(e.script)
           else:
@@ -603,7 +603,7 @@ else:
       # gigabytes). Traces now compact the lap segment at the
       # back-edge (collect live slot values, release temporaries,
       # re-root live); the built string must stay byte-exact.
-      when defined(vancodeGradualTypes) and
+      when defined(features.vancode.gradualTypes) and
           defined(features.vancode.dynOps):
         proc buildAppend(): seq[Node] =
           let loop = newTree(nkWhile,
@@ -630,7 +630,7 @@ else:
           if jit:
             vm = newVirtualMachine(VMPreferences(
               enableHotCodeDetection: true))
-            when defined(vancodeJitNim):
+            when defined(features.vancode.jit):
               vm.installJit()
             vm.prewarmScriptOps(e.script)
           else:

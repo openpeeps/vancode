@@ -8,7 +8,7 @@
 #          https://github.com/openpeeps/vancode
 
 ## Host emit helpers for JIT-compiling host-defined opcodes. Hosts admit their own opcodes via `extendCaseStmt` on the
-## `vmJitNimAllowCase` / `vmJitNim*EmitCase` anchors; the injected emit
+## `jitAllow` / `jitEmit` / `jitTrace` anchors; the injected emit
 ## branches are one-liner calls into these helpers so all machine-code
 ## knowledge stays vancode-owned. Host behavior arrives as registered
 ## bridges (`registerJitHostBridge`); a missing bridge makes the helper

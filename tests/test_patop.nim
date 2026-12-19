@@ -6,7 +6,7 @@ when not defined(features.vancode.registerVm):
   import ../src/vancode/interpreter/[ast, codegen, chunk, value, vm, sym, policy]
   import ../src/vancode/interpreter/stdlib/syslib
   import ../src/vancode/interpreter/stdlib/utils
-  when defined(vancodeJitNim):
+  when defined(features.vancode.jit):
     import ../src/vancode/interpreter/jit/jit as jitmod
 
   # Pattern/spread shape operations (`opcPatOp`): the `dynPatOp`
@@ -156,7 +156,7 @@ when not defined(features.vancode.registerVm):
       expect CatchableError:
         discard e2.runPatOp(popRootObj, newNil())
 
-  when defined(vancodeJitNim):
+  when defined(features.vancode.jit):
     suite "pattern op under JIT":
       test "hot loop with arrTail stays exact (bridge)":
         var lit = newTree(nkArray)

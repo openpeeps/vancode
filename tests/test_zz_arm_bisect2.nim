@@ -5,13 +5,13 @@ import unittest
 import std/strutils
 import dynasm
 
-when defined(vancodeJitNim):
+when defined(features.vancode.jit):
   import ../src/vancode/interpreter/value
   import ../src/vancode/interpreter/jit/jit_values
   import ../src/vancode/interpreter/jit/emit_nim
   import ../src/vancode/interpreter/jit/compiler_bridge
 
-when defined(vancodeJitNim):
+when defined(features.vancode.jit):
   type JitFn = proc(flatArgs: ptr int64, argc: int): int64 {.cdecl.}
 
   test "bisect t5slow OOB index takes slow path":

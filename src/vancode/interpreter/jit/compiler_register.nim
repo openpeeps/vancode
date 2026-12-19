@@ -23,8 +23,8 @@
 ## no native lowering) fails the whole proc to the interpreter,
 ## exactly like the stack compiler's bail-outs. Never emits wrong
 ## code: bail is always available. Host-defined opcodes compile
-## only when a `vmJitNimAllowCase` branch admits them and a
-## `vmJitNimEmitCase` branch emits them (see `jitRegAdmitted`).
+## only when a `jitAllow` branch admits them and a
+## `jitEmit` branch emits them (see `jitRegAdmitted`).
 import std/[tables, sysatomics, macros]
 import pkg/voodoo/extensibles
 import dynasm
@@ -77,10 +77,10 @@ proc resultKindOf(tp: Proc): SlotKind =
 proc jitRegAdmitted(oc: Opcode): bool =
   ## Allowlist for the register JIT frontend: core register opcodes
   ## plus host-defined ones admitted via
-  ## `extendCaseStmt "vmJitNimAllowCase"` (same anchor as the stack
+  ## `extendCaseStmt "jitAllow"` (same anchor as the stack
   ## frontend; in a register binary only this frontend is compiled,
   ## so the injected branches see register opcodes).
-  extendableCase "vmJitNimAllowCase":
+  extendableCase "jitAllow":
     case oc
     of opcRNoop, opcRLoadTrue, opcRLoadFalse, opcRLoadNil, opcRLoadJNil,
        opcRLoadPointer, opcRLoadProc, opcRLoadI,
@@ -296,9 +296,9 @@ proc analyzeLeaf(cc: CachedOps, seed: seq[SlotKind]): seq[seq[int]] =
 
 macro defineEmitRanges(def: untyped): untyped =
   ## Emit the emitter proc below twice: `emitRange` as written
-  ## (whole-proc anchor vmJitNimEmitCase) and `emitRangeTrace`, a
+  ## (whole-proc anchor jitEmit) and `emitRangeTrace`, a
   ## renamed copy with the anchor swapped to
-  ## vmJitNimTraceEmitCase (fragment compilation). The copy is
+  ## jitTrace (fragment compilation). The copy is
   ## made by round-tripping the parser AST through repr/
   ## parseExpr, so identifiers re-resolve as plain source in the
   ## new proc (host emit branches keep working in both). The
@@ -309,8 +309,8 @@ macro defineEmitRanges(def: untyped): untyped =
   proc walk(n: NimNode) =
     for i in 0 ..< n.len:
       let c = n[i]
-      if c.kind == nnkStrLit and c.strVal == "vmJitNimEmitCase":
-        n[i] = newLit("vmJitNimTraceEmitCase")
+      if c.kind == nnkStrLit and c.strVal == "jitEmit":
+        n[i] = newLit("jitTrace")
       elif c.kind == nnkIdent and c.strVal == "emitRange":
         n[i] = ident("emitRangeTrace")
       elif c.len > 0:
@@ -363,7 +363,7 @@ defineEmitRanges:
       if emitOffset == 0 and pc in labelFor:
         flushCache()
         ndefLabel(jit.a, labelFor[pc])
-      extendableCase "vmJitNimEmitCase":
+      extendableCase "jitEmit":
         case oc
         of opcRNoop:
           discard
@@ -665,7 +665,7 @@ defineEmitRanges:
             # bits back to tagged before the common refill. Anything
             # non-numeric at runtime falls back to jitDynOpSlow via
             # the 3-arg wrapper — bit-identical.
-            when defined(vancodeJitLog):
+            when defined(features.vancode.jitLog):
               stderr.writeLine "[jit-register] dynop float-add lane pc=", pc
             emitDynFloatLane(jit.a, 5'i32,
               cast[pointer](jitDynOpAddBridge), kindsPacked, pc, laneTag)
@@ -836,7 +836,7 @@ defineEmitRanges:
           let (inlOk, inlCached, inlEnd) =
             inlineEligible(vm, tp, theProc)
           if inlOk:
-            when defined(vancodeJitLog):
+            when defined(features.vancode.jitLog):
               stderr.writeLine "[jit-register] inlined ", tp.name,
                 " at pc=", pc
             # Leaf inlining: pop args into callee param slots in the
@@ -983,7 +983,7 @@ defineEmitRanges:
         else:
           flushCache()
           # No lowering for this opcode: host branches admitted
-          # via vmJitNimAllowCase extend this case and emit above;
+          # via jitAllow extend this case and emit above;
           # anything else bails to the interpreter.
           bail()
     if cachedSlot >= 0:
@@ -1010,26 +1010,26 @@ proc compileProcRegister*(vm: Vm, theProc: Proc,
   for pc in 0 ..< n:
     let oc = cached.opcodes[pc]
     if oc in unsupportedRegOps:
-      when defined(vancodeJitLog):
+      when defined(features.vancode.jitLog):
         stderr.writeLine "[jit-register] bail unsupported ", oc,
           " in ", theProc.name
       return nil
     if oc notin {opcRNoop} and not jitRegAdmitted(oc):
-      when defined(vancodeJitLog):
+      when defined(features.vancode.jitLog):
         stderr.writeLine "[jit-register] bail opcode not admitted ",
           oc, " in ", theProc.name
       return nil
     if oc == opcRCallD:
       let tp = resolveCallDirect(vm, theProc, cached, pc)
       if tp == nil:
-        when defined(vancodeJitLog):
+        when defined(features.vancode.jitLog):
           stderr.writeLine "[jit-register] bail unresolved call ",
             cached.arg2[pc].int, " in ", theProc.name
         return nil
       callTps[pc] = tp
     if oc in {opcRJump, opcRJumpBack, opcRJumpIfTrue, opcRJumpIfFalse} and
        (cached.jumpTargets[pc] < 0 or cached.jumpTargets[pc] >= n):
-      when defined(vancodeJitLog):
+      when defined(features.vancode.jitLog):
         stderr.writeLine "[jit-register] bail bad jump target in ",
           theProc.name
       return nil
@@ -1137,13 +1137,13 @@ proc compileProcRegister*(vm: Vm, theProc: Proc,
       skipReturnAt, 0, n)
 
   except RegBail as e:
-    when defined(vancodeJitLog):
+    when defined(features.vancode.jitLog):
       stderr.writeLine "[jit-register] bail ", e.msg, " in ",
         theProc.name
     jit.a.execBuf.destroy()
     return nil
   except DynasmError:
-    when defined(vancodeJitLog):
+    when defined(features.vancode.jitLog):
       stderr.writeLine "[jit-register] proc compile failed: ",
         theProc.name
     jit.a.execBuf.destroy()
@@ -1158,7 +1158,7 @@ proc compileProcRegister*(vm: Vm, theProc: Proc,
   if codeBuf.length == 0:
     codeBuf.destroy()
     return nil
-  when defined(vancodeJitLog):
+  when defined(features.vancode.jitLog):
     stderr.writeLine "[jit-register] compiled ", theProc.name,
       " frameSize=", frameSize, " instrs=", n
   result = publishRegisterCode(theProc, codeBuf, allocFrameSize, vm, isMain)
@@ -1487,12 +1487,12 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
       npushI(jit.a, ep)
       nreturnVal(jit.a)
   except RegBail as e:
-    when defined(vancodeJitLog):
+    when defined(features.vancode.jitLog):
       stderr.writeLine "[jit-register] fragment bail ", e.msg
     jit.a.execBuf.destroy()
     return nil
   except DynasmError:
-    when defined(vancodeJitLog):
+    when defined(features.vancode.jitLog):
       stderr.writeLine "[jit-register] fragment compile failed"
     jit.a.execBuf.destroy()
     return nil

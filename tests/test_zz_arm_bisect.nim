@@ -6,10 +6,10 @@ import unittest
 import std/strutils
 import dynasm
 
-when defined(vancodeJitNim):
+when defined(features.vancode.jit):
   import ../src/vancode/interpreter/jit/emit_nim
 
-when defined(vancodeJitNim):
+when defined(features.vancode.jit):
   type JitFn = proc(flatArgs: ptr int64, argc: int): int64 {.cdecl.}
 
   proc mark(s: string) =

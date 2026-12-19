@@ -126,7 +126,7 @@ type
       # avoid name collisions when generating code for things like loops and if statements
     policy*: CompilationPolicy
       ## Compilation policy controlling which features are allowed
-    when defined(vancodeGradualTypes):
+    when defined(features.vancode.gradualTypes):
       strictTypes*: bool = true
       ## Gradual typing switch (mixed builds only). When false, the
       ## type checker degrades: unknown names resolve to `any` and
@@ -186,11 +186,11 @@ proc error*(node: Node, msg: string) =
 
 template checkTypes*(gen: CodeGen): bool =
   ## Gradual-typing gate: true when static type errors must raise.
-  ## In mixed builds (`-d:vancodeGradualTypes`) this reads the
+  ## In mixed builds (`-d:features.vancode.gradualTypes`) this reads the
   ## per-generator `strictTypes` switch; in typed-only builds the
   ## field doesn't exist and this folds to constant `true`, so
   ## other languages pay nothing for the untyped path.
-  when defined(vancodeGradualTypes):
+  when defined(features.vancode.gradualTypes):
     gen.strictTypes
   else:
     true
@@ -199,7 +199,7 @@ template normName*(gen: CodeGen, s: string): string =
   ## Canonical symbol-name form: tim-like languages are case-insensitive
   ## (first letter kept, rest lowered); case-sensitive frontends (JS)
   ## keep the spelling. Folds to today's expression in typed-only builds.
-  when defined(vancodeGradualTypes):
+  when defined(features.vancode.gradualTypes):
     if gen.caseSensitive: s
     else: lowerName(s)
   else:
@@ -207,7 +207,7 @@ template normName*(gen: CodeGen, s: string): string =
 
 template normLower*(gen: CodeGen, s: string): string =
   ## Fully-lowered variant of `normName` (for forward-declaration keys).
-  when defined(vancodeGradualTypes):
+  when defined(features.vancode.gradualTypes):
     if gen.caseSensitive: s
     else: s.toLowerAscii()
   else:
@@ -216,7 +216,7 @@ template normLower*(gen: CodeGen, s: string): string =
 template sensitive*(gen: CodeGen): bool =
   ## True when symbol names keep their spelling (case-sensitive
   ## frontend). Folds to constant `false` in typed-only builds.
-  when defined(vancodeGradualTypes):
+  when defined(features.vancode.gradualTypes):
     gen.caseSensitive
   else:
     false
@@ -266,7 +266,7 @@ proc initCodeGen*(script: Script, module: Module, chunk: Chunk,
   if manager != nil:
     result.resolver = manager.resolver
 
-when defined(vancodeGradualTypes):
+when defined(features.vancode.gradualTypes):
   proc withStrictTypes*(gen: CodeGen, v: bool): CodeGen {.discardable, inline.} =
     ## Chainable opt-out for untyped languages:
     ## `initCodeGen(...).withStrictTypes(false)`.
@@ -292,7 +292,7 @@ proc clone(gen: CodeGen, kind: GenKind): CodeGen =
     triggerFromPath: gen.triggerFromPath,
     allowExprResult: gen.allowExprResult,
     kind: kind)
-  when defined(vancodeGradualTypes):
+  when defined(features.vancode.gradualTypes):
     result.strictTypes = gen.strictTypes
     result.caseSensitive = gen.caseSensitive
 
@@ -694,7 +694,7 @@ proc funcLookup(gen: CodeGen, id: string): Sym =
   if result == nil and id in gen.module.functions:
     return gen.module.functions[id]
 
-when defined(vancodeGradualTypes):
+when defined(features.vancode.gradualTypes):
   proc lookupValueFirst*(gen: CodeGen, name: Node): Sym =
     ## Gradual-mode value-position lookup: a param/var/proc binding
     ## shadows a same-named type (JS has no types, so d3's `object`
@@ -1473,7 +1473,7 @@ proc infix*(node: Node): Sym {.codegen.} =
         result = bTy
       return result
     var opKey = node[0].ident
-    when defined(vancodeGradualTypes):
+    when defined(features.vancode.gradualTypes):
       if gen.sensitive:
         # JS-like frontends keep raw spellings (`^`, `**`, `&`, ...)
         # in the AST for faithful emission; validate them as their
@@ -1534,7 +1534,7 @@ proc infix*(node: Node): Sym {.codegen.} =
       # string operators
       case opKey
       of "&":
-        when defined(vancodeGradualTypes):
+        when defined(features.vancode.gradualTypes):
           if gen.sensitive:
             # JS-like frontends: `&` is bitwise, not concat
             noBuiltin = true
@@ -1599,7 +1599,7 @@ proc infix*(node: Node): Sym {.codegen.} =
               sym = gen.module.sym"any"
           else:
             receiver.error(ErrUndefinedReference % $receiver)
-        when defined(vancodeGradualTypes):
+        when defined(features.vancode.gradualTypes):
           if not gen.checkTypes and sym != nil and sym.kind == skType and
              sym.tyKind != ttyAny:
             # gradual mode: assigning to a shadowed value targets the
@@ -3025,7 +3025,7 @@ proc collectParams*(formalParams: Node,
           continue
         name.error(ErrInvalidSymName % name.render)
       var pname = name
-      when defined(vancodeGradualTypes):
+      when defined(features.vancode.gradualTypes):
         if pname.kind == nkPostfix and pname.len > 1 and
            pname[0].kind == nkIdent and pname[0].ident == "..." and
            pname[1].kind == nkIdent:
@@ -3140,7 +3140,7 @@ proc genProc*(node: Node, isInstantiation = false): Sym {.codegen.} =
           if gen.kind == gkToplevel: nil
           else: gen.ctxAllocator
       )
-    when defined(vancodeGradualTypes):
+    when defined(features.vancode.gradualTypes):
       procGen.strictTypes = gen.strictTypes
       procGen.caseSensitive = gen.caseSensitive
     let theProc = gen.script.procs[fwdSym.procId]
@@ -3155,7 +3155,7 @@ proc genProc*(node: Node, isInstantiation = false): Sym {.codegen.} =
         else: skLet
       let param = procGen.declareVar(pname, varType, ty)
       param.varSet = true
-    when defined(vancodeGradualTypes):
+    when defined(features.vancode.gradualTypes):
       if procGen.sensitive:
         # JS-like frontends: every function has an `arguments`
         # binding (`any`, so `arguments.length` / `arguments[i]`
@@ -3202,7 +3202,7 @@ proc genProc*(node: Node, isInstantiation = false): Sym {.codegen.} =
           if gen.kind == gkToplevel: nil
           else: gen.ctxAllocator
       )
-    when defined(vancodeGradualTypes):
+    when defined(features.vancode.gradualTypes):
       procGen.strictTypes = gen.strictTypes
       procGen.caseSensitive = gen.caseSensitive
     theProc.chunk = chunk
@@ -3216,7 +3216,7 @@ proc genProc*(node: Node, isInstantiation = false): Sym {.codegen.} =
         else: skLet
       let param = procGen.declareVar(pname, varType, ty)
       param.varSet = true
-    when defined(vancodeGradualTypes):
+    when defined(features.vancode.gradualTypes):
       if procGen.sensitive:
         # JS-like frontends: every function has an `arguments` binding
         let argsIdent = newIdent("arguments")
@@ -3440,7 +3440,7 @@ proc genExpr*(node: Node, varUnwrap = true): Sym {.codegen.} =
       result = gen.pushConst(node)
     of nkIdent:                     # variables
       var symNode = gen.lookup(node)
-      when defined(vancodeGradualTypes):
+      when defined(features.vancode.gradualTypes):
         if not gen.checkTypes and symNode != nil and symNode.kind == skType and
            symNode.tyKind != ttyAny:
           # gradual mode: a value binding shadows a same-named type.
@@ -4474,7 +4474,7 @@ proc genCoroutineDecl*(node: Node, isInstantiation = false): Sym {.codegen.} =
         if gen.kind == gkToplevel: nil
         else: gen.ctxAllocator
     )
-    when defined(vancodeGradualTypes):
+    when defined(features.vancode.gradualTypes):
       coroGen.strictTypes = gen.strictTypes
       coroGen.caseSensitive = gen.caseSensitive
     theProc.chunk = chunk
@@ -4492,7 +4492,7 @@ proc genCoroutineDecl*(node: Node, isInstantiation = false): Sym {.codegen.} =
       var varType = if isMut: skVar else: skLet
       let param = coroGen.declareVar(pname, varType, ty)
       param.varSet = true
-    when defined(vancodeGradualTypes):
+    when defined(features.vancode.gradualTypes):
       if coroGen.sensitive:
         # JS-like frontends: every function has an `arguments` binding
         let argsIdent = newIdent("arguments")
@@ -4730,7 +4730,7 @@ proc genImport*(node: Node) {.codegen.} =
       moduleGen.stdlibLoader = gen.stdlibLoader
       moduleGen.parserCallback = gen.parserCallback
       moduleGen.policy = gen.policy
-      when defined(vancodeGradualTypes):
+      when defined(features.vancode.gradualTypes):
         moduleGen.strictTypes = gen.strictTypes
         moduleGen.caseSensitive = gen.caseSensitive
       

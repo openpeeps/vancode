@@ -6,7 +6,7 @@ when not defined(features.vancode.registerVm):
   import ../src/vancode/interpreter/[ast, codegen, chunk, value, vm, sym, policy]
   import ../src/vancode/interpreter/stdlib/syslib
   import ../src/vancode/interpreter/stdlib/utils
-  when defined(vancodeJitNim):
+  when defined(features.vancode.jit):
     import ../src/vancode/interpreter/jit/jit as jitmod
 
   # Dynamic property stores (`opcSetDyn`): the `dynSetProp` matrix is

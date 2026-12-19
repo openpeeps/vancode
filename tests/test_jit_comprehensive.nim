@@ -3,7 +3,7 @@ import std/[options, tables]
 import ../src/vancode/interpreter/[ast, codegen, chunk, value, vm, sym]
 import ../src/vancode/interpreter/stdlib/syslib
 import ../src/vancode/interpreter/stdlib/utils
-when defined(vancodeJitNim):
+when defined(features.vancode.jit):
   import ../src/vancode/interpreter/jit/jit as jitmod
   when not defined(features.vancode.registerVm):
     import ../src/vancode/interpreter/jit/compiler_nim as cnim
@@ -54,7 +54,7 @@ when defined(features.vancode.registerVm):
 else:
   suite "jit: compileProc gating (nim path)":
     test "compileProc returns nil for foreign proc / nil chunk":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         let vm = newVm()
         var ch = newChunk("x")
         let s = newScript(ch)
@@ -67,7 +67,7 @@ else:
         skip()
 
     test "compileProc returns nil for empty chunk":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         var ch = newChunk("empty")
         let s = newScript(ch)
         var empty = newChunk("empty")
@@ -84,7 +84,7 @@ else:
         skip()
 
     test "compileProc supports opcode PushS (string constant)":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         var main = newChunk("jit")
         let s = newScript(main)
         var pc = newChunk("jit")
@@ -102,7 +102,7 @@ else:
         skip()
 
     test "compileProc returns nil for unsupported ConstrObj":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         var main = newChunk("jit")
         let s = newScript(main)
         var pc = newChunk("jit")
@@ -116,7 +116,7 @@ else:
         skip()
 
     test "compileProc succeeds for simple PushI ReturnVal":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         var main = newChunk("jit")
         let s = newScript(main)
         var pc = newChunk("jit")
@@ -134,7 +134,7 @@ else:
         skip()
 
     test "compileProc with locals PushL/PopL IncL DecL":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         var main = newChunk("jit")
         let s = newScript(main)
         var pc = newChunk("jit")
@@ -157,7 +157,7 @@ else:
         skip()
 
     test "compileProc with jumps (conditional) succeeds":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         var main = newChunk("jit")
         let s = newScript(main)
         var pc = newChunk("jit")
@@ -196,7 +196,7 @@ else:
         skip()
 
     test "compileProc with CallD unsupported except self recursion? Actually CallD is whitelisted now":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         var main = newChunk("jit")
         let s = newScript(main)
         s.mainChunk.file = "jit"
@@ -222,7 +222,7 @@ else:
 
   suite "jit: VM fast paths":
     test "p.jitForeign closure fast path via interpret (CallD)":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         var ch = newChunk("jit_fast")
         let s = newScript(ch)
         s.mainChunk.file = "jit_fast"
@@ -243,7 +243,7 @@ else:
         skip()
 
     test "jitCodePtr atomic fast path (async JIT) via CallD":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         var ch = newChunk("jit_async")
         let s = newScript(ch)
         s.mainChunk.file = "jit_async"
@@ -265,7 +265,7 @@ else:
         skip()
 
     test "jitForeign with bool return type":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         var ch = newChunk("jit_bool")
         let s = newScript(ch)
         s.mainChunk.file = "jit_bool"
@@ -290,7 +290,7 @@ else:
         skip()
 
     test "jit self recursion executes patched countdown":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         # Hand-built countdown(n) = if n==0: 0 else: countdown(n-1).
         # Exercises emitCallArgsNim + call_self hole patching + native
         # recursion end to end (the fib fast path does not cover holes).
@@ -334,7 +334,7 @@ else:
         skip()
 
     test "jit inlines straight-line leaf calls":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         # callee addtwo(a, b) = a + b + 1 (6 ops, leaf); caller passes
         # (n, 10). A bridge call would yield 0 (callee never compiled),
         # so 16 proves inline expansion with remapped locals.
@@ -375,7 +375,7 @@ else:
 
   suite "jit: installJit & hot threshold integration":
     test "installJit sets hooks and compileTrace":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         let vm = newVm()
         vm.installJit()
         check vm.jit.getForeign != nil or vm.jit.setGlobalsPtr != nil or vm.jit.compileTrace != nil
@@ -385,7 +385,7 @@ else:
         skip()
 
     test "hot threshold triggers jit compilation via markHotProc (queueCompile)":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         var main = newChunk("hot_thresh")
         let s = newScript(main)
         s.mainChunk.file = "hot_thresh"
@@ -417,7 +417,7 @@ else:
         skip()
 
     test "pre-compiled via getForeign then interpret uses fast path":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         var main = newChunk("pre")
         let s = newScript(main)
         s.mainChunk.file = "pre"
@@ -431,7 +431,7 @@ else:
         vm.installJit()
         check vm.jit.compileTrace != nil
         # compile via jit path that uses compiler_nim directly
-        when defined(vancodeJitNim):
+        when defined(features.vancode.jit):
           let fn = cnim.compileProcNim(vm, p)
           check fn != nil
           p.jitForeign = fn
@@ -441,7 +441,7 @@ else:
         skip()
 
     test "crash repro – compile+call in same interpret after threshold":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         var main = newChunk("crash")
         let s = newScript(main)
         s.mainChunk.file = "crash"
@@ -462,7 +462,7 @@ else:
         skip()
 
     test "jit with string return (jitReturnString)":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         # This tests that initCompiler proc sets jitReturnString for string returns, and that JIT closure handles it
         # String constants compile via the PushS bridge: the native slot is
         # tagged and the closure unroots it back to the string Value.
@@ -505,7 +505,7 @@ else:
       # run via VM with hot enabled – should not crash even without JIT
       let prefs = VMPreferences(enableHotCodeDetection:true, hotProcThreshold:100, hotLoopThreshold:50)
       let vm = newVirtualMachine(prefs)
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         vm.installJit()
       var call = newChunk("loop")
       call.file = "loop"
@@ -514,7 +514,7 @@ else:
       check res.intVal == 100
 
     test "jit compilation respects MaxLocal tracking":
-      when defined(vancodeJitNim):
+      when defined(features.vancode.jit):
         var ch = newChunk("maxlocal")
         let s = newScript(ch)
         s.mainChunk.file = "maxlocal"
