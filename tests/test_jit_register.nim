@@ -742,6 +742,129 @@ else:
           ranNative = true
       check ranNative
 
+    test "indirect call through proc value compiles (CallI)":
+      let e = newEnv()
+      var capIs: seq[int64] = @[]
+      e.script.addProc(e.module, "capI", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = capIs.add(a[0].intVal))
+      var capIId = -1
+      for i, p in e.script.procs:
+        if p.name.toLowerAscii == "capi": capIId = i
+      check capIId >= 0
+      # inc1(x) = x + 1 as a hand-emitted native proc.
+      var incCh = newChunk("regjit")
+      incCh.emit(opcRLoadI); incCh.emit(1'u16); incCh.emit(1'i64)
+      incCh.emit(opcRAddI); incCh.emit(0'u16); incCh.emit(0'u16)
+      incCh.emit(1'u16)
+      incCh.emit(opcRReturnVal); incCh.emit(0'u16)
+      let inc1 = Proc(name: "inc1", kind: pkNative, chunk: incCh,
+        paramCount: 1, hasResult: true)
+      inc1.procId = e.script.procs.len
+      e.script.procs.add(inc1)
+      # apply2(f, x) = f(x) + f(x) via CallI on the proc-value param.
+      # R0=f, R1=x; arg block at R2, results R4/R5, sum R6.
+      var appCh = newChunk("regjit")
+      appCh.emit(opcRMove); appCh.emit(2'u16); appCh.emit(1'u16)
+      appCh.emit(opcRCallI); appCh.emit(4'u16); appCh.emit(0'u16)
+      appCh.emit(2'u16); appCh.emit(1'u8)
+      appCh.emit(opcRMove); appCh.emit(2'u16); appCh.emit(1'u16)
+      appCh.emit(opcRCallI); appCh.emit(5'u16); appCh.emit(0'u16)
+      appCh.emit(2'u16); appCh.emit(1'u8)
+      appCh.emit(opcRAddI); appCh.emit(6'u16); appCh.emit(4'u16)
+      appCh.emit(5'u16)
+      appCh.emit(opcRReturnVal); appCh.emit(6'u16)
+      let apply2 = Proc(name: "apply2", kind: pkNative, chunk: appCh,
+        paramCount: 2, hasResult: true)
+      apply2.procId = e.script.procs.len
+      e.script.procs.add(apply2)
+      var main = e.chunk
+      for _ in 0 ..< 2:
+        # R1 = inc1 proc value, R2 = 41; apply2(R1=f, R2=x) -> R0.
+        main.emit(opcRLoadProc); main.emit(1'u16)
+        main.emit(main.getString("regjit"))
+        main.emit(inc1.procId.uint16)
+        main.emit(opcRLoadI); main.emit(2'u16); main.emit(41'i64)
+        main.emit(opcRCallD); main.emit(0'u16); main.emit(1'u16)
+        main.emit(2'u8)
+        main.emit(main.getString("regjit"))
+        main.emit(apply2.procId.uint16)
+        # capI(R0) with arg block at R1.
+        main.emit(opcRMove); main.emit(1'u16); main.emit(0'u16)
+        main.emit(opcRCallD); main.emit(2'u16); main.emit(1'u16)
+        main.emit(1'u8)
+        main.emit(main.getString("regjit"))
+        main.emit(capIId.uint16)
+      main.emit(opcRHalt); main.emit(1'u16)
+      let prefs = VMPreferences(enableHotCodeDetection: true,
+        hotProcThreshold: 2)
+      let machine = newVirtualMachine(prefs)
+      machine.installJit()
+      machine.prewarmScriptOps(e.script)
+      discard machine.interpret(e.script, main)
+      check capIs == @[84'i64, 84'i64]
+      check apply2.jitForeign != nil
+
+    test "hot loop with indirect call fragments (CallI in body)":
+      let e = newEnv()
+      var capIs: seq[int64] = @[]
+      e.script.addProc(e.module, "capI", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = capIs.add(a[0].intVal))
+      var capIId = -1
+      for i, p in e.script.procs:
+        if p.name.toLowerAscii == "capi": capIId = i
+      check capIId >= 0
+      var incCh = newChunk("regjit")
+      incCh.emit(opcRLoadI); incCh.emit(1'u16); incCh.emit(1'i64)
+      incCh.emit(opcRAddI); incCh.emit(0'u16); incCh.emit(0'u16)
+      incCh.emit(1'u16)
+      incCh.emit(opcRReturnVal); incCh.emit(0'u16)
+      let inc1 = Proc(name: "inc1", kind: pkNative, chunk: incCh,
+        paramCount: 1, hasResult: true)
+      inc1.procId = e.script.procs.len
+      e.script.procs.add(inc1)
+      # Main chunk hot loop: sum += f(i) for i in 0..<100 via CallI,
+      # f = inc1 loaded into R0 before the loop. Slots: R0=f, R1=i,
+      # R2=arg, R3=tmp, R4=cond, R5=sum, R6=100.
+      var main = e.chunk
+      main.emit(opcRLoadProc); main.emit(0'u16)
+      main.emit(main.getString("regjit"))
+      main.emit(inc1.procId.uint16)
+      main.emit(opcRLoadI); main.emit(1'u16); main.emit(0'i64)
+      main.emit(opcRLoadI); main.emit(5'u16); main.emit(0'i64)
+      main.emit(opcRLoadI); main.emit(6'u16); main.emit(100'i64)
+      let loopTop = main.code.len
+      main.emit(opcRLessI); main.emit(4'u16); main.emit(1'u16)
+      main.emit(6'u16)
+      main.emit(opcRJumpIfFalse); main.emit(4'u16)
+      let exitHole = main.emitHole(2)
+      main.emit(opcRMove); main.emit(2'u16); main.emit(1'u16)
+      main.emit(opcRCallI); main.emit(3'u16); main.emit(0'u16)
+      main.emit(2'u16); main.emit(1'u8)
+      main.emit(opcRAddI); main.emit(5'u16); main.emit(5'u16)
+      main.emit(3'u16)
+      main.emit(opcRInc); main.emit(1'u16)
+      main.emit(opcRJumpBack)
+      main.emit(uint16(main.code.len - loopTop - 1))
+      main.fillHole(exitHole, uint16(main.code.len - exitHole + 1))
+      main.emit(opcRMove); main.emit(1'u16); main.emit(5'u16)
+      main.emit(opcRCallD); main.emit(2'u16); main.emit(1'u16)
+      main.emit(1'u8)
+      main.emit(main.getString("regjit"))
+      main.emit(capIId.uint16)
+      main.emit(opcRHalt); main.emit(1'u16)
+      let prefs = VMPreferences(enableHotCodeDetection: true,
+        hotProcThreshold: 100000, hotLoopThreshold: 50)
+      let machine = newVirtualMachine(prefs)
+      machine.installJit()
+      machine.prewarmScriptOps(e.script)
+      discard machine.interpret(e.script, main)
+      check capIs == @[5050'i64]
+      var ranNative = false
+      for frag in machine.loopFragments.values:
+        if frag.fn != nil and not frag.failed:
+          ranNative = true
+      check ranNative
+
     test "compileProc API compiles directly":
       let e = newEnv()
       var caps: seq[int64] = @[]

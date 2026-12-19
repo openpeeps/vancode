@@ -1609,7 +1609,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
             elif t < recTop or t >= q:
               fit = false
               break
-          of opcRCallI, opcRReturnVal, opcRReturnVoid, opcRHalt,
+          of opcRReturnVal, opcRReturnVoid, opcRHalt,
              opcRTryBegin, opcRThrow, opcRCoroYield, opcRCoroResume,
              opcRCreateCoro, opcRImportModule:
             fit = false

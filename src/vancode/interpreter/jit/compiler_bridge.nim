@@ -4371,6 +4371,55 @@ proc jitCallProcBridgeFlatProc*(theProcPtr: pointer, flatArgs: ptr int64, argc: 
   return jitPackResult(callResult,
     theProc.jitReturnString or theProc.jitReturnRef)
 
+proc jitCallIndirectFlat*(scriptPtr: pointer, flatArgs: ptr int64,
+    argc: int32, argTypes: ptr int32): int64 {.cdecl, exportc.} =
+  ## Indirect-call bridge for `opcRCallI`: flatArgs[0] is the callee
+  ## proc-value slot (tagged), flatArgs[1..^1] the arguments; argc
+  ## counts both. Resolution mirrors the register VM's CallI arm
+  ## (caller main chunk, caller submodule scripts, VM imports,
+  ## chunk-file scan, caller-by-id fallback), then delegates to
+  ## `jitCallProcBridgeFlatProc` with shifted pointers so compiled,
+  ## foreign, and interpreted callees behave bit-identically to a
+  ## direct call. Resolution failure (non-proc callee or unknown
+  ## target — a program error the interpreter raises on) sets
+  ## methodBailFlag so the publisher closure reinterprets the whole
+  ## proc exactly; effects before the failing call may repeat on
+  ## that error path only (same accepted risk as the D2d bail).
+  let arr = cast[ptr UncheckedArray[int64]](flatArgs)
+  let (val, ok) = jitTryUnroot(arr[0])
+  if not ok or val == nil or val.typeId != tyProc:
+    methodBailFlag = true
+    return jitRootValue(nil)
+  let pref = val.procVal
+  let pId = pref.procId
+  let pScript = pref.procScript
+  let caller = cast[Script](scriptPtr)
+  var target: Script = nil
+  if caller != nil and caller.mainChunk != nil and
+     pScript == caller.mainChunk.file:
+    target = caller
+  elif caller != nil and pScript in caller.scripts:
+    target = caller.scripts[pScript]
+  elif jitGlobalVm != nil and pScript in jitGlobalVm.importedModules:
+    target = jitGlobalVm.importedModules[pScript]
+  elif jitGlobalVm != nil:
+    for _, s in jitGlobalVm.importedModules:
+      if pId >= 0 and pId < s.procs.len and s.procs[pId].chunk != nil and
+         s.procs[pId].chunk.file == pScript:
+        target = s
+        break
+  if target == nil and caller != nil and
+     pId >= 0 and pId < caller.procs.len:
+    target = caller
+  if target == nil or pId < 0 or pId >= target.procs.len:
+    methodBailFlag = true
+    return jitRootValue(nil)
+  let tp = target.procs[pId]
+  let tys = cast[ptr UncheckedArray[int32]](argTypes)
+  result = jitCallProcBridgeFlatProc(cast[pointer](tp),
+    cast[ptr int64](addr arr[1]), argc - 1,
+    cast[ptr int32](addr tys[1]))
+
 proc callNeedsNormalize*(want: openArray[int32],
     have: openArray[int32]): bool =
   ## Compile-time form of `normalizeProcArgs`' verdict below (C1): the

@@ -43,7 +43,7 @@ const
   kBottom = -1
     ## Dataflow code for "no predecessor has reached this slot yet".
 
-  unsupportedRegOps* = {opcRCallI, opcRTryBegin, opcRTryEnd,
+  unsupportedRegOps* = {opcRTryBegin, opcRTryEnd,
     opcRThrow, opcRCatchValue, opcRImportModule, opcRCreateCoro,
     opcRCoroResume, opcRCoroYield}
     ## Core register opcodes with no native lowering yet: presence
@@ -93,7 +93,7 @@ proc jitRegAdmitted(oc: Opcode): bool =
        opcRGetDyn, opcRSetDyn,
        opcRDynOp, opcRPatOp, opcRConstrArray, opcRConstrObj,
        opcRJump, opcRJumpIfTrue, opcRJumpIfFalse, opcRJumpBack,
-       opcRCallD, opcRReturnVal, opcRReturnVoid, opcRHalt:
+       opcRCallD, opcRCallI, opcRReturnVal, opcRReturnVoid, opcRHalt:
       result = true
     else:
       result = false
@@ -295,7 +295,8 @@ proc analyzeLeaf(cc: CachedOps, seed: seq[SlotKind]): seq[seq[int]] =
     transferKinds(cc.opcodes[pc], cc, pc, st, nil)
 
 proc emitRange(vm: Vm, jit: var NimJit, theProc: Proc, isMain: bool,
-    cached: CachedOps, chunk: Chunk, inStates: seq[seq[int]],
+    cached: CachedOps, chunk: Chunk, ownerScript: Script,
+    inStates: seq[seq[int]],
     callTps: seq[Proc], labelFor: Table[int, int],
     frameSize: int, inlineBase: int, emitOffset: int, laneTag: string,
     selfHoles: var seq[int], skipReturnAt: var int,
@@ -765,6 +766,28 @@ proc emitRange(vm: Vm, jit: var NimJit, theProc: Proc, isMain: bool,
               njumpFwdT(jit.a, lbl3, cast[pointer](jitJumpCond),
                         ck.kindToTypeId)
           ndiscard(jit.a, 1)
+      of opcRCallI:
+        flushCache()
+        # Indirect call: callee proc-value slot leads the flat arg
+        # array (bridge unroots and resolves it at runtime, then
+        # delegates to the flat-call bridge). Result kind is
+        # Unknown (transferKinds else-branch); the bridge packs
+        # per the resolved callee's return flags like CallD.
+        let calleeReg = cached.regA(pc)
+        let argBaseI = cached.arg2[pc].int
+        let argcI = cached.arg3[pc].int
+        var argKindsI = newSeq[int32](argcI + 1)
+        argKindsI[0] = kindOf(pc, calleeReg).kindToTypeId
+        pushReg(calleeReg)
+        for i in 0 ..< argcI:
+          pushReg(argBaseI + i)
+          argKindsI[i + 1] = kindOf(pc, argBaseI + i).kindToTypeId
+        emitCallArgsNim(jit.a, argcI + 1)
+        ncallInvokeTyped(jit.a, argcI + 1, 0,
+          cast[pointer](jitCallIndirectFlat),
+          jitImmortalTypes(argKindsI), cast[pointer](ownerScript))
+        ncallFinish(jit.a, jitCallDropBytes(argcI + 1))
+        refillCache(cached.regDst(pc))
       of opcRCallD:
         flushCache()
         let tp = callTps[pc]
@@ -797,7 +820,7 @@ proc emitRange(vm: Vm, jit: var NimJit, theProc: Proc, isMain: bool,
             seedKinds.add(kindAt(inStates[pc], argBase + i))
           let inlStates = analyzeLeaf(inlCached, seedKinds)
           emitRange(vm, jit, theProc, false, inlCached, tp.chunk,
-            inlStates, newSeq[Proc](inlCached.opcodes.len),
+            ownerScript, inlStates, newSeq[Proc](inlCached.opcodes.len),
             labelFor, frameSize, inlineBase, inlineBase, "i" & $pc,
             selfHoles,
             skipReturnAt, 0, inlEnd - 1)
@@ -1061,8 +1084,20 @@ proc compileProcRegister*(vm: Vm, theProc: Proc,
         if tgt >= 0 and tgt notin labelFor:
           labelFor[tgt] = nextLabel
           inc nextLabel
+    var ownerScript: Script = nil
+    for _, s in vm.importedModules:
+      if s.mainProc == theProc:
+        ownerScript = s
+        break
+      for p in s.procs:
+        if p == theProc:
+          ownerScript = s
+          break
+      if ownerScript != nil:
+        break
     nprologue(jit.a)
-    emitRange(vm, jit, theProc, isMain, cached, chunk, inStates,
+    emitRange(vm, jit, theProc, isMain, cached, chunk, ownerScript,
+      inStates,
       callTps, labelFor, allocFrameSize, origFrameSize, 0, "", selfHoles,
       skipReturnAt, 0, n)
 
@@ -1283,7 +1318,7 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
   for pc in frag.topPc .. frag.backPc:
     let oc = cached.opcodes[pc]
     if oc in unsupportedRegOps or
-       oc in {opcRCallI, opcRReturnVal, opcRReturnVoid, opcRHalt}:
+       oc in {opcRReturnVal, opcRReturnVoid, opcRHalt}:
       return nil
     if not jitRegAdmitted(oc): return nil
     if oc == opcRJump:
@@ -1702,6 +1737,23 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
                   (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8) or
                   (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 16), pc)
           refillCache(cached.regDst(pc))
+        of opcRCallI:
+          flushCache()
+          let calleeRegF = cached.regA(pc)
+          let argBaseF = cached.arg2[pc].int
+          let argcF = cached.arg3[pc].int
+          var argKindsF = newSeq[int32](argcF + 1)
+          argKindsF[0] = kindOf(pc, calleeRegF).kindToTypeId
+          pushReg(calleeRegF)
+          for i in 0 ..< argcF:
+            pushReg(argBaseF + i)
+            argKindsF[i + 1] = kindOf(pc, argBaseF + i).kindToTypeId
+          emitCallArgsNim(jit.a, argcF + 1)
+          ncallInvokeTyped(jit.a, argcF + 1, 0,
+            cast[pointer](jitCallIndirectFlat),
+            jitImmortalTypes(argKindsF), cast[pointer](script))
+          ncallFinish(jit.a, jitCallDropBytes(argcF + 1))
+          refillCache(cached.regDst(pc))
         of opcRCallD:
           flushCache()
           let tp = callTps[pc]
@@ -1731,7 +1783,7 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
             for i in 0 ..< argc:
               seedKinds.add(kindAt(inStates[pc], argBase + i))
             let inlStates = analyzeLeaf(inlCached, seedKinds)
-            emitRange(vm, jit, nil, false, inlCached, tp.chunk,
+            emitRange(vm, jit, nil, false, inlCached, tp.chunk, nil,
               inlStates, newSeq[Proc](inlCached.opcodes.len),
               labelFor, allocFrameSize, frameSize, frameSize,
               "i" & $pc, inlHoles, inlSkipReturn, 0, inlEnd - 1)
