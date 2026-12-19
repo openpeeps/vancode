@@ -422,6 +422,95 @@ else:
       check pJNil.jitForeign != nil and pProc.jitForeign != nil and
         pPtr.jitForeign != nil
 
+    test "tail-recursive proc compiles to a loop (deep)":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+      let formal = mkFormal("int", [("n", "int"), ("acc", "int")])
+      let body = newTree(nkBlock,
+        newTree(nkIf,
+          newTree(nkInfix, newIdent("=="), newIdent("n"), newIntLit(0)),
+          newTree(nkBlock, newTree(nkReturn, newIdent("acc"))),
+          newTree(nkBlock, newTree(nkReturn,
+            newTree(nkCall, newIdent("count"),
+              newTree(nkInfix, newIdent("-"), newIdent("n"), newIntLit(1)),
+              newTree(nkInfix, newIdent("+"), newIdent("acc"),
+                newIntLit(1)))))))
+      let prog: seq[Node] = @[
+        mkProcNode("count", "int", formal, body),
+        capCall("cap", newTree(nkCall, newIdent("count"),
+          newIntLit(100000), newIntLit(0))),
+        capCall("cap", newTree(nkCall, newIdent("count"),
+          newIntLit(5), newIntLit(0)))]
+      discard e.runJit(prog)
+      check caps == @[100000'i64, 5'i64]
+      check findJitForeign(e.script, "count")
+
+    test "dynop lanes compile (int, float, string-add)":
+      let e = newEnv()
+      var capIs: seq[int64] = @[]
+      var capFs: seq[float64] = @[]
+      var capSs: seq[string] = @[]
+      e.script.addProc(e.module, "capI", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = capIs.add(a[0].intVal))
+      e.script.addProc(e.module, "capF", @[paramDef("v", ttyFloat)], ttyVoid,
+        proc (a: StackView, c: int): Value = capFs.add(a[0].floatVal))
+      e.script.addProc(e.module, "capS", @[paramDef("v", ttyString)], ttyVoid,
+        proc (a: StackView, c: int): Value = capSs.add(strFlat(a[0])))
+      var capIId, capFId, capSId = -1
+      for i, p in e.script.procs:
+        if p.name.toLowerAscii == "capi": capIId = i
+        if p.name.toLowerAscii == "capf": capFId = i
+        if p.name.toLowerAscii == "caps": capSId = i
+      check capIId >= 0 and capFId >= 0 and capSId >= 0
+      proc mkDynProc(name: string, op: DynOpId,
+          isFloat: bool, isString: bool): Proc =
+        var ch = newChunk("regjit")
+        if isString:
+          ch.emit(opcRLoadS); ch.emit(0'u16); ch.emit(ch.getString("ab"))
+          ch.emit(opcRLoadS); ch.emit(1'u16); ch.emit(ch.getString("cd"))
+        elif isFloat:
+          ch.emit(opcRLoadF); ch.emit(0'u16); ch.emit(2.0'f64)
+          ch.emit(opcRLoadF); ch.emit(1'u16); ch.emit(3.0'f64)
+        else:
+          ch.emit(opcRLoadI); ch.emit(0'u16); ch.emit(6'i64)
+          ch.emit(opcRLoadI); ch.emit(1'u16); ch.emit(3'i64)
+        ch.emit(opcRDynOp); ch.emit(2'u16); ch.emit(0'u16); ch.emit(1'u16)
+        ch.emit(op.uint8)
+        ch.emit(opcRReturnVal); ch.emit(2'u16)
+        result = Proc(name: name, kind: pkNative, chunk: ch,
+          paramCount: 0, hasResult: true,
+          jitReturnFloat: isFloat, jitReturnString: isString)
+        result.procId = e.script.procs.len
+        e.script.procs.add(result)
+      let pAdd = mkDynProc("dynadd", dopAdd, false, false)
+      let pMul = mkDynProc("dynmul", dopMul, true, false)
+      let pCat = mkDynProc("dyncat", dopAdd, false, true)
+      var main = e.chunk
+      for _ in 0 ..< 2:
+        for (callee, capId) in [(pAdd, capIId), (pMul, capFId),
+                                (pCat, capSId)]:
+          main.emit(opcRCallD); main.emit(0'u16); main.emit(1'u16)
+          main.emit(0'u8)
+          main.emit(main.getString("regjit"))
+          main.emit(callee.procId.uint16)
+          main.emit(opcRCallD); main.emit(1'u16); main.emit(0'u16)
+          main.emit(1'u8)
+          main.emit(main.getString("regjit")); main.emit(capId.uint16)
+      main.emit(opcRHalt); main.emit(1'u16)
+      let prefs = VMPreferences(enableHotCodeDetection: true,
+        hotProcThreshold: 2)
+      let machine = newVirtualMachine(prefs)
+      machine.installJit()
+      machine.prewarmScriptOps(e.script)
+      discard machine.interpret(e.script, main)
+      check capIs == @[9'i64, 9'i64]
+      check capFs == @[6.0, 6.0]
+      check capSs == @["abcd", "abcd"]
+      check pAdd.jitForeign != nil and pMul.jitForeign != nil and
+        pCat.jitForeign != nil
+
     test "compileProc API compiles directly":
       let e = newEnv()
       var caps: seq[int64] = @[]

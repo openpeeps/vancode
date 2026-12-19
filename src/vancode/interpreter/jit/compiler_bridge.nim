@@ -448,6 +448,23 @@ proc emitDynIntLane*(a: var Assembler, isCmp, isNe: bool, procId: int32,
     ncallFinish(a, jitCallDropBytes(2))
     a.localLabel(doneLbl)
 
+proc dynIntLaneKindOk*(k: int32): bool {.inline.} =
+  ## Static-kind gate for the dynamic-int lanes (mirrors the bridge
+  ## bit-for-bit): raw slots count as int only with int/any kinds (a raw
+  ## bool/float/ref with its own kind goes slow); tagged slots are
+  ## validated at runtime (must be `tyInt`), so any static kind is fine
+  ## for them — the gate only licenses the raw case.
+  k == tyInt.int32 or k == tyAny.int32
+
+proc dynIntLaneOp*(op: int32): bool {.inline.} =
+  ## Binary dynops with a guarded int lane (`emitDynOpIntLane`):
+  ## add/eq/ne compare or add full int64s, bitwise/shift/mod compute
+  ## in int32 like JS ToInt32. Disjoint from the float-lane set
+  ## (sub/mul/div/lt/gt).
+  op in {dopAdd.int32, dopEq.int32, dopNe.int32, dopBitAnd.int32,
+    dopBitOr.int32, dopBitXor.int32, dopShl.int32, dopShr.int32,
+    dopUshr.int32, dopMod.int32}
+
 proc emitDynOpIntLane*(a: var Assembler, opId: int32, slowFn: pointer,
     kinds: int32, pc: int, pcTag = "") =
   ## Guarded int lane for binary `opcDynOp` ops (add, eq/ne, bitwise,

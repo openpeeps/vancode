@@ -345,9 +345,21 @@ proc compileProcRegister*(vm: Vm, theProc: Proc,
       raise newException(RegBail, "kind " & $kindOf(pc, slot) &
         " slot " & $slot & " pc " & $pc &
         " op " & $cached.opcodes[pc])
+  var selfHoles: seq[int] = @[]
   try:
     var labelFor = initTable[int, int]()
     var nextLabel = 0
+    var skipReturnAt = -1
+    # Reserve label 0 for the proc top when a self tail call will
+    # loop back to it (see the CallD tail conversion below).
+    for pc in 0 ..< n:
+      if cached.opcodes[pc] == opcRCallD and callTps[pc] == theProc and
+         not isMain and pc + 1 < n and
+         cached.opcodes[pc + 1] == opcRReturnVal and
+         cached.regDst(pc + 1) == cached.regDst(pc):
+        labelFor[0] = 0
+        nextLabel = 1
+        break
     for pc in 0 ..< n:
       let oc = cached.opcodes[pc]
       if oc in {opcRJump, opcRJumpBack, opcRJumpIfTrue, opcRJumpIfFalse}:
@@ -617,16 +629,48 @@ proc compileProcRegister*(vm: Vm, theProc: Proc,
           popReg(cached.regDst(pc))
         of opcRDynOp:
           flushCache()
-          pushReg(cached.regA(pc))
+          let dynOpId = cached.arg2[pc].int32
+          let dynIsBin = dynOpId < dopNeg.int32
+          let aRegD = cached.regA(pc)
+          let bRegD = cached.regB(pc)
           var kb = skInt
-          let bDyn = cached.regB(pc)
-          if bDyn != 0xFFFF:
-            kb = kindOf(pc, bDyn)
-            pushReg(bDyn)
-          nDynOp(jit.a, jitDynOpSlow, cached.arg2[pc].int32,
-                 kindOf(pc, cached.regA(pc)).kindToTypeId or
-                 (kb.kindToTypeId shl 8), pc)
-          popReg(cached.regDst(pc))
+          pushReg(aRegD)
+          if dynIsBin:
+            kb = kindOf(pc, bRegD)
+            pushReg(bRegD)
+          let ka = kindOf(pc, aRegD)
+          let kindsPacked = ka.kindToTypeId or (kb.kindToTypeId shl 8)
+          if dynIsBin and dynOpId == dopAdd.int32 and
+             (ka == skRef or kb == skRef):
+            # String-add lane (mirrors the stack frontend).
+            nfloatBinop(jit.a, cast[pointer](jitDynStrAdd), kindsPacked)
+          elif dynIsBin and dynIntLaneOp(dynOpId) and
+               dynIntLaneKindOk(ka.kindToTypeId) and
+               dynIntLaneKindOk(kb.kindToTypeId):
+            emitDynOpIntLane(jit.a, dynOpId,
+              cast[pointer](jitDynOpSlow), kindsPacked, pc)
+          elif dynOpId in {dopSub.int32, dopMul.int32, dopDiv.int32,
+              dopLt.int32, dopGt.int32, dopMod.int32}:
+            # Guarded float lane (mirrors the stack frontend; no
+            # provenance/TOS shortcuts in this frontend).
+            let laneOp = case DynOpId(dynOpId)
+              of dopSub: 0'i32
+              of dopMul: 1'i32
+              of dopDiv: 2'i32
+              of dopLt: 3'i32
+              of dopMod: 8'i32
+              else: 4'i32
+            let laneFn = case DynOpId(dynOpId)
+              of dopSub: cast[pointer](jitDynOpSub)
+              of dopMul: cast[pointer](jitDynOpMul)
+              of dopDiv: cast[pointer](jitDynOpDiv)
+              of dopLt: cast[pointer](jitDynOpLt)
+              of dopMod: cast[pointer](jitDynOpMod)
+              else: cast[pointer](jitDynOpGt)
+            emitDynFloatLane(jit.a, laneOp, laneFn, kindsPacked, pc)
+          else:
+            nDynOp(jit.a, jitDynOpSlow, dynOpId, kindsPacked, pc)
+          cachedSlot = cached.regDst(pc)
         of opcRPatOp:
           flushCache()
           pushReg(cached.regA(pc))
@@ -719,32 +763,96 @@ proc compileProcRegister*(vm: Vm, theProc: Proc,
             pushReg(argBase + i)
             argKinds[i] = kindOf(pc, argBase + i).kindToTypeId
           let typesPtr = jitImmortalTypes(argKinds)
-          if argc > 0:
-            emitCallArgsNim(jit.a, argc)
+          let isTailShape = pc + 1 < n and
+            cached.opcodes[pc + 1] == opcRReturnVal and
+            cached.regDst(pc + 1) == cached.regDst(pc)
+          if tp == theProc and not isMain and isTailShape and
+             pc notin labelFor and (pc + 1) notin labelFor:
+            # Self tail call: reuse the frame as a loop. Convert args
+            # to the declared param convention, pop them into the
+            # param slots, and jump to the proc top (label 0); the
+            # trailing ReturnVal is dead after the jump.
+            nringCheckpoint(jit.a, cast[pointer](jitRingCheckpoint))
+            let tailPkinds = getProcParamKinds(theProc)
+            for ai in 0 ..< argc:
+              let wantT =
+                if ai < tailPkinds.len: tailPkinds[ai] else: tyAny.int32
+              let haveT = argKinds[ai]
+              if wantT != haveT:
+                when jitArm64:
+                  nconvertArgAt(jit.a, (argc - 1 - ai) * 16,
+                    cast[pointer](jitConvertSlot), wantT, haveT)
+                else:
+                  nconvertArgAt(jit.a, (argc - 1 - ai) * 8,
+                    cast[pointer](jitConvertSlot), wantT, haveT)
+            for ai in countdown(argc - 1, 0):
+              npopL(jit.a, ai)
+            nringCheckpoint(jit.a, cast[pointer](jitRingDropCheckpoint))
+            skipReturnAt = pc + 1
+            njumpBack(jit.a, 0)
+          elif tp == theProc and not isMain:
+            # Direct self-call (mirrors the stack frontend): ring
+            # checkpoint scopes callee roots, args convert to the
+            # declared param convention, emitCallArgs reserves the
+            # full frame, and the call goes straight to this buffer
+            # (address patched after finish). Tail-shaped self calls
+            # stay on the bridge below.
+            nringCheckpoint(jit.a, cast[pointer](jitRingCheckpoint))
+            let selfPkinds = getProcParamKinds(theProc)
+            for ai in 0 ..< argc:
+              let want =
+                if ai < selfPkinds.len: selfPkinds[ai] else: tyAny.int32
+              let have = argKinds[ai]
+              if want != have:
+                when jitArm64:
+                  nconvertArgAt(jit.a, (argc - 1 - ai) * 16,
+                    cast[pointer](jitConvertSlot), want, have)
+                else:
+                  nconvertArgAt(jit.a, (argc - 1 - ai) * 8,
+                    cast[pointer](jitConvertSlot), want, have)
+            if argc > 0:
+              emitCallArgsNim(jit.a, argc, frameSize)
+            selfHoles.add(ncallSelfHole(jit.a, argc))
+            nringCommit(jit.a, cast[pointer](jitRingCommit))
+            if tp.hasResult:
+              ncallFinish(jit.a,
+                if argc > 0: jitCallFrameDropBytes(frameSize, argc)
+                else: 0)
+              popReg(cached.regDst(pc))
+            else:
+              ncallFinishVoid(jit.a,
+                if argc > 0: jitCallFrameDropBytes(frameSize, argc)
+                else: 0)
           else:
-            ncallAlloc(jit.a, 0)
-          ncallInvokeTyped(jit.a, argc, procId,
-            cast[pointer](jitCallProcBridgeFlatProc), typesPtr,
-            cast[pointer](tp))
-          if tp.hasResult:
-            ncallFinish(jit.a, jitCallDropBytes(argc))
-            popReg(cached.regDst(pc))
-          else:
-            ncallFinishVoid(jit.a, jitCallDropBytes(argc))
+            if argc > 0:
+              emitCallArgsNim(jit.a, argc)
+            else:
+              ncallAlloc(jit.a, 0)
+            ncallInvokeTyped(jit.a, argc, procId,
+              cast[pointer](jitCallProcBridgeFlatProc), typesPtr,
+              cast[pointer](tp))
+            if tp.hasResult:
+              ncallFinish(jit.a, jitCallDropBytes(argc))
+              popReg(cached.regDst(pc))
+            else:
+              ncallFinishVoid(jit.a, jitCallDropBytes(argc))
         of opcRReturnVal:
           flushCache()
-          let retReg = cached.regDst(pc)
-          pushReg(retReg)
-          let rk = kindOf(pc, retReg)
-          if theProc.jitReturnString or theProc.jitReturnRef:
-            nboxSlot(jit.a, cast[pointer](jitBoxSlot), rk.kindToTypeId)
-          elif theProc.jitReturnFloat and rk != skFloat:
-            ntoFloatBits(jit.a, cast[pointer](jitToFloatBits),
-                         rk.kindToTypeId)
-          elif not (theProc.jitReturnBool or theProc.jitReturnFloat) and
-               rk in {skBool, skFloat}:
-            nboxSlot(jit.a, cast[pointer](jitBoxSlot), rk.kindToTypeId)
-          nreturnVal(jit.a)
+          if pc == skipReturnAt:
+            skipReturnAt = -1
+          else:
+            let retReg = cached.regDst(pc)
+            pushReg(retReg)
+            let rk = kindOf(pc, retReg)
+            if theProc.jitReturnString or theProc.jitReturnRef:
+              nboxSlot(jit.a, cast[pointer](jitBoxSlot), rk.kindToTypeId)
+            elif theProc.jitReturnFloat and rk != skFloat:
+              ntoFloatBits(jit.a, cast[pointer](jitToFloatBits),
+                           rk.kindToTypeId)
+            elif not (theProc.jitReturnBool or theProc.jitReturnFloat) and
+                 rk in {skBool, skFloat}:
+              nboxSlot(jit.a, cast[pointer](jitBoxSlot), rk.kindToTypeId)
+            nreturnVal(jit.a)
         of opcRReturnVoid:
           flushCache()
           nreturnVoid(jit.a)
@@ -782,6 +890,11 @@ proc compileProcRegister*(vm: Vm, theProc: Proc,
     return nil
 
   var codeBuf = nimJitFinish(jit)
+  if selfHoles.len > 0 and codeBuf.length > 0:
+    makeWritable(codeBuf.mem, codeBuf.mappedSize)
+    for h in selfHoles:
+      ncallSelfPatch(codeBuf.mem, h, codeBuf.mem)
+    makeExecutable(codeBuf.mem, codeBuf.mappedSize, codeBuf.length)
   if codeBuf.length == 0:
     codeBuf.destroy()
     return nil
