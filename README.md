@@ -193,8 +193,8 @@ calls pass arguments in consecutive registers, zero-copy), the
 `codeGenStmt`, `codeGenExpr`, `codegenInfixExpr`, `codegenGetField`,
 `codeGenTypeDef`, `dynFallbackName`, `patFallbackName`, plus the JIT
 anchors), and **JIT support** (opt-in via `-d:vancodeJitNim` in both
-modes; the register frontend compiles through the shared IR in
-`jit/ir.nim`). Host-defined opcodes work in both backends: the
+modes; frontends compile each dialect's `CachedOps` directly through
+the shared emitter). Host-defined opcodes work in both backends: the
 injected parse/interpret branches are written against the active
 dialect (operand stack vs register packing), and a procs using them
 JIT-compiles when `vmJitNimAllowCase` admits the opcode and
@@ -210,7 +210,8 @@ What differs:
   trace JIT and optimisation ladder; the register frontend is
   whole-proc (call-threshold + hot-loop back-edge promotion) with
   bail-to-interpreter for shapes it cannot prove (try/catch,
-  coroutines, JSON access, string equality/concat lanes).
+  coroutines, indirect calls — the same shapes the stack frontend
+  declines).
 - **Performance:** on arithmetic/control-heavy loops the register
   interpreter measured ~3.5x the stack interpreter with JIT off
   (`tests/bench_backends.nim`); the JIT remains the larger win where

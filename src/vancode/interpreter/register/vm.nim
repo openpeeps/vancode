@@ -1245,6 +1245,10 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
     if stepping == nil and vm.preferences.enableHotCodeDetection:
       vm.markHot(startChunk)
       markHotChunkGlobal(startChunk)
+    if stepping == nil and script.mainProc != nil and
+       script.mainProc.jitForeign != nil:
+      # Cached main compile from hot-loop promotion (see JumpBack).
+      return script.mainProc.jitForeign(nil, 0)
     if stepping == nil and vm.jit.compileMainHook != nil and
         vm.preferences.enableHotCodeDetection and
         getGlobalHotChunkCount(startChunk) >=
@@ -1783,6 +1787,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                 vm.loopHotCounts.getOrDefault(key) + 1
               if vm.loopHotCounts[key] ==
                   vm.preferences.hotLoopThreshold:
+                var promoted = false
                 for p in script.procs:
                   if p.kind == pkNative and
                      p.chunk == currentChunk and p.jitForeign == nil:
@@ -1790,7 +1795,20 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                       cast[pointer](vm), cast[pointer](p))
                     if fn != nil:
                       p.jitForeign = fn
+                    promoted = true
                     break
+                if not promoted and currentChunk == script.mainChunk and
+                   vm.jit.compileMainHook != nil and
+                   (script.mainProc == nil or
+                    script.mainProc.jitForeign == nil):
+                  # Main-chunk loop: compile the whole main chunk and
+                  # cache it on `script.mainProc`; the interpret()
+                  # entry dispatch runs it natively from the next run.
+                  let mainFn = vm.jit.compileMainHook(
+                    cast[pointer](vm), cast[pointer](script),
+                    cast[pointer](currentChunk))
+                  if mainFn != nil and script.mainProc != nil:
+                    script.mainProc.jitForeign = mainFn
       of opcRTryBegin:
         # Push a handler: resolve the u16 catch distance to an op index
         # (binary search over ascending byte offsets).

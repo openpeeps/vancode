@@ -9,8 +9,7 @@
 ## Dispatches `compileProc` to the JIT frontend matching the bytecode
 ## dialect this binary was built with: the stack frontend
 ## (`compiler_nim`: native code generation via the dynasm package)
-## or the register frontend (`compiler_register`, fed by the shared
-## IR in `ir.nim`).
+## or the register frontend (`compiler_register`).
 
 import ../[chunk, value, vm]
 

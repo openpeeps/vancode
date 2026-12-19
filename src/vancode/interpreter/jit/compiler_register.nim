@@ -7,14 +7,14 @@
 #          Made by Humans from OpenPeeps
 #          https://github.com/openpeeps/vancode
 
-## Whole-proc JIT compiler for the register backend. Consumes the
-## backend-neutral IR (`ir.nim`, lowered from register `CachedOps`)
-## and emits native code through the shared `emit_nim` stack-machine
-## emitter: each IR instruction pushes its source slots, emits the
-## same primitive the stack frontend emits for the corresponding
-## opcode, and pops the result into the destination slot. Register
-## indexes are the JIT frame slots directly (slot i = register i),
-## which the published closure sizes from `frameSize`.
+## Whole-proc JIT compiler for the register backend. Consumes
+## register `CachedOps` directly and emits native code through the
+## shared `emit_nim` stack-machine emitter: each instruction pushes
+## its source register slots, emits the same primitive the stack
+## frontend emits for the corresponding opcode, and pops the result
+## into the destination slot. Register indexes are the JIT frame
+## slots directly (slot i = register i), which the published
+## closure sizes from `frameSize`.
 ##
 ## Soundness discipline mirrors the stack frontend: a per-register
 ## kind dataflow (meet at joins, bottom = unassigned) decides
@@ -22,13 +22,15 @@
 ## cannot prove (operand kinds outside the lane's set, opcodes with
 ## no native lowering) fails the whole proc to the interpreter,
 ## exactly like the stack compiler's bail-outs. Never emits wrong
-## code: bail is always available.
+## code: bail is always available. Host-defined opcodes compile
+## only when a `vmJitNimAllowCase` branch admits them and a
+## `vmJitNimEmitCase` branch emits them (see `jitRegAdmitted`).
 import std/[tables, sysatomics]
 import pkg/voodoo/extensibles
 import dynasm
 
 import ../[chunk, value, vm]
-import ./compiler_bridge, ./emit_nim, ./ir
+import ./compiler_bridge, ./emit_nim
 
 type
   RegBail = object of CatchableError
@@ -40,6 +42,13 @@ template bail() =
 const
   kBottom = -1
     ## Dataflow code for "no predecessor has reached this slot yet".
+
+  unsupportedRegOps* = {opcRCallI, opcRTryBegin, opcRTryEnd,
+    opcRThrow, opcRCatchValue, opcRImportModule, opcRCreateCoro,
+    opcRCoroResume, opcRCoroYield}
+    ## Core register opcodes with no native lowering yet: presence
+    ## anywhere in the proc fails the compile to the interpreter
+    ## (the stack frontend declines the same shapes).
 
 proc meetKind(a, b: int): int {.inline.} =
   if a == kBottom: b
@@ -65,72 +74,6 @@ proc resultKindOf(tp: Proc): SlotKind =
   elif tp.jitReturnFloat: skFloat
   else: skInt
 
-proc transferKinds(ins: IrInstr, st: var seq[int],
-    callTarget: Proc = nil) =
-  ## One IR instruction's effect on register kinds.
-  template srcKind(r: int): SlotKind = kindAt(st, r)
-  case ins.op
-  of irLoadBool: st.setKind(ins.dst, skBool)
-  of irLoadInt: st.setKind(ins.dst, skInt)
-  of irLoadFloat: st.setKind(ins.dst, skFloat)
-  of irLoadNil, irLoadString, irLoadProc, irLoadJNil, irConstrArray,
-     irConstrObj, irCreateCoro:
-    st.setKind(ins.dst, skRef)
-  of irLoadGlobal, irLoadPointer, irGetField, irGetIndex, irGetJson,
-     irGetDyn, irCatchValue, irCoroResume:
-    st.setKind(ins.dst, skUnknown)
-  of irMove:
-    st.setKind(ins.dst, srcKind(ins.a))
-  of irInc, irDec, irNegI, irAddI, irSubI, irMulI, irDivI, irModI:
-    st.setKind(ins.dst, skInt)
-  of irAddF, irSubF, irMulF, irDivF, irNegF:
-    st.setKind(ins.dst, skFloat)
-  of irInvB, irEqB, irEqI, irLessI, irGreaterI, irEqF, irLessF,
-     irGreaterF, irEqS:
-    st.setKind(ins.dst, skBool)
-  of irConcatStr:
-    st.setKind(ins.dst, skRef)
-  of irDynOp:
-    st.setKind(ins.dst, dynOpResultKind(DynOpId(ins.aux)))
-  of irPatOp:
-    st.setKind(ins.dst, patOpResultKind(PatOpId(ins.aux), srcKind(ins.a)))
-  of irSetDyn, irCustom:
-    st.setKind(ins.dst, skUnknown)
-  of irCallDirect:
-    if callTarget != nil and callTarget.hasResult:
-      st.setKind(ins.dst, resultKindOf(callTarget))
-  else:
-    discard
-
-proc resolveCallDirect(vm: Vm, theProc: Proc,
-    ins: IrInstr): Proc =
-  ## Callee `Proc` for a direct call, mirroring the register VM's
-  ## `opcRCallD` resolution (own chunk, then imported modules).
-  if theProc != nil and theProc.chunk != nil and
-     ins.aux == theProc.procId and ins.str == theProc.chunk.file:
-    return theProc
-  var owner: Script = nil
-  if ins.str in vm.importedModules:
-    owner = vm.importedModules[ins.str]
-  if owner == nil:
-    for _, s in vm.importedModules:
-      if ins.aux >= 0 and ins.aux < s.procs.len and
-         s.procs[ins.aux].chunk != nil and
-         s.procs[ins.aux].chunk.file == ins.str:
-        owner = s
-        break
-  if owner != nil and ins.aux >= 0 and ins.aux < owner.procs.len:
-    return owner.procs[ins.aux]
-  nil
-
-const unsupportedOps* = {irLoadJNil, irLoadProc, irLoadPointer,
-  irGetJson, irSetJson, irCallIndirect,
-  irTryBegin, irTryEnd, irThrow, irCatchValue, irImportModule,
-  irCreateCoro, irCoroResume, irCoroYield, irEqS, irConcatStr}
-  ## IR ops with no native lowering yet: presence anywhere in the
-  ## proc fails the compile to the interpreter (the stack frontend
-  ## bails the same shapes). Grows as lanes land.
-
 proc jitRegAdmitted(oc: Opcode): bool =
   ## Allowlist for the register JIT frontend: core register opcodes
   ## plus host-defined ones admitted via
@@ -139,19 +82,88 @@ proc jitRegAdmitted(oc: Opcode): bool =
   ## so the injected branches see register opcodes).
   extendableCase "vmJitNimAllowCase":
     case oc
-    of opcRNoop, opcRLoadTrue, opcRLoadFalse, opcRLoadNil, opcRLoadI,
+    of opcRNoop, opcRLoadTrue, opcRLoadFalse, opcRLoadNil, opcRLoadJNil,
+       opcRLoadPointer, opcRLoadProc, opcRLoadI,
        opcRLoadF, opcRLoadS, opcRLoadG, opcRMove, opcRStoreG,
        opcRAddI, opcRSubI, opcRMultI, opcRDivI, opcRModI, opcRNegI,
        opcRAddF, opcRSubF, opcRMultF, opcRDivF, opcRNegF, opcRInvB,
        opcRInc, opcRDec, opcREqB, opcREqI, opcRLessI, opcRGreaterI,
-       opcREqF, opcRLessF, opcRGreaterF,
-       opcRGetF, opcRSetF, opcRGetI, opcRSetI, opcRGetDyn, opcRSetDyn,
+       opcREqF, opcRLessF, opcRGreaterF, opcREqS, opcRConcatStr,
+       opcRGetF, opcRSetF, opcRGetI, opcRSetI, opcRGetJ, opcRSetJ,
+       opcRGetDyn, opcRSetDyn,
        opcRDynOp, opcRPatOp, opcRConstrArray, opcRConstrObj,
        opcRJump, opcRJumpIfTrue, opcRJumpIfFalse, opcRJumpBack,
        opcRCallD, opcRReturnVal, opcRReturnVoid, opcRHalt:
       result = true
     else:
       result = false
+
+proc transferKinds(oc: Opcode, cached: CachedOps, pc: int,
+    st: var seq[int], callTarget: Proc = nil) =
+  ## One instruction's effect on register kinds.
+  template dst(): int = cached.regDst(pc)
+  template srcK(r: int): SlotKind = kindAt(st, r)
+  case oc
+  of opcRLoadTrue, opcRLoadFalse:
+    st.setKind(dst(), skBool)
+  of opcRLoadI:
+    st.setKind(dst(), skInt)
+  of opcRLoadF:
+    st.setKind(dst(), skFloat)
+  of opcRLoadNil, opcRLoadS, opcRLoadProc, opcRLoadJNil,
+     opcRConstrArray, opcRConstrObj, opcRCreateCoro, opcRConcatStr:
+    st.setKind(dst(), skRef)
+  of opcRLoadG, opcRLoadPointer, opcRGetF, opcRGetI, opcRGetJ,
+     opcRGetDyn, opcRCatchValue, opcRCoroResume:
+    st.setKind(dst(), skUnknown)
+  of opcRMove:
+    st.setKind(dst(), srcK(cached.regA(pc)))
+  of opcRInc, opcRDec, opcRNegI, opcRAddI, opcRSubI, opcRMultI,
+     opcRDivI, opcRModI:
+    st.setKind(dst(), skInt)
+  of opcRAddF, opcRSubF, opcRMultF, opcRDivF, opcRNegF:
+    st.setKind(dst(), skFloat)
+  of opcRInvB, opcREqB, opcREqI, opcRLessI, opcRGreaterI, opcREqF,
+     opcRLessF, opcRGreaterF, opcREqS:
+    st.setKind(dst(), skBool)
+  of opcRDynOp:
+    st.setKind(dst(), dynOpResultKind(DynOpId(cached.arg2[pc].int)))
+  of opcRPatOp:
+    st.setKind(dst(), patOpResultKind(PatOpId(cached.arg2[pc].int),
+                                     srcK(cached.regA(pc))))
+  of opcRSetDyn:
+    st.setKind(dst(), skUnknown)
+  of opcRCallD:
+    if callTarget != nil and callTarget.hasResult:
+      st.setKind(dst(), resultKindOf(callTarget))
+  else:
+    # Host-defined (admitted) opcode: result kind unknown. The
+    # packing convention puts dst in `arg1` low bits (see
+    # `register/vm.nim`); guard the range via setKind's len growth.
+    if dst() >= 0 and dst() < 0xFFFF:
+      st.setKind(dst(), skUnknown)
+
+proc resolveCallDirect(vm: Vm, theProc: Proc,
+    cached: CachedOps, pc: int): Proc =
+  ## Callee `Proc` for a direct call, mirroring the register VM's
+  ## `opcRCallD` resolution (own chunk, then imported modules).
+  let procId = cached.arg2[pc].int
+  let file = theProc.chunk.strings[(cached.arg3[pc] shr 16).uint16]
+  if procId == theProc.procId and file == theProc.chunk.file:
+    return theProc
+  var owner: Script = nil
+  if file in vm.importedModules:
+    owner = vm.importedModules[file]
+  if owner == nil:
+    for _, s in vm.importedModules:
+      if procId >= 0 and procId < s.procs.len and
+         s.procs[procId].chunk != nil and
+         s.procs[procId].chunk.file == file:
+        owner = s
+        break
+  if owner != nil and procId >= 0 and procId < owner.procs.len:
+    return owner.procs[procId]
+  nil
 
 proc publishRegisterCode(theProc: Proc, codeBuf: ExecutableBuffer,
     frameLocals: int, vm: Vm, isMain: bool): ForeignProc =
@@ -235,37 +247,36 @@ proc compileProcRegister*(vm: Vm, theProc: Proc,
     return nil
   let cached = vm.getCachedOps(theProc.chunk)
   if cached == nil or cached.opcodes.len == 0: return nil
-  let prog = lowerRegister(cached, theProc.chunk)
-  let instrs = prog.instrs
-  let n = instrs.len
-  let frameSize = max(prog.frameSize, theProc.paramCount)
+  let n = cached.opcodes.len
+  let frameSize = max(cached.frameSize, theProc.paramCount)
   if frameSize <= 0: return nil
+  let chunk = theProc.chunk
 
-  # Pre-scan: unsupported ops and unresolvable calls fail wholesale.
+  # Pre-scan: unsupported ops, unadmitted custom ops, and
+  # unresolvable calls fail wholesale.
   var callTps = newSeq[Proc](n)
   for pc in 0 ..< n:
-    let ins = instrs[pc]
-    if ins.op in unsupportedOps:
+    let oc = cached.opcodes[pc]
+    if oc in unsupportedRegOps:
       when defined(vancodeJitLog):
-        stderr.writeLine "[jit-register] bail unsupported ", ins.op,
+        stderr.writeLine "[jit-register] bail unsupported ", oc,
           " in ", theProc.name
       return nil
-    if ins.op == irCustom and
-       not jitRegAdmitted(cached.opcodes[pc]):
+    if oc notin {opcRNoop} and not jitRegAdmitted(oc):
       when defined(vancodeJitLog):
-        stderr.writeLine "[jit-register] bail custom opcode not ",
-          "admitted in ", theProc.name
+        stderr.writeLine "[jit-register] bail opcode not admitted ",
+          oc, " in ", theProc.name
       return nil
-    if ins.op == irCallDirect:
-      let tp = resolveCallDirect(vm, theProc, ins)
+    if oc == opcRCallD:
+      let tp = resolveCallDirect(vm, theProc, cached, pc)
       if tp == nil:
         when defined(vancodeJitLog):
           stderr.writeLine "[jit-register] bail unresolved call ",
-            ins.aux, " in ", theProc.name
+            cached.arg2[pc].int, " in ", theProc.name
         return nil
       callTps[pc] = tp
-    if ins.op in {irJump, irJumpBack, irJumpIfTrue, irJumpIfFalse} and
-       (ins.target < 0 or ins.target >= n):
+    if oc in {opcRJump, opcRJumpBack, opcRJumpIfTrue, opcRJumpIfFalse} and
+       (cached.jumpTargets[pc] < 0 or cached.jumpTargets[pc] >= n):
       when defined(vancodeJitLog):
         stderr.writeLine "[jit-register] bail bad jump target in ",
           theProc.name
@@ -286,15 +297,14 @@ proc compileProcRegister*(vm: Vm, theProc: Proc,
     inStates[0] = entry
     reached[0] = true
   proc successors(pc: int): seq[int] =
-    let ins = instrs[pc]
-    case ins.op
-    of irJump, irJumpBack:
-      if ins.target >= 0:
-        result.add(ins.target)
-    of irReturnVal, irReturnVoid, irHalt, irThrow:
+    let oc = cached.opcodes[pc]
+    case oc
+    of opcRJump, opcRJumpBack:
+      result.add(cached.jumpTargets[pc])
+    of opcRReturnVal, opcRReturnVoid, opcRHalt:
       discard
-    of irJumpIfTrue, irJumpIfFalse:
-      result.add(ins.target)
+    of opcRJumpIfTrue, opcRJumpIfFalse:
+      result.add(cached.jumpTargets[pc])
       if pc + 1 < n: result.add(pc + 1)
     else:
       if pc + 1 < n:
@@ -307,8 +317,8 @@ proc compileProcRegister*(vm: Vm, theProc: Proc,
     for pc in 0 ..< n:
       if not reached[pc]: continue
       var outSt = inStates[pc]
-      transferKinds(instrs[pc], outSt,
-        if instrs[pc].op == irCallDirect: callTps[pc] else: nil)
+      transferKinds(cached.opcodes[pc], cached, pc, outSt,
+        if cached.opcodes[pc] == opcRCallD: callTps[pc] else: nil)
       for succ in successors(pc):
         if succ < 0 or succ >= n: continue
         if not reached[succ]:
@@ -328,28 +338,28 @@ proc compileProcRegister*(vm: Vm, theProc: Proc,
             changed = true
 
   var jit = initNimJit()
-  template kindOf(pc, slot: int): SlotKind =
+  template kindOf(pc: int, slot: int): SlotKind =
     kindAt(inStates[pc], slot)
   template requireKinds(pc: int, slot: int, allowed: set[SlotKind]) =
     if kindOf(pc, slot) notin allowed:
       raise newException(RegBail, "kind " & $kindOf(pc, slot) &
         " slot " & $slot & " pc " & $pc &
-        " op " & $instrs[pc].op)
+        " op " & $cached.opcodes[pc])
   try:
     var labelFor = initTable[int, int]()
     var nextLabel = 0
     for pc in 0 ..< n:
-      let ins = instrs[pc]
-      if ins.op in {irJump, irJumpBack, irJumpIfTrue, irJumpIfFalse} and
-         ins.target >= 0 and ins.target notin labelFor:
-        labelFor[ins.target] = nextLabel
-        inc nextLabel
+      let oc = cached.opcodes[pc]
+      if oc in {opcRJump, opcRJumpBack, opcRJumpIfTrue, opcRJumpIfFalse}:
+        let tgt = cached.jumpTargets[pc]
+        if tgt >= 0 and tgt notin labelFor:
+          labelFor[tgt] = nextLabel
+          inc nextLabel
     proc labelOf(t: int): int =
       labelFor.getOrDefault(t, -1)
 
     nprologue(jit.a)
     for pc in 0 ..< n:
-      let ins = instrs[pc]
       let oc = cached.opcodes[pc]
       if pc in labelFor:
         ndefLabel(jit.a, labelFor[pc])
@@ -357,268 +367,339 @@ proc compileProcRegister*(vm: Vm, theProc: Proc,
         npushL(jit.a, r)
       template popReg(r: int) =
         npopL(jit.a, r)
-      case ins.op
-      of irNop:
-        discard
-      of irLoadBool:
-        if ins.immI != 0: npushTrue(jit.a) else: npushFalse(jit.a)
-        popReg(ins.dst)
-      of irLoadNil:
-        npushNil(jit.a, cast[pointer](jitNilTag))
-        popReg(ins.dst)
-      of irLoadInt:
-        npushI(jit.a, ins.immI.int)
-        popReg(ins.dst)
-      of irLoadFloat:
-        npushF(jit.a, cast[int64](ins.immF))
-        popReg(ins.dst)
-      of irLoadString:
-        npushS(jit.a, jitImmortalStr(ins.str),
-               cast[pointer](jitBridgePushStr))
-        popReg(ins.dst)
-      of irLoadGlobal:
-        npushG(jit.a, jitImmortalStr(ins.str),
-               cast[pointer](jitBridgePushG))
-        popReg(ins.dst)
-      of irMove:
-        if ins.dst != ins.a:
-          pushReg(ins.a)
-          popReg(ins.dst)
-      of irStoreGlobal:
-        pushReg(ins.a)
-        npopG(jit.a, jitImmortalStr(ins.str),
-              cast[pointer](jitBridgePopG),
-              kindOf(pc, ins.a).kindToTypeId)
-      of irInc:
-        requireKinds(pc, ins.dst, {skInt})
-        nincL(jit.a, ins.dst)
-      of irDec:
-        requireKinds(pc, ins.dst, {skInt})
-        ndecL(jit.a, ins.dst)
-      of irAddI, irSubI, irMulI, irDivI, irModI,
-         irEqB, irEqI, irLessI, irGreaterI:
-        requireKinds(pc, ins.a, {skInt, skBool})
-        requireKinds(pc, ins.b, {skInt, skBool})
-        pushReg(ins.a)
-        pushReg(ins.b)
-        case ins.op
-        of irAddI: naddI(jit.a)
-        of irSubI: nsubI(jit.a)
-        of irMulI: nmulI(jit.a)
-        of irDivI: ndivI(jit.a)
-        of irModI: nmodI(jit.a)
-        of irEqB, irEqI: neqI(jit.a)
-        of irLessI: nlessI(jit.a)
-        else: ngreaterI(jit.a)
-        popReg(ins.dst)
-      of irAddF, irSubF, irMulF, irDivF, irEqF, irLessF, irGreaterF:
-        requireKinds(pc, ins.a, {skInt, skBool, skFloat})
-        requireKinds(pc, ins.b, {skInt, skBool, skFloat})
-        pushReg(ins.a)
-        pushReg(ins.b)
-        let fn = case ins.op
-          of irAddF: cast[pointer](jitFloatAdd)
-          of irSubF: cast[pointer](jitFloatSub)
-          of irMulF: cast[pointer](jitFloatMul)
-          of irDivF: cast[pointer](jitFloatDiv)
-          of irEqF: cast[pointer](jitFloatEq)
-          of irLessF: cast[pointer](jitFloatLess)
-          else: cast[pointer](jitFloatGreater)
-        nfloatBinop(jit.a, fn,
-          kindOf(pc, ins.a).kindToTypeId or
-          (kindOf(pc, ins.b).kindToTypeId shl 8))
-        popReg(ins.dst)
-      of irNegI:
-        requireKinds(pc, ins.a, {skInt, skBool})
-        pushReg(ins.a)
-        nnegI(jit.a)
-        popReg(ins.dst)
-      of irNegF:
-        requireKinds(pc, ins.a, {skInt, skBool, skFloat})
-        pushReg(ins.a)
-        nfloatNeg(jit.a, cast[pointer](jitFloatNeg),
-                  kindOf(pc, ins.a).kindToTypeId)
-        popReg(ins.dst)
-      of irInvB:
-        requireKinds(pc, ins.a, {skInt, skBool})
-        pushReg(ins.a)
-        ninvB(jit.a)
-        popReg(ins.dst)
-      of irGetField:
-        pushReg(ins.a)
-        ngetF(jit.a, jitGetFieldSlow,
-              kindOf(pc, ins.a).kindToTypeId, ins.aux, pc)
-        popReg(ins.dst)
-      of irSetField:
-        pushReg(ins.a)
-        pushReg(ins.b)
-        nsetF(jit.a, jitSetFieldSlow,
-              kindOf(pc, ins.a).kindToTypeId or
-              (kindOf(pc, ins.b).kindToTypeId shl 8), ins.aux, pc)
-      of irGetIndex:
-        pushReg(ins.a)
-        pushReg(ins.b)
-        ngetI(jit.a, jitGetItemSlow,
-              kindOf(pc, ins.a).kindToTypeId or
-              (kindOf(pc, ins.b).kindToTypeId shl 8), pc)
-        popReg(ins.dst)
-      of irSetIndex:
-        pushReg(ins.a)
-        pushReg(ins.b)
-        pushReg(ins.c)
-        nsetI(jit.a, jitSetItemSlow,
-              kindOf(pc, ins.a).kindToTypeId or
-              (kindOf(pc, ins.b).kindToTypeId shl 8) or
-              (kindOf(pc, ins.c).kindToTypeId shl 16), pc)
-      of irGetDyn:
-        pushReg(ins.a)
-        pushReg(ins.b)
-        ngetDyn(jit.a, jitGetDynSlow,
-                kindOf(pc, ins.a).kindToTypeId or
-                (kindOf(pc, ins.b).kindToTypeId shl 8), pc,
-                cast[pointer](jitBoxByteStr))
-        popReg(ins.dst)
-      of irSetDyn:
-        pushReg(ins.a)
-        pushReg(ins.b)
-        pushReg(ins.c)
-        nsetDyn(jit.a, jitSetDynSlow,
-                kindOf(pc, ins.a).kindToTypeId or
-                (kindOf(pc, ins.b).kindToTypeId shl 8) or
-                (kindOf(pc, ins.c).kindToTypeId shl 16), pc)
-        popReg(ins.dst)
-      of irDynOp:
-        pushReg(ins.a)
-        var kb = skInt
-        if ins.b >= 0:
-          kb = kindOf(pc, ins.b)
-          pushReg(ins.b)
-        nDynOp(jit.a, jitDynOpSlow, ins.aux.int32,
-               kindOf(pc, ins.a).kindToTypeId or
-               (kb.kindToTypeId shl 8), pc)
-        popReg(ins.dst)
-      of irPatOp:
-        pushReg(ins.a)
-        var kb2 = skInt
-        if ins.b >= 0:
-          kb2 = kindOf(pc, ins.b)
-          pushReg(ins.b)
-        nPatOp(jit.a, jitPatOpSlow, ins.aux.int32,
-               kindOf(pc, ins.a).kindToTypeId or
-               (kb2.kindToTypeId shl 8), pc)
-        popReg(ins.dst)
-      of irJump:
-        let lbl = labelOf(ins.target)
-        if lbl < 0: bail()
-        if ins.target <= pc: njumpBack(jit.a, lbl)
-        else: njumpFwd(jit.a, lbl)
-      of irJumpBack:
-        let lbl2 = labelOf(ins.target)
-        if lbl2 < 0: bail()
-        njumpBack(jit.a, lbl2)
-      of irJumpIfFalse, irJumpIfTrue:
-        let lbl3 = labelOf(ins.target)
-        if lbl3 < 0 or ins.target <= pc: bail()
-        pushReg(ins.a)
-        let ck = kindOf(pc, ins.a)
-        if ins.op == irJumpIfFalse:
-          if ck in {skInt, skBool}:
-            njumpFwdF(jit.a, lbl3)
-          else:
-            njumpFwdF(jit.a, lbl3, cast[pointer](jitJumpCond),
-                      ck.kindToTypeId)
-        else:
-          if ck in {skInt, skBool}:
-            njumpFwdT(jit.a, lbl3)
-          else:
-            njumpFwdT(jit.a, lbl3, cast[pointer](jitJumpCond),
-                      ck.kindToTypeId)
-        ndiscard(jit.a, 1)
-      of irConstrArray:
-        var ck = newSeq[int32](ins.ops.len)
-        for i in 0 ..< ins.ops.len:
-          pushReg(ins.ops[i])
-          ck[i] = kindOf(pc, ins.ops[i]).kindToTypeId
-        if ins.ops.len > 0:
-          emitCallArgsNim(jit.a, ins.ops.len)
-        else:
-          ncallAlloc(jit.a, 0)
-        ncallInvokeTyped(jit.a, ins.ops.len, ins.aux,
-          cast[pointer](jitConstrArrayFlat), jitImmortalTypes(ck), nil)
-        ncallFinish(jit.a, jitCallDropBytes(ins.ops.len))
-        popReg(ins.dst)
-      of irConstrObj:
-        var ck2 = newSeq[int32](ins.ops.len)
-        for i in 0 ..< ins.ops.len:
-          pushReg(ins.ops[i])
-          ck2[i] = kindOf(pc, ins.ops[i]).kindToTypeId
-        if ins.ops.len > 0:
-          emitCallArgsNim(jit.a, ins.ops.len)
-        else:
-          ncallAlloc(jit.a, 0)
-        ncallInvokeTyped(jit.a, ins.ops.len, ins.aux,
-          cast[pointer](jitConstrObjFlat),
-          cast[pointer](jitImmortalConstrMeta(ck2, ins.keys)), nil)
-        ncallFinish(jit.a, jitCallDropBytes(ins.ops.len))
-        popReg(ins.dst)
-      of irCallDirect:
-        let tp = callTps[pc]
-        if tp == nil: bail()
-        var argKinds = newSeq[int32](ins.argc)
-        for i in 0 ..< ins.argc:
-          pushReg(ins.ops[i])
-          argKinds[i] = kindOf(pc, ins.ops[i]).kindToTypeId
-        let typesPtr = jitImmortalTypes(argKinds)
-        if ins.argc > 0:
-          emitCallArgsNim(jit.a, ins.argc)
-        else:
-          ncallAlloc(jit.a, 0)
-        ncallInvokeTyped(jit.a, ins.argc, ins.aux,
-          cast[pointer](jitCallProcBridgeFlatProc), typesPtr,
-          cast[pointer](tp))
-        if tp.hasResult:
-          ncallFinish(jit.a, jitCallDropBytes(ins.argc))
-          popReg(ins.dst)
-        else:
-          ncallFinishVoid(jit.a, jitCallDropBytes(ins.argc))
-      of irReturnVal:
-        pushReg(ins.a)
-        let rk = kindOf(pc, ins.a)
-        if theProc.jitReturnString or theProc.jitReturnRef:
-          nboxSlot(jit.a, cast[pointer](jitBoxSlot), rk.kindToTypeId)
-        elif theProc.jitReturnFloat and rk != skFloat:
-          ntoFloatBits(jit.a, cast[pointer](jitToFloatBits),
-                       rk.kindToTypeId)
-        elif not (theProc.jitReturnBool or theProc.jitReturnFloat) and
-             rk in {skBool, skFloat}:
-          nboxSlot(jit.a, cast[pointer](jitBoxSlot), rk.kindToTypeId)
-        nreturnVal(jit.a)
-      of irReturnVoid:
-        nreturnVoid(jit.a)
-      of irHalt:
-        if ins.a >= 0:
-          pushReg(ins.a)
-          let hk = kindOf(pc, ins.a)
-          if theProc.jitReturnString or theProc.jitReturnRef:
-            nboxSlot(jit.a, cast[pointer](jitBoxSlot), hk.kindToTypeId)
-          elif theProc.jitReturnFloat and hk != skFloat:
-            ntoFloatBits(jit.a, cast[pointer](jitToFloatBits),
-                         hk.kindToTypeId)
-          nreturnVal(jit.a)
-        else:
-          nreturnVoid(jit.a)
-      else:
-        # Host-defined opcodes (and anything not lowered above):
-        # hosts inject native emission here via
-        # `extendCaseStmt "vmJitNimEmitCase"`, with `oc`, `ins`,
-        # `pc`, `cached` and the `jit` session in scope. The branch
-        # must set `handled = true` after emitting; otherwise the
-        # compile bails to the interpreter (never emits wrong code).
-        var handled = false
-        extendableCase "vmJitNimEmitCase":
+      extendableCase "vmJitNimEmitCase":
+        case oc
+        of opcRNoop:
+          discard
+        of opcRLoadTrue:
+          npushTrue(jit.a)
+          popReg(cached.regDst(pc))
+        of opcRLoadFalse:
+          npushFalse(jit.a)
+          popReg(cached.regDst(pc))
+        of opcRLoadNil:
+          npushNil(jit.a, cast[pointer](jitNilTag))
+          popReg(cached.regDst(pc))
+        of opcRLoadJNil:
+          npushG(jit.a, nil, cast[pointer](jitBridgeJNil))
+          popReg(cached.regDst(pc))
+        of opcRLoadPointer:
+          npushG(jit.a, nil, cast[pointer](jitBridgeNilPointer))
+          popReg(cached.regDst(pc))
+        of opcRLoadProc:
+          npushI(jit.a,
+            cast[int](jitImmortalStr(
+              chunk.strings[cached.arg2[pc].uint16])))
+          npushI(jit.a, cached.arg3[pc].int)
+          nbridge2(jit.a, cast[pointer](jitPushProcSlow))
+          popReg(cached.regDst(pc))
+        of opcRLoadI:
+          npushI(jit.a, cached.arg2[pc].int)
+          popReg(cached.regDst(pc))
+        of opcRLoadF:
+          npushF(jit.a, cached.arg2[pc])
+          popReg(cached.regDst(pc))
+        of opcRLoadS:
+          npushS(jit.a,
+            jitImmortalStr(chunk.strings[cached.arg2[pc].uint16]),
+            cast[pointer](jitBridgePushStr))
+          popReg(cached.regDst(pc))
+        of opcRLoadG:
+          npushG(jit.a,
+            jitImmortalStr(chunk.strings[cached.arg2[pc].uint16]),
+            cast[pointer](jitBridgePushG))
+          popReg(cached.regDst(pc))
+        of opcRMove:
+          let dstM = cached.regDst(pc)
+          let srcM = cached.regA(pc)
+          if dstM != srcM:
+            pushReg(srcM)
+            popReg(dstM)
+        of opcRStoreG:
+          pushReg(cached.regDst(pc))
+          npopG(jit.a,
+            jitImmortalStr(chunk.strings[cached.arg2[pc].uint16]),
+            cast[pointer](jitBridgePopG),
+            kindOf(pc, cached.regDst(pc)).kindToTypeId)
+        of opcRInc:
+          requireKinds(pc, cached.regDst(pc), {skInt})
+          nincL(jit.a, cached.regDst(pc))
+        of opcRDec:
+          requireKinds(pc, cached.regDst(pc), {skInt})
+          ndecL(jit.a, cached.regDst(pc))
+        of opcRAddI, opcRSubI, opcRMultI, opcRDivI, opcRModI,
+           opcREqB, opcREqI, opcRLessI, opcRGreaterI:
+          # Unknown-kind operands ride the raw lane like the stack
+          # frontend (codegen only emits int lanes for int-typed
+          # expressions; globals arrive packed raw when int). A
+          # precisely-known float/ref operand bails instead.
+          requireKinds(pc, cached.regA(pc), {skInt, skBool, skUnknown})
+          requireKinds(pc, cached.regB(pc), {skInt, skBool, skUnknown})
+          pushReg(cached.regA(pc))
+          pushReg(cached.regB(pc))
           case oc
-          else: discard
-        if not handled: bail()
+          of opcRAddI: naddI(jit.a)
+          of opcRSubI: nsubI(jit.a)
+          of opcRMultI: nmulI(jit.a)
+          of opcRDivI: ndivI(jit.a)
+          of opcRModI: nmodI(jit.a)
+          of opcREqB, opcREqI: neqI(jit.a)
+          of opcRLessI: nlessI(jit.a)
+          else: ngreaterI(jit.a)
+          popReg(cached.regDst(pc))
+        of opcRAddF, opcRSubF, opcRMultF, opcRDivF,
+           opcREqF, opcRLessF, opcRGreaterF:
+          requireKinds(pc, cached.regA(pc),
+            {skInt, skBool, skFloat, skUnknown})
+          requireKinds(pc, cached.regB(pc),
+            {skInt, skBool, skFloat, skUnknown})
+          pushReg(cached.regA(pc))
+          pushReg(cached.regB(pc))
+          let fn = case oc
+            of opcRAddF: cast[pointer](jitFloatAdd)
+            of opcRSubF: cast[pointer](jitFloatSub)
+            of opcRMultF: cast[pointer](jitFloatMul)
+            of opcRDivF: cast[pointer](jitFloatDiv)
+            of opcREqF: cast[pointer](jitFloatEq)
+            of opcRLessF: cast[pointer](jitFloatLess)
+            else: cast[pointer](jitFloatGreater)
+          nfloatBinop(jit.a, fn,
+            kindOf(pc, cached.regA(pc)).kindToTypeId or
+            (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8))
+          popReg(cached.regDst(pc))
+        of opcRNegI:
+          requireKinds(pc, cached.regA(pc), {skInt, skBool, skUnknown})
+          pushReg(cached.regA(pc))
+          nnegI(jit.a)
+          popReg(cached.regDst(pc))
+        of opcRNegF:
+          requireKinds(pc, cached.regA(pc),
+            {skInt, skBool, skFloat, skUnknown})
+          pushReg(cached.regA(pc))
+          nfloatNeg(jit.a, cast[pointer](jitFloatNeg),
+                    kindOf(pc, cached.regA(pc)).kindToTypeId)
+          popReg(cached.regDst(pc))
+        of opcRInvB:
+          requireKinds(pc, cached.regA(pc), {skInt, skBool, skUnknown})
+          pushReg(cached.regA(pc))
+          ninvB(jit.a)
+          popReg(cached.regDst(pc))
+        of opcREqS:
+          pushReg(cached.regA(pc))
+          pushReg(cached.regB(pc))
+          npushI(jit.a, (kindOf(pc, cached.regA(pc)).kindToTypeId or
+            (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8)).int)
+          nbridge3(jit.a, cast[pointer](jitEqStrSlow))
+          popReg(cached.regDst(pc))
+        of opcRConcatStr:
+          pushReg(cached.regA(pc))
+          pushReg(cached.regB(pc))
+          npushI(jit.a, (kindOf(pc, cached.regA(pc)).kindToTypeId or
+            (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8)).int)
+          nbridge3(jit.a, cast[pointer](jitConcatStrSlow))
+          popReg(cached.regDst(pc))
+        of opcRGetJ:
+          pushReg(cached.regA(pc))
+          pushReg(cached.arg2[pc].int)
+          npushI(jit.a, (kindOf(pc, cached.regA(pc)).kindToTypeId or
+            (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8)).int)
+          nbridge3(jit.a, cast[pointer](jitGetJsonSlow))
+          popReg(cached.regDst(pc))
+        of opcRSetJ:
+          pushReg(cached.regDst(pc))
+          pushReg(cached.regA(pc))
+          pushReg(cached.arg2[pc].int)
+          npushI(jit.a, (kindOf(pc, cached.regDst(pc)).kindToTypeId or
+            (kindOf(pc, cached.regA(pc)).kindToTypeId shl 8) or
+            (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 16)).int)
+          nbridge4(jit.a, cast[pointer](jitSetJsonSlow))
+          ndiscard(jit.a, 1)
+        of opcRGetF:
+          pushReg(cached.regA(pc))
+          ngetF(jit.a, jitGetFieldSlow,
+                kindOf(pc, cached.regA(pc)).kindToTypeId,
+                cached.arg2[pc].int, pc)
+          popReg(cached.regDst(pc))
+        of opcRSetF:
+          pushReg(cached.regDst(pc))
+          pushReg(cached.regA(pc))
+          nsetF(jit.a, jitSetFieldSlow,
+                kindOf(pc, cached.regDst(pc)).kindToTypeId or
+                (kindOf(pc, cached.regA(pc)).kindToTypeId shl 8),
+                cached.arg2[pc].int, pc)
+        of opcRGetI:
+          pushReg(cached.regA(pc))
+          pushReg(cached.arg2[pc].int)
+          ngetI(jit.a, jitGetItemSlow,
+                kindOf(pc, cached.regA(pc)).kindToTypeId or
+                (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8), pc)
+          popReg(cached.regDst(pc))
+        of opcRSetI:
+          pushReg(cached.regDst(pc))
+          pushReg(cached.regA(pc))
+          pushReg(cached.arg2[pc].int)
+          nsetI(jit.a, jitSetItemSlow,
+                kindOf(pc, cached.regDst(pc)).kindToTypeId or
+                (kindOf(pc, cached.regA(pc)).kindToTypeId shl 8) or
+                (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 16), pc)
+        of opcRGetDyn:
+          pushReg(cached.regA(pc))
+          pushReg(cached.arg2[pc].int)
+          ngetDyn(jit.a, jitGetDynSlow,
+                  kindOf(pc, cached.regA(pc)).kindToTypeId or
+                  (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8), pc,
+                  cast[pointer](jitBoxByteStr))
+          popReg(cached.regDst(pc))
+        of opcRSetDyn:
+          pushReg(cached.regA(pc))
+          pushReg(cached.regB(pc))
+          pushReg(cached.arg2[pc].int)
+          nsetDyn(jit.a, jitSetDynSlow,
+                  kindOf(pc, cached.regA(pc)).kindToTypeId or
+                  (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8) or
+                  (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 16), pc)
+          popReg(cached.regDst(pc))
+        of opcRDynOp:
+          pushReg(cached.regA(pc))
+          var kb = skInt
+          let bDyn = cached.regB(pc)
+          if bDyn != 0xFFFF:
+            kb = kindOf(pc, bDyn)
+            pushReg(bDyn)
+          nDynOp(jit.a, jitDynOpSlow, cached.arg2[pc].int32,
+                 kindOf(pc, cached.regA(pc)).kindToTypeId or
+                 (kb.kindToTypeId shl 8), pc)
+          popReg(cached.regDst(pc))
+        of opcRPatOp:
+          pushReg(cached.regA(pc))
+          var kb2 = skInt
+          let bPat = cached.regB(pc)
+          if bPat != 0xFFFF:
+            kb2 = kindOf(pc, bPat)
+            pushReg(bPat)
+          nPatOp(jit.a, jitPatOpSlow, cached.arg2[pc].int32,
+                 kindOf(pc, cached.regA(pc)).kindToTypeId or
+                 (kb2.kindToTypeId shl 8), pc)
+          popReg(cached.regDst(pc))
+        of opcRConstrArray:
+          let cntA = cached.arg2[pc].int
+          let firstA = cached.regA(pc)
+          var ck = newSeq[int32](cntA)
+          for i in 0 ..< cntA:
+            pushReg(firstA + i)
+            ck[i] = kindOf(pc, firstA + i).kindToTypeId
+          if cntA > 0:
+            emitCallArgsNim(jit.a, cntA)
+          else:
+            ncallAlloc(jit.a, 0)
+          ncallInvokeTyped(jit.a, cntA, cntA,
+            cast[pointer](jitConstrArrayFlat), jitImmortalTypes(ck), nil)
+          ncallFinish(jit.a, jitCallDropBytes(cntA))
+          popReg(cached.regDst(pc))
+        of opcRConstrObj:
+          let cntO = cached.arg2[pc].int
+          let firstO = cached.regA(pc)
+          var ck2 = newSeq[int32](cntO)
+          for i in 0 ..< cntO:
+            pushReg(firstO + i)
+            ck2[i] = kindOf(pc, firstO + i).kindToTypeId
+          var keys: seq[string]
+          for kid in cached.strKeys[pc]:
+            keys.add(chunk.strings[kid])
+          if cntO > 0:
+            emitCallArgsNim(jit.a, cntO)
+          else:
+            ncallAlloc(jit.a, 0)
+          ncallInvokeTyped(jit.a, cntO, cntO,
+            cast[pointer](jitConstrObjFlat),
+            cast[pointer](jitImmortalConstrMeta(ck2, keys)), nil)
+          ncallFinish(jit.a, jitCallDropBytes(cntO))
+          popReg(cached.regDst(pc))
+        of opcRJump:
+          let lbl = labelOf(cached.jumpTargets[pc])
+          if lbl < 0: bail()
+          if cached.jumpTargets[pc] <= pc: njumpBack(jit.a, lbl)
+          else: njumpFwd(jit.a, lbl)
+        of opcRJumpBack:
+          let lbl2 = labelOf(cached.jumpTargets[pc])
+          if lbl2 < 0: bail()
+          njumpBack(jit.a, lbl2)
+        of opcRJumpIfFalse, opcRJumpIfTrue:
+          let tgtC = cached.jumpTargets[pc]
+          let lbl3 = labelOf(tgtC)
+          if lbl3 < 0 or tgtC <= pc: bail()
+          let condReg = cached.regDst(pc)
+          pushReg(condReg)
+          let ck = kindOf(pc, condReg)
+          if oc == opcRJumpIfFalse:
+            if ck in {skInt, skBool}:
+              njumpFwdF(jit.a, lbl3)
+            else:
+              njumpFwdF(jit.a, lbl3, cast[pointer](jitJumpCond),
+                        ck.kindToTypeId)
+          else:
+            if ck in {skInt, skBool}:
+              njumpFwdT(jit.a, lbl3)
+            else:
+              njumpFwdT(jit.a, lbl3, cast[pointer](jitJumpCond),
+                        ck.kindToTypeId)
+          ndiscard(jit.a, 1)
+        of opcRCallD:
+          let tp = callTps[pc]
+          if tp == nil: bail()
+          let argBase = cached.regA(pc)
+          let argc = (cached.arg3[pc] and 0xFF).int
+          let procId = cached.arg2[pc].int
+          var argKinds = newSeq[int32](argc)
+          for i in 0 ..< argc:
+            pushReg(argBase + i)
+            argKinds[i] = kindOf(pc, argBase + i).kindToTypeId
+          let typesPtr = jitImmortalTypes(argKinds)
+          if argc > 0:
+            emitCallArgsNim(jit.a, argc)
+          else:
+            ncallAlloc(jit.a, 0)
+          ncallInvokeTyped(jit.a, argc, procId,
+            cast[pointer](jitCallProcBridgeFlatProc), typesPtr,
+            cast[pointer](tp))
+          if tp.hasResult:
+            ncallFinish(jit.a, jitCallDropBytes(argc))
+            popReg(cached.regDst(pc))
+          else:
+            ncallFinishVoid(jit.a, jitCallDropBytes(argc))
+        of opcRReturnVal:
+          let retReg = cached.regDst(pc)
+          pushReg(retReg)
+          let rk = kindOf(pc, retReg)
+          if theProc.jitReturnString or theProc.jitReturnRef:
+            nboxSlot(jit.a, cast[pointer](jitBoxSlot), rk.kindToTypeId)
+          elif theProc.jitReturnFloat and rk != skFloat:
+            ntoFloatBits(jit.a, cast[pointer](jitToFloatBits),
+                         rk.kindToTypeId)
+          elif not (theProc.jitReturnBool or theProc.jitReturnFloat) and
+               rk in {skBool, skFloat}:
+            nboxSlot(jit.a, cast[pointer](jitBoxSlot), rk.kindToTypeId)
+          nreturnVal(jit.a)
+        of opcRReturnVoid:
+          nreturnVoid(jit.a)
+        of opcRHalt:
+          let haltSrc = cached.regDst(pc)
+          if haltSrc != 0xFFFF:
+            pushReg(haltSrc)
+            let hk = kindOf(pc, haltSrc)
+            if theProc.jitReturnString or theProc.jitReturnRef:
+              nboxSlot(jit.a, cast[pointer](jitBoxSlot), hk.kindToTypeId)
+            elif theProc.jitReturnFloat and hk != skFloat:
+              ntoFloatBits(jit.a, cast[pointer](jitToFloatBits),
+                           hk.kindToTypeId)
+            nreturnVal(jit.a)
+          else:
+            nreturnVoid(jit.a)
+        else:
+          # No lowering for this opcode: host branches admitted
+          # via vmJitNimAllowCase extend this case and emit above;
+          # anything else bails to the interpreter.
+          bail()
   except RegBail as e:
     when defined(vancodeJitLog):
       stderr.writeLine "[jit-register] bail ", e.msg, " in ",

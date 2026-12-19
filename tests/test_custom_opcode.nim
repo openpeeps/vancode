@@ -55,20 +55,16 @@ when defined(features.vancode.registerVm) and defined(vancodeJitNim):
   extendCaseStmt "vmJitNimEmitCase":
     case oc
     of opcSum3:
-      npushL(jit.a, ins.a)
-      npushL(jit.a, ins.b)
-      npushL(jit.a, ins.c)
+      npushL(jit.a, cached.regA(pc))
+      npushL(jit.a, cached.regB(pc))
+      npushL(jit.a, cached.arg2[pc].int)
       naddI(jit.a)
       naddI(jit.a)
-      npopL(jit.a, ins.dst)
-      handled = true
+      npopL(jit.a, cached.regDst(pc))
 
 import ../src/vancode/interpreter/[chunk, value, vm]
 when defined(features.vancode.registerVm):
   import ../src/vancode/interpreter/jit/jit
-else:
-  import ../src/vancode/interpreter/jit/ir
-  import std/sequtils
 
 suite "custom opcode via voodoo anchors":
   test "interpreted custom opcode executes in this backend":
@@ -95,26 +91,6 @@ suite "custom opcode via voodoo anchors":
       scr.procs.add(Proc(name: "f", kind: pkNative, chunk: main,
         paramCount: 0, hasResult: true, procId: 0))
       check newVm().interpret(scr, main).intVal == 6
-
-  test "ir stack lowering normalises push/pop into 3-address form":
-    when not defined(features.vancode.registerVm):
-      var main = newChunk("irls")
-      let scr = newScript(main)
-      main.emit(opcPushI); main.emit(1'i64)
-      main.emit(opcPushI); main.emit(2'i64)
-      main.emit(opcAddI)
-      main.emit(opcHalt)
-      scr.procs.add(Proc(name: "f", kind: pkNative, chunk: main,
-        paramCount: 0, hasResult: true, procId: 0))
-      let machine = newVm()
-      let prog = lowerStack(machine.getCachedOps(main), main)
-      check prog.ok
-      check prog.instrs.mapIt(it.op) ==
-        @[irLoadInt, irLoadInt, irAddI, irHalt]
-      check prog.instrs[0].immI == 1 and prog.instrs[1].immI == 2
-      check prog.frameSize >= 3
-    else:
-      skip()
 
   test "custom opcode proc JIT-compiles in register mode":
     when defined(features.vancode.registerVm) and defined(vancodeJitNim):

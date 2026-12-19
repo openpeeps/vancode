@@ -9,7 +9,7 @@
 # In stack builds the whole file skips (stack JIT has its own suites).
 
 import unittest
-import std/[options, math]
+import std/[options, math, json, strutils]
 import ../src/vancode/interpreter/[ast, codegen, chunk, value, vm, sym]
 import ../src/vancode/interpreter/stdlib/syslib
 import ../src/vancode/interpreter/stdlib/utils
@@ -38,6 +38,7 @@ else:
       hotProcThreshold: 2)
     let machine = newVirtualMachine(prefs)
     machine.installJit()
+    machine.prewarmScriptOps(p.script)
     (machine.interpret(p.script, p.chunk), machine)
 
   proc runJitLoop(p: auto, nodes: seq[Node]): tuple[res: Value, vm: Vm] =
@@ -49,6 +50,7 @@ else:
       hotProcThreshold: 100000, hotLoopThreshold: 50)
     let machine = newVirtualMachine(prefs)
     machine.installJit()
+    machine.prewarmScriptOps(p.script)
     (machine.interpret(p.script, p.chunk), machine)
 
   proc mkVar(name: string, typ: string, val: Node): Node =
@@ -247,6 +249,178 @@ else:
       discard e.runJit(prog)
       check caps == @[7'i64, 7'i64]
       check not findJitForeign(e.script, "boom")
+
+    test "string eq/concat procs compile (EqS/ConcatStr lanes)":
+      let e = newEnv()
+      var caps: seq[string] = @[]
+      var capBs: seq[bool] = @[]
+      e.script.addProc(e.module, "capS", @[paramDef("v", ttyString)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(strFlat(a[0])))
+      e.script.addProc(e.module, "capB", @[paramDef("v", ttyBool)], ttyVoid,
+        proc (a: StackView, c: int): Value = capBs.add(a[0].boolVal))
+      let greetBody = newTree(nkBlock,
+        newTree(nkReturn,
+          newTree(nkInfix, newIdent("&"), newStringLit("hi "),
+            newIdent("name"))))
+      let isHiBody = newTree(nkBlock,
+        newTree(nkReturn,
+          newTree(nkInfix, newIdent("=="), newIdent("s"),
+            newStringLit("hi bob"))))
+      let prog: seq[Node] = @[
+        mkProcNode("greet", "string",
+          mkFormal("string", [("name", "string")]), greetBody),
+        mkProcNode("isHi", "bool",
+          mkFormal("bool", [("s", "string")]), isHiBody),
+        capCall("capS", newTree(nkCall, newIdent("greet"),
+          newStringLit("bob"))),
+        capCall("capS", newTree(nkCall, newIdent("greet"),
+          newStringLit("amy"))),
+        capCall("capB", newTree(nkCall, newIdent("isHi"),
+          newStringLit("hi bob"))),
+        capCall("capB", newTree(nkCall, newIdent("isHi"),
+          newStringLit("hi amy")))]
+      discard e.runJit(prog)
+      check caps == @["hi bob", "hi amy"]
+      check capBs == @[true, false]
+      check findJitForeign(e.script, "greet")
+      check findJitForeign(e.script, "ishi")
+
+    test "json get/set proc compiles (GetJ/SetJ lanes)":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "anyJson", @[], ttyJson,
+        proc (a: StackView, c: int): Value =
+          initValue(parseJson("""{"a": 1}""")))
+      e.script.addProc(e.module, "capJ", @[paramDef("v", ttyJson)], ttyVoid,
+        proc (a: StackView, c: int): Value =
+          caps.add(a[0].jsonVal.getInt))
+      # Hand-emitted proc: j = anyJson(); j["a"] = 99; return j["a"]
+      var pc = newChunk("regjit")
+      var anyJsonId = -1
+      var capJId = -1
+      for i, p in e.script.procs:
+        if p.name.toLowerAscii == "anyjson": anyJsonId = i
+        if p.name.toLowerAscii == "capj": capJId = i
+      check anyJsonId >= 0 and capJId >= 0
+      pc.emit(opcRCallD); pc.emit(0'u16); pc.emit(1'u16); pc.emit(0'u8)
+      pc.emit(pc.getString("regjit")); pc.emit(anyJsonId.uint16)
+      pc.emit(opcRLoadS); pc.emit(1'u16); pc.emit(pc.getString("a"))
+      pc.emit(opcRLoadI); pc.emit(2'u16); pc.emit(99'i64)
+      pc.emit(opcRSetJ); pc.emit(0'u16); pc.emit(1'u16); pc.emit(2'u16)
+      pc.emit(opcRGetJ); pc.emit(3'u16); pc.emit(0'u16); pc.emit(1'u16)
+      pc.emit(opcRReturnVal); pc.emit(3'u16)
+      let jp = Proc(name: "jsonBump", kind: pkNative, chunk: pc,
+        paramCount: 0, hasResult: true, jitReturnRef: true)
+      jp.procId = e.script.procs.len
+      e.script.procs.add(jp)
+      # Hand-emitted main: capJ(jsonBump()); capJ(jsonBump()); halt
+      var main = e.chunk
+      for _ in 0 ..< 2:
+        main.emit(opcRCallD); main.emit(0'u16); main.emit(1'u16)
+        main.emit(0'u8)
+        main.emit(main.getString("regjit")); main.emit(jp.procId.uint16)
+        main.emit(opcRCallD); main.emit(1'u16); main.emit(0'u16)
+        main.emit(1'u8)
+        main.emit(main.getString("regjit")); main.emit(capJId.uint16)
+      main.emit(opcRHalt); main.emit(1'u16)
+      let prefs = VMPreferences(enableHotCodeDetection: true,
+        hotProcThreshold: 2)
+      let machine = newVirtualMachine(prefs)
+      machine.installJit()
+      machine.prewarmScriptOps(e.script)
+      discard machine.interpret(e.script, main)
+      check caps == @[99'i64, 99'i64]
+      check jp.jitForeign != nil
+
+    test "hot main-chunk loop promotes whole main to native":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+      let prog: seq[Node] = @[
+        mkVar("s", "int", newIntLit(0)),
+        mkVar("i", "int", newIntLit(1)),
+        newTree(nkWhile,
+          newTree(nkInfix, newIdent("<="), newIdent("i"), newIntLit(100)),
+          newTree(nkBlock,
+            newTree(nkInfix, newIdent("="), newIdent("s"),
+              newTree(nkInfix, newIdent("+"), newIdent("s"), newIdent("i"))),
+            newTree(nkInfix, newIdent("="), newIdent("i"),
+              newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))),
+        capCall("cap", newIdent("s"))]
+      let ast = Ast(sourcePath: "regjit", nodes: prog)
+      e.gen.genScript(ast, none(string))
+      let prefs = VMPreferences(enableHotCodeDetection: true,
+        hotProcThreshold: 100000, hotLoopThreshold: 50)
+      let machine = newVirtualMachine(prefs)
+      machine.installJit()
+      machine.jit.getOutput = proc (vmPtr: pointer): Value {.nimcall.} =
+        initValue(0'i64)
+      machine.prewarmScriptOps(e.script)
+      discard machine.interpret(e.script, e.chunk)
+      check caps == @[5050'i64]
+      check e.script.mainProc != nil and
+        e.script.mainProc.jitForeign != nil
+      discard machine.interpret(e.script, e.chunk)
+      check caps == @[5050'i64, 5050'i64]
+
+    test "json-nil/proc/pointer load procs compile":
+      let e = newEnv()
+      var caps: seq[Value] = @[]
+      e.script.addProc(e.module, "capAny", @[paramDef("v", ttyAny)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0]))
+      var capAnyId = -1
+      for i, p in e.script.procs:
+        if p.name.toLowerAscii == "capany": capAnyId = i
+      check capAnyId >= 0
+      proc mkRetProc(name: string, body: proc (c: var Chunk)): Proc =
+        var ch = newChunk("regjit")
+        body(ch)
+        ch.emit(opcRReturnVal); ch.emit(0'u16)
+        result = Proc(name: name, kind: pkNative, chunk: ch,
+          paramCount: 0, hasResult: true, jitReturnRef: true)
+        result.procId = e.script.procs.len
+        e.script.procs.add(result)
+      let pJNil = mkRetProc("jnn",
+        proc (c: var Chunk) =
+          c.emit(opcRLoadJNil); c.emit(0'u16)
+          c.emit(tyJsonStorage.uint16))
+      let pProc = mkRetProc("prp",
+        proc (c: var Chunk) =
+          c.emit(opcRLoadProc); c.emit(0'u16)
+          c.emit(c.getString("regjit")); c.emit(capAnyId.uint16))
+      let pPtr = mkRetProc("ptrp",
+        proc (c: var Chunk) =
+          c.emit(opcRLoadPointer); c.emit(0'u16)
+          c.emit(tyPointer.uint16))
+      var main = e.chunk
+      for _ in 0 ..< 2:
+        for callee in [pJNil, pProc, pPtr]:
+          main.emit(opcRCallD); main.emit(0'u16); main.emit(1'u16)
+          main.emit(0'u8)
+          main.emit(main.getString("regjit"))
+          main.emit(callee.procId.uint16)
+          main.emit(opcRCallD); main.emit(1'u16); main.emit(0'u16)
+          main.emit(1'u8)
+          main.emit(main.getString("regjit"))
+          main.emit(capAnyId.uint16)
+      main.emit(opcRHalt); main.emit(1'u16)
+      let prefs = VMPreferences(enableHotCodeDetection: true,
+        hotProcThreshold: 2)
+      let machine = newVirtualMachine(prefs)
+      machine.installJit()
+      machine.prewarmScriptOps(e.script)
+      discard machine.interpret(e.script, main)
+      check caps.len == 6
+      for round in 0 ..< 2:
+        let b = round * 3
+        check caps[b].typeId == tyJsonStorage and
+          caps[b].jsonVal.kind == JNull
+        check caps[b + 1].typeId == tyProc and
+          caps[b + 1].procVal.procId == capAnyId
+        check caps[b + 2].typeId == tyPointer
+      check pJNil.jitForeign != nil and pProc.jitForeign != nil and
+        pPtr.jitForeign != nil
 
     test "compileProc API compiles directly":
       let e = newEnv()
