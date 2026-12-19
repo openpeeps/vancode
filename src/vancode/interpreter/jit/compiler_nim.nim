@@ -1609,6 +1609,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           sawRiskyUnknown = false
           ungDeps.setLen(0); hadUnguarded = false
           ungFloatDeps.setLen(0); hadFloatDirect = false
+          divCSEDefValid = false
           # Seed the mixed slot, overriding the header join.
           provSlot[verMixedSlot] = true
           if seedIsFloat:
@@ -1644,6 +1645,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
           sawRiskyUnknown = false
           ungDeps.setLen(0); hadUnguarded = false
           ungFloatDeps.setLen(0); hadFloatDirect = false
+          divCSEDefValid = false
           provSlot[verMixedSlot] = true
           provSlotEnc[verMixedSlot] = peEither
           while localTypes.len <= verMixedSlot: localTypes.add(skUnknown)
@@ -2164,11 +2166,18 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
             if dynIsBin:
               dynBK = typeStack.tpop()
             let dynAK = typeStack.tpop()
+            var dynPvB = provInvalid()
+            var dynPvA = provInvalid()
+            if dynIsBin: dynPvB = provPop()
+            dynPvA = provPop()
             typeStack.tpush(dynOpResultKind(DynOpId(dynOpId)))
             if hasBackEdge and not forceBox and
                 (dynAK == skUnknown or (dynIsBin and dynBK == skUnknown)):
               # Same resolve-first hazard as `opcGetDyn` (see above).
               sawRiskyUnknown = true
+            var divCSEUse = false
+            var dynLaneMode = 0'i32
+              ## 0 guarded lane, 1 untagged, 2 float-direct (Stage 2).
             if dynIsBin and dynOpId == dopAdd.int32 and
                 (dynAK == skRef or dynBK == skRef):
               # String-add lane: ref-kind operand(s) take the direct
@@ -2204,16 +2213,85 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                 of dopLt: cast[pointer](jitDynOpLt)
                 of dopMod: cast[pointer](jitDynOpMod)
                 else: cast[pointer](jitDynOpGt)
-              emitDynFloatLane(jit.a, laneOp, laneFn,
-                dynAK.kindToTypeId or (dynBK.kindToTypeId shl 8), pc)
+              # Div-CSE use (dynop shape): an inlined leaf's div on the
+              # same slot and const dominates this one; reuse its
+              # spilled raw float bits instead of running the lane.
+              # TOS is flushed before this arm, so operands are in
+              # memory-stack form: drop both, push the spill.
+              if dynOpId == dopDiv.int32 and divCSEDefValid:
+                let usp = divCSEOperands(cached, pc, labelForTarget)
+                if usp.bOk and usp.bVal == divCSEConst and
+                    usp.aOk and usp.aSlot == divCSESlot and
+                    cseDivRangeOk(cached, labelForTarget,
+                      divCSEDefPc, pc, divCSESlot):
+                  divCSEUse = true
+                  when defined(vancodeJitLog):
+                    stderr.writeLine("[jit] divCSE use pc=", pc,
+                      " slot=", divCSESlot)
+              if divCSEUse:
+                let cseDispUse = divCSESpill * 8
+                when defined(amd64):
+                  dynasm jit.a:
+                    arch x64
+                    add rsp, 16
+                    movsd xmm0, [rbx + cseDispUse]
+                    sub rsp, 8
+                    movsd [rsp], xmm0
+                else:
+                  dynasm jit.a:
+                    arch aarch64
+                    add sp, sp, 32
+                    ldr x9, [x19, cseDispUse]
+                    str x9, [sp, -16], pre
+              else:
+                # Direct/untagged lanes under provenance proof (mirror
+                # opcAddF): proven raw operands skip the tag probe,
+                # proven int/float encodings skip the discriminator.
+                # dopMod keeps the guarded lane (op 8 runtime shape).
+                let dynBothProv = dynPvA.enc in {peInt, peFloat} and
+                  dynPvB.enc in {peInt, peFloat}
+                if dynOpId != dopMod.int32 and canUnguard and
+                    dynPvA.raw and dynPvB.raw and dynBothProv:
+                  dynLaneMode = 2
+                  emitDynFloatLane(jit.a, laneOp, laneFn,
+                    dynAK.kindToTypeId or (dynBK.kindToTypeId shl 8), pc,
+                    untagged = true, floatDirect = true,
+                    aEnc = (if dynPvA.enc == peFloat: 1 else: 0).int32,
+                    bEnc = (if dynPvB.enc == peFloat: 1 else: 0).int32)
+                elif dynOpId != dopMod.int32 and canUnguard and
+                    dynPvA.raw and dynPvB.raw:
+                  dynLaneMode = 1
+                  emitDynFloatLane(jit.a, laneOp, laneFn,
+                    dynAK.kindToTypeId or (dynBK.kindToTypeId shl 8), pc,
+                    untagged = true)
+                else:
+                  emitDynFloatLane(jit.a, laneOp, laneFn,
+                    dynAK.kindToTypeId or (dynBK.kindToTypeId shl 8), pc)
             else:
               nDynOp(jit.a, jitDynOpSlow, dynOpId,
                 dynAK.kindToTypeId or (dynBK.kindToTypeId shl 8), pc)
             if dynIsBin:
               dec stackDepth
-              discard provPop()
-            discard provPop()
-            provPushInv()
+            if divCSEUse:
+              # Spill holds raw float bits by construction, like a
+              # guarded lane's output. The slot dep keeps diamond-join
+              # provenance equal to the other arm's direct-lane result
+              # (conservative: the def read that slot, writes between
+              # def and use are range-proven absent).
+              provPushE(true, peFloat, @[divCSESlot])
+            elif dynLaneMode != 0:
+              var pdeps = dynPvA.deps
+              for pd in dynPvB.deps:
+                if pd notin pdeps: pdeps.add(pd)
+              let outEnc = if dynOpId in {dopLt.int32, dopGt.int32}:
+                peInt else: peFloat
+              provPushE(true, outEnc, pdeps)
+              if dynLaneMode == 2:
+                provRecordFloat(pdeps)
+              else:
+                provRecord(pdeps)
+            else:
+              provPushInv()
           of opcPatOp:
             let patOpId = cached.getArg1Int(pc).int32
             let patIsBin = patOpId >= popArrTail.int32
@@ -3360,14 +3438,17 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                       of opcDynOp:
                         let ibOp = cCached.getArg1Int(cpc).int32
                         var ibBK = skInt
+                        var ibPvB = provInvalid()
+                        var ibPvA = provInvalid()
                         if ibOp < dopNeg.int32:
                           ibBK = typeStack.tpop()
                           dec stackDepth
-                          discard provPop()
+                          ibPvB = provPop()
                         let ibAK = typeStack.tpop()
-                        discard provPop()
+                        ibPvA = provPop()
                         typeStack.tpush(dynOpResultKind(DynOpId(ibOp)))
-                        provPushInv()
+                        var ibLaneMode = 0'i32
+                          ## 0 guarded/invalid, 1 untagged, 2 float-direct.
                         if ibOp == dopAdd.int32 and
                             (ibAK == skRef or ibBK == skRef):
                           nfloatBinop(jit.a,
@@ -3398,13 +3479,92 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                             of dopLt: cast[pointer](jitDynOpLt)
                             of dopMod: cast[pointer](jitDynOpMod)
                             else: cast[pointer](jitDynOpGt)
-                          emitDynFloatLane(jit.a, laneOp, laneFn,
-                            ibAK.kindToTypeId or
-                            (ibBK.kindToTypeId shl 8), cpc, "I" & $pc)
+                          # Direct/untagged lanes under provenance proof
+                          # (mirror of the method dynop arm; dopMod
+                          # keeps the guarded lane).
+                          let ibBothProv = ibPvA.enc in {peInt, peFloat} and
+                            ibPvB.enc in {peInt, peFloat}
+                          if ibOp != dopMod.int32 and canUnguard and
+                              ibPvA.raw and ibPvB.raw and ibBothProv:
+                            ibLaneMode = 2
+                            emitDynFloatLane(jit.a, laneOp, laneFn,
+                              ibAK.kindToTypeId or
+                              (ibBK.kindToTypeId shl 8), cpc, "I" & $pc,
+                              untagged = true, floatDirect = true,
+                              aEnc = (if ibPvA.enc == peFloat: 1 else: 0).int32,
+                              bEnc = (if ibPvB.enc == peFloat: 1 else: 0).int32)
+                          elif ibOp != dopMod.int32 and canUnguard and
+                              ibPvA.raw and ibPvB.raw:
+                            ibLaneMode = 1
+                            emitDynFloatLane(jit.a, laneOp, laneFn,
+                              ibAK.kindToTypeId or
+                              (ibBK.kindToTypeId shl 8), cpc, "I" & $pc,
+                              untagged = true)
+                          else:
+                            emitDynFloatLane(jit.a, laneOp, laneFn,
+                              ibAK.kindToTypeId or
+                              (ibBK.kindToTypeId shl 8), cpc, "I" & $pc)
+                          # Div-CSE def (dynop shape): mirror of the
+                          # intrinsic-CallD def below. A later direct
+                          # dopDiv on the same caller slot and const
+                          # reuses the spilled result; the lane result
+                          # is on the memory top (raw bits on every
+                          # path) for the copy.
+                          if ibOp == dopDiv.int32 and
+                              not divCSEDefValid and callee.nArgs == 1:
+                            let dsp = divCSEOperands(cCached, cpc,
+                              labelForTarget)
+                            if dsp.bOk and dsp.aOk and dsp.aSlot == 0:
+                              var dspBodyClean = true
+                              for wpc in cStart ..< cpc:
+                                if cOps[wpc] in {opcPopL, opcIncL, opcDecL} and
+                                    cCached.getArg1Int(wpc).int == 0:
+                                  dspBodyClean = false
+                                  break
+                              if dspBodyClean:
+                                let dspCaller = divCSECallerArg(
+                                  cached, pc, labelForTarget)
+                                if dspCaller.ok:
+                                  divCSEDefValid = true
+                                  divCSESlot = dspCaller.slot
+                                  divCSEConst = dsp.bVal
+                                  divCSESpill = inlineHigh
+                                  inc inlineHigh
+                                  divCSEDefPc = pc
+                                  when defined(vancodeJitLog):
+                                    stderr.writeLine(
+                                      "[jit] divCSE def (dynop) pc=", pc,
+                                      " slot=", divCSESlot,
+                                      " const=", divCSEConst,
+                                      " spill=", divCSESpill)
+                                  let cseDispDef = divCSESpill * 8
+                                  when defined(amd64):
+                                    dynasm jit.a:
+                                      arch x64
+                                      movsd xmm0, [rsp]
+                                      movsd [rbx + cseDispDef], xmm0
+                                  else:
+                                    dynasm jit.a:
+                                      arch aarch64
+                                      ldr x9, [sp]
+                                      str x9, [x19, cseDispDef]
                         else:
                           nDynOp(jit.a, jitDynOpSlow, ibOp,
                             ibAK.kindToTypeId or (ibBK.kindToTypeId shl 8),
                             cpc)
+                        if ibLaneMode != 0:
+                          var pdeps = ibPvA.deps
+                          for pd in ibPvB.deps:
+                            if pd notin pdeps: pdeps.add(pd)
+                          let outEnc = if ibOp in {dopLt.int32, dopGt.int32}:
+                            peInt else: peFloat
+                          provPushE(true, outEnc, pdeps)
+                          if ibLaneMode == 2:
+                            provRecordFloat(pdeps)
+                          else:
+                            provRecord(pdeps)
+                        else:
+                          provPushInv()
                       of opcPatOp:
                         let ibOp = cCached.getArg1Int(cpc).int32
                         var ibBK = skInt
@@ -3526,8 +3686,17 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                         elif ibFn.fn == cast[pointer](jitMathFloor) and
                             ibKinds[0] in
                             {tyInt.int32, tyFloat.int32, tyAny.int32}:
+                          # Untagged under provenance proof (the arg prov
+                          # is still on the prov stack; popped below).
+                          let ibArgPv = if canUnguard and
+                              provStack.len > 0:
+                            provStack[provStack.len - 1]
+                          else:
+                            provInvalid()
                           emitDynFloorLane(jit.a, ibFn.fn, ibKinds[0], pc,
-                            "i" & $cpc)
+                            "i" & $cpc, untagged = canUnguard and
+                            ibArgPv.raw and
+                            ibArgPv.enc in {peInt, peFloat})
                         else:
                           if hasBackEdge and not forceBox and
                               ibKinds[0] == tyAny.int32:
@@ -3535,10 +3704,10 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                           nfloatNeg(jit.a, ibFn.fn, ibKinds[0])
                         typeStack.tpush(ibFn.resKind)
                         # Guarded intrinsics inside the inline return raw
-                        # bits; lanes too. (No untagged emission in inline
-                        # bodies in D2c v1 — the args are validated, but
-                        # keeping the inner sites guarded bounds the proof
-                        # surface.)
+                        # bits; lanes too. Inline sites stay guarded
+                        # unless operand provenance proves raw encodings
+                        # (dynop direct lanes, untagged floor above),
+                        # validated end-of-walk like method-arm sites.
                         for ibK in 0 ..< ibN: discard provPop()
                         provPush(true, @[])
                       of opcPushTrue:
@@ -3730,12 +3899,44 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                         else:
                           typeStack.tpush(skFloat)
                         block provIbFOp:
-                          discard provPop()
-                          discard provPop()
-                          emitDynFloatLane(jit.a, ibFOp, ibFBFn,
-                            ibFAT.kindToTypeId or (ibFBT.kindToTypeId shl 8),
-                            pc, "i" & $cpc)
-                          provPush(true, @[])
+                          # Direct/untagged under provenance proof, like
+                          # the method typed arms and inline dynop arm.
+                          let ibFPvB = provPop()
+                          let ibFPvA = provPop()
+                          let ibFBothProv = ibFPvA.enc in {peInt, peFloat} and
+                            ibFPvB.enc in {peInt, peFloat}
+                          var ibFMode = 0'i32
+                          if canUnguard and ibFPvA.raw and ibFPvB.raw and
+                              ibFBothProv:
+                            ibFMode = 2
+                            emitDynFloatLane(jit.a, ibFOp, ibFBFn,
+                              ibFAT.kindToTypeId or (ibFBT.kindToTypeId shl 8),
+                              pc, "i" & $cpc,
+                              untagged = true, floatDirect = true,
+                              aEnc = (if ibFPvA.enc == peFloat: 1 else: 0).int32,
+                              bEnc = (if ibFPvB.enc == peFloat: 1 else: 0).int32)
+                          elif canUnguard and ibFPvA.raw and ibFPvB.raw:
+                            ibFMode = 1
+                            emitDynFloatLane(jit.a, ibFOp, ibFBFn,
+                              ibFAT.kindToTypeId or (ibFBT.kindToTypeId shl 8),
+                              pc, "i" & $cpc, untagged = true)
+                          else:
+                            emitDynFloatLane(jit.a, ibFOp, ibFBFn,
+                              ibFAT.kindToTypeId or (ibFBT.kindToTypeId shl 8),
+                              pc, "i" & $cpc)
+                          if ibFMode != 0:
+                            var pdeps = ibFPvA.deps
+                            for pd in ibFPvB.deps:
+                              if pd notin pdeps: pdeps.add(pd)
+                            let outEnc = if ibFOp in {3'i32, 4'i32, 6'i32}:
+                              peInt else: peFloat
+                            provPushE(true, outEnc, pdeps)
+                            if ibFMode == 2:
+                              provRecordFloat(pdeps)
+                            else:
+                              provRecord(pdeps)
+                          else:
+                            provPush(true, @[])
                         dec stackDepth
                       of opcNoop:
                         discard
