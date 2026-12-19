@@ -487,10 +487,11 @@ else:
       let pAdd = mkDynProc("dynadd", dopAdd, false, false)
       let pMul = mkDynProc("dynmul", dopMul, true, false)
       let pCat = mkDynProc("dyncat", dopAdd, false, true)
+      let pFAdd = mkDynProc("dynfadd", dopAdd, true, false)
       var main = e.chunk
       for _ in 0 ..< 2:
         for (callee, capId) in [(pAdd, capIId), (pMul, capFId),
-                                (pCat, capSId)]:
+                                (pCat, capSId), (pFAdd, capFId)]:
           main.emit(opcRCallD); main.emit(0'u16); main.emit(1'u16)
           main.emit(0'u8)
           main.emit(main.getString("regjit"))
@@ -506,10 +507,10 @@ else:
       machine.prewarmScriptOps(e.script)
       discard machine.interpret(e.script, main)
       check capIs == @[9'i64, 9'i64]
-      check capFs == @[6.0, 6.0]
+      check capFs == @[6.0, 5.0, 6.0, 5.0]
       check capSs == @["abcd", "abcd"]
       check pAdd.jitForeign != nil and pMul.jitForeign != nil and
-        pCat.jitForeign != nil
+        pCat.jitForeign != nil and pFAdd.jitForeign != nil
 
     test "straight-line hot loop records a validated fragment":
       let e = newEnv()

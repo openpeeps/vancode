@@ -3091,6 +3091,15 @@ proc jitDynFastInt32(f: float64): int32 {.inline.} =
   m.int32
 
 proc jitDynOpSlow*(aSlot, bSlot: int64, kinds: int32,
+    opId: int32): int64 {.cdecl, exportc.}
+
+proc jitDynOpAddBridge*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
+  ## Three-arg fallback for the register frontend's dopAdd float
+  ## lane (`emitDynFloatLane` op 5 calls fn(a, b, kinds)): exactly
+  ## `jitDynOpSlow` with opId dopAdd, bit-identical by construction.
+  jitDynOpSlow(a, b, kinds, dopAdd.int32)
+
+proc jitDynOpSlow*(aSlot, bSlot: int64, kinds: int32,
     opId: int32): int64 {.cdecl, exportc.} =
   ## Slow path for JIT `DynOp`: mirrors the `opcDynOp` switch exactly
   ## via the shared `value.nim` semantics (`dynBinaryOp`/

@@ -630,6 +630,19 @@ proc emitRange(vm: Vm, jit: var NimJit, theProc: Proc, isMain: bool,
            (ka == skRef or kb == skRef):
           # String-add lane (mirrors the stack frontend).
           nfloatBinop(jit.a, cast[pointer](jitDynStrAdd), kindsPacked)
+        elif dynIsBin and dynOpId == dopAdd.int32 and
+             ka == skFloat and kb == skFloat:
+          # Float-add lane: both operands proven float, but the
+          # dopAdd result kind is Unknown and the slow bridge packs
+          # floats tagged (jitPackSlotValue), so box the lane's raw
+          # bits back to tagged before the common refill. Anything
+          # non-numeric at runtime falls back to jitDynOpSlow via
+          # the 3-arg wrapper — bit-identical.
+          when defined(vancodeJitLog):
+            stderr.writeLine "[jit-register] dynop float-add lane pc=", pc
+          emitDynFloatLane(jit.a, 5'i32,
+            cast[pointer](jitDynOpAddBridge), kindsPacked, pc, laneTag)
+          nboxSlot(jit.a, cast[pointer](jitBoxSlot), tyFloat.int32)
         elif dynIsBin and dynIntLaneOp(dynOpId) and
              dynIntLaneKindOk(ka.kindToTypeId) and
              dynIntLaneKindOk(kb.kindToTypeId):
@@ -1756,6 +1769,14 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
              (ka == skRef or kb == skRef):
             # String-add lane (mirrors the stack frontend).
             nfloatBinop(jit.a, cast[pointer](jitDynStrAdd), kindsPacked)
+          elif dynIsBin and dynOpId == dopAdd.int32 and
+               ka == skFloat and kb == skFloat:
+            when defined(vancodeJitLog):
+              stderr.writeLine "[jit-register] dynop float-add lane " &
+                "in fragment pc=", pc
+            emitDynFloatLane(jit.a, 5'i32,
+              cast[pointer](jitDynOpAddBridge), kindsPacked, pc)
+            nboxSlot(jit.a, cast[pointer](jitBoxSlot), tyFloat.int32)
           elif dynIsBin and dynIntLaneOp(dynOpId) and
                dynIntLaneKindOk(ka.kindToTypeId) and
                dynIntLaneKindOk(kb.kindToTypeId):
