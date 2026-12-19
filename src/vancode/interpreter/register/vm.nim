@@ -145,6 +145,11 @@ type
     exitIsTrue*: bool
     frameSize*: int
     kinds*: seq[int32]
+    fn*: ForeignProc
+      ## Compiled fragment closure (nil until first execution
+      ## attempt; see `JitHooks.compileFragmentHook`).
+    failed*: bool
+      ## Compilation failed; never retry.
 
   CoroutineResultKind* = enum
     crYielded
@@ -1530,6 +1535,31 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
     # Dirty (verbatim injection): the body keeps the exact name bindings
     # it had inline (`result` still binds to the enclosing proc).
     if pcIdx < 0 or pcIdx >= co.opcodes.len: break
+
+    # Fragment execution: a validated hot loop with a compiled
+    # native fragment runs here until its exit conditional fires.
+    # Guard failures (-2) fall through to interpreting this lap.
+    # Skipped inside try regions (fragment bodies have no calls
+    # or throws by construction, and a defect inside would lose
+    # its pc) and while stepping coroutines.
+    if stepping == nil and tryHandlers.len == 0 and
+       vm.jit.compileFragmentHook != nil:
+      let fragKey = (cast[int](currentChunk), pcIdx)
+      if vm.loopFragments.hasKey(fragKey):
+        let fragPtr = addr vm.loopFragments[fragKey]
+        if fragPtr.fn == nil and not fragPtr.failed:
+          fragPtr.fn = vm.jit.compileFragmentHook(
+            cast[pointer](vm), cast[pointer](script),
+            cast[pointer](currentChunk), cast[pointer](fragPtr))
+          if fragPtr.fn == nil:
+            fragPtr.failed = true
+        if fragPtr.fn != nil and
+           regs.len >= frameBase + fragPtr.frameSize:
+          let fres = fragPtr.fn(
+            cast[StackView](addr regs[frameBase]), fragPtr.frameSize)
+          if fres != nil and fres.intVal >= 0:
+            pcIdx = fres.intVal
+
     let oc = co.opcodes[pcIdx]
 
     # Fragment recording (validation only; execution unchanged).

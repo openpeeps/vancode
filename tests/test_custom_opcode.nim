@@ -62,6 +62,16 @@ when defined(features.vancode.registerVm) and defined(vancodeJitNim):
       naddI(jit.a)
       npopL(jit.a, cached.regDst(pc))
 
+  extendCaseStmt "vmJitNimTraceEmitCase":
+    case oc
+    of opcSum3:
+      npushL(jit.a, cached.regA(pc))
+      npushL(jit.a, cached.regB(pc))
+      npushL(jit.a, cached.arg2[pc].int)
+      naddI(jit.a)
+      naddI(jit.a)
+      npopL(jit.a, cached.regDst(pc))
+
 import ../src/vancode/interpreter/[chunk, value, vm]
 when defined(features.vancode.registerVm):
   import ../src/vancode/interpreter/jit/jit

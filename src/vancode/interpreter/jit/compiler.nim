@@ -20,6 +20,10 @@ when defined(features.vancode.registerVm):
       isMain = false): ForeignProc =
     compiler_register.compileProcRegister(vm, theProc, isMain)
 
+  proc compileFragment*(vm: Vm, script: Script, main: Chunk,
+      fragPtr: pointer): ForeignProc =
+    compiler_register.compileFragmentRegister(vm, script, main, fragPtr)
+
   proc compileMainHookImpl*(vm: Vm, script: Script,
       main: Chunk): ForeignProc =
     ## Eagerly JIT-compile a main chunk so hosts can run it natively

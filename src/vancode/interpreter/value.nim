@@ -639,6 +639,14 @@ type
         chunkPtr: pointer): ForeignProc {.nimcall.}
       ## Eagerly JIT-compile a main chunk. Returns a ForeignProc closure
       ## run in place of interpret(), or nil to interpret normally.
+    compileFragmentHook*: proc (vmPtr: pointer, scriptPtr: pointer,
+        chunkPtr: pointer, fragPtr: pointer): ForeignProc {.nimcall.}
+      ## Compile a recorded register loop fragment (see
+      ## `LoopFragment` in register/vm.nim). The closure runs over
+      ## the frame window (argc = frameSize): guards sampled kinds
+      ## (returning int -2 on mismatch, no state change), else runs
+      ## natively until the loop exit and returns the exit pc as
+      ## int, with the frame window updated in place.
     getOutput*: proc (vmPtr: pointer): Value {.nimcall.}
       ## Host-provided main-chunk result accessor (the JIT cannot see
       ## interpret()'s `result` local). Nil = main-JIT stays disabled.

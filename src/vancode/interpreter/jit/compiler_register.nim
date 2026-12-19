@@ -913,3 +913,517 @@ proc compileMainRegister*(vm: Vm, script: Script,
   fake.procId = -1
   script.mainProc = fake
   compileProcRegister(vm, fake, true)
+
+proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
+    fragPtr: pointer): ForeignProc =
+  ## Compile a recorded straight-line loop fragment to native code.
+  ## The fragment runs over the caller's frame window: entry guards
+  ## check each slot's current TypeId against the kinds sampled at
+  ## recording time (mismatch returns int -2 without touching state,
+  ## so the VM interprets that lap); otherwise the body loops
+  ## natively until the exit conditional fires, stores results back
+  ## through the window, and returns the exit pc as int. Fragments
+  ## contain no calls or returns by construction (validated at
+  ## recording); anything else here is a hard nil.
+  let frag = cast[ptr LoopFragment](fragPtr)[]
+  if frag.topPc < 0 or frag.backPc < frag.topPc or
+     frag.exitPc <= frag.backPc:
+    return nil
+  let cached = vm.getCachedOps(chunk)
+  if cached == nil: return nil
+  let n = cached.opcodes.len
+  if frag.backPc >= n or frag.exitPc >= n: return nil
+  let frameSize = frag.frameSize
+  if frameSize <= 0: return nil
+  for pc in frag.topPc .. frag.backPc:
+    let oc = cached.opcodes[pc]
+    if oc in unsupportedRegOps or
+       oc in {opcRCallD, opcRCallI, opcRReturnVal, opcRReturnVoid,
+              opcRHalt, opcRJump}:
+      return nil
+    if not jitRegAdmitted(oc): return nil
+
+  # Kind analysis over the range, seeded from sampled kinds at the
+  # top and merged around the back-edge to a fixpoint.
+  var inStates = newSeq[seq[int]](n)
+  block:
+    var entry = newSeq[int](frameSize)
+    for i in 0 ..< frameSize:
+      entry[i] = (if i < frag.kinds.len: kindFromTypeId(frag.kinds[i])
+                  else: skUnknown).ord
+    inStates[frag.topPc] = entry
+  var changed = true
+  var passes = 0
+  while changed and passes < 64:
+    changed = false
+    inc passes
+    var st = inStates[frag.topPc]
+    for pc in frag.topPc .. frag.backPc:
+      if pc > frag.topPc:
+        if inStates[pc].len == 0:
+          inStates[pc] = st
+        else:
+          var merged = inStates[pc]
+          for i in 0 ..< frameSize:
+            let sv = if i < st.len: st[i] else: kBottom
+            let m = meetKind(merged[i], sv)
+            if m != merged[i]:
+              merged[i] = m
+              changed = true
+          inStates[pc] = merged
+          st = merged
+      transferKinds(cached.opcodes[pc], cached, pc, st, nil)
+      if pc == frag.backPc:
+        var topMerged = inStates[frag.topPc]
+        for i in 0 ..< frameSize:
+          let sv = if i < st.len: st[i] else: kBottom
+          let m = meetKind(topMerged[i], sv)
+          if m != topMerged[i]:
+            topMerged[i] = m
+            changed = true
+        inStates[frag.topPc] = topMerged
+
+  var jit = initNimJit()
+  let theProc: Proc = nil
+    ## Anchor-scope compatibility: host emit branches may reference
+    ## `theProc` (nil in fragment scope; no calls exist here).
+  template kindOf(pc: int, slot: int): SlotKind =
+    kindAt(inStates[pc], slot)
+  template requireKinds(pc: int, slot: int, allowed: set[SlotKind]) =
+    if kindOf(pc, slot) notin allowed:
+      raise newException(RegBail, "kind " & $kindOf(pc, slot) &
+        " slot " & $slot & " pc " & $pc &
+        " op " & $cached.opcodes[pc])
+  try:
+    var cachedSlot = -1
+    nprologue(jit.a)
+    ndefLabel(jit.a, 0)
+    for pc in frag.topPc .. frag.backPc:
+      let oc = cached.opcodes[pc]
+      template pushReg(r: int) =
+        npushL(jit.a, r)
+      template popReg(r: int) =
+        npopL(jit.a, r)
+      template flushCache() =
+        if cachedSlot >= 0:
+          npopL(jit.a, cachedSlot)
+          cachedSlot = -1
+      extendableCase "vmJitNimTraceEmitCase":
+        case oc
+        of opcRNoop:
+          discard
+        of opcRLoadTrue:
+          flushCache()
+          npushTrue(jit.a)
+          cachedSlot = cached.regDst(pc)
+        of opcRLoadFalse:
+          flushCache()
+          npushFalse(jit.a)
+          cachedSlot = cached.regDst(pc)
+        of opcRLoadNil:
+          flushCache()
+          npushNil(jit.a, cast[pointer](jitNilTag))
+          cachedSlot = cached.regDst(pc)
+        of opcRLoadJNil:
+          flushCache()
+          npushG(jit.a, nil, cast[pointer](jitBridgeJNil))
+          cachedSlot = cached.regDst(pc)
+        of opcRLoadPointer:
+          flushCache()
+          npushG(jit.a, nil, cast[pointer](jitBridgeNilPointer))
+          cachedSlot = cached.regDst(pc)
+        of opcRLoadProc:
+          flushCache()
+          npushI(jit.a,
+            cast[int](jitImmortalStr(
+              chunk.strings[cached.arg2[pc].uint16])))
+          npushI(jit.a, cached.arg3[pc].int)
+          nbridge2(jit.a, cast[pointer](jitPushProcSlow))
+          cachedSlot = cached.regDst(pc)
+        of opcRLoadI:
+          flushCache()
+          npushI(jit.a, cached.arg2[pc].int)
+          cachedSlot = cached.regDst(pc)
+        of opcRLoadF:
+          flushCache()
+          npushF(jit.a, cached.arg2[pc])
+          cachedSlot = cached.regDst(pc)
+        of opcRLoadS:
+          flushCache()
+          npushS(jit.a,
+            jitImmortalStr(chunk.strings[cached.arg2[pc].uint16]),
+            cast[pointer](jitBridgePushStr))
+          cachedSlot = cached.regDst(pc)
+        of opcRLoadG:
+          flushCache()
+          npushG(jit.a,
+            jitImmortalStr(chunk.strings[cached.arg2[pc].uint16]),
+            cast[pointer](jitBridgePushG))
+          cachedSlot = cached.regDst(pc)
+        of opcRMove:
+          let dstM = cached.regDst(pc)
+          let srcM = cached.regA(pc)
+          if dstM != srcM:
+            if cachedSlot == srcM:
+              cachedSlot = dstM
+            else:
+              flushCache()
+              pushReg(srcM)
+              cachedSlot = dstM
+        of opcRStoreG:
+          flushCache()
+          pushReg(cached.regDst(pc))
+          npopG(jit.a,
+            jitImmortalStr(chunk.strings[cached.arg2[pc].uint16]),
+            cast[pointer](jitBridgePopG),
+            kindOf(pc, cached.regDst(pc)).kindToTypeId)
+        of opcRInc:
+          flushCache()
+          requireKinds(pc, cached.regDst(pc), {skInt})
+          nincL(jit.a, cached.regDst(pc))
+        of opcRDec:
+          flushCache()
+          requireKinds(pc, cached.regDst(pc), {skInt})
+          ndecL(jit.a, cached.regDst(pc))
+        of opcRAddI, opcRSubI, opcRMultI, opcRDivI, opcRModI,
+           opcREqB, opcREqI, opcRLessI, opcRGreaterI:
+          # Unknown-kind operands ride the raw lane like the stack
+          # frontend (codegen only emits int lanes for int-typed
+          # expressions; globals arrive packed raw when int). A
+          # precisely-known float/ref operand bails instead.
+          requireKinds(pc, cached.regA(pc), {skInt, skBool, skUnknown})
+          requireKinds(pc, cached.regB(pc), {skInt, skBool, skUnknown})
+          let aRegI = cached.regA(pc)
+          let bRegI = cached.regB(pc)
+          let aCachedI = cachedSlot == aRegI and aRegI != bRegI
+          if cachedSlot >= 0 and not aCachedI:
+            flushCache()
+          if not aCachedI:
+            pushReg(aRegI)
+          pushReg(bRegI)
+          case oc
+          of opcRAddI: naddI(jit.a)
+          of opcRSubI: nsubI(jit.a)
+          of opcRMultI: nmulI(jit.a)
+          of opcRDivI: ndivI(jit.a)
+          of opcRModI: nmodI(jit.a)
+          of opcREqB, opcREqI: neqI(jit.a)
+          of opcRLessI: nlessI(jit.a)
+          else: ngreaterI(jit.a)
+          cachedSlot = cached.regDst(pc)
+        of opcRAddF, opcRSubF, opcRMultF, opcRDivF,
+           opcREqF, opcRLessF, opcRGreaterF:
+          requireKinds(pc, cached.regA(pc),
+            {skInt, skBool, skFloat, skUnknown})
+          requireKinds(pc, cached.regB(pc),
+            {skInt, skBool, skFloat, skUnknown})
+          let aRegF = cached.regA(pc)
+          let bRegF = cached.regB(pc)
+          let aCachedF = cachedSlot == aRegF and aRegF != bRegF
+          if cachedSlot >= 0 and not aCachedF:
+            flushCache()
+          if not aCachedF:
+            pushReg(aRegF)
+          pushReg(bRegF)
+          let fn = case oc
+            of opcRAddF: cast[pointer](jitFloatAdd)
+            of opcRSubF: cast[pointer](jitFloatSub)
+            of opcRMultF: cast[pointer](jitFloatMul)
+            of opcRDivF: cast[pointer](jitFloatDiv)
+            of opcREqF: cast[pointer](jitFloatEq)
+            of opcRLessF: cast[pointer](jitFloatLess)
+            else: cast[pointer](jitFloatGreater)
+          nfloatBinop(jit.a, fn,
+            kindOf(pc, cached.regA(pc)).kindToTypeId or
+            (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8))
+          cachedSlot = cached.regDst(pc)
+        of opcRNegI:
+          requireKinds(pc, cached.regA(pc), {skInt, skBool, skUnknown})
+          if cachedSlot != cached.regA(pc):
+            flushCache()
+            pushReg(cached.regA(pc))
+          nnegI(jit.a)
+          cachedSlot = cached.regDst(pc)
+        of opcRNegF:
+          requireKinds(pc, cached.regA(pc),
+            {skInt, skBool, skFloat, skUnknown})
+          if cachedSlot != cached.regA(pc):
+            flushCache()
+            pushReg(cached.regA(pc))
+          nfloatNeg(jit.a, cast[pointer](jitFloatNeg),
+                    kindOf(pc, cached.regA(pc)).kindToTypeId)
+          cachedSlot = cached.regDst(pc)
+        of opcRInvB:
+          requireKinds(pc, cached.regA(pc), {skInt, skBool, skUnknown})
+          if cachedSlot != cached.regA(pc):
+            flushCache()
+            pushReg(cached.regA(pc))
+          ninvB(jit.a)
+          cachedSlot = cached.regDst(pc)
+        of opcREqS:
+          flushCache()
+          pushReg(cached.regA(pc))
+          pushReg(cached.regB(pc))
+          npushI(jit.a, (kindOf(pc, cached.regA(pc)).kindToTypeId or
+            (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8)).int)
+          nbridge3(jit.a, cast[pointer](jitEqStrSlow))
+          popReg(cached.regDst(pc))
+        of opcRConcatStr:
+          flushCache()
+          pushReg(cached.regA(pc))
+          pushReg(cached.regB(pc))
+          npushI(jit.a, (kindOf(pc, cached.regA(pc)).kindToTypeId or
+            (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8)).int)
+          nbridge3(jit.a, cast[pointer](jitConcatStrSlow))
+          popReg(cached.regDst(pc))
+        of opcRGetJ:
+          flushCache()
+          pushReg(cached.regA(pc))
+          pushReg(cached.arg2[pc].int)
+          npushI(jit.a, (kindOf(pc, cached.regA(pc)).kindToTypeId or
+            (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8)).int)
+          nbridge3(jit.a, cast[pointer](jitGetJsonSlow))
+          popReg(cached.regDst(pc))
+        of opcRSetJ:
+          flushCache()
+          pushReg(cached.regDst(pc))
+          pushReg(cached.regA(pc))
+          pushReg(cached.arg2[pc].int)
+          npushI(jit.a, (kindOf(pc, cached.regDst(pc)).kindToTypeId or
+            (kindOf(pc, cached.regA(pc)).kindToTypeId shl 8) or
+            (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 16)).int)
+          nbridge4(jit.a, cast[pointer](jitSetJsonSlow))
+          ndiscard(jit.a, 1)
+        of opcRGetF:
+          flushCache()
+          pushReg(cached.regA(pc))
+          ngetF(jit.a, jitGetFieldSlow,
+                kindOf(pc, cached.regA(pc)).kindToTypeId,
+                cached.arg2[pc].int, pc)
+          popReg(cached.regDst(pc))
+        of opcRSetF:
+          flushCache()
+          pushReg(cached.regDst(pc))
+          pushReg(cached.regA(pc))
+          nsetF(jit.a, jitSetFieldSlow,
+                kindOf(pc, cached.regDst(pc)).kindToTypeId or
+                (kindOf(pc, cached.regA(pc)).kindToTypeId shl 8),
+                cached.arg2[pc].int, pc)
+        of opcRGetI:
+          flushCache()
+          pushReg(cached.regA(pc))
+          pushReg(cached.arg2[pc].int)
+          ngetI(jit.a, jitGetItemSlow,
+                kindOf(pc, cached.regA(pc)).kindToTypeId or
+                (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8), pc)
+          popReg(cached.regDst(pc))
+        of opcRSetI:
+          flushCache()
+          pushReg(cached.regDst(pc))
+          pushReg(cached.regA(pc))
+          pushReg(cached.arg2[pc].int)
+          nsetI(jit.a, jitSetItemSlow,
+                kindOf(pc, cached.regDst(pc)).kindToTypeId or
+                (kindOf(pc, cached.regA(pc)).kindToTypeId shl 8) or
+                (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 16), pc)
+        of opcRGetDyn:
+          flushCache()
+          pushReg(cached.regA(pc))
+          pushReg(cached.arg2[pc].int)
+          ngetDyn(jit.a, jitGetDynSlow,
+                  kindOf(pc, cached.regA(pc)).kindToTypeId or
+                  (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8), pc,
+                  cast[pointer](jitBoxByteStr))
+          popReg(cached.regDst(pc))
+        of opcRSetDyn:
+          flushCache()
+          pushReg(cached.regA(pc))
+          pushReg(cached.regB(pc))
+          pushReg(cached.arg2[pc].int)
+          nsetDyn(jit.a, jitSetDynSlow,
+                  kindOf(pc, cached.regA(pc)).kindToTypeId or
+                  (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8) or
+                  (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 16), pc)
+          popReg(cached.regDst(pc))
+        of opcRDynOp:
+          flushCache()
+          let dynOpId = cached.arg2[pc].int32
+          let dynIsBin = dynOpId < dopNeg.int32
+          let aRegD = cached.regA(pc)
+          let bRegD = cached.regB(pc)
+          var kb = skInt
+          pushReg(aRegD)
+          if dynIsBin:
+            kb = kindOf(pc, bRegD)
+            pushReg(bRegD)
+          let ka = kindOf(pc, aRegD)
+          let kindsPacked = ka.kindToTypeId or (kb.kindToTypeId shl 8)
+          if dynIsBin and dynOpId == dopAdd.int32 and
+             (ka == skRef or kb == skRef):
+            # String-add lane (mirrors the stack frontend).
+            nfloatBinop(jit.a, cast[pointer](jitDynStrAdd), kindsPacked)
+          elif dynIsBin and dynIntLaneOp(dynOpId) and
+               dynIntLaneKindOk(ka.kindToTypeId) and
+               dynIntLaneKindOk(kb.kindToTypeId):
+            emitDynOpIntLane(jit.a, dynOpId,
+              cast[pointer](jitDynOpSlow), kindsPacked, pc)
+          elif dynOpId in {dopSub.int32, dopMul.int32, dopDiv.int32,
+              dopLt.int32, dopGt.int32, dopMod.int32}:
+            # Guarded float lane (mirrors the stack frontend; no
+            # provenance/TOS shortcuts in this frontend).
+            let laneOp = case DynOpId(dynOpId)
+              of dopSub: 0'i32
+              of dopMul: 1'i32
+              of dopDiv: 2'i32
+              of dopLt: 3'i32
+              of dopMod: 8'i32
+              else: 4'i32
+            let laneFn = case DynOpId(dynOpId)
+              of dopSub: cast[pointer](jitDynOpSub)
+              of dopMul: cast[pointer](jitDynOpMul)
+              of dopDiv: cast[pointer](jitDynOpDiv)
+              of dopLt: cast[pointer](jitDynOpLt)
+              of dopMod: cast[pointer](jitDynOpMod)
+              else: cast[pointer](jitDynOpGt)
+            emitDynFloatLane(jit.a, laneOp, laneFn, kindsPacked, pc)
+          else:
+            nDynOp(jit.a, jitDynOpSlow, dynOpId, kindsPacked, pc)
+          cachedSlot = cached.regDst(pc)
+        of opcRPatOp:
+          flushCache()
+          pushReg(cached.regA(pc))
+          var kb2 = skInt
+          let bPat = cached.regB(pc)
+          if bPat != 0xFFFF:
+            kb2 = kindOf(pc, bPat)
+            pushReg(bPat)
+          nPatOp(jit.a, jitPatOpSlow, cached.arg2[pc].int32,
+                 kindOf(pc, cached.regA(pc)).kindToTypeId or
+                 (kb2.kindToTypeId shl 8), pc)
+          popReg(cached.regDst(pc))
+        of opcRConstrArray:
+          flushCache()
+          let cntA = cached.arg2[pc].int
+          let firstA = cached.regA(pc)
+          var ck = newSeq[int32](cntA)
+          for i in 0 ..< cntA:
+            pushReg(firstA + i)
+            ck[i] = kindOf(pc, firstA + i).kindToTypeId
+          if cntA > 0:
+            emitCallArgsNim(jit.a, cntA)
+          else:
+            ncallAlloc(jit.a, 0)
+          ncallInvokeTyped(jit.a, cntA, cntA,
+            cast[pointer](jitConstrArrayFlat), jitImmortalTypes(ck), nil)
+          ncallFinish(jit.a, jitCallDropBytes(cntA))
+          popReg(cached.regDst(pc))
+        of opcRConstrObj:
+          flushCache()
+          let cntO = cached.arg2[pc].int
+          let firstO = cached.regA(pc)
+          var ck2 = newSeq[int32](cntO)
+          for i in 0 ..< cntO:
+            pushReg(firstO + i)
+            ck2[i] = kindOf(pc, firstO + i).kindToTypeId
+          var keys: seq[string]
+          for kid in cached.strKeys[pc]:
+            keys.add(chunk.strings[kid])
+          if cntO > 0:
+            emitCallArgsNim(jit.a, cntO)
+          else:
+            ncallAlloc(jit.a, 0)
+          ncallInvokeTyped(jit.a, cntO, cntO,
+            cast[pointer](jitConstrObjFlat),
+            cast[pointer](jitImmortalConstrMeta(ck2, keys)), nil)
+          ncallFinish(jit.a, jitCallDropBytes(cntO))
+          popReg(cached.regDst(pc))
+        of opcRJumpBack:
+          flushCache()
+          let lbl2 = 0
+          if lbl2 < 0: bail()
+          njumpBack(jit.a, lbl2)
+        of opcRJumpIfFalse, opcRJumpIfTrue:
+          flushCache()
+          let tgtC = cached.jumpTargets[pc]
+          let lbl3 = 1
+          if lbl3 < 0 or tgtC <= pc: bail()
+          let condReg = cached.regDst(pc)
+          pushReg(condReg)
+          let ck = kindOf(pc, condReg)
+          if oc == opcRJumpIfFalse:
+            if ck in {skInt, skBool}:
+              njumpFwdF(jit.a, lbl3)
+            else:
+              njumpFwdF(jit.a, lbl3, cast[pointer](jitJumpCond),
+                        ck.kindToTypeId)
+          else:
+            if ck in {skInt, skBool}:
+              njumpFwdT(jit.a, lbl3)
+            else:
+              njumpFwdT(jit.a, lbl3, cast[pointer](jitJumpCond),
+                        ck.kindToTypeId)
+          ndiscard(jit.a, 1)
+        else:
+          flushCache()
+          # No lowering for this opcode: host branches admitted
+          # via vmJitNimAllowCase extend this case and emit above;
+          # anything else bails to the interpreter.
+          bail()
+
+    # Side-exit stub: the exit conditional jumps here with the
+    # condition consumed; report the exit pc and return.
+    ndefLabel(jit.a, 1)
+    npushI(jit.a, frag.exitPc)
+    nreturnVal(jit.a)
+  except RegBail as e:
+    when defined(vancodeJitLog):
+      stderr.writeLine "[jit-register] fragment bail ", e.msg
+    jit.a.execBuf.destroy()
+    return nil
+  except DynasmError:
+    when defined(vancodeJitLog):
+      stderr.writeLine "[jit-register] fragment compile failed"
+    jit.a.execBuf.destroy()
+    return nil
+
+  var codeBuf = nimJitFinish(jit)
+  if codeBuf.length == 0:
+    codeBuf.destroy()
+    return nil
+  jitTrackCodeBuf(codeBuf.mem, codeBuf.length)
+  jitTrackNimBuf(codeBuf)
+  let codePtr = cast[pointer](codeBuf.mem)
+  let kindsCopy = frag.kinds
+  let frameSizeF = frameSize
+  let exitPcF = frag.exitPc
+  result = proc (args: StackView, argc: int): Value {.closure.} =
+    # Entry guard + pack, by sampled kind per slot.
+    var flat = newSeq[int64](frameSizeF)
+    for i in 0 ..< frameSizeF:
+      let v = args[i]
+      let actual = if v == nil: tyNil.int32 else: v.typeId.int32
+      let want = if i < kindsCopy.len: kindsCopy[i] else: tyAny.int32
+      if actual != want:
+        return initValue(-2'i64)
+      flat[i] = case want
+        of tyInt.int32: v.intVal
+        of tyBool.int32: v.boolVal.ord.int64
+        of tyFloat.int32: cast[int64](v.floatVal)
+        else: jitRootValue(v)
+    type JitFn = proc (flatArgs: ptr int64, argc: int): int64 {.cdecl.}
+    let r = cast[JitFn](codePtr)(addr flat[0], frameSizeF.cint)
+    if r != exitPcF.int64:
+      return initValue(-2'i64)
+    # Write the frame window back through the view.
+    for i in 0 ..< frameSizeF:
+      let want = if i < kindsCopy.len: kindsCopy[i] else: tyAny.int32
+      args[i] = case want
+        of tyInt.int32: initValue(flat[i])
+        of tyBool.int32: Value(typeId: tyBool, boolVal: flat[i] != 0)
+        of tyFloat.int32: initValue(cast[float64](flat[i]))
+        of tyNil.int32: Value(typeId: tyNil)
+        else:
+          let (uv, uok) = jitTryUnroot(flat[i])
+          if uok: uv else: initValue(flat[i])
+    initValue(r)
+

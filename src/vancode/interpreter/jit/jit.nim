@@ -122,3 +122,9 @@ proc installJit*(vm: Vm) =
         cast[Chunk](chunkPtr)),
     getOutput: nil
   )
+  when defined(features.vancode.registerVm):
+    vm.jit.compileFragmentHook =
+      proc (vmPtr: pointer, scriptPtr: pointer, chunkPtr: pointer,
+          fragPtr: pointer): ForeignProc {.nimcall.} =
+        compileFragment(cast[Vm](vmPtr), cast[Script](scriptPtr),
+          cast[Chunk](chunkPtr), fragPtr)

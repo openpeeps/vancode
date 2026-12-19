@@ -531,11 +531,17 @@ else:
       check caps == @[5050'i64]
       check machine.loopFragments.len >= 1
       var found = false
+      var ranNative = false
       for frag in machine.loopFragments.values:
         if frag.topPc < frag.backPc and frag.exitPc > frag.backPc and
            frag.kinds.len == frag.frameSize and frag.frameSize > 0:
           found = true
+        if frag.fn != nil and not frag.failed:
+          ranNative = true
       check found
+      # The fragment compiled on the lap after recording and ran
+      # the remaining laps natively (kinds stable ints here).
+      check ranNative
 
     test "loop with call in body is marked unfit, stays exact":
       let e = newEnv()
