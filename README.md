@@ -209,14 +209,16 @@ What differs:
 - **JIT coverage is close but not identical.** Both frontends share
   the emitter and bridges. The register frontend compiles whole
   procs (call-threshold, hot-loop and whole-main promotion, direct
-  self-calls with tail-loop conversion, leaf inlining, guarded
-  float lanes, TOS-in-register operand cache) plus validated loop
+  self-calls with tail-loop conversion, indirect calls via a
+  resolving bridge, leaf inlining, guarded float lanes,
+  TOS-in-register operand cache) plus validated loop
   fragments with guarded side exits (diamonds, calls, nested
   loops, break and multiple exits). The stack frontend keeps its
   provenance/versioning ladder (unguarded lanes on proven flows,
   loop versioning for mixed-encoding loop-carried slots). Shapes
-  neither frontend proves (try/catch, coroutines, indirect calls)
-  bail to the interpreter in both modes.
+  neither frontend proves (try/catch, coroutines) bail to the
+  interpreter in both modes; indirect calls bail in the stack
+  frontend only.
 - **Performance:** on arithmetic/control-heavy loops the register
   interpreter measured ~3.5x the stack interpreter with JIT off
   (`tests/bench_backends.nim`), and register-JIT measures at or
