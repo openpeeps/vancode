@@ -834,6 +834,36 @@ proc licmHoist*(m: var IrModule, cached: CachedOps, chunk: Chunk,
         continue
       if ins.op == opcRGetI and not rawFloatOk(ins.pc, ins.srcSlots[1]):
         continue
+      # Symbolic length proof for GetDyn-length candidates: a
+      # LessI(q, lenVal-1) condition in the loop bounds q (and
+      # q+1) below the current length on the fallthrough path, so
+      # SetDyn/SetI writes with those indices cannot resize.
+      var provenQ = -1
+      var provenOne = -1
+      var provenCondPc = -1
+      if isLen and ins.defVals.len == 1:
+        let lenC = canonOf(ins.defVals[0])
+        for oins in m.instrs:
+          if oins.pc < top or oins.pc > back or
+             oins.op != opcRLessI or oins.srcVals.len < 2:
+            continue
+          let bv = canonOf(oins.srcVals[1])
+          if bv notin definer:
+            continue
+          let bd = m.instrs[definer[bv]]
+          if bd.op != opcRSubI or bd.srcVals.len < 2 or
+             canonOf(bd.srcVals[0]) != lenC:
+            continue
+          let kv1 = canonOf(bd.srcVals[1])
+          if kv1 notin definer:
+            continue
+          let kd = m.instrs[definer[kv1]]
+          if kd.op != opcRLoadI or kd.arg2 != 1:
+            continue
+          provenQ = canonOf(oins.srcVals[0])
+          provenOne = kv1
+          provenCondPc = oins.pc
+          break
       var bad = false
       for oins in m.instrs:
         if oins.pc < top or oins.pc > back:
@@ -852,6 +882,31 @@ proc licmHoist*(m: var IrModule, cached: CachedOps, chunk: Chunk,
           if wRecv != recvVal:
             bad = true
             break
+          if isLen and provenQ >= 0 and oins.pc > provenCondPc and
+             oins.op in {opcRSetDyn, opcRSetI}:
+            let wKeySlot = if oins.op == opcRSetDyn:
+              cached.arg2[oins.pc].int else: oins.srcSlots[1]
+            var wKeyVal = -1
+            for j, ss in oins.srcSlots:
+              if ss == wKeySlot:
+                wKeyVal = canonOf(oins.srcVals[j])
+                break
+            var idxOk = wKeyVal == provenQ
+            if not idxOk and wKeyVal in definer:
+              let wd = m.instrs[definer[wKeyVal]]
+              if wd.op == opcRAddI and wd.srcVals.len >= 2:
+                let c0 = canonOf(wd.srcVals[0])
+                let c1 = canonOf(wd.srcVals[1])
+                let isOne0 = c0 in definer and
+                  m.instrs[definer[c0]].op == opcRLoadI and
+                  m.instrs[definer[c0]].arg2 == 1
+                let isOne1 = c1 in definer and
+                  m.instrs[definer[c1]].op == opcRLoadI and
+                  m.instrs[definer[c1]].arg2 == 1
+                idxOk = (c0 == provenQ and isOne1) or
+                  (c1 == provenQ and isOne0)
+            if idxOk:
+              continue
           if ins.op == opcRGetF and oins.op == opcRSetF and
              oins.arg2 == ins.arg2:
             bad = true

@@ -3356,8 +3356,11 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
       else:
         let sinkUsed = sinkObjects(irmPlan, cached, allocFrameSize)
         allocFrameSize += sinkUsed
-        allocFrameSize += licmHoist(irmPlan, cached, chunk, allocFrameSize,
+        let licmUsed = licmHoist(irmPlan, cached, chunk, allocFrameSize,
           inStates, encInStates)
+        allocFrameSize += licmUsed
+        when defined(features.vancode.jitLog):
+          stderr.writeLine "[ir] licm ", theProc.name, " used=", licmUsed
         when defined(features.vancode.jitLog):
           stderr.writeLine "[ir] sink ", theProc.name, " used=", sinkUsed
     emitRange(vm, jit, theProc, isMain, cached, chunk, ownerScript,
@@ -4136,8 +4139,12 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
         when defined(features.vancode.jitLog):
           stderr.writeLine "[ir] fragment sink top=", frag.topPc,
             " used=", usedF, " fields=", fieldsF.len
-        allocFrameSize += licmHoist(irmPlanF, cached, chunk, allocFrameSize,
+        let licmUsedF = licmHoist(irmPlanF, cached, chunk, allocFrameSize,
           inStates, encInStates)
+        allocFrameSize += licmUsedF
+        when defined(features.vancode.jitLog):
+          stderr.writeLine "[ir] fragment licm top=", frag.topPc,
+            " used=", licmUsedF
     var fragHoles: seq[int] = @[]
     var fragSkip = -1
     emitRangeTrace(vm, jit, nil, false, cached, chunk, script,
