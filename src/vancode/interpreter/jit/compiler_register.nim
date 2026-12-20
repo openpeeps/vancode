@@ -794,11 +794,22 @@ proc computeBoxSlots(cached: CachedOps, lo, hi: int,
 proc regLapBodyMayRoot(vm: Vm, cached: CachedOps, lo, hi: int,
     states: seq[seq[int]], callTps: seq[Proc], theProc: Proc,
     hoistedG: Table[int, int]): bool =
-  ## Whether loop body pcs lo..hi can root ring temporaries (bridge
-  ## calls, ref-producing ops), mirroring the stack frontend's
-  ## lapBodyMayRoot gate: numeric lane-only bodies skip compaction
-  ## (their operands never root), everything else compacts per lap
-  ## so the 16384-entry ring cannot wrap onto live tagged slots.
+  ## Whether loop body pcs lo..hi can root ring temporaries worth
+  ## releasing per lap, mirroring the stack frontend's
+  ## lapBodyMayRoot/lapCallInfoMethod classification for calls:
+  ## lane/intrinsic foreign calls (Math.floor inside an inlined
+  ## isEven) and inlinable numeric leaves do not root payloads, so
+  ## numeric-only loops (collatz) skip compaction and its per-lap
+  ## bridge calls. The container/string/dynop triggers below stay
+  ## conservative: register guarded lanes root tagged results on
+  ## guard misses at rates the stack lanes do not, and loops over
+  ## tagged receivers (sieve, mat_mul) wrap onto live slots
+  ## without per-lap compaction.
+  ## Gating errors only affect retention/cost, never correctness:
+  ## compaction itself is exact for any loop it runs in. The one
+  ## correctness-adjacent case is strCharCodeAt, classified rooting
+  ## below mirroring the stack gate: its tagged receiver slot must
+  ## stay valid across ring wraps.
   proc numKind(pc, slot: int): bool =
     slot >= 0 and pc < states.len and slot < states[pc].len and
       SlotKind(states[pc][slot]) in {skInt, skBool, skFloat}
@@ -807,6 +818,18 @@ proc regLapBodyMayRoot(vm: Vm, cached: CachedOps, lo, hi: int,
     of opcRCallD:
       var tp: Proc = nil
       if pc < callTps.len: tp = callTps[pc]
+      if tp == nil:
+        tp = resolveCallDirect(vm, theProc, cached, pc)
+      if tp != nil and tp.kind == pkForeign:
+        let intr = regIntrinsicFor(tp.name)
+        if intr.fn == cast[pointer](jitStrCharCodeAt):
+          return true
+        let iArity = regIntrinsicArity(intr.fn)
+        let aCnt = (cached.arg3[pc] and 0xFF).int
+        if intr.fn != nil and iArity > 0 and aCnt == iArity and
+            tp.paramCount == iArity:
+          continue
+        return true
       if tp != nil:
         let (okI, ccI, inlEndI) = inlineShapeEligible(vm, tp, theProc)
         if okI:
@@ -823,14 +846,18 @@ proc regLapBodyMayRoot(vm: Vm, cached: CachedOps, lo, hi: int,
             # bridge for this call, which may root temporaries.
             return true
           if regLapBodyMayRoot(vm, ccI, 0, ccI.opcodes.len - 1, sub,
-              @[], theProc, hoistedG):
+              @[], tp, hoistedG):
             return true
           continue
       return true
     of opcRGetDyn, opcRSetDyn, opcRGetI, opcRSetI, opcRGetF, opcRSetF,
        opcRGetJ, opcRSetJ, opcREqS, opcRConcatStr, opcRPatOp,
-       opcRConstrArray, opcRConstrObj, opcRLoadS, opcRLoadNil,
+       opcRConstrArray, opcRConstrObj,
        opcRLoadJNil, opcRLoadPointer, opcRLoadProc:
+      # LoadS/LoadNil stay non-triggering like the stack gate's
+      # PushS/PushNil: a string constant load alone roots only the
+      # immortal chunk string, and loops that build strings with
+      # it trigger via the add/concat cases below.
       return true
     of opcRLoadG:
       # Hoisted globals load from a scratch slot and root nothing.
