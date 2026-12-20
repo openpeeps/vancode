@@ -845,7 +845,8 @@ proc licmHoist*(m: var IrModule, cached: CachedOps, chunk: Chunk,
           if keyGid >= 0 and oins.arg2 == keyGid:
             bad = true
             break
-        if oins.op in {opcRSetF, opcRSetI, opcRSetJ, opcRSetDyn}:
+        if oins.op in {opcRSetF, opcRSetI, opcRSetJ, opcRSetDyn} and
+           ins.op != opcRLoadG:
           let wRecv = if oins.srcVals.len > 0 and oins.srcVals[0] >= 0:
             canonOf(oins.srcVals[0]) else: -1
           if wRecv != recvVal:

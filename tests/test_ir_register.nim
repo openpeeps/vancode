@@ -362,10 +362,14 @@ else:
         kindRows, @[])
       check used >= 1
       var sawHoist = false
+      var sawLoadG = false
       for ins in m.instrs:
         if ins.op == opcRGetF and ins.licmFrom >= cached.frameSize:
           sawHoist = true
+        if ins.op == opcRLoadG and ins.licmFrom >= cached.frameSize:
+          sawLoadG = true
       check sawHoist
+      check sawLoadG
       check m.licmAt.len >= 1
       check verifyIr(m).len == 0
 
