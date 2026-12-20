@@ -3539,6 +3539,9 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
   when defined(features.vancode.jitLog):
     stderr.writeLine "[jit-register] compiled ", theProc.name,
       " frameSize=", frameSize, " instrs=", n
+    let bytes = cast[ptr UncheckedArray[uint8]](codeBuf.mem)
+    stderr.writeLine "[jit-register] proc code hex=",
+      hexBytes(bytes.toOpenArray(0, codeBuf.length - 1), 2048)
   result = publishRegisterCode(theProc, codeBuf, allocFrameSize, vm, isMain,
     boxedFloats)
 
