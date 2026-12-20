@@ -569,6 +569,82 @@ proc nregNegF*(a: var Assembler, dst, src: int, isFloat: bool) =
       eor x9, x9, x10
       str x9, [x19, dDst]
 
+proc nregJumpCondHelperFwd*(a: var Assembler, fn: pointer, slot: int,
+    kind: int32, target: int, ifFalse: bool) =
+  ## Forward conditional jump via a truthiness bridge
+  ## (fn(slotValue, kind) -> int64): the slot itself is not
+  ## modified, so join-live condition registers stay intact.
+  let disp = slot * 8
+  let lbl = "L" & $target
+  let fnAddr = cast[int64](fn)
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        mov rcx, [rbx + disp]
+        mov edx, kind
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        test rax, rax
+      if ifFalse:
+        dynasm a:
+          arch x64
+          je fwd(lbl)
+      else:
+        dynasm a:
+          arch x64
+          jne fwd(lbl)
+    else:
+      dynasm a:
+        arch x64
+        mov rdi, [rbx + disp]
+        mov esi, kind
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        test rax, rax
+      if ifFalse:
+        dynasm a:
+          arch x64
+          je fwd(lbl)
+      else:
+        dynasm a:
+          arch x64
+          jne fwd(lbl)
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      ldr x0, [x19, disp]
+      mov x1, kind
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+      cmp x0, 0
+    if ifFalse:
+      dynasm a:
+        arch aarch64
+        b.eq fwd(lbl)
+    else:
+      dynasm a:
+        arch aarch64
+        b.ne fwd(lbl)
+
 proc nregJumpCondFwd*(a: var Assembler, slot: int, target: int,
     ifFalse: bool) =
   ## Conditional forward jump on a raw slot value tested against 0.

@@ -1465,9 +1465,12 @@ defineEmitRanges:
               cast[pointer](jitDynOpSlow), kindsPacked, pc, laneTag)
           elif dynIsBin and dynOpId == dopAdd.int32 and
              (ka == skRef or kb == skRef):
-            # String-add lane (mirrors the stack frontend).
-            stageStack()
-            nfloatBinop(jit.a, cast[pointer](jitDynStrAdd), kindsPacked)
+            # String-add lane: pure bridge call, marshaled from slots.
+            flushCache()
+            nregBridge2(jit.a, cast[pointer](jitDynStrAdd),
+              aRegD + emitOffset, bRegD + emitOffset, kindsPacked)
+            nregStore(jit.a, cached.regDst(pc) + emitOffset)
+            slotDone = true
           elif dynIsBin and dynOpId == dopAdd.int32 and
                ka == skFloat and kb == skFloat:
             # Float-add lane: both operands proven float, but the
@@ -1674,25 +1677,10 @@ defineEmitRanges:
             nregJumpCondFwd(jit.a, condReg + emitOffset, lbl3,
               oc == opcRJumpIfFalse)
           else:
-            if cachedSlot == condReg:
-              ntosFlush(jit.a)
-              cachedSlot = -1
-            else:
-              flushCache()
-              pushReg(condReg)
-            if oc == opcRJumpIfFalse:
-              if ck in {skInt, skBool}:
-                njumpFwdF(jit.a, lbl3)
-              else:
-                njumpFwdF(jit.a, lbl3, cast[pointer](jitJumpCond),
-                          ck.kindToTypeId)
-            else:
-              if ck in {skInt, skBool}:
-                njumpFwdT(jit.a, lbl3)
-              else:
-                njumpFwdT(jit.a, lbl3, cast[pointer](jitJumpCond),
-                          ck.kindToTypeId)
-            ndiscard(jit.a, 1)
+            flushCache()
+            nregJumpCondHelperFwd(jit.a, cast[pointer](jitJumpCond),
+              condReg + emitOffset, ck.kindToTypeId, lbl3,
+              oc == opcRJumpIfFalse)
         of opcRCallI:
           flushCache()
           # Indirect call: callee proc-value slot leads the flat arg
