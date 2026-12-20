@@ -77,7 +77,8 @@ proc nprologue*(a: var Assembler) =
     dynasm a:
       arch aarch64
       # Frame setup: save fp/lr plus x19/x20, point x19 at flatArgs
-      stp x29, x30, [sp, -48], pre
+      sub sp, sp, 48
+      stp x29, x30, [sp]
       mov x29, sp
       str x19, [sp, 16]
       str x20, [sp, 24]
@@ -95,7 +96,8 @@ proc nloadParam*(a: var Assembler, slot: int) =
       arch aarch64
       # Same, using a 16-byte operand slot on arm64
       ldr x9, [x19, disp]
-      str x9, [sp, -16], pre
+      sub sp, sp, 16
+      str x9, [sp]
 
 proc npushI*(a: var Assembler, value: int) =
   when defined(amd64):
@@ -115,7 +117,8 @@ proc npushI*(a: var Assembler, value: int) =
       # sxtw x9, w9 via shifts (standalone sxtw not in the ISA yet)
       lsl x9, x9, 32
       asr x9, x9, 32
-      str x9, [sp, -16], pre
+      sub sp, sp, 16
+      str x9, [sp]
 
 proc npushTrue*(a: var Assembler) =
   when defined(amd64):
@@ -127,7 +130,8 @@ proc npushTrue*(a: var Assembler) =
     dynasm a:
       arch aarch64
       mov x9, 1
-      str x9, [sp, -16], pre
+      sub sp, sp, 16
+      str x9, [sp]
 
 proc npushFalse*(a: var Assembler) =
   when defined(amd64):
@@ -138,7 +142,8 @@ proc npushFalse*(a: var Assembler) =
   else:
     dynasm a:
       arch aarch64
-      str xzr, [sp, -16], pre
+      sub sp, sp, 16
+      str xzr, [sp]
 
 proc npushNil*(a: var Assembler, fn: pointer) =
   ## Nil pushes a freshly rooted tag (never raw 0: a zero slot re-boxes
@@ -181,7 +186,8 @@ proc npushNil*(a: var Assembler, fn: pointer) =
       movk x16, f2, lsl, 32
       movk x16, f3, lsl, 48
       blr x16
-      str x0, [sp, -16], pre
+      sub sp, sp, 16
+      str x0, [sp]
 
 proc npushL*(a: var Assembler, slot: int) =
   let disp = slot * 8
@@ -194,7 +200,8 @@ proc npushL*(a: var Assembler, slot: int) =
     dynasm a:
       arch aarch64
       ldr x9, [x19, disp]
-      str x9, [sp, -16], pre
+      sub sp, sp, 16
+      str x9, [sp]
 
 proc npopL*(a: var Assembler, slot: int) =
   let disp = slot * 8
@@ -254,7 +261,8 @@ proc naddI*(a: var Assembler) =
       ldr x9, [sp], 16
       ldr x10, [sp], 16
       add x10, x10, x9
-      str x10, [sp, -16], pre
+      sub sp, sp, 16
+      str x10, [sp]
 
 proc nsubI*(a: var Assembler) =
   when defined(amd64):
@@ -271,7 +279,8 @@ proc nsubI*(a: var Assembler) =
       ldr x9, [sp], 16
       ldr x10, [sp], 16
       sub x10, x10, x9
-      str x10, [sp, -16], pre
+      sub sp, sp, 16
+      str x10, [sp]
 
 proc nmulI*(a: var Assembler) =
   when defined(amd64):
@@ -288,7 +297,8 @@ proc nmulI*(a: var Assembler) =
       ldr x9, [sp], 16
       ldr x10, [sp], 16
       mul x10, x10, x9
-      str x10, [sp, -16], pre
+      sub sp, sp, 16
+      str x10, [sp]
 
 proc ndivI*(a: var Assembler) =
   when defined(amd64):
@@ -307,7 +317,8 @@ proc ndivI*(a: var Assembler) =
       ldr x9, [sp], 16
       ldr x10, [sp], 16
       sdiv x10, x10, x9
-      str x10, [sp, -16], pre
+      sub sp, sp, 16
+      str x10, [sp]
 
 proc nmodI*(a: var Assembler) =
   when defined(amd64):
@@ -329,7 +340,8 @@ proc nmodI*(a: var Assembler) =
       ldr x10, [sp], 16
       sdiv x11, x10, x9
       msub x10, x11, x9, x10
-      str x10, [sp, -16], pre
+      sub sp, sp, 16
+      str x10, [sp]
 
 proc nnegI*(a: var Assembler) =
   when defined(amd64):
@@ -344,7 +356,8 @@ proc nnegI*(a: var Assembler) =
       arch aarch64
       ldr x9, [sp], 16
       neg x9, x9
-      str x9, [sp, -16], pre
+      sub sp, sp, 16
+      str x9, [sp]
 
 proc neqI*(a: var Assembler) =
   when defined(amd64):
@@ -365,7 +378,8 @@ proc neqI*(a: var Assembler) =
       ldr x10, [sp], 16
       cmp x10, x9
       cset w9, eq
-      str x9, [sp, -16], pre
+      sub sp, sp, 16
+      str x9, [sp]
 
 proc nlessI*(a: var Assembler) =
   when defined(amd64):
@@ -385,7 +399,8 @@ proc nlessI*(a: var Assembler) =
       ldr x10, [sp], 16
       cmp x10, x9
       cset w9, lt
-      str x9, [sp, -16], pre
+      sub sp, sp, 16
+      str x9, [sp]
 
 proc ngreaterI*(a: var Assembler) =
   when defined(amd64):
@@ -405,7 +420,8 @@ proc ngreaterI*(a: var Assembler) =
       ldr x10, [sp], 16
       cmp x10, x9
       cset w9, gt
-      str x9, [sp, -16], pre
+      sub sp, sp, 16
+      str x9, [sp]
 
 proc ninvB*(a: var Assembler) =
   when defined(amd64):
@@ -423,7 +439,8 @@ proc ninvB*(a: var Assembler) =
       ldr x9, [sp], 16
       cmp x9, 0
       cset w9, eq
-      str x9, [sp, -16], pre
+      sub sp, sp, 16
+      str x9, [sp]
 
 proc ndiscard*(a: var Assembler, n: int) =
   when defined(amd64):
@@ -575,7 +592,8 @@ proc njumpFwdF*(a: var Assembler, target: int,
           movk x16, fn3, lsl, 48
           blr x16
           cbz x0, fwd(lbl)
-          str x20, [sp, -16], pre
+          sub sp, sp, 16
+          str x20, [sp]
     return
   when defined(amd64):
     if peekTaken:
@@ -608,7 +626,8 @@ proc njumpFwdF*(a: var Assembler, target: int,
         ldr x9, [sp], 16
         cmp x9, 0
         b.eq fwd(lbl)
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
 
 proc njumpFwdT*(a: var Assembler, target: int,
     condFn: pointer = nil, kind: int32 = 0, peekTaken: bool = false) =
@@ -711,7 +730,8 @@ proc njumpFwdT*(a: var Assembler, target: int,
           movk x16, fn3, lsl, 48
           blr x16
           cbnz x0, fwd(lbl)
-          str x20, [sp, -16], pre
+          sub sp, sp, 16
+          str x20, [sp]
     return
   when defined(amd64):
     if peekTaken:
@@ -743,7 +763,8 @@ proc njumpFwdT*(a: var Assembler, target: int,
         ldr x9, [sp], 16
         cmp x9, 0
         b.ne fwd(lbl)
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
 
 proc nconvertArgAt*(a: var Assembler, depthBytes: int, fn: pointer,
     want: int32, have: int32) =
@@ -1082,7 +1103,8 @@ proc ntoFloatBits*(a: var Assembler, fn: pointer, kind: int32) =
       movk x16, f2, lsl, 32
       movk x16, f3, lsl, 48
       blr x16
-      str x0, [sp, -16], pre
+      sub sp, sp, 16
+      str x0, [sp]
 
 proc nboxSlot*(a: var Assembler, fn: pointer, kind: int32) =
   ## Replace the top operand with its tagged-convention encoding
@@ -1131,7 +1153,8 @@ proc nboxSlot*(a: var Assembler, fn: pointer, kind: int32) =
       movk x16, f2, lsl, 32
       movk x16, f3, lsl, 48
       blr x16
-      str x0, [sp, -16], pre
+      sub sp, sp, 16
+      str x0, [sp]
 
 proc nreturnVal*(a: var Assembler) =
   when defined(amd64):
@@ -1741,7 +1764,8 @@ proc npushG*(a: var Assembler, namePtr: pointer, bridgeFn: pointer) =
       movk x16, r2, lsl, 32
       movk x16, r3, lsl, 48
       blr x16
-      str x0, [sp, -16], pre
+      sub sp, sp, 16
+      str x0, [sp]
 
 proc npushS*(a: var Assembler, strPtr: pointer, bridgeFn: pointer) =
   ## Push a string constant: the bridge interns the immortal C string
@@ -1795,7 +1819,8 @@ proc npushS*(a: var Assembler, strPtr: pointer, bridgeFn: pointer) =
       movk x16, r2, lsl, 32
       movk x16, r3, lsl, 48
       blr x16
-      str x0, [sp, -16], pre
+      sub sp, sp, 16
+      str x0, [sp]
 
 proc npopG*(a: var Assembler, namePtr: pointer, bridgeFn: pointer,
     kind: int32) =
@@ -1960,7 +1985,8 @@ proc nbridge2*(a: var Assembler, fn: pointer) =
       movk x16, p2, lsl, 32
       movk x16, p3, lsl, 48
       blr x16
-      str x0, [sp, -16], pre
+      sub sp, sp, 16
+      str x0, [sp]
 
 proc nbridge3Void*(a: var Assembler, fn: pointer) =
   let fnAddr = cast[int64](fn)
@@ -2059,7 +2085,8 @@ proc nbridge3*(a: var Assembler, fn: pointer) =
       movk x16, p2, lsl, 32
       movk x16, p3, lsl, 48
       blr x16
-      str x0, [sp, -16], pre
+      sub sp, sp, 16
+      str x0, [sp]
 
 proc nbridge4*(a: var Assembler, fn: pointer) =
   let fnAddr = cast[int64](fn)
@@ -2113,7 +2140,8 @@ proc nbridge4*(a: var Assembler, fn: pointer) =
       movk x16, p2, lsl, 32
       movk x16, p3, lsl, 48
       blr x16
-      str x0, [sp, -16], pre
+      sub sp, sp, 16
+      str x0, [sp]
 
 proc ncallAlloc*(a: var Assembler, nArgs: int) =
   when defined(amd64):
@@ -2135,7 +2163,8 @@ proc ncallAlloc*(a: var Assembler, nArgs: int) =
     for _ in 0 ..< bytes div 16:
       dynasm a:
         arch aarch64
-        str xzr, [sp, -16], pre
+        sub sp, sp, 16
+        str xzr, [sp]
 
 proc ncallMoveOne*(a: var Assembler, srcDisp: int, dstDisp: int) =
   when defined(amd64):
@@ -2240,7 +2269,8 @@ proc ncallFinish*(a: var Assembler, dropBytes: int) =
         ldr xzr, [sp], 16
     dynasm a:
       arch aarch64
-      str x0, [sp, -16], pre
+      sub sp, sp, 16
+      str x0, [sp]
 
 proc ncallFinishVoid*(a: var Assembler, dropBytes: int) =
   ## Like `ncallFinish` but pushes nothing: for `CallD` to a `void` callee
@@ -2536,7 +2566,8 @@ proc ngetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
       add x14, x14, x15
       add x14, x14, blockDataOff
       ldr x11, [x14, offVsInt]
-      str x11, [sp, -16], pre
+      sub sp, sp, 16
+      str x11, [sp]
       b fwd(doneLbl)
     a.localLabel(tagCheckLbl)
     dynasm a:
@@ -2550,7 +2581,8 @@ proc ngetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
       cmp x11, tyInt
       b.ne fwd(slowLbl)
       ldr x11, [x14, offVsInt]
-      str x11, [sp, -16], pre
+      sub sp, sp, 16
+      str x11, [sp]
       b fwd(doneLbl)
     a.localLabel(slowLbl)
     dynasm a:
@@ -2564,7 +2596,8 @@ proc ngetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
       movk x16, sb2, lsl, 32
       movk x16, sb3, lsl, 48
       blr x16
-      str x0, [sp, -16], pre
+      sub sp, sp, 16
+      str x0, [sp]
     a.localLabel(doneLbl)
 
 proc ngetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int,
@@ -2888,7 +2921,8 @@ proc ngetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int,
       add x14, x14, x15
       add x14, x14, blockDataOff
       ldr x11, [x14, offVsInt]
-      str x11, [sp, -16], pre
+      sub sp, sp, 16
+      str x11, [sp]
       b fwd(doneLbl)
     if boxFn != nil:
       a.localLabel(strLbl)
@@ -2916,7 +2950,8 @@ proc ngetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int,
         movk x16, bb2, lsl, 32
         movk x16, bb3, lsl, 48
         blr x16
-        str x0, [sp, -16], pre
+        sub sp, sp, 16
+        str x0, [sp]
         b fwd(doneLbl)
     a.localLabel(slowLbl)
     dynasm a:
@@ -2930,7 +2965,8 @@ proc ngetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int,
       movk x16, sb2, lsl, 32
       movk x16, sb3, lsl, 48
       blr x16
-      str x0, [sp, -16], pre
+      sub sp, sp, 16
+      str x0, [sp]
     a.localLabel(doneLbl)
 
 proc nsetI*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
@@ -3465,7 +3501,8 @@ proc nsetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
         mov x14, valKind
         str x14, [x15]
         str x9, [x15, offVsInt]
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
         b fwd(doneLbl)
       a.localLabel(slowLbl)
       dynasm a:
@@ -3482,7 +3519,8 @@ proc nsetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
         movk x16, sb2, lsl, 32
         movk x16, sb3, lsl, 48
         blr x16
-        str x0, [sp, -16], pre
+        sub sp, sp, 16
+        str x0, [sp]
       a.localLabel(doneLbl)
     else:
       dynasm a:
@@ -3565,7 +3603,8 @@ proc nsetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
         mov x14, tyInt
         str x14, [x15]
         str x9, [x15, offVsInt]
-        str x16, [sp, -16], pre
+        sub sp, sp, 16
+        str x16, [sp]
         b fwd(doneLbl)
       a.localLabel(slowLbl)
       dynasm a:
@@ -3582,7 +3621,8 @@ proc nsetDyn*(a: var Assembler, slowFn: pointer, kinds: int32, pc: int) =
         movk x16, sb2, lsl, 32
         movk x16, sb3, lsl, 48
         blr x16
-        str x0, [sp, -16], pre
+        sub sp, sp, 16
+        str x0, [sp]
       a.localLabel(doneLbl)
 
 proc nDynOp*(a: var Assembler, slowFn: pointer, opId: int32,
@@ -3697,7 +3737,8 @@ proc nDynOp*(a: var Assembler, slowFn: pointer, opId: int32,
         movk x16, sb2, lsl, 32
         movk x16, sb3, lsl, 48
         blr x16
-        str x0, [sp, -16], pre
+        sub sp, sp, 16
+        str x0, [sp]
     else:
       dynasm a:
         arch aarch64
@@ -3713,7 +3754,8 @@ proc nDynOp*(a: var Assembler, slowFn: pointer, opId: int32,
         movk x16, sb2, lsl, 32
         movk x16, sb3, lsl, 48
         blr x16
-        str x0, [sp, -16], pre
+        sub sp, sp, 16
+        str x0, [sp]
 
 proc nPatOp*(a: var Assembler, slowFn: pointer, opId: int32,
     kinds: int32, pc: int) =
@@ -3820,7 +3862,8 @@ proc nPatOp*(a: var Assembler, slowFn: pointer, opId: int32,
         movk x16, sb2, lsl, 32
         movk x16, sb3, lsl, 48
         blr x16
-        str x0, [sp, -16], pre
+        sub sp, sp, 16
+        str x0, [sp]
     else:
       dynasm a:
         arch aarch64
@@ -3835,7 +3878,8 @@ proc nPatOp*(a: var Assembler, slowFn: pointer, opId: int32,
         movk x16, sb2, lsl, 32
         movk x16, sb3, lsl, 48
         blr x16
-        str x0, [sp, -16], pre
+        sub sp, sp, 16
+        str x0, [sp]
 
 proc ngetF*(a: var Assembler, slowFn: pointer, objKind: int32,
     fieldId: int, pc: int) =
@@ -4012,7 +4056,8 @@ proc ngetF*(a: var Assembler, slowFn: pointer, objKind: int32,
       cbz x15, fwd(slowLbl)
       add x14, x15, elemOff
       ldr x11, [x14, offVsInt]
-      str x11, [sp, -16], pre
+      sub sp, sp, 16
+      str x11, [sp]
       b fwd(doneLbl)
     a.localLabel(tagCheckLbl)
     dynasm a:
@@ -4025,7 +4070,8 @@ proc ngetF*(a: var Assembler, slowFn: pointer, objKind: int32,
       cmp x11, tyInt
       b.ne fwd(slowLbl)
       ldr x11, [x14, offVsInt]
-      str x11, [sp, -16], pre
+      sub sp, sp, 16
+      str x11, [sp]
       b fwd(doneLbl)
     a.localLabel(slowLbl)
     dynasm a:
@@ -4039,7 +4085,8 @@ proc ngetF*(a: var Assembler, slowFn: pointer, objKind: int32,
       movk x16, sb2, lsl, 32
       movk x16, sb3, lsl, 48
       blr x16
-      str x0, [sp, -16], pre
+      sub sp, sp, 16
+      str x0, [sp]
     a.localLabel(doneLbl)
 
 proc nsetF*(a: var Assembler, slowFn: pointer, kinds: int32,
@@ -4527,7 +4574,8 @@ proc npushF*(a: var Assembler, bits: int64) =
       movk x9, fb1, lsl, 16
       movk x9, fb2, lsl, 32
       movk x9, fb3, lsl, 48
-      str x9, [sp, -16], pre
+      sub sp, sp, 16
+      str x9, [sp]
 
 proc nfloatBinop*(a: var Assembler, fn: pointer, kinds: int32,
     topInReg = false) =
@@ -4624,7 +4672,8 @@ proc nfloatBinop*(a: var Assembler, fn: pointer, kinds: int32,
         movk x16, f2, lsl, 32
         movk x16, f3, lsl, 48
         blr x16
-        str x0, [sp, -16], pre
+        sub sp, sp, 16
+        str x0, [sp]
     else:
       dynasm a:
         arch aarch64
@@ -4637,7 +4686,8 @@ proc nfloatBinop*(a: var Assembler, fn: pointer, kinds: int32,
         movk x16, f2, lsl, 32
         movk x16, f3, lsl, 48
         blr x16
-        str x0, [sp, -16], pre
+        sub sp, sp, 16
+        str x0, [sp]
 
 proc nfloatNeg*(a: var Assembler, fn: pointer, kind: int32,
     topInReg = false) =
@@ -4723,7 +4773,8 @@ proc nfloatNeg*(a: var Assembler, fn: pointer, kind: int32,
         movk x16, f2, lsl, 32
         movk x16, f3, lsl, 48
         blr x16
-        str x0, [sp, -16], pre
+        sub sp, sp, 16
+        str x0, [sp]
     else:
       dynasm a:
         arch aarch64
@@ -4735,7 +4786,8 @@ proc nfloatNeg*(a: var Assembler, fn: pointer, kind: int32,
         movk x16, f2, lsl, 32
         movk x16, f3, lsl, 48
         blr x16
-        str x0, [sp, -16], pre
+        sub sp, sp, 16
+        str x0, [sp]
 
 # --- B1: volatile TOS cache (SLJIT-style manual reg discipline) ---
 #
@@ -4755,7 +4807,8 @@ proc ntosFlush*(a: var Assembler) =
   else:
     dynasm a:
       arch aarch64
-      str x9, [sp, -16], pre
+      sub sp, sp, 16
+      str x9, [sp]
 
 proc ntosLoadImm*(a: var Assembler, value: int) =
   when defined(amd64):
@@ -5005,9 +5058,11 @@ proc nlaneDropPush*(a: var Assembler, dropTwoSlots: bool) =
       dynasm a:
         arch aarch64
         add sp, sp, 32
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
     else:
       dynasm a:
         arch aarch64
         add sp, sp, 16
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]

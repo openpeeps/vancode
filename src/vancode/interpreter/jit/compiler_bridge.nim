@@ -392,7 +392,8 @@ proc emitDynIntLane*(a: var Assembler, isCmp, isNe: bool, procId: int32,
             cmp x10, x9
             cset w9, ne
             add sp, sp, 16
-            str x9, [sp, -16], pre
+            sub sp, sp, 16
+            str x9, [sp]
             b fwd(doneLbl)
         else:
           dynasm a:
@@ -400,7 +401,8 @@ proc emitDynIntLane*(a: var Assembler, isCmp, isNe: bool, procId: int32,
             cmp x10, x9
             cset w9, ne
             add sp, sp, 32
-            str x9, [sp, -16], pre
+            sub sp, sp, 16
+            str x9, [sp]
             b fwd(doneLbl)
       else:
         if topInReg:
@@ -409,7 +411,8 @@ proc emitDynIntLane*(a: var Assembler, isCmp, isNe: bool, procId: int32,
             cmp x10, x9
             cset w9, eq
             add sp, sp, 16
-            str x9, [sp, -16], pre
+            sub sp, sp, 16
+            str x9, [sp]
             b fwd(doneLbl)
         else:
           dynasm a:
@@ -417,7 +420,8 @@ proc emitDynIntLane*(a: var Assembler, isCmp, isNe: bool, procId: int32,
             cmp x10, x9
             cset w9, eq
             add sp, sp, 32
-            str x9, [sp, -16], pre
+            sub sp, sp, 16
+            str x9, [sp]
             b fwd(doneLbl)
     else:
       if topInReg:
@@ -426,7 +430,8 @@ proc emitDynIntLane*(a: var Assembler, isCmp, isNe: bool, procId: int32,
           adds x9, x10, x9
           b.vs fwd(slowLbl)
           add sp, sp, 16
-          str x9, [sp, -16], pre
+          sub sp, sp, 16
+          str x9, [sp]
           b fwd(doneLbl)
       else:
         dynasm a:
@@ -434,7 +439,8 @@ proc emitDynIntLane*(a: var Assembler, isCmp, isNe: bool, procId: int32,
           adds x9, x10, x9
           b.vs fwd(slowLbl)
           add sp, sp, 32
-          str x9, [sp, -16], pre
+          sub sp, sp, 16
+          str x9, [sp]
           b fwd(doneLbl)
     a.localLabel(slowLbl)
     if topInReg:
@@ -442,7 +448,8 @@ proc emitDynIntLane*(a: var Assembler, isCmp, isNe: bool, procId: int32,
       # path only); the shared slow sequence below then runs unchanged.
       dynasm a:
         arch aarch64
-        str x16, [sp, -16], pre
+        sub sp, sp, 16
+        str x16, [sp]
     emitCallArgsNim(a, 2)
     ncallInvokeTyped(a, 2, procId, bridgeFn, typesPtr, procRef)
     ncallFinish(a, jitCallDropBytes(2))
@@ -808,7 +815,8 @@ proc emitDynOpIntLane*(a: var Assembler, opId: int32, slowFn: pointer,
         adds x9, x10, x9
         b.vs fwd(slowLbl)
         add sp, sp, 32
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
         b fwd(doneLbl)
     of dopEq:
       dynasm a:
@@ -816,7 +824,8 @@ proc emitDynOpIntLane*(a: var Assembler, opId: int32, slowFn: pointer,
         cmp x10, x9
         cset w9, eq
         add sp, sp, 32
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
         b fwd(doneLbl)
     of dopNe:
       dynasm a:
@@ -824,7 +833,8 @@ proc emitDynOpIntLane*(a: var Assembler, opId: int32, slowFn: pointer,
         cmp x10, x9
         cset w9, ne
         add sp, sp, 32
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
         b fwd(doneLbl)
     of dopBitAnd:
       dynasm a:
@@ -834,7 +844,8 @@ proc emitDynOpIntLane*(a: var Assembler, opId: int32, slowFn: pointer,
         asr x13, x13, 32
         mov x9, x13
         add sp, sp, 32
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
         b fwd(doneLbl)
     of dopBitOr:
       dynasm a:
@@ -844,7 +855,8 @@ proc emitDynOpIntLane*(a: var Assembler, opId: int32, slowFn: pointer,
         asr x13, x13, 32
         mov x9, x13
         add sp, sp, 32
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
         b fwd(doneLbl)
     of dopBitXor:
       dynasm a:
@@ -854,7 +866,8 @@ proc emitDynOpIntLane*(a: var Assembler, opId: int32, slowFn: pointer,
         asr x13, x13, 32
         mov x9, x13
         add sp, sp, 32
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
         b fwd(doneLbl)
     of dopShl:
       dynasm a:
@@ -865,7 +878,8 @@ proc emitDynOpIntLane*(a: var Assembler, opId: int32, slowFn: pointer,
         asr x13, x13, 32
         mov x9, x13
         add sp, sp, 32
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
         b fwd(doneLbl)
     of dopShr:
       dynasm a:
@@ -876,7 +890,8 @@ proc emitDynOpIntLane*(a: var Assembler, opId: int32, slowFn: pointer,
         asr x10, x10, x13
         mov x9, x10
         add sp, sp, 32
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
         b fwd(doneLbl)
     of dopUshr:
       dynasm a:
@@ -887,7 +902,8 @@ proc emitDynOpIntLane*(a: var Assembler, opId: int32, slowFn: pointer,
         lsr x10, x10, x13
         mov x9, x10
         add sp, sp, 32
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
         b fwd(doneLbl)
     of dopMod:
       dynasm a:
@@ -907,7 +923,8 @@ proc emitDynOpIntLane*(a: var Assembler, opId: int32, slowFn: pointer,
         msub x13, x13, x9, x10
         mov x9, x13
         add sp, sp, 32
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
         b fwd(doneLbl)
     else:
       discard
@@ -934,7 +951,8 @@ proc emitDynOpIntLane*(a: var Assembler, opId: int32, slowFn: pointer,
       movk x16, sb2, lsl, 32
       movk x16, sb3, lsl, 48
       blr x16
-      str x0, [sp, -16], pre
+      sub sp, sp, 16
+      str x0, [sp]
     a.localLabel(doneLbl)
 
 proc dynFloatLaneKindOk*(k: int32): bool {.inline.} =
@@ -1909,7 +1927,8 @@ proc emitDynFloatLane*(a: var Assembler, op: int32, intrinFn: pointer,
       # path only); the shared intrinsic bridge below then runs unchanged.
       dynasm a:
         arch aarch64
-        str x16, [sp, -16], pre
+        sub sp, sp, 16
+        str x16, [sp]
     nfloatBinop(a, intrinFn, kinds)
     a.localLabel(doneLbl)
 
@@ -2264,7 +2283,8 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
         fadd d0, d0, d1
         fmov x9, d0
         add sp, sp, 16
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
         b fwd(doneLbl)
     else:
       dynasm a:
@@ -2272,7 +2292,8 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
         fadd d0, d0, d1
         fmov x9, d0
         add sp, sp, 32
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
         b fwd(doneLbl)
     a.localLabel(slowLbl)
     if topInReg:
@@ -2280,7 +2301,8 @@ proc emitDynAddFloatLane*(a: var Assembler, bridgeFn, typesPtr,
       # path only); the shared `fastAdd` bridge below then runs unchanged.
       dynasm a:
         arch aarch64
-        str x16, [sp, -16], pre
+        sub sp, sp, 16
+        str x16, [sp]
     emitCallArgsNim(a, 2)
     ncallInvokeTyped(a, 2, procId, bridgeFn, typesPtr, procRef)
     ncallFinish(a, jitCallDropBytes(2))
@@ -2515,7 +2537,8 @@ proc emitDynFloorLane*(a: var Assembler, mathFn: pointer, kind: int32,
       dynasm a:
         arch aarch64
         fmov x9, d0
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
         b fwd(doneLbl)
     else:
       dynasm a:
@@ -2529,7 +2552,8 @@ proc emitDynFloorLane*(a: var Assembler, mathFn: pointer, kind: int32,
       # (cold path only); the shared intrinsic below then runs unchanged.
       dynasm a:
         arch aarch64
-        str x16, [sp, -16], pre
+        sub sp, sp, 16
+        str x16, [sp]
     nfloatNeg(a, mathFn, kind)
     a.localLabel(doneLbl)
 
@@ -3889,7 +3913,8 @@ proc emitRawFloatLane*(a: var Assembler, op: int32, aKind, bKind: int32,
         fsub d0, d0, d1
         fmov x9, d0
         add sp, sp, 32
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
         b fwd(doneLbl)
     of 1:
       dynasm a:
@@ -3897,7 +3922,8 @@ proc emitRawFloatLane*(a: var Assembler, op: int32, aKind, bKind: int32,
         fmul d0, d0, d1
         fmov x9, d0
         add sp, sp, 32
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
         b fwd(doneLbl)
     of 2:
       dynasm a:
@@ -3905,7 +3931,8 @@ proc emitRawFloatLane*(a: var Assembler, op: int32, aKind, bKind: int32,
         fdiv d0, d0, d1
         fmov x9, d0
         add sp, sp, 32
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
         b fwd(doneLbl)
     of 5:
       dynasm a:
@@ -3913,7 +3940,8 @@ proc emitRawFloatLane*(a: var Assembler, op: int32, aKind, bKind: int32,
         fadd d0, d0, d1
         fmov x9, d0
         add sp, sp, 32
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
         b fwd(doneLbl)
     of 6:
       dynasm a:
@@ -3922,7 +3950,8 @@ proc emitRawFloatLane*(a: var Assembler, op: int32, aKind, bKind: int32,
         b.vs fwd(zeroLbl)
         cset w9, eq
         add sp, sp, 32
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
         b fwd(doneLbl)
     of 7:
       dynasm a:
@@ -3931,7 +3960,8 @@ proc emitRawFloatLane*(a: var Assembler, op: int32, aKind, bKind: int32,
         b.vs fwd(oneLbl)
         cset w9, ne
         add sp, sp, 32
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
         b fwd(doneLbl)
     of 3:
       dynasm a:
@@ -3940,7 +3970,8 @@ proc emitRawFloatLane*(a: var Assembler, op: int32, aKind, bKind: int32,
         b.vs fwd(zeroLbl)
         cset w9, lt
         add sp, sp, 32
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
         b fwd(doneLbl)
     else:
       dynasm a:
@@ -3949,21 +3980,24 @@ proc emitRawFloatLane*(a: var Assembler, op: int32, aKind, bKind: int32,
         b.vs fwd(zeroLbl)
         cset w9, gt
         add sp, sp, 32
-        str x9, [sp, -16], pre
+        sub sp, sp, 16
+        str x9, [sp]
         b fwd(doneLbl)
     a.localLabel(zeroLbl)
     dynasm a:
       arch aarch64
       movz x9, 0
       add sp, sp, 32
-      str x9, [sp, -16], pre
+      sub sp, sp, 16
+      str x9, [sp]
       b fwd(doneLbl)
     a.localLabel(oneLbl)
     dynasm a:
       arch aarch64
       movz x9, 1
       add sp, sp, 32
-      str x9, [sp, -16], pre
+      sub sp, sp, 16
+      str x9, [sp]
       b fwd(doneLbl)
     a.localLabel(doneLbl)
 
