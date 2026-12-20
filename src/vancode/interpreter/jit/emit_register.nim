@@ -709,12 +709,18 @@ proc nregBridge3s*(a: var Assembler, fn: pointer, sa, sb, sc: int,
     let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
     let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
     let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    # kinds packs three type bytes and can span two 16-bit slices;
+    # dynasm's smart mov rejects multi-slice immediates, so load it
+    # with a movz/movk chain like the address materializations.
+    let k0 = int(cast[uint32](kinds) and 0xFFFF'u32)
+    let k1 = int((cast[uint32](kinds) shr 16) and 0xFFFF'u32)
     dynasm a:
       arch aarch64
       ldr x0, [x19, dA]
       ldr x1, [x19, dB]
       ldr x2, [x19, dC]
-      mov x3, kinds
+      movz x3, k0
+      movk x3, k1, lsl, 16
       movz x16, f0
       movk x16, f1, lsl, 16
       movk x16, f2, lsl, 32
@@ -1775,11 +1781,14 @@ proc nregBridge2*(a: var Assembler, fn: pointer, sa, sb: int,
     let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
     let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
     let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    let k0 = int(cast[uint32](kinds) and 0xFFFF'u32)
+    let k1 = int((cast[uint32](kinds) shr 16) and 0xFFFF'u32)
     dynasm a:
       arch aarch64
       ldr x0, [x19, dA]
       ldr x1, [x19, dB]
-      mov x2, kinds
+      movz x2, k0
+      movk x2, k1, lsl, 16
       movz x16, f0
       movk x16, f1, lsl, 16
       movk x16, f2, lsl, 32
