@@ -2006,9 +2006,10 @@ proc compileProcRegister*(vm: Vm, theProc: Proc,
   ## abandoning the proc to the interpreter.
   try:
     result = compileProcRegisterAttempt(vm, theProc, isMain, false)
-  except FloatRiskBail:
+  except FloatRiskBail as e:
     when defined(features.vancode.jitLog):
-      stderr.writeLine "[jit-register] retry boxed ", theProc.name
+      stderr.writeLine "[jit-register] retry boxed ", theProc.name,
+        " (", e.msg, ")"
     try:
       result = compileProcRegisterAttempt(vm, theProc, isMain, true)
     except RegBail:
