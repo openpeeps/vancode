@@ -2172,8 +2172,7 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                     arch aarch64
                     add sp, sp, 32
                     ldr x9, [x19, cseDispUse]
-                    sub sp, sp, 16
-                    str x9, [sp]
+                    str x9, [sp, -16], pre
               else:
                 # Direct/untagged lanes under provenance proof (mirror
                 # opcAddF): proven raw operands skip the tag probe,
@@ -2992,15 +2991,13 @@ proc compileProcNim*(vm: Vm, theProc: Proc,
                             arch aarch64
                             add sp, sp, 16
                             ldr x9, [x19, cseDispUse]
-                            sub sp, sp, 16
-                            str x9, [sp]
+                            str x9, [sp, -16], pre
                         else:
                           dynasm jit.a:
                             arch aarch64
                             add sp, sp, 32
                             ldr x9, [x19, cseDispUse]
-                            sub sp, sp, 16
-                            str x9, [sp]
+                            str x9, [sp, -16], pre
                       provPushE(true, outEncArith, @[])
                     elif untaggedSite and bothFloatArith:
                       if tosLive:

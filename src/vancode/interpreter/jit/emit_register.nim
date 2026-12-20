@@ -4295,8 +4295,7 @@ proc nregCallFlat*(a: var Assembler, fn: pointer, procArg: int64,
       for _ in 0 ..< allocBytes div 16:
         dynasm a:
           arch aarch64
-          sub sp, sp, 16
-          str xzr, [sp]
+          str xzr, [sp, -16], pre
       for i, s in slots:
         let dSlot = s * 8
         let dOff = i * 8
@@ -4659,8 +4658,7 @@ proc nregCallSelfFlat*(a: var Assembler, convFn: pointer,
     for _ in 0 ..< allocBytes div 16:
       dynasm a:
         arch aarch64
-        sub sp, sp, 16
-        str xzr, [sp]
+        str xzr, [sp, -16], pre
     for i, s in slots:
       let dSlot = s * 8
       let dOff = i * 8
@@ -4852,8 +4850,7 @@ proc nregPrologue*(a: var Assembler, pins: int = 0) =
     dynasm a:
       arch aarch64
       # Frame setup: save fp/lr plus x19/x20, point x19 at flatArgs
-      sub sp, sp, 48
-      stp x29, x30, [sp]
+      stp x29, x30, [sp, -48], pre
       mov x29, sp
       str x19, [sp, 16]
       str x20, [sp, 24]
