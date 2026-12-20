@@ -1786,27 +1786,23 @@ defineEmitRanges:
           elif tp == theProc and not isMain and isTailShape and
              pc notin labelFor and (pc + 1) notin labelFor:
             # Self tail call: reuse the frame as a loop. Convert args
-            # to the declared param convention, pop them into the
-            # param slots, and jump to the proc top (label 0); the
-            # trailing ReturnVal is dead after the jump.
-            for i in 0 ..< argc:
-              pushReg(argBase + i)
+            # to the declared param convention in place, copy them
+            # into the param slots (countdown, so overlapping arg
+            # and param ranges stay safe), and jump to the proc top
+            # (label 0); the trailing ReturnVal is dead after it.
             nringCheckpoint(jit.a, cast[pointer](jitRingCheckpoint))
             let tailPkinds = getProcParamKinds(theProc)
-            for ai in 0 ..< argc:
+            for ai in countdown(argc - 1, 0):
               let wantT =
                 if ai < tailPkinds.len: tailPkinds[ai] else: tyAny.int32
               let haveT = argKinds[ai]
               if wantT != haveT:
                 guardFloat(pc, argBase + ai)
-                when jitArm64:
-                  nconvertArgAt(jit.a, (argc - 1 - ai) * 16,
-                    cast[pointer](jitConvertSlot), wantT, haveT)
-                else:
-                  nconvertArgAt(jit.a, (argc - 1 - ai) * 8,
-                    cast[pointer](jitConvertSlot), wantT, haveT)
-            for ai in countdown(argc - 1, 0):
-              npopL(jit.a, ai + emitOffset)
+                nregCallSlot2Imm(jit.a, cast[pointer](jitConvertSlot),
+                  argBase + ai + emitOffset, wantT, haveT)
+                nregStore(jit.a, argBase + ai + emitOffset)
+              nregLoad(jit.a, argBase + ai + emitOffset)
+              nregStore(jit.a, ai + emitOffset)
             if boxedFloats:
               for ai in 0 ..< argc:
                 boxDstFloat(ai)
