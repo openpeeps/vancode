@@ -12,6 +12,8 @@ import std/[options, strutils]
 import ../src/vancode/interpreter/[ast, codegen, chunk, value, vm, sym]
 import ../src/vancode/interpreter/stdlib/syslib
 import ../src/vancode/interpreter/stdlib/utils
+when defined(features.vancode.registerVm):
+  import ../src/vancode/interpreter/jit/jit
 
 when not defined(features.vancode.registerVm):
   suite "register backend":
@@ -430,3 +432,50 @@ else:
             newTree(nkCall, newIdent("apply"),
               newIdent("dbl"), newIntLit(3), newIntLit(4)))])
         check cap == 4
+
+    test "float-risk bridge bail retries boxed instead of interpreting":
+      # Regression: a gradual proc whose joined slot is fed by a
+      # float dynop on one arm and consumed by a bridge call used
+      # to bail the whole compile (unknown kind + raw float bits
+      # at a baked-kind bridge site). The boxed retry travels
+      # tagged floats and compiles; results stay exact.
+      when not defined(features.vancode.dynOps) or
+          not defined(features.vancode.gradualTypes) or
+          not defined(features.vancode.jit):
+        skip()
+      else:
+        let e = newEnv()
+        when compiles(e.gen.withStrictTypes(false)):
+          discard e.gen.withStrictTypes(false)
+        var capF = -1.0
+        var capTy: TypeId
+        e.script.addProc(e.module, "cap", @[paramDef("v", ttyAny)],
+          ttyVoid,
+          proc (a: StackView, c: int): Value =
+            capTy = a[0].typeId
+            if a[0].typeId == tyFloat: capF = a[0].floatVal)
+        let gFormal = mkFormal("any", [("x", "any"), ("b", "any")])
+        let gBody = newTree(nkBlock,
+          newTree(nkReturn,
+            newTree(nkIf, newBoolLit(true),
+              newTree(nkBlock, newTree(nkDynOp, newIdent("/"),
+                newIdent("x"), newIntLit(2))),
+              newTree(nkBlock, newIdent("x")))))
+        let ast = Ast(sourcePath: "regtest", nodes: @[
+          mkProcNode("g", "any", gFormal, gBody),
+          newTree(nkCall, newIdent("cap"),
+            newTree(nkCall, newIdent("g"), newIntLit(8),
+              newBoolLit(true)))])
+        e.gen.genScript(ast, none(string))
+        let machine = newVirtualMachine(VMPreferences(
+          enableHotCodeDetection: true, hotProcThreshold: 2))
+        machine.installJit()
+        discard machine.interpret(e.script, e.chunk)
+        discard machine.interpret(e.script, e.chunk)
+        var gProc: Proc = nil
+        for p in e.script.procs:
+          if p.name == "g": gProc = p
+        check gProc != nil
+        check gProc.jitForeign != nil
+        check capTy == tyFloat
+        check capF == 4.0

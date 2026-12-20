@@ -36,6 +36,11 @@ type
   RegBail = object of CatchableError
     ## Internal control flow: abandon this compile attempt.
 
+  FloatRiskBail = object of RegBail
+    ## Float-risk bridge guard fired: retry the compile boxed
+    ## (float results travel tagged) instead of abandoning it to
+    ## the interpreter.
+
 template bail() =
   raise newException(RegBail, "register JIT bail")
 
@@ -173,7 +178,8 @@ proc resolveCallDirect(vm: Vm, theProc: Proc,
   nil
 
 proc publishRegisterCode(theProc: Proc, codeBuf: ExecutableBuffer,
-    frameLocals: int, vm: Vm, isMain: bool): ForeignProc =
+    frameLocals: int, vm: Vm, isMain: bool,
+    boxedFloats = false): ForeignProc =
   ## Publish a finished buffer and build the interpreter-facing
   ## closure. Same ABI and result conventions as the stack frontend's
   ## publisher; the frame width comes from the register file size
@@ -213,7 +219,11 @@ proc publishRegisterCode(theProc: Proc, codeBuf: ExecutableBuffer,
         for gq in 0 ..< argc: gargs[gq] = args[gq]
         return interpretProcChunk(tp, gargs)
       for i in 0 ..< min(argc, localMaxLocal):
-        if args[i].typeId == tyInt:
+        if boxedFloats:
+          let (bv, bok) = jitTryUnroot(smallBuf[i])
+          if bok: args[i] = bv
+          elif args[i].typeId == tyInt: args[i].intVal = smallBuf[i]
+        elif args[i].typeId == tyInt:
           args[i].intVal = smallBuf[i]
     else:
       var flatLocals = newSeq[int64](needLocals)
@@ -228,7 +238,11 @@ proc publishRegisterCode(theProc: Proc, codeBuf: ExecutableBuffer,
         for gq in 0 ..< argc: gargs[gq] = args[gq]
         return interpretProcChunk(tp, gargs)
       for i in 0 ..< min(argc, localMaxLocal):
-        if args[i].typeId == tyInt:
+        if boxedFloats:
+          let (bv, bok) = jitTryUnroot(flatLocals[i])
+          if bok: args[i] = bv
+          elif args[i].typeId == tyInt: args[i].intVal = flatLocals[i]
+        elif args[i].typeId == tyInt:
           args[i].intVal = flatLocals[i]
     if isMain:
       let vx = cast[Vm](vmPtr)
@@ -336,6 +350,41 @@ proc computeFloatRisky(cached: CachedOps, lo, hi: int,
         if d >= 0 and d < frameSize and s >= 0 and s < frameSize and
             result[s] and not result[d]:
           result[d] = true
+          changed = true
+
+proc computeBoxSlots(cached: CachedOps, lo, hi: int,
+    inStates: seq[seq[int]], risky: seq[bool]): seq[bool] =
+  ## Slots whose float results must travel tagged in a boxed
+  ## compile: float-risky slots some pc reads with an unknown or
+  ## ref baked kind. Float-baked consumers decode either
+  ## representation (resolve-first), and meet-sound kinds keep
+  ## precisely-kinded reads on single-representation paths, so
+  ## only unknown/ref reads can misread raw float bits. Moves
+  ## copy representation verbatim, so a seeded dst pulls its
+  ## sources into the set (fixpoint over the range).
+  var size = 0
+  for pc in lo ..< min(hi + 1, inStates.len):
+    size = max(size, inStates[pc].len)
+  result = newSeq[bool](size)
+  for s in 0 ..< size:
+    if s >= risky.len or not risky[s]: continue
+    for pc in lo ..< min(hi + 1, inStates.len):
+      if s < inStates[pc].len and
+          inStates[pc][s] in {skUnknown.ord, skRef.ord}:
+        result[s] = true
+        break
+  var changed = true
+  var passes = 0
+  while changed and passes < hi - lo + 2:
+    changed = false
+    inc passes
+    for pc in lo ..< min(hi + 1, cached.opcodes.len):
+      if cached.opcodes[pc] == opcRMove:
+        let d = cached.regDst(pc)
+        let s = cached.regA(pc)
+        if d >= 0 and d < size and s >= 0 and s < size and
+            result[d] and not result[s]:
+          result[s] = true
           changed = true
 
 proc regLapBodyMayRoot(vm: Vm, cached: CachedOps, lo, hi: int,
@@ -448,7 +497,8 @@ defineEmitRanges:
       selfHoles: var seq[int], skipReturnAt: var int,
       pcLo: int, pcHi: int, seedRisky: seq[bool] = @[],
       lapSites: Table[int, int32] = initTable[int, int32](),
-      lapBackEdges: Table[int, int32] = initTable[int, int32]()) =
+      lapBackEdges: Table[int, int32] = initTable[int, int32](),
+      boxedFloats: bool = false, boxSlots: seq[bool] = @[]) =
     ## Emit native code for pcs pcLo..<pcHi of `cached`. Slot indexes
     ## are remapped by `emitOffset` (0 for the compiled proc body,
     ## the inline scratch base for inlined leaf bodies). The operand
@@ -475,15 +525,24 @@ defineEmitRanges:
     # resolve by tag/exponent and stay sound.
     var floatRisky = computeFloatRisky(cached, pcLo, pcHi - 1, callTps,
       frameSize, seedRisky)
+    let effBox = if boxSlots.len > 0: boxSlots
+      elif boxedFloats: computeBoxSlots(cached, pcLo, pcHi - 1, inStates,
+        floatRisky)
+      else: newSeq[bool](0)
+    template shouldBox(r: int): bool =
+      boxedFloats and r >= 0 and r < effBox.len and effBox[r]
     template guardFloat(pc: int, slot: int) =
       # Reached pcs only: dead epilogue returns sit past an analysis
-      # sink (kind kBottom) and never execute.
-      if pc < inStates.len and slot >= 0 and slot < inStates[pc].len and
+      # sink (kind kBottom) and never execute. In boxed retries
+      # float slots travel tagged, so the hazard this guards
+      # cannot arise and the check is disabled.
+      if not boxedFloats and pc < inStates.len and slot >= 0 and
+          slot < inStates[pc].len and
           inStates[pc][slot] != kBottom and
           kindOf(pc, slot) == skUnknown and
           slot < floatRisky.len and floatRisky[slot]:
-        raise newException(RegBail, "float-risk bridge slot " & $slot &
-          " pc " & $pc)
+        raise newException(FloatRiskBail,
+          "float-risk bridge slot " & $slot & " pc " & $pc)
     for pc in pcLo ..< pcHi:
       let oc = cached.opcodes[pc]
       template pushReg(r: int) =
@@ -506,6 +565,16 @@ defineEmitRanges:
       template refillCache(dst: int) =
         ntosRefill(jit.a)
         setCached(dst)
+      template boxDstFloat(r: int) =
+        ## Box one slot's raw float bits to the tagged convention in
+        ## place (boxed compiles only; tagged input passes through
+        ## jitBoxSlot unchanged, so this is idempotent). nboxSlot
+        ## transforms the native-stack top, so push/pop around it.
+        if shouldBox(r):
+          flushCache()
+          pushReg(r)
+          nboxSlot(jit.a, cast[pointer](jitBoxSlot), tyFloat.int32)
+          popReg(r)
       template loadTos(r: int) =
         ntosLoadLocal(jit.a, r + emitOffset)
       if emitOffset == 0 and pc in labelFor:
@@ -557,6 +626,8 @@ defineEmitRanges:
         of opcRLoadF:
           flushCache()
           npushF(jit.a, cached.arg2[pc])
+          if shouldBox(cached.regDst(pc)):
+            nboxSlot(jit.a, cast[pointer](jitBoxSlot), tyFloat.int32)
           refillCache(cached.regDst(pc))
         of opcRLoadS:
           flushCache()
@@ -680,6 +751,9 @@ defineEmitRanges:
             pushReg(aRegF)
             pushReg(bRegF)
             emitDynFloatLane(jit.a, laneOpF, laneFnF, kindsF, pc, laneTag)
+          if shouldBox(cached.regDst(pc)) and oc in {opcRAddF,
+              opcRSubF, opcRMultF, opcRDivF}:
+            nboxSlot(jit.a, cast[pointer](jitBoxSlot), tyFloat.int32)
           refillCache(cached.regDst(pc))
         of opcRNegI:
           requireKinds(pc, cached.regA(pc), {skInt, skBool, skUnknown})
@@ -698,6 +772,8 @@ defineEmitRanges:
           nfloatNeg(jit.a, cast[pointer](jitFloatNeg),
                     kindOf(pc, cached.regA(pc)).kindToTypeId,
                     topInReg = true)
+          if shouldBox(cached.regDst(pc)):
+            nboxSlot(jit.a, cast[pointer](jitBoxSlot), tyFloat.int32)
           refillCache(cached.regDst(pc))
         of opcRInvB:
           requireKinds(pc, cached.regA(pc), {skInt, skBool, skUnknown})
@@ -871,6 +947,11 @@ defineEmitRanges:
             guardFloat(pc, aRegD)
             if dynIsBin: guardFloat(pc, bRegD)
             nDynOp(jit.a, jitDynOpSlow, dynOpId, kindsPacked, pc)
+          if shouldBox(cached.regDst(pc)) and dynOpId in
+              {dopSub.int32, dopMul.int32,
+              dopDiv.int32, dopMod.int32, dopPow.int32, dopNeg.int32,
+              dopPos.int32}:
+            nboxSlot(jit.a, cast[pointer](jitBoxSlot), tyFloat.int32)
           refillCache(cached.regDst(pc))
         of opcRPatOp:
           flushCache()
@@ -1041,17 +1122,32 @@ defineEmitRanges:
               inlSeeds.add(kindOf(pc, aSlot) == skUnknown and
                 aSlot < floatRisky.len and floatRisky[aSlot])
             let inlStates = analyzeLeaf(inlCached, seedKinds)
+            var leafBox = newSeq[bool](0)
+            if boxedFloats:
+              leafBox = computeBoxSlots(inlCached, 0, inlEnd - 1,
+                inlStates, computeFloatRisky(inlCached, 0, inlEnd - 1,
+                  newSeq[Proc](inlCached.opcodes.len),
+                  inlCached.frameSize, inlSeeds))
+              for ai in 0 ..< argc:
+                if ai < leafBox.len and leafBox[ai]:
+                  npushL(jit.a, inlineBase + ai)
+                  nboxSlot(jit.a, cast[pointer](jitBoxSlot),
+                    tyFloat.int32)
+                  npopL(jit.a, inlineBase + ai)
             emitRange(vm, jit, theProc, false, inlCached, tp.chunk,
               ownerScript, frag, exitLblFor, inlStates,
               newSeq[Proc](inlCached.opcodes.len),
               labelFor, frameSize, inlineBase, inlineBase, "i" & $pc,
               selfHoles,
               skipReturnAt, 0, inlEnd - 1, inlSeeds,
-              initTable[int, int32](), initTable[int, int32]())
+              initTable[int, int32](), initTable[int, int32](),
+              boxedFloats, leafBox)
             if tp.hasResult:
               ntosLoadLocal(jit.a,
                 inlineBase + inlCached.regDst(inlEnd - 1))
               setCached(cached.regDst(pc))
+              if boxedFloats and resultKindOf(tp) == skFloat:
+                boxDstFloat(cached.regDst(pc))
           elif tp == theProc and not isMain and isTailShape and
              pc notin labelFor and (pc + 1) notin labelFor:
             # Self tail call: reuse the frame as a loop. Convert args
@@ -1074,6 +1170,9 @@ defineEmitRanges:
                     cast[pointer](jitConvertSlot), wantT, haveT)
             for ai in countdown(argc - 1, 0):
               npopL(jit.a, ai + emitOffset)
+            if boxedFloats:
+              for ai in 0 ..< argc:
+                boxDstFloat(ai)
             nringCheckpoint(jit.a, cast[pointer](jitRingDropCheckpoint))
             skipReturnAt = pc + 1
             njumpBack(jit.a, 0)
@@ -1107,6 +1206,8 @@ defineEmitRanges:
                 if argc > 0: jitCallFrameDropBytes(frameSize, argc)
                 else: 0)
               refillCache(cached.regDst(pc))
+              if boxedFloats and resultKindOf(tp) == skFloat:
+                boxDstFloat(cached.regDst(pc))
             else:
               ncallFinishVoid(jit.a,
                 if argc > 0: jitCallFrameDropBytes(frameSize, argc)
@@ -1124,6 +1225,8 @@ defineEmitRanges:
             if tp.hasResult:
               ncallFinish(jit.a, jitCallDropBytes(argc))
               refillCache(cached.regDst(pc))
+              if boxedFloats and resultKindOf(tp) == skFloat:
+                boxDstFloat(cached.regDst(pc))
             else:
               ncallFinishVoid(jit.a, jitCallDropBytes(argc))
         of opcRReturnVal:
@@ -1144,7 +1247,7 @@ defineEmitRanges:
                (theProc.jitReturnString or theProc.jitReturnRef):
               nboxSlot(jit.a, cast[pointer](jitBoxSlot), rk.kindToTypeId)
             elif theProc != nil and theProc.jitReturnFloat and
-                 rk != skFloat:
+                 (rk != skFloat or boxedFloats):
               ntoFloatBits(jit.a, cast[pointer](jitToFloatBits),
                            rk.kindToTypeId)
             elif theProc != nil and
@@ -1172,7 +1275,7 @@ defineEmitRanges:
                (theProc.jitReturnString or theProc.jitReturnRef):
               nboxSlot(jit.a, cast[pointer](jitBoxSlot), hk.kindToTypeId)
             elif theProc != nil and theProc.jitReturnFloat and
-                 hk != skFloat:
+                 (hk != skFloat or boxedFloats):
               ntoFloatBits(jit.a, cast[pointer](jitToFloatBits),
                            hk.kindToTypeId)
             nreturnVal(jit.a)
@@ -1187,8 +1290,8 @@ defineEmitRanges:
     if cachedSlot >= 0:
       ntosStoreLocal(jit.a, cachedSlot + emitOffset)
 
-proc compileProcRegister*(vm: Vm, theProc: Proc,
-    isMain = false): ForeignProc =
+proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
+    isMain: bool, boxedFloats: bool): ForeignProc =
   ## Compile one register-bytecode proc to native code, or nil to
   ## keep interpreting it (unsupported shape/opcode, unresolvable
   ## call). Never raises for ordinary bail-outs.
@@ -1296,6 +1399,10 @@ proc compileProcRegister*(vm: Vm, theProc: Proc,
       let (okI, ccI, _) = inlineEligible(vm, callTps[pc], theProc)
       if okI:
         allocFrameSize = max(allocFrameSize, origFrameSize + ccI.frameSize)
+  var boxSlots = newSeq[bool](0)
+  if boxedFloats:
+    boxSlots = computeBoxSlots(cached, 0, n - 1, inStates,
+      computeFloatRisky(cached, 0, n - 1, callTps, frameSize, @[]))
   var jit = initNimJit()
   var selfHoles: seq[int] = @[]
   try:
@@ -1331,11 +1438,27 @@ proc compileProcRegister*(vm: Vm, theProc: Proc,
       if ownerScript != nil:
         break
     nprologue(jit.a)
+    if boxedFloats:
+      # Entry convention: bridge/interpreter packing delivers raw
+      # float bits for float-declared params; box them in place so
+      # every float slot in a boxed body travels tagged (tagged
+      # input passes through jitBoxSlot unchanged).
+      let pkinds0 = getProcParamKinds(theProc)
+      for i in 0 ..< min(theProc.paramCount, origFrameSize):
+        if i < pkinds0.len and pkinds0[i] == tyFloat.int32 and
+            i < boxSlots.len and boxSlots[i]:
+          npushL(jit.a, i)
+          nboxSlot(jit.a, cast[pointer](jitBoxSlot), tyFloat.int32)
+          npopL(jit.a, i)
     emitRange(vm, jit, theProc, isMain, cached, chunk, ownerScript,
       nil, initTable[int, int](), inStates,
       callTps, labelFor, allocFrameSize, origFrameSize, 0, "", selfHoles,
-      skipReturnAt, 0, n, @[], lapSites, lapBackEdges)
+      skipReturnAt, 0, n, @[], lapSites, lapBackEdges, boxedFloats,
+      boxSlots)
 
+  except FloatRiskBail:
+    jit.a.execBuf.destroy()
+    raise
   except RegBail as e:
     when defined(features.vancode.jitLog):
       stderr.writeLine "[jit-register] bail ", e.msg, " in ",
@@ -1361,7 +1484,24 @@ proc compileProcRegister*(vm: Vm, theProc: Proc,
   when defined(features.vancode.jitLog):
     stderr.writeLine "[jit-register] compiled ", theProc.name,
       " frameSize=", frameSize, " instrs=", n
-  result = publishRegisterCode(theProc, codeBuf, allocFrameSize, vm, isMain)
+  result = publishRegisterCode(theProc, codeBuf, allocFrameSize, vm, isMain,
+    boxedFloats)
+
+proc compileProcRegister*(vm: Vm, theProc: Proc,
+    isMain = false): ForeignProc =
+  ## Attempt ladder mirroring the stack frontend: raw floats first;
+  ## a float-risk bridge bail retries boxed (float results travel
+  ## tagged, so unknown-kind slots are unambiguous) instead of
+  ## abandoning the proc to the interpreter.
+  try:
+    result = compileProcRegisterAttempt(vm, theProc, isMain, false)
+  except FloatRiskBail:
+    when defined(features.vancode.jitLog):
+      stderr.writeLine "[jit-register] retry boxed ", theProc.name
+    try:
+      result = compileProcRegisterAttempt(vm, theProc, isMain, true)
+    except RegBail:
+      result = nil
 
 proc compileMainRegister*(vm: Vm, script: Script,
     main: Chunk): ForeignProc =
@@ -1520,8 +1660,8 @@ proc fragLiveIn(cached: CachedOps, frameSize: int): seq[seq[bool]] =
         result[pc] = newIn
         changed = true
 
-proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
-    fragPtr: pointer): ForeignProc =
+proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
+    fragPtr: pointer, boxedFloats: bool): ForeignProc =
   ## Compile a recorded straight-line loop fragment to native code.
   ## The fragment runs over the caller's frame window: entry guards
   ## check each slot's current TypeId against the kinds sampled at
@@ -1638,6 +1778,10 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
     fragSeeds[i] = frag.kinds[i] == tyFloat.int32
   let fragRisky = computeFloatRisky(cached, frag.topPc, frag.backPc,
     callTps, frameSize, fragSeeds)
+  var fragBox = newSeq[bool](0)
+  if boxedFloats:
+    fragBox = computeBoxSlots(cached, frag.topPc, frag.backPc,
+      inStates, fragRisky)
   let liveIn = fragLiveIn(cached, frameSize)
   for pc in frag.topPc .. frag.backPc:
     let oc = cached.opcodes[pc]
@@ -1660,8 +1804,11 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
         # Unknown+risky slots may hold raw float bits: writeback by
         # sampled kind would reinterpret them (int/bool/any decode
         # wrong); only a float-sampled slot decodes bits correctly.
-        if not bad and ak == skUnknown and sampled != tyFloat.int32 and
-            fragRisky[i]:
+        # (Boxed fragments write tagged floats, which unpack by
+        # unroot instead, so the clause is skipped there.)
+        if not bad and ak == skUnknown and
+            sampled != tyFloat.int32 and fragRisky[i] and
+            not (boxedFloats and i < fragBox.len and fragBox[i]):
           bad = true
         if bad: return nil
 
@@ -1692,13 +1839,17 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
     emitRangeTrace(vm, jit, nil, false, cached, chunk, script,
       addr frag, exitLblFor, inStates, callTps, labelFor,
       allocFrameSize, frameSize, 0, "", fragHoles, fragSkip,
-      frag.topPc, frag.backPc + 1, fragSeeds, fragLapSites, fragLapBacks)
+      frag.topPc, frag.backPc + 1, fragSeeds, fragLapSites, fragLapBacks,
+      boxedFloats, fragBox)
     # Side-exit stubs: each exit edge jumps to its stub with any
     # condition consumed; report that exit pc and return.
     for ep in frag.exitPcs:
       ndefLabel(jit.a, exitLblFor[ep])
       npushI(jit.a, ep)
       nreturnVal(jit.a)
+  except FloatRiskBail:
+    jit.a.execBuf.destroy()
+    raise
   except RegBail as e:
     when defined(features.vancode.jitLog):
       stderr.writeLine "[jit-register] fragment bail ", e.msg
@@ -1718,6 +1869,8 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
   jitTrackNimBuf(codeBuf)
   let codePtr = cast[pointer](codeBuf.mem)
   let kindsCopy = frag.kinds
+  let boxedF = boxedFloats
+  let fragBoxF = fragBox
   let frameSizeF = frameSize
   let allocFrameSizeF = allocFrameSize
   let exitPcsF = frag.exitPcs
@@ -1735,7 +1888,10 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
       flat[i] = case want
         of tyInt.int32: v.intVal
         of tyBool.int32: v.boolVal.ord.int64
-        of tyFloat.int32: cast[int64](v.floatVal)
+        of tyFloat.int32:
+          if boxedF and i < fragBoxF.len and fragBoxF[i]:
+            jitRootValue(v)
+          else: cast[int64](v.floatVal)
         else: jitRootValue(v)
     type JitFn = proc (flatArgs: ptr int64, argc: int): int64 {.cdecl.}
     let r = cast[JitFn](codePtr)(addr flat[0], frameSizeF.cint)
@@ -1756,4 +1912,20 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
         elif want == tyNil.int32: Value(typeId: tyNil)
         else: initValue(flat[i])
     initValue(r)
+
+proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
+    fragPtr: pointer): ForeignProc =
+  ## Raw attempt first; a float-risk bail retries boxed (tagged
+  ## float slots unpack by unroot, so writeback stays exact).
+  try:
+    result = compileFragmentRegisterAttempt(vm, script, chunk, fragPtr,
+      false)
+  except FloatRiskBail:
+    when defined(features.vancode.jitLog):
+      stderr.writeLine "[jit-register] fragment retry boxed"
+    try:
+      result = compileFragmentRegisterAttempt(vm, script, chunk, fragPtr,
+        true)
+    except RegBail:
+      result = nil
 
