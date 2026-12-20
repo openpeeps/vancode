@@ -61,6 +61,13 @@ type
       ## attempt; see `JitHooks.compileFragmentHook`).
     failed*: bool
       ## Compilation failed; never retry.
+    deoptStreak*: int
+      ## Consecutive snapshot-exit deopts; resets on a completed
+      ## native lap, disables the fragment at cap.
+    guardStreak*: int
+      ## Consecutive entry-guard (-2) laps; drives kind re-sampling.
+    resamples*: int
+      ## Times slot kinds were re-sampled for recompilation.
   RegisterVm* {.acyclic.} = ref object of Vm
     loopHotCounts*: Table[(int, int), int]
       ## Back-edge executions per (chunk identity, loop-top pc):
@@ -1051,8 +1058,51 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
            regs.len >= frameBase + fragPtr.frameSize:
           let fres = fragPtr.fn(
             cast[StackView](addr regs[frameBase]), fragPtr.frameSize)
-          if fres != nil and fres.intVal >= 0:
-            pcIdx = fres.intVal
+          if fres != nil:
+            if fres.intVal >= 0:
+              pcIdx = fres.intVal
+              fragPtr.deoptStreak = 0
+              fragPtr.guardStreak = 0
+            elif fres.intVal <= -jitDeoptBase:
+              # Snapshot exit: native code materialized live slots
+              # at the deopt pc; resume interpreting there.
+              pcIdx = (-jitDeoptBase - fres.intVal).int
+              inc fragPtr.deoptStreak
+              if fragPtr.deoptStreak >= 64:
+                fragPtr.failed = true
+                when defined(features.vancode.jitLog):
+                  stderr.writeLine "[jit-register] fragment " &
+                    "deopt-disabled top=", fragPtr.topPc
+            elif fres.intVal == -2:
+              inc fragPtr.guardStreak
+              if fragPtr.guardStreak >= 8:
+                fragPtr.guardStreak = 0
+                # Kind phase change: re-sample slot kinds from the
+                # current frame and recompile on the next lap
+                # (capped; identical kinds disable instead).
+                if fragPtr.resamples < 4 and
+                    regs.len >= frameBase + co.frameSize:
+                  var newKinds = newSeq[int32](co.frameSize)
+                  for ri in 0 ..< co.frameSize:
+                    let rv = regsData[frameBase + ri]
+                    newKinds[ri] = if rv == nil: tyNil.int32
+                      else: rv.typeId.int32
+                  if newKinds != fragPtr.kinds:
+                    fragPtr.kinds = newKinds
+                    fragPtr.fn = nil
+                    fragPtr.failed = false
+                    inc fragPtr.resamples
+                    when defined(features.vancode.jitLog):
+                      stderr.writeLine "[jit-register] fragment " &
+                        "resampled top=", fragPtr.topPc,
+                        " n=", fragPtr.resamples
+                  else:
+                    fragPtr.failed = true
+                    when defined(features.vancode.jitLog):
+                      stderr.writeLine "[jit-register] fragment " &
+                        "guard-disabled top=", fragPtr.topPc
+                else:
+                  fragPtr.failed = true
 
     let oc = co.opcodes[pcIdx]
 

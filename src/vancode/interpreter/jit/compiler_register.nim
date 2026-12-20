@@ -46,7 +46,7 @@ type
     ## the interpreter.
 
 when defined(features.vancode.jitLog):
-  var fragEntries, fragGuardFails, fragRuns: int
+  var fragEntries, fragGuardFails, fragRuns, fragDeopts: int
 template bail(msg: string = "") =
   raise newException(RegBail, if msg.len > 0: msg else: "register JIT bail")
 
@@ -1211,7 +1211,8 @@ defineEmitRanges:
         mask: int32]]](),
       pinOf: Table[int, int] = initTable[int, int](),
       fragDirect: Table[int, tuple[items: int,
-        len: int]] = initTable[int, tuple[items: int, len: int]]()) =
+        len: int]] = initTable[int, tuple[items: int, len: int]](),
+      fragDeopt: Table[int, int] = initTable[int, int]()) =
     ## Emit native code for pcs pcLo..<pcHi of `cached`. Slot indexes
     ## are remapped by `emitOffset` (0 for the compiled proc body,
     ## the inline scratch base for inlined leaf bodies). Emission
@@ -1566,6 +1567,17 @@ defineEmitRanges:
               kindOf(pc, cached.regDst(pc)).kindToTypeId)
             let gidS = cached.arg2[pc].int
             let dstS = cached.regDst(pc)
+            if kindOf(pc, dstS) != skRef and
+                efRawFloat in encOf(pc, dstS):
+              # Raw float bits stored: a forwarded LoadG would copy
+              # the bits (or the pre-store encoding) where a tagged
+              # float encoding is expected and misread them as a
+              # huge int. Invalidate this global's forwarding (and
+              # any entry aliasing the value slot).
+              var staleF: seq[int] = @[]
+              for k, v in gFwd.pairs:
+                if v == dstS or k == gidS: staleF.add(k)
+              for k in staleF: gFwd.del(k)
             if kindOf(pc, dstS) == skRef:
               # Slot holds a tagged encoding (a forwarded LoadG
               # would reproduce it exactly). Raw float/int/bool
@@ -1797,6 +1809,10 @@ defineEmitRanges:
             (fragDirect[pc].items, fragDirect[pc].len)
           else:
             (-1, -1)
+          let dLblC = if emitOffset == 0 and pc in fragDeopt:
+            fragDeopt[pc]
+          else:
+            -1
           nregGetDyn(jit.a, cast[pointer](jitGetDynSlow),
                   kindOf(pc, cached.regA(pc)).kindToTypeId or
                   (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8),
@@ -1805,7 +1821,7 @@ defineEmitRanges:
                   cached.arg2[pc].int + emitOffset, pc,
                   cast[pointer](jitBoxByteStr),
                   cast[pointer](jitBoxSlot), not boxedFloats,
-                  dItemsC, dLenC)
+                  dItemsC, dLenC, dLblC)
         of opcRSetDyn:
           convertRisky(pc, cached.regA(pc), true)
           when defined(amd64):
@@ -1961,7 +1977,7 @@ defineEmitRanges:
               (encAD - {efRawInt, efRawBool}).len == 0 and
               (encBD - {efRawInt, efRawBool}).len == 0
             when defined(features.vancode.jitLog):
-              if theProc != nil and theProc.name == "ack" or theProc.name == "rand":
+              if theProc != nil and (theProc.name == "ack" or theProc.name == "rand"):
                 stderr.writeLine "[jit-register] acklane pc=", pc,
                   " intDir=", intDirD, " ka=", ka, " kb=", kb,
                   " directD=", directD
@@ -1995,7 +2011,7 @@ defineEmitRanges:
               dopLt.int32, dopGt.int32, dopMod.int32, dopLe.int32,
               dopGe.int32}:
             when defined(features.vancode.jitLog):
-              if theProc != nil and theProc.name == "ack" or theProc.name == "rand":
+              if theProc != nil and (theProc.name == "ack" or theProc.name == "rand"):
                 stderr.writeLine "[jit-register] acklane pc=", pc,
                   " FLOATLANE ka=", ka, " kb=", kb, " directD=", directD
             # Float lane: slot-direct forms from the encoded masks.
@@ -2366,7 +2382,7 @@ defineEmitRanges:
                   (encOf(pc, argBase + ai) -
                     {efRawInt, efRawFloat, efTaggedFloat}).len == 0))
               when defined(features.vancode.jitLog):
-                if theProc != nil and theProc.name == "ack" or theProc.name == "rand":
+                if theProc != nil and (theProc.name == "ack" or theProc.name == "rand"):
                   stderr.writeLine "[jit-register] ackself pc=", pc,
                     " ai=", ai, " want=", want, " have=", have,
                     " argKind=", kindOf(pc, argBase + ai),
@@ -3523,6 +3539,116 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
               addHoisted(tp2.chunk.strings[
                 cc2.arg2[pc3].int.uint16])
 
+  # Hoisted-global kind stability (pre-fixpoint producer scan): an
+  # in-body StoreG whose producing ops cannot prove the sampled
+  # global type corrupts the global at exit writeback (raw float
+  # bits read back as huge ints, the phase-change class) and would
+  # poison the fixpoint's hoisted-kind override. Drop such globals
+  # from hoisting before kind analysis so their LoadG results stay
+  # skUnknown and lane selection guards them.
+  block:
+    proc producerKind(oc: Opcode, a2: int64): SlotKind =
+      case oc
+      of opcRLoadI, opcRAddI, opcRSubI, opcRMultI, opcRDivI,
+         opcRModI, opcRNegI:
+        skInt
+      of opcRLoadF, opcRAddF, opcRSubF, opcRMultF, opcRDivF,
+         opcRNegF:
+        skFloat
+      of opcREqB, opcREqI, opcRLessI, opcRGreaterI, opcREqF,
+         opcRLessF, opcRGreaterF, opcREqS, opcRInvB:
+        skBool
+      of opcRLoadS, opcRLoadPointer, opcRLoadProc, opcRLoadJNil,
+         opcRConstrArray, opcRConstrObj:
+        skRef
+      of opcRDynOp:
+        let dop = DynOpId(a2.int32)
+        if dop in {dopEq, dopNe, dopLt, dopGt, dopLe, dopGe, dopNot}:
+          skBool
+        elif dop in {dopBitAnd, dopBitOr, dopBitXor, dopShl, dopShr,
+            dopUshr, dopBitNot}:
+          skInt
+        else:
+          skUnknown
+      else:
+        skUnknown
+    proc isDefP(cc: CachedOps, q: int): bool =
+      case cc.opcodes[q]
+      of opcRStoreG, opcRSetF, opcRSetI, opcRSetJ, opcRJump,
+         opcRJumpBack, opcRJumpIfTrue, opcRJumpIfFalse,
+         opcRReturnVal, opcRReturnVoid, opcRHalt, opcRNoop,
+         opcRTryBegin, opcRTryEnd, opcRThrow:
+        false
+      else:
+        let d0 = cc.regDst(q)
+        d0 >= 0 and d0 < frameSize
+    proc hoistCompat(gt: int32, vk: SlotKind): bool =
+      case gt
+      of tyInt.int32: vk == skInt
+      of tyBool.int32: vk == skBool
+      of tyFloat.int32: vk == skFloat
+      of tyNil.int32: vk == skRef
+      else: vk in {skInt, skRef}
+    proc storeValueOk(pc: int, gt: int32, gid: int, slot: int): bool =
+      # Backward last-def scan: the closest preceding def of the
+      # value slot decides (temp slots are reused across unrelated
+      # computations in the same lap). LoadG of the same global
+      # stops the scan compatible (the slot then holds the global's
+      # own sampled-kind value); Inc/Dec skip through. With no def
+      # before the store, the previous lap's last def (wrap segment)
+      # decides; with none at all the entry value carries the
+      # sampled kind by construction.
+      var q = pc - 1
+      while q >= frag.topPc:
+        if isDefP(cached, q) and cached.regDst(q) == slot:
+          let ocq = cached.opcodes[q]
+          if ocq == opcRLoadG and cached.arg2[q].int == gid:
+            return true
+          if ocq notin {opcRInc, opcRDec}:
+            return hoistCompat(gt, producerKind(ocq, cached.arg2[q]))
+        dec q
+      var q2 = frag.backPc
+      while q2 > pc:
+        if isDefP(cached, q2) and cached.regDst(q2) == slot:
+          let ocq = cached.opcodes[q2]
+          if ocq == opcRLoadG and cached.arg2[q2].int == gid:
+            return true
+          if ocq notin {opcRInc, opcRDec}:
+            return hoistCompat(gt, producerKind(ocq, cached.arg2[q2]))
+        dec q2
+      true
+    var unstableH = initTable[string, bool]()
+    for pc in frag.topPc .. frag.backPc:
+      if cached.opcodes[pc] == opcRStoreG:
+        let gn = chunk.strings[cached.arg2[pc].int.uint16]
+        if gn in hoistedG and
+            not storeValueOk(pc, hoistedTypeOf[gn],
+              cached.arg2[pc].int, cached.regDst(pc)):
+          unstableH[gn] = true
+    # Globals stored from inlined leaf bodies are not scanned: the
+    # flow-insensitive producer scan cannot separate reaching defs
+    # from temp-slot reuse there (rand's xorshift seed store would
+    # misread as unknown and lose montecarlo's leaf hoisting).
+    if unstableH.len > 0 and hoistedSlots.len > 0:
+      let baseH = hoistedSlots[0]
+      var keepNames: seq[string] = @[]
+      var keepKinds: seq[int32] = @[]
+      for iH, gnH in hoistedNames:
+        if gnH in unstableH:
+          hoistedKindOf.del(gnH)
+          hoistedTypeOf.del(gnH)
+          continue
+        keepNames.add(gnH)
+        keepKinds.add(hoistedKinds[iH])
+      hoistedNames = keepNames
+      hoistedKinds = keepKinds
+      hoistedSlots = @[]
+      hoistedG.clear()
+      for iH in 0 ..< keepNames.len:
+        hoistedG[keepNames[iH]] = baseH + iH
+        hoistedSlots.add(baseH + iH)
+      allocFrameSize = baseH + keepNames.len
+
   # Kind analysis over the range, seeded from sampled kinds at the
   # top and merged around the back-edge to a fixpoint.
   var inStates = newSeq[seq[int]](n)
@@ -3637,6 +3763,30 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
         encodedAt(encInStates[pc], cached.regA(pc)), " bEnc=",
         encodedAt(encInStates[pc], cached.regB(pc))
   let liveIn = fragLiveIn(cached, frameSize)
+  # Snapshot-exit (deopt) eligibility per pc: every live-in slot's
+  # encoded mask must decode unambiguously (no slot with both raw
+  # numeric forms). Modes: 0 = unroot/sampled fallback, 1 = rawInt,
+  # 2 = rawFloat, 3 = rawBool.
+  var fragDeoptModes = initTable[int, seq[tuple[slot: int, mode: int]]]()
+  for pc in frag.topPc .. frag.backPc:
+    var modes: seq[tuple[slot: int, mode: int]] = @[]
+    var okD = true
+    for i in 0 ..< frameSize:
+      if i >= liveIn[pc].len or not liveIn[pc][i]: continue
+      let m = encodedAt(encInStates[pc], i)
+      let rawN = (if efRawInt in m: 1 else: 0) +
+        (if efRawBool in m: 1 else: 0) +
+        (if efRawFloat in m: 1 else: 0)
+      if rawN > 1:
+        okD = false
+        break
+      let mode = if efRawInt in m: 1
+        elif efRawFloat in m: 2
+        elif efRawBool in m: 3
+        else: 0
+      modes.add((i, mode))
+    if okD:
+      fragDeoptModes[pc] = modes
   for pc in frag.topPc .. frag.backPc:
     let oc = cached.opcodes[pc]
     if (oc in {opcRJumpIfTrue, opcRJumpIfFalse} and
@@ -3772,6 +3922,11 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
     for ep in frag.exitPcs:
       exitLblFor[ep] = nextLbl
       inc nextLbl
+    var deoptLblFor = initTable[int, int]()
+    for pc in frag.topPc .. frag.backPc:
+      if pc in fragDeoptModes:
+        deoptLblFor[pc] = nextLbl
+        inc nextLbl
     proc labelOf(t: int): int =
       labelFor.getOrDefault(t, -1)
     nregPrologue(jit.a)
@@ -3782,12 +3937,18 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
       allocFrameSize, frameSize, 0, "", fragHoles, fragSkip,
       frag.topPc, frag.backPc + 1, fragSeeds, fragLapSites, fragLapBacks,
       boxedFloats, fragBox, hoistedG, encInStates,
-      fragDirect = fragDirect)
+      fragDirect = fragDirect, fragDeopt = deoptLblFor)
     # Side-exit stubs: each exit edge jumps to its stub with any
     # condition consumed; report that exit pc and return.
     for ep in frag.exitPcs:
       nregLabel(jit.a, exitLblFor[ep])
       nregReturnImm(jit.a, ep.int64)
+    # Snapshot-exit (deopt) stubs: report `-jitDeoptBase - pc`; the
+    # closure materializes live slots at pc and the VM resumes
+    # interpreting there.
+    for pcD, lblD in deoptLblFor:
+      nregLabel(jit.a, lblD)
+      nregReturnImm(jit.a, (-jitDeoptBase - pcD).int64)
   except FloatRiskBail:
     jit.a.execBuf.destroy()
     raise
@@ -3831,6 +3992,7 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
   let frameSizeF = frameSize
   let allocFrameSizeF = allocFrameSize
   let exitPcsF = frag.exitPcs
+  let fragDeoptModesF = fragDeoptModes
   result = proc (args: StackView, argc: int): Value {.closure.} =
     # Entry guard + pack, by sampled kind per slot. The buffer is
     # allocFrameSizeF wide (fragment window + inline scratch);
@@ -3841,7 +4003,7 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
       if fragEntries mod 1_000_000 == 0:
         stderr.writeLine "[jit-register] fragments entries=",
           fragEntries, " guardFails=", fragGuardFails, " runs=",
-          fragRuns
+          fragRuns, " deopts=", fragDeopts
     for i in 0 ..< frameSizeF:
       let v = args[i]
       let actual = if v == nil: tyNil.int32 else: v.typeId.int32
@@ -3910,6 +4072,43 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
       flat[lenS] = arrObj.fields.len.int64
     type JitFn = proc (flatArgs: ptr int64, argc: int): int64 {.cdecl.}
     let r = cast[JitFn](codePtr)(addr flat[0], frameSizeF.cint)
+    if r <= -jitDeoptBase:
+      # Snapshot exit: materialize live slots at the deopt pc (per-pc
+      # decode modes) and flush hoisted globals, then report the code;
+      # the VM resumes interpreting at that pc.
+      when defined(features.vancode.jitLog):
+        inc fragDeopts
+      let dpc = (-jitDeoptBase - r).int
+      if dpc in fragDeoptModesF:
+        for (slotI, modeI) in fragDeoptModesF[dpc]:
+          let (uv, uok) = jitTryUnroot(flat[slotI])
+          args[slotI] = if uok: uv
+            elif modeI == 1: initValue(flat[slotI])
+            elif modeI == 2: initValue(cast[float64](flat[slotI]))
+            elif modeI == 3:
+              Value(typeId: tyBool, boolVal: flat[slotI] != 0)
+            else:
+              let want = if slotI < kindsCopy.len: kindsCopy[slotI]
+                else: tyAny.int32
+              if want == tyInt.int32: initValue(flat[slotI])
+              elif want == tyBool.int32:
+                Value(typeId: tyBool, boolVal: flat[slotI] != 0)
+              elif want == tyFloat.int32:
+                initValue(cast[float64](flat[slotI]))
+              elif want == tyNil.int32: Value(typeId: tyNil)
+              else: initValue(flat[slotI])
+        for h in 0 ..< hoistedSlotsF.len:
+          let slotH = flat[hoistedSlotsF[h]]
+          let (hv, hok) = jitTryUnroot(slotH)
+          vxF.globals[hoistedNamesF[h]] = if hok: hv
+            elif hoistedKindsF[h] == tyInt.int32: initValue(slotH)
+            elif hoistedKindsF[h] == tyBool.int32:
+              Value(typeId: tyBool, boolVal: slotH != 0)
+            elif hoistedKindsF[h] == tyFloat.int32:
+              initValue(cast[float64](slotH))
+            elif hoistedKindsF[h] == tyNil.int32: Value(typeId: tyNil)
+            else: initValue(slotH)
+      return initValue(r)
     if r.int notin exitPcsF:
       return initValue(-2'i64)
     when defined(features.vancode.jitLog):

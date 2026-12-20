@@ -2991,7 +2991,8 @@ proc nregSetF*(a: var Assembler, slowFn: pointer, kinds: int32,
 proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
     dst, sRecv, sKey: int, pc: int, boxFn: pointer,
     boxSlotFn: pointer, floatElem: bool,
-    directItems: int = -1, directLen: int = -1) =
+    directItems: int = -1, directLen: int = -1,
+    deoptLbl: int = -1) =
   ## dst = [sRecv][sKey]: slot-direct port of `ngetDyn` fast
   ## paths (raw/float keys, IntOnly arrays, general-array
   ## int/float elements when `floatElem`, ASCII rope strings
@@ -3009,6 +3010,9 @@ proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
   let genFloatLbl = "gdGF" & $pc
   let genTarget = if floatElem: genLbl else: slowLbl
   let dirFloatLbl = "gdDF" & $pc
+  let dirDeoptLbl = "gdDD" & $pc
+  let deoptStr = "L" & $deoptLbl
+  let dirSlowTarget = if deoptLbl >= 0: dirDeoptLbl else: slowLbl
   let keyKind = ((kinds shr 8) and 0xFF).int32
   let boxAddr = cast[int64](boxFn)
   let ringBase = jitRingBase()
@@ -3119,7 +3123,7 @@ proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
         cmp rax, tyFloat
         je fwd(dirFloatLbl)
         cmp rax, tyInt
-        jne fwd(slowLbl)
+        jne fwd(dirSlowTarget)
         mov rax, [rcx + offVsInt]
         mov [rbx + dDst], rax
         jmp fwd(doneLbl)
@@ -3195,7 +3199,7 @@ proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
         cmp rax, tyFloat
         je fwd(genFloatLbl)
         cmp rax, tyInt
-        jne fwd(slowLbl)
+        jne fwd(dirSlowTarget)
         mov rax, [r10 + offVsInt]
         mov [rbx + dDst], rax
         jmp fwd(doneLbl)
@@ -3261,6 +3265,12 @@ proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
         pop rbx
         mov [rbx + dDst], rax
         jmp fwd(doneLbl)
+    if deoptLbl >= 0:
+      # Snapshot-exit trampoline (direct + general element guards).
+      a.localLabel(dirDeoptLbl)
+      dynasm a:
+        arch x64
+        jmp fwd(deoptStr)
     a.localLabel(keyFailLbl)
     nregCallSlotImm(a, boxSlotFn, sKey, tyFloat.int32)
     a.localLabel(slowLbl)
@@ -3286,7 +3296,7 @@ proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
         cmp x14, tyFloat
         b.eq fwd(dirFloatLbl)
         cmp x14, tyInt
-        b.ne fwd(slowLbl)
+        b.ne fwd(dirSlowTarget)
         ldr x9, [x13, offVsInt]
         str x9, [x19, dDst]
         b fwd(doneLbl)
@@ -3295,6 +3305,11 @@ proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
         arch aarch64
         ldr x9, [x13, offVsInt]
         str x9, [x19, dDst]
+      if deoptLbl >= 0:
+        a.localLabel(dirDeoptLbl)
+        dynasm a:
+          arch aarch64
+          b fwd(deoptStr)
       a.localLabel(slowLbl)
       nregBridge2(a, slowFn, sRecv, sKey, kinds)
       nregStore(a, dst)

@@ -22,6 +22,13 @@ import ./jit/trace_cache
 when defined(features.vancode.writeStackOps):
   import pkg/kapsis/interactive/prompts
 
+const
+  jitDeoptBase* = 1_000_000
+    ## Fragment snapshot-exit return codes are `-jitDeoptBase - pc`:
+    ## the native fragment materialized live slots at `pc` and the VM
+    ## resumes interpreting there. Loop-exit pcs return >= 0 and entry
+    ## guard failures return -2, so deopt codes never collide.
+
 type
   VMPreferences* = object
     ## Preferences for configuring the VM's behavior. These can be set when creating a new VM instance
