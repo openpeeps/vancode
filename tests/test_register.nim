@@ -14,6 +14,8 @@ import ../src/vancode/interpreter/stdlib/syslib
 import ../src/vancode/interpreter/stdlib/utils
 when defined(features.vancode.registerVm):
   import ../src/vancode/interpreter/jit/jit
+  import ../src/vancode/interpreter/jit/compiler_register
+  import ../src/vancode/interpreter/jit/jit_values
 
 when not defined(features.vancode.registerVm):
   suite "register backend":
@@ -190,6 +192,44 @@ else:
       check coro.state == csSuspended
       let r2 = stepCoroutine(machine, coro)
       check r2.kind == crCompleted and r2.resultValue.intVal == 2
+
+  suite "register encoded-kind shadow":
+    test "entry masks separate raw and tagged forms":
+      check encodedFromParamKind(tyAny.int32) ==
+        {efRawInt, efTaggedFloat, efTaggedBool, efTaggedRef}
+      check encodedFromSampleKind(tyInt.int32) == {efRawInt}
+      check encodedFromSampleKind(tyFloat.int32) ==
+        {efRawFloat, efTaggedFloat}
+      check encodedFromHoistedKind(skRef) == {efTaggedRef}
+
+    test "dynop arithmetic producer includes boxed and slow forms":
+      var pc = newChunk("enc")
+      pc.emit(opcRDynOp); pc.emit(3'u16); pc.emit(0'u16); pc.emit(1'u16)
+      pc.emit(dopSub.uint8)
+      pc.emit(opcRHalt); pc.emit(3'u16)
+      let cc = newVm().getCachedOps(pc)
+      var kindSt = newSeq[int](4)
+      var encSt = newSeq[EncodedMask](4)
+      for i in 0 ..< 4:
+        kindSt[i] = skUnknown.ord
+        encSt[i] = encAll
+      transferEncodedKinds(opcRDynOp, cc, 0, kindSt, encSt)
+      check efRawFloat in encSt[3]
+      check efTaggedFloat in encSt[3]
+      check efRawInt in encSt[3]
+      check efTaggedRef in encSt[3]
+
+    test "move preserves a tagged float encoding":
+      var pc = newChunk("encmove")
+      pc.emit(opcRMove); pc.emit(1'u16); pc.emit(0'u16)
+      pc.emit(opcRHalt); pc.emit(1'u16)
+      let cc = newVm().getCachedOps(pc)
+      var kindSt = newSeq[int](2)
+      var encSt = newSeq[EncodedMask](2)
+      kindSt[0] = skInt.ord
+      encSt[0] = {efTaggedFloat}
+      transferEncodedKinds(opcRMove, cc, 0, kindSt, encSt)
+      check encSt[1] == {efTaggedFloat}
 
   suite "register AST semantics":
     test "try/catch/finally via nkTry: catch binds, finally runs":

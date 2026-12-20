@@ -423,6 +423,40 @@ proc patOpResultKind*(op: PatOpId, operandKind: SlotKind): SlotKind =
   of popIsArray, popDeleteProp: skBool
   else: skRef
 
+type
+  EncodedForm* = enum
+    ## One concrete native-slot encoding a value may travel in. This is
+    ## deliberately separate from `SlotKind`: a slot's abstract value
+    ## kind does not by itself prove its bits are raw or tagged, because
+    ## slow-path packing can change the encoding without changing the
+    ## value type (for example a tagged float in a slot the kind walk
+    ## calls int).
+    efRawInt
+    efRawBool
+    efRawFloat
+    efTaggedInt
+    efTaggedFloat
+    efTaggedBool
+    efTaggedRef
+
+  EncodedMask* = set[EncodedForm]
+    ## Possible encodings for one slot. Joins union masks; the empty
+    ## set is dataflow bottom (no predecessor has reached the slot).
+
+const encAll* = {efRawInt, efRawBool, efRawFloat, efTaggedInt,
+  efTaggedFloat, efTaggedBool, efTaggedRef}
+  ## Conservative mask for an unknown or unconstrained slot.
+
+proc encodedHasTagged*(m: EncodedMask): bool {.inline.} =
+  efTaggedInt in m or efTaggedFloat in m or efTaggedBool in m or
+    efTaggedRef in m
+
+proc encodedHasRawFloat*(m: EncodedMask): bool {.inline.} =
+  efRawFloat in m
+
+proc encodedRawOnly*(m: EncodedMask): bool {.inline.} =
+  m.len > 0 and not encodedHasTagged(m)
+
 proc nativeParamSlot*(v: Value, pk: int32, hasDeclared: bool): int64 =
   ## Encode one call argument for the native frame. With registered
   ## (codegen-built) param kinds: raw int64 for ints/bools, raw float
