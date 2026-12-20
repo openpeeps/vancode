@@ -2436,6 +2436,13 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
       for pb in blist:
         if pb > backMax: backMax = pb
       for s in 0 ..< frameSize:
+        # A headconv on this slot already canonicalizes it to raw
+        # float at the header; an int conversion on the back-edge
+        # would fight it (mixed head mask plus a call per lap).
+        var hasHeadConv = false
+        for (slotC, _) in headConversions.getOrDefault(h):
+          if slotC == s.int32: hasHeadConv = true
+        if hasHeadConv: continue
         let headMask = encodedAt(firstRun.encInStates[h], s)
         if efRawFloat notin headMask: continue
         if kindAt(firstRun.inStates[h], s) != skUnknown: continue
