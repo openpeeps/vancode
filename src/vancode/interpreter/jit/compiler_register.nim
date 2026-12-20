@@ -284,25 +284,53 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
   of opcRLoadNil, opcRLoadJNil, opcRLoadS, opcRLoadProc, opcRLoadPointer,
      opcRConstrArray, opcRConstrObj, opcRConcatStr:
     encSt.setEncoded(dst(), {efTaggedRef})
-  of opcRLoadG, opcRGetF, opcRGetI, opcRGetJ, opcRGetDyn:
+  of opcRLoadG, opcRGetF, opcRGetI, opcRGetJ:
     # Pack-by-value producers (`jitPackSlotValue` on slow paths,
     # raw ints on fast paths, tagged forms for everything else):
     # never raw float/bool bits. Forwarded LoadG sources hold
     # tagged encodings by the skRef-kind restriction at StoreG.
     encSt.setEncoded(dst(), {efRawInt, efTaggedInt, efTaggedFloat,
       efTaggedBool, efTaggedRef})
-    if oc == opcRGetDyn:
-      when defined(amd64):
-        # amd64 GetDyn resolves unknown-kind float keys inline:
-        # integral conversions store raw ints back to the key
-        # slot, failures box it tagged. Raw float bits no longer
-        # reach downstream consumers from this key slot.
-        let keySlot = cached.arg2[pc].int
-        if srcK(keySlot) == skUnknown:
-          var km = srcEnc(keySlot)
-          km.excl(efRawFloat)
-          km.incl(efTaggedFloat)
-          encSt.setEncoded(keySlot, km)
+  of opcRGetDyn:
+    var gm = {efRawInt, efTaggedInt, efTaggedFloat,
+      efTaggedBool, efTaggedRef}
+    when defined(amd64):
+      if not boxedFloats and
+          efTaggedRef in srcEnc(cached.regA(pc)) and
+          srcK(cached.arg2[pc].int) != skRef:
+        # Plain-attempt general-array lane: float elements ride
+        # raw bits into the destination slot (boxed attempts keep
+        # floats tagged, so the lane is disabled there).
+        gm.incl(efRawFloat)
+    # Pre-instruction receiver/key masks: refinements below must
+    # not read the just-written destination mask when the
+    # destination slot aliases the receiver or key slot (the
+    # element value overwrites the slot either way).
+    let recvPreEnc = srcEnc(cached.regA(pc))
+    let keyPreEnc = srcEnc(cached.arg2[pc].int)
+    encSt.setEncoded(dst(), gm)
+    when defined(amd64):
+      # amd64 GetDyn resolves unknown-kind float keys inline:
+      # integral conversions store raw ints back to the key
+      # slot, failures box it tagged. Raw float bits no longer
+      # reach downstream consumers from this key slot.
+      let keySlot = cached.arg2[pc].int
+      if keySlot != dst() and srcK(keySlot) == skUnknown:
+        var km = keyPreEnc
+        km.excl(efRawFloat)
+        km.incl(efTaggedFloat)
+        encSt.setEncoded(keySlot, km)
+      # A float-risky receiver is converted in place at emission
+      # (jitBoxReturnSlot): genuine float bits become tagged
+      # floats, tagged and raw-int forms pass through.
+      let recvSlot = cached.regA(pc)
+      if recvSlot != dst() and not boxedFloats and
+          srcK(recvSlot) == skUnknown and
+          efRawFloat in recvPreEnc and recvPreEnc != {efRawFloat}:
+        var rm = recvPreEnc
+        rm.excl(efRawFloat)
+        rm.incl(efTaggedFloat)
+        encSt.setEncoded(recvSlot, rm)
   of opcRCatchValue, opcRCoroResume:
     encSt.setEncoded(dst(), encAll)
   of opcRMove:
@@ -378,7 +406,58 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
         mask = {efTaggedRef}
       else:
         mask = encAll
+    # Operand normalization mirror: emission converts float-risky
+    # unknown-kind operands in place only in the guarded int lane
+    # and the generic bridge branch (direct float-lane singletons
+    # excluded), so their masks lose raw float here only when one
+    # of those branches would be taken. Branch predicates mirror
+    # the emission chain; captured pre-instruction for aliasing.
+    let aPreD = srcEnc(cached.regA(pc))
+    let bPreD = if dynIsBin: srcEnc(cached.regB(pc)) else: {}
     encSt.setEncoded(dst(), mask)
+    if not boxedFloats:
+      let b1D = dynIsBin and dop == dopAdd and
+        ((ka == skRef and kb == skInt) or
+         (kb == skRef and ka == skInt))
+      let b2D = dynIsBin and dop == dopAdd and
+        (ka == skRef or kb == skRef)
+      let b3D = dynIsBin and dop == dopAdd and
+        ka == skFloat and kb == skFloat
+      let b4D = dynIsBin and dop in {dopEq, dopNe, dopMod} and
+        (efRawFloat in aPreD or efRawFloat in bPreD)
+      let provFloatA = ka == skFloat or
+        (aPreD.len > 0 and (aPreD - {efRawFloat, efTaggedFloat}).len == 0)
+      let provFloatB = kb == skFloat or
+        (bPreD.len > 0 and (bPreD - {efRawFloat, efTaggedFloat}).len == 0)
+      let numericD = {efRawInt, efRawBool, efRawFloat, efTaggedInt,
+        efTaggedFloat, efTaggedBool}
+      let b5D = dynIsBin and dop == dopAdd and
+        (provFloatA or provFloatB) and
+        (aPreD - numericD).len == 0 and (bPreD - numericD).len == 0
+      let b6D = dynIsBin and dynIntLaneOp(dynOpId) and
+        dynIntLaneKindOk(ka.kindToTypeId) and
+        dynIntLaneKindOk(kb.kindToTypeId)
+      let intDirDD = aPreD.len > 0 and bPreD.len > 0 and
+        (aPreD - {efRawInt, efRawBool}).len == 0 and
+        (bPreD - {efRawInt, efRawBool}).len == 0
+      let b7D = dynOpId in {dopSub.int32, dopMul.int32, dopDiv.int32,
+        dopLt.int32, dopGt.int32, dopMod.int32, dopLe.int32,
+        dopGe.int32}
+      let convBranchD = (b6D and not intDirDD and
+          not b1D and not b2D and not b3D and not b4D and not b5D) or
+        (not b1D and not b2D and not b3D and not b4D and not b5D and
+         not b6D and not b7D)
+      if convBranchD:
+        for (opSlot, opPre) in [(cached.regA(pc), aPreD),
+            (cached.regB(pc), bPreD)]:
+          if dynIsBin or opSlot == cached.regA(pc):
+            if opSlot != dst() and srcK(opSlot) == skUnknown and
+                efRawFloat in opPre and opPre != {efRawFloat} and
+                opSlot < kindSt.len and kindSt[opSlot] != kBottom:
+              var om = opPre
+              om.excl(efRawFloat)
+              om.incl(efTaggedFloat)
+              encSt.setEncoded(opSlot, om)
   of opcRPatOp:
     let pop = PatOpId(cached.arg2[pc].int)
     var mask: EncodedMask
@@ -391,16 +470,32 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
       mask = {efRawInt, efTaggedFloat, efTaggedBool, efTaggedRef}
     encSt.setEncoded(dst(), mask)
   of opcRSetDyn:
+    let recvPreS = srcEnc(cached.regA(pc))
+    let valPreS = srcEnc(cached.arg2[pc].int)
+    let keyPreS = srcEnc(cached.regB(pc))
     encSt.setEncoded(dst(), encAll)
     when defined(amd64):
       # amd64 SetDyn resolves float keys inline (runtime check,
       # any static kind) and stores the converted int (or a
       # tagged float on failure) back to the key slot.
       let keySlot = cached.regB(pc)
-      var km = srcEnc(keySlot)
-      km.excl(efRawFloat)
-      km.incl(efTaggedFloat)
-      encSt.setEncoded(keySlot, km)
+      if keySlot != dst():
+        var km = keyPreS
+        km.excl(efRawFloat)
+        km.incl(efTaggedFloat)
+        encSt.setEncoded(keySlot, km)
+    if not boxedFloats:
+      # Operand normalization mirror (emission convertRisky):
+      # receiver and value slots lose raw float bits here.
+      for (opSlot, opPre) in [(cached.regA(pc), recvPreS),
+          (cached.arg2[pc].int, valPreS)]:
+        if opSlot != dst() and srcK(opSlot) == skUnknown and
+            efRawFloat in opPre and opPre != {efRawFloat} and
+            opSlot < kindSt.len and kindSt[opSlot] != kBottom:
+          var om = opPre
+          om.excl(efRawFloat)
+          om.incl(efTaggedFloat)
+          encSt.setEncoded(opSlot, om)
   of opcRCallD:
     if callTarget != nil and callTarget.hasResult:
       var mask: EncodedMask
@@ -736,6 +831,10 @@ proc computeFloatRisky(cached: CachedOps, lo, hi: int,
           callTps[opc2].hasResult and
           resultKindOf(callTps[opc2]) == skFloat:
         riskyDst = cached.regDst(opc2)
+    of opcRGetDyn:
+      # The plain-attempt general-array lane loads float elements
+      # as raw bits into the destination slot.
+      riskyDst = cached.regDst(opc2)
     else: discard
     if riskyDst >= 0 and riskyDst < frameSize:
       result[riskyDst] = true
@@ -1058,7 +1157,7 @@ defineEmitRanges:
       else: newSeq[bool](0)
     template shouldBox(r: int): bool =
       boxedFloats and r >= 0 and r < effBox.len and effBox[r]
-    template guardFloat(pc: int, slot: int) =
+    proc floatRiskyAt(pc: int, slot: int): bool =
       # Reached pcs only: dead epilogue returns sit past an analysis
       # sink (kind kBottom) and never execute. In boxed retries
       # float slots travel tagged, so the hazard this guards
@@ -1066,14 +1165,46 @@ defineEmitRanges:
       # mask decides: a risky slot whose mask at this pc excludes
       # raw float bits decodes correctly under tyAny packing on
       # every encoding it can actually hold here.
-      if not boxedFloats and pc < inStates.len and slot >= 0 and
-          slot < inStates[pc].len and
-          inStates[pc][slot] != kBottom and
-          kindOf(pc, slot) == skUnknown and
-          slot < floatRisky.len and floatRisky[slot] and
-          efRawFloat in encOf(pc, slot):
+      not boxedFloats and pc < inStates.len and slot >= 0 and
+        slot < inStates[pc].len and inStates[pc][slot] != kBottom and
+        kindOf(pc, slot) == skUnknown and
+        slot < floatRisky.len and floatRisky[slot] and
+        efRawFloat in encOf(pc, slot)
+    template guardFloat(pc: int, slot: int) =
+      if floatRiskyAt(pc, slot):
         raise newException(FloatRiskBail,
           "float-risk bridge slot " & $slot & " pc " & $pc)
+    proc canConvertRisky(pc: int, slot: int): bool =
+      not boxedFloats and pc < inStates.len and slot >= 0 and
+        slot < inStates[pc].len and inStates[pc][slot] != kBottom and
+        kindOf(pc, slot) == skUnknown and
+        efRawFloat in encOf(pc, slot) and
+        not laneDirect(encOf(pc, slot)).direct
+    template convertRisky(pc: int, slot: int, bail: bool) =
+      # In-place operand normalization instead of bailing: a
+      # float-risky unknown-kind operand that is not already a
+      # direct float-lane singleton converts through
+      # jitBoxReturnSlot (tagged pass-through, genuine float bits
+      # rooted tagged, raw ints unchanged), so downstream bridges
+      # decode it by tag. Mirrored by encoded-transfer refinements
+      # at the same pcs. With `bail`, unconverted risky operands
+      # keep the old guardFloat bail (direct-singleton receivers
+      # at container bridges); without it, branch-local guards
+      # downstream still apply.
+      var convDone = false
+      if canConvertRisky(pc, slot):
+        var mbC = 0'i32
+        for f in encOf(pc, slot):
+          mbC = mbC or (1'i32 shl f.ord)
+        nregCallSlotImm(jit.a, cast[pointer](jitBoxReturnSlot),
+          slot + emitOffset, mbC)
+        var staleC: seq[int] = @[]
+        for k, v in gFwd.pairs:
+          if v == slot: staleC.add(k)
+        for k in staleC: gFwd.del(k)
+        convDone = true
+      if bail and not convDone:
+        guardFloat(pc, slot)
     # Dead constant-load elimination: bridge-emitting loads
     # (LoadS/LoadNil/...) whose destination is overwritten before
     # any read on every path (the Math.floor name string in an
@@ -1506,7 +1637,12 @@ defineEmitRanges:
                 cached.regA(pc) + emitOffset,
                 cached.arg2[pc].int + emitOffset, pc)
         of opcRGetDyn:
-          guardFloat(pc, cached.regA(pc))
+          # Receiver may hold raw float bits (a previous GetDyn
+          # float-element lane): convert it in place so the slow
+          # bridge can never misdecode it under tyAny, instead
+          # of bailing the whole compile (direct-lane singleton
+          # receivers keep the bail via convertRisky's guard).
+          convertRisky(pc, cached.regA(pc), true)
           when defined(amd64):
             # nregGetDyn resolves unknown-kind float keys inline
             # and boxes the key slot on failure (see nregSetDyn).
@@ -1521,9 +1657,9 @@ defineEmitRanges:
                   cached.regA(pc) + emitOffset,
                   cached.arg2[pc].int + emitOffset, pc,
                   cast[pointer](jitBoxByteStr),
-                  cast[pointer](jitBoxSlot))
+                  cast[pointer](jitBoxSlot), not boxedFloats)
         of opcRSetDyn:
-          guardFloat(pc, cached.regA(pc))
+          convertRisky(pc, cached.regA(pc), true)
           when defined(amd64):
             # nregSetDyn resolves float keys inline and boxes the
             # key slot on conversion failure, so the slow bridge
@@ -1531,7 +1667,7 @@ defineEmitRanges:
             discard
           else:
             guardFloat(pc, cached.regB(pc))
-          guardFloat(pc, cached.arg2[pc].int)
+          convertRisky(pc, cached.arg2[pc].int, true)
           flushCache()
           nregSetDyn(jit.a, cast[pointer](jitSetDynSlow),
                   kindOf(pc, cached.regA(pc)).kindToTypeId or
@@ -1671,10 +1807,16 @@ defineEmitRanges:
             else:
               # Guarded int lane probe-fails on genuine float bits
               # and the slow bridge would decode them under the
-              # baked tyAny tag as huge ints: bail to boxed retry
-              # when an unknown-kind operand may hold raw floats.
-              guardFloat(pc, aRegD)
-              if dynIsBin: guardFloat(pc, bRegD)
+              # baked tyAny tag as huge ints: normalize risky
+              # operands in place (direct-singleton operands keep
+              # the boxed-retry bail).
+              convertRisky(pc, aRegD, false)
+              if dynIsBin:
+                convertRisky(pc, bRegD, false)
+              if not canConvertRisky(pc, aRegD):
+                guardFloat(pc, aRegD)
+              if dynIsBin and not canConvertRisky(pc, bRegD):
+                guardFloat(pc, bRegD)
               flushCache()
               nregDynIntLaneGuarded(jit.a,
                 cast[pointer](jitDynOpSlow), DynOpId(dynOpId),
@@ -1714,8 +1856,13 @@ defineEmitRanges:
                 aRegD + emitOffset, bRegD + emitOffset, pc, laneTag,
                 untagD)
           else:
-            guardFloat(pc, aRegD)
-            if dynIsBin: guardFloat(pc, bRegD)
+            convertRisky(pc, aRegD, false)
+            if dynIsBin:
+              convertRisky(pc, bRegD, false)
+            if not canConvertRisky(pc, aRegD):
+              guardFloat(pc, aRegD)
+            if dynIsBin and not canConvertRisky(pc, bRegD):
+              guardFloat(pc, bRegD)
             flushCache()
             nregBridge2i2(jit.a, cast[pointer](jitDynOpSlow),
               aRegD + emitOffset,

@@ -2668,9 +2668,10 @@ proc nregSetF*(a: var Assembler, slowFn: pointer, kinds: int32,
 
 proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
     dst, sRecv, sKey: int, pc: int, boxFn: pointer,
-    boxSlotFn: pointer) =
+    boxSlotFn: pointer, floatElem: bool) =
   ## dst = [sRecv][sKey]: slot-direct port of `ngetDyn` fast
-  ## paths (raw/float keys, IntOnly arrays, ASCII rope strings
+  ## paths (raw/float keys, IntOnly arrays, general-array
+  ## int/float elements when `floatElem`, ASCII rope strings
   ## boxed via `boxFn(byte)`); marshaled slow bridge otherwise.
   ## ARM64 currently marshals straight to the bridge.
   let slowLbl = "rdS" & $pc
@@ -2681,6 +2682,9 @@ proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
   let keyConvLbl = "gdK" & $pc & "c"
   let keyRawLbl = "gdK" & $pc & "r"
   let keyFailLbl = "gdK" & $pc & "x"
+  let genLbl = "gdG" & $pc
+  let genFloatLbl = "gdGF" & $pc
+  let genTarget = if floatElem: genLbl else: slowLbl
   let keyKind = ((kinds shr 8) and 0xFF).int32
   let boxAddr = cast[int64](boxFn)
   let ringBase = jitRingBase()
@@ -2808,7 +2812,7 @@ proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
       jge fwd(slowLbl)
       movzx eax, byte [r8 + offObjArrKind]
       cmp al, intOnlyK
-      jne fwd(slowLbl)
+      jne fwd(genTarget)
       mov r8, [r8 + offObjFieldsPtr]
       test r8, r8
       jz fwd(slowLbl)
@@ -2819,6 +2823,33 @@ proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
       mov rax, [r10 + offVsInt]
       mov [rbx + dDst], rax
       jmp fwd(doneLbl)
+    if floatElem:
+      # General (non-int-only) array: float/int elements ride raw
+      # bits; anything else takes the slow bridge.
+      a.localLabel(genLbl)
+      dynasm a:
+        arch x64
+        mov r8, [r8 + offObjFieldsPtr]
+        test r8, r8
+        jz fwd(slowLbl)
+        mov r10, r12
+        `shl` r10, 4
+        add r10, r8
+        add r10, blockDataOff
+        mov rax, [r10]
+        cmp rax, tyFloat
+        je fwd(genFloatLbl)
+        cmp rax, tyInt
+        jne fwd(slowLbl)
+        mov rax, [r10 + offVsInt]
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+      a.localLabel(genFloatLbl)
+      dynasm a:
+        arch x64
+        mov rax, [r10 + offVsInt]
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
     a.localLabel(strLbl)
     when defined(windows):
       dynasm a:
