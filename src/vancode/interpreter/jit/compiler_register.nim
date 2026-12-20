@@ -1074,6 +1074,88 @@ defineEmitRanges:
           efRawFloat in encOf(pc, slot):
         raise newException(FloatRiskBail,
           "float-risk bridge slot " & $slot & " pc " & $pc)
+    # Dead constant-load elimination: bridge-emitting loads
+    # (LoadS/LoadNil/...) whose destination is overwritten before
+    # any read on every path (the Math.floor name string in an
+    # inlined isEven leaf, copied aside and never read) skip their
+    # bridge entirely. Liveness over the emitted range; range
+    # exits are all-live except returns, and try regions disable
+    # the analysis (handler edges are not in jumpTargets).
+    var deadLoad = newSeq[bool](cached.opcodes.len)
+    block:
+      let nAll = cached.opcodes.len
+      var hasTry = false
+      for q in pcLo ..< pcHi:
+        if cached.opcodes[q] in {opcRTryBegin, opcRThrow}:
+          hasTry = true
+          break
+      if not hasTry and pcHi - pcLo > 1:
+        let fsL = frameSize
+        var liveInL = newSeq[seq[bool]](nAll)
+        var liveOutL = newSeq[seq[bool]](nAll)
+        for q in pcLo ..< pcHi:
+          liveInL[q] = newSeq[bool](fsL)
+          liveOutL[q] = newSeq[bool](fsL)
+        proc succsL(q: int, outs: var seq[int]) =
+          case cached.opcodes[q]
+          of opcRJump, opcRJumpBack:
+            outs.add(cached.jumpTargets[q])
+          of opcRReturnVal, opcRReturnVoid, opcRHalt:
+            discard
+          of opcRJumpIfTrue, opcRJumpIfFalse:
+            outs.add(cached.jumpTargets[q])
+            if q + 1 < nAll: outs.add(q + 1)
+          else:
+            if q + 1 < nAll: outs.add(q + 1)
+        var changedL = true
+        var guardL = 0
+        while changedL and guardL < 10000:
+          changedL = false
+          inc guardL
+          for q in countdown(pcHi - 1, pcLo):
+            var newOut = newSeq[bool](fsL)
+            var succL: seq[int] = @[]
+            succsL(q, succL)
+            for s in succL:
+              if s >= pcLo and s < pcHi:
+                for i in 0 ..< fsL:
+                  if liveInL[s][i]: newOut[i] = true
+              elif s >= 0 and s < nAll and
+                  cached.opcodes[s] in {opcRReturnVal, opcRHalt}:
+                # Range-boundary return (inline leaf result): the
+                # caller reads the return slot after emitRange.
+                let rd = cached.regDst(s)
+                if rd >= 0 and rd < fsL: newOut[rd] = true
+              elif s >= 0 and s < nAll and
+                  cached.opcodes[s] notin {opcRReturnVoid}:
+                for i in 0 ..< fsL: newOut[i] = true
+            var newIn = newOut
+            let (usesL, defsL) = fragUsesDefs(cached.opcodes[q],
+              cached, q)
+            for d in defsL:
+              if d >= 0 and d < fsL: newIn[d] = false
+            # A Move whose destination is dead does not use its
+            # source (its emission is skipped too), so constant
+            # loads feeding only dead copies die with it.
+            let moveDstL = cached.regDst(q)
+            let deadMoveL = cached.opcodes[q] == opcRMove and
+              moveDstL >= 0 and moveDstL < fsL and
+              not newOut[moveDstL]
+            for u in usesL:
+              if u >= 0 and u < fsL:
+                if deadMoveL and u == cached.regA(q): continue
+                newIn[u] = true
+            if newIn != liveInL[q] or newOut != liveOutL[q]:
+              liveInL[q] = newIn
+              liveOutL[q] = newOut
+              changedL = true
+        for q in pcLo ..< pcHi:
+          if cached.opcodes[q] in {opcRLoadS, opcRLoadNil,
+              opcRLoadJNil, opcRLoadPointer, opcRLoadProc,
+              opcRMove}:
+            let d = cached.regDst(q)
+            if d >= 0 and d < fsL and not liveOutL[q][d]:
+              deadLoad[q] = true
     for pc in pcLo ..< pcHi:
       let oc = cached.opcodes[pc]
       template flushCache() =
@@ -1118,24 +1200,28 @@ defineEmitRanges:
           flushCache()
           nregConst(jit.a, cached.regDst(pc) + emitOffset, 0'i64)
         of opcRLoadNil:
-          flushCache()
-          nregCall0(jit.a, cast[pointer](jitNilTag))
-          nregStore(jit.a, cached.regDst(pc) + emitOffset)
+          if not deadLoad[pc]:
+            flushCache()
+            nregCall0(jit.a, cast[pointer](jitNilTag))
+            nregStore(jit.a, cached.regDst(pc) + emitOffset)
         of opcRLoadJNil:
-          flushCache()
-          nregCallPtr(jit.a, cast[pointer](jitBridgeJNil), 0'i64)
-          nregStore(jit.a, cached.regDst(pc) + emitOffset)
+          if not deadLoad[pc]:
+            flushCache()
+            nregCallPtr(jit.a, cast[pointer](jitBridgeJNil), 0'i64)
+            nregStore(jit.a, cached.regDst(pc) + emitOffset)
         of opcRLoadPointer:
-          flushCache()
-          nregCallPtr(jit.a, cast[pointer](jitBridgeNilPointer), 0'i64)
-          nregStore(jit.a, cached.regDst(pc) + emitOffset)
+          if not deadLoad[pc]:
+            flushCache()
+            nregCallPtr(jit.a, cast[pointer](jitBridgeNilPointer), 0'i64)
+            nregStore(jit.a, cached.regDst(pc) + emitOffset)
         of opcRLoadProc:
-          flushCache()
-          nregCallPtrImm(jit.a, cast[pointer](jitPushProcSlow),
-            cast[int64](jitImmortalStr(
-              chunk.strings[cached.arg2[pc].uint16])),
-            cached.arg3[pc].int32)
-          nregStore(jit.a, cached.regDst(pc) + emitOffset)
+          if not deadLoad[pc]:
+            flushCache()
+            nregCallPtrImm(jit.a, cast[pointer](jitPushProcSlow),
+              cast[int64](jitImmortalStr(
+                chunk.strings[cached.arg2[pc].uint16])),
+              cached.arg3[pc].int32)
+            nregStore(jit.a, cached.regDst(pc) + emitOffset)
         of opcRLoadI:
           flushCache()
           nregConst(jit.a, cached.regDst(pc) + emitOffset,
@@ -1148,11 +1234,12 @@ defineEmitRanges:
             nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
               cached.regDst(pc) + emitOffset, tyFloat.int32)
         of opcRLoadS:
-          flushCache()
-          nregCallPtr(jit.a, cast[pointer](jitBridgePushStr),
-            cast[int64](jitImmortalStr(
-              chunk.strings[cached.arg2[pc].uint16])))
-          nregStore(jit.a, cached.regDst(pc) + emitOffset)
+          if not deadLoad[pc]:
+            flushCache()
+            nregCallPtr(jit.a, cast[pointer](jitBridgePushStr),
+              cast[int64](jitImmortalStr(
+                chunk.strings[cached.arg2[pc].uint16])))
+            nregStore(jit.a, cached.regDst(pc) + emitOffset)
         of opcRLoadG:
           let hgNameL = chunk.strings[cached.arg2[pc].int.uint16]
           if frag != nil and hgNameL in hoistedG:
@@ -1192,7 +1279,7 @@ defineEmitRanges:
         of opcRMove:
           let dstM = cached.regDst(pc)
           let srcM = cached.regA(pc)
-          if dstM != srcM:
+          if dstM != srcM and not deadLoad[pc]:
             flushCache()
             nregLoad(jit.a, srcM + emitOffset)
             nregStore(jit.a, dstM + emitOffset)
