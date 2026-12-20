@@ -1275,15 +1275,15 @@ defineEmitRanges:
               nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
                 cached.regDst(pc) + emitOffset, tyFloat.int32)
           else:
-            if cachedSlot != cached.regA(pc):
-              flushCache()
-              loadTos(cached.regA(pc))
-            nfloatNeg(jit.a, cast[pointer](jitFloatNeg),
-                      kindOf(pc, cached.regA(pc)).kindToTypeId,
-                      topInReg = true)
+            flushCache()
+            nregNegFGuarded(jit.a, cast[pointer](jitFloatNeg),
+              kindOf(pc, cached.regA(pc)).kindToTypeId,
+              cached.regDst(pc) + emitOffset,
+              cached.regA(pc) + emitOffset, pc, laneTag,
+              encodedRawOnly(encOf(pc, cached.regA(pc))))
             if shouldBox(cached.regDst(pc)):
-              nboxSlot(jit.a, cast[pointer](jitBoxSlot), tyFloat.int32)
-            refillCache(cached.regDst(pc))
+              nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
+                cached.regDst(pc) + emitOffset, tyFloat.int32)
         of opcRInvB:
           requireKinds(pc, cached.regA(pc), {skInt, skBool, skUnknown})
           flushCache()
