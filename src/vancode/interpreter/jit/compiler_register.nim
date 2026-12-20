@@ -1214,7 +1214,8 @@ defineEmitRanges:
       pinOf: Table[int, int] = initTable[int, int](),
       fragDirect: Table[int, tuple[items: int,
         len: int]] = initTable[int, tuple[items: int, len: int]](),
-      fragDeopt: Table[int, int] = initTable[int, int]()) =
+      fragDeopt: Table[int, int] = initTable[int, int](),
+      irmIn: IrModule = IrModule()) =
     ## Emit native code for pcs pcLo..<pcHi of `cached`. Slot indexes
     ## are remapped by `emitOffset` (0 for the compiled proc body,
     ## the inline scratch base for inlined leaf bodies). Emission
@@ -1430,7 +1431,9 @@ defineEmitRanges:
             if d >= 0 and d < fsL and not liveOutL[q][d]:
               deadLoad[q] = true
     var irmE = block:
-      if emitOffset == 0 and pcHi - pcLo <= 2048 and frameSize <= 512:
+      if irmIn.instrs.len > 0:
+        irmIn
+      elif emitOffset == 0 and pcHi - pcLo <= 2048 and frameSize <= 512:
         let cand = recordIr(cached, pcLo, pcHi, frameSize)
         if verifyIr(cand).len == 0: cand else: IrModule()
       else:
@@ -1832,6 +1835,12 @@ defineEmitRanges:
             (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 16))
         of opcRGetF:
           if irmE.instrs.len > 0 and
+             irmE.instrs[pcIter - pcLo].sinkField >= 0:
+            flushCache()
+            loadSlot(jit.a,
+              irmE.instrs[pcIter - pcLo].sinkField + emitOffset)
+            storeSlot(jit.a, cached.regDst(pc) + emitOffset)
+          elif irmE.instrs.len > 0 and
              irmE.instrs[pcIter - pcLo].fwdFromSlot >= 0:
             flushCache()
             loadSlot(jit.a,
@@ -1846,15 +1855,22 @@ defineEmitRanges:
                   cached.regDst(pc) + emitOffset,
                   cached.regA(pc) + emitOffset, pc)
         of opcRSetF:
-          guardFloat(pc, cached.regDst(pc))
-          guardFloat(pc, cached.regA(pc))
-          flushCache()
-          nregSetF(jit.a, cast[pointer](jitSetFieldSlow),
-                kindOf(pc, cached.regDst(pc)).kindToTypeId or
-                (kindOf(pc, cached.regA(pc)).kindToTypeId shl 8),
-                cached.arg2[pc].int,
-                cached.regDst(pc) + emitOffset,
-                cached.regA(pc) + emitOffset, pc)
+          if irmE.instrs.len > 0 and
+             irmE.instrs[pcIter - pcLo].sinkField >= 0:
+            flushCache()
+            loadSlot(jit.a, cached.regA(pc) + emitOffset)
+            storeSlot(jit.a,
+              irmE.instrs[pcIter - pcLo].sinkField + emitOffset)
+          else:
+            guardFloat(pc, cached.regDst(pc))
+            guardFloat(pc, cached.regA(pc))
+            flushCache()
+            nregSetF(jit.a, cast[pointer](jitSetFieldSlow),
+                  kindOf(pc, cached.regDst(pc)).kindToTypeId or
+                  (kindOf(pc, cached.regA(pc)).kindToTypeId shl 8),
+                  cached.arg2[pc].int,
+                  cached.regDst(pc) + emitOffset,
+                  cached.regA(pc) + emitOffset, pc)
         of opcRGetI:
           if irmE.instrs.len > 0 and
              irmE.instrs[pcIter - pcLo].fwdFromSlot >= 0:
@@ -2189,21 +2205,27 @@ defineEmitRanges:
             cntA.int64, jitImmortalTypes(ck), slotsA)
           storeSlot(jit.a, cached.regDst(pc) + emitOffset)
         of opcRConstrObj:
-          flushCache()
-          let cntO = cached.arg2[pc].int
-          let firstO = cached.regA(pc)
-          var ck2 = newSeq[int32](cntO)
-          var slotsO = newSeq[int](cntO)
-          for i in 0 ..< cntO:
-            ck2[i] = kindOf(pc, firstO + i).kindToTypeId
-            slotsO[i] = firstO + i + emitOffset
-          var keys: seq[string]
-          for kid in cached.strKeys[pc]:
-            keys.add(chunk.strings[kid])
-          nregCallFlat(jit.a, cast[pointer](jitConstrObjFlat),
-            cntO.int64,
-            cast[pointer](jitImmortalConstrMeta(ck2, keys)), slotsO)
-          storeSlot(jit.a, cached.regDst(pc) + emitOffset)
+          if irmE.instrs.len > 0 and
+             irmE.instrs[pcIter - pcLo].sunkInit:
+            for iFi, scFi in irmE.instrs[pcIter - pcLo].sinkFields:
+              loadSlot(jit.a, cached.regA(pc) + iFi + emitOffset)
+              storeSlot(jit.a, scFi + emitOffset)
+          else:
+            flushCache()
+            let cntO = cached.arg2[pc].int
+            let firstO = cached.regA(pc)
+            var ck2 = newSeq[int32](cntO)
+            var slotsO = newSeq[int](cntO)
+            for i in 0 ..< cntO:
+              ck2[i] = kindOf(pc, firstO + i).kindToTypeId
+              slotsO[i] = firstO + i + emitOffset
+            var keys: seq[string]
+            for kid in cached.strKeys[pc]:
+              keys.add(chunk.strings[kid])
+            nregCallFlat(jit.a, cast[pointer](jitConstrObjFlat),
+              cntO.int64,
+              cast[pointer](jitImmortalConstrMeta(ck2, keys)), slotsO)
+            storeSlot(jit.a, cached.regDst(pc) + emitOffset)
         of opcRJump:
           flushCache()
           let tgtJ = cached.jumpTargets[pc]
@@ -3240,12 +3262,24 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
             i, tyFloat.int32)
     for (sP, rP) in pinOf.pairs:
       nregPinLoadSlot(jit.a, sP, rP)
+    var irmPlan = IrModule()
+    if n <= 2048 and allocFrameSize <= 512:
+      irmPlan = recordIr(cached, 0, n, allocFrameSize)
+      if verifyIr(irmPlan).len > 0:
+        irmPlan = IrModule()
+      else:
+        let sinkUsed = sinkObjects(irmPlan, cached, allocFrameSize)
+        allocFrameSize += sinkUsed
+        when defined(features.vancode.jitLog):
+          stderr.writeLine "[ir] sink ", theProc.name, " used=", sinkUsed
     emitRange(vm, jit, theProc, isMain, cached, chunk, ownerScript,
       nil, initTable[int, int](), inStates,
       callTps, labelFor, allocFrameSize, origFrameSize, 0, "", selfHoles,
       skipReturnAt, 0, n, @[], lapSites, lapBackEdges, boxedFloats,
       boxSlots, initTable[string, int](), encInStates, headConversions,
-      intConversions, pinOf)
+      intConversions, pinOf,
+      initTable[int, tuple[items: int, len: int]](),
+      initTable[int, int](), irmPlan)
 
   except FloatRiskBail:
     jit.a.execBuf.destroy()

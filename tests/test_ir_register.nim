@@ -288,3 +288,41 @@ else:
           sawFwd = true
       check sawFwd
       check verifyIr(m).len == 0
+
+    test "sinkObjects sinks a non-escaping object":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+      let obj = newTree(nkObjectStorage,
+        newTree(nkColon, newIdent("x"), newIntLit(0)))
+      let body = newTree(nkBlock,
+        mkVar("o", "", obj),
+        newTree(nkInfix, newIdent("="),
+          newTree(nkDot, newIdent("o"), newIdent("x")), newIntLit(41)),
+        newTree(nkReturn, newTree(nkDot, newIdent("o"), newIdent("x"))))
+      let prog: seq[Node] = @[
+        mkProcNode("setget2", "int", mkFormal("int", []), body),
+        capCall("cap", newTree(nkCall, newIdent("setget2")))]
+      discard e.genAll(prog)
+      let machine = newVirtualMachine(VMPreferences(
+        enableHotCodeDetection: true, hotProcThreshold: 2))
+      var procChunk: Chunk = nil
+      for p in e.script.procs:
+        if p.name == "setget2":
+          procChunk = p.chunk
+      check procChunk != nil
+      let cached = machine.getCachedOps(procChunk)
+      var m = recordIr(cached, 0, cached.opcodes.len, cached.frameSize)
+      let used = sinkObjects(m, cached, cached.frameSize)
+      check used >= 1
+      var sawInit = false
+      for ins in m.instrs:
+        if ins.op == opcRConstrObj:
+          check ins.sunkInit
+          check ins.sinkFields.len == 1
+          sawInit = true
+        if ins.op in {opcRGetF, opcRSetF}:
+          check ins.sinkField >= cached.frameSize
+      check sawInit
+      check verifyIr(m).len == 0

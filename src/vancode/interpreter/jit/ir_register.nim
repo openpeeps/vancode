@@ -72,6 +72,9 @@ type
     hasFold*: bool     ## foldConsts proved a constant result
     foldVal*: int64    ## constant result when hasFold
     fwdFromSlot*: int  ## forwardLoads: holder slot for replicated loads, -1 none
+    sunkInit*: bool    ## sinkObjects: ConstrObj replaced by field-slot copies
+    sinkFields*: seq[int] ## scratch slots per field position (ConstrObj only)
+    sinkField*: int    ## sinkObjects: scratch slot for GetF/SetF, -1 none
     arg2*: int64         ## raw operand fields, copied for lowering parity
     arg3*: int64
 
@@ -288,7 +291,7 @@ proc recordIr*(cached: CachedOps, loPc, hiPc, frameSize: int): IrModule =
     let (uses, defs) = fragUsesDefs(oc, cached, pc)
     var ins = IrInstr(pc: pc, op: oc, effect: irEffectOf(oc),
       arg2: cached.arg2[pc], arg3: cached.arg3[pc], succs: succsTab[i],
-      fwdFromSlot: -1)
+      fwdFromSlot: -1, sinkField: -1)
     for u in uses:
       ins.srcSlots.add(u)
       if u < 0 or u >= frameSize:
@@ -478,6 +481,73 @@ proc forwardLoads*(m: var IrModule, labelPcs: seq[int],
     for j, d in ins.defSlots:
       if d >= 0 and d < slotCur.len and j < ins.defVals.len:
         slotCur[d] = ins.defVals[j]
+
+proc sinkObjects*(m: var IrModule, cached: CachedOps,
+    scratchBase: int): int =
+  ## Allocation sinking for non-escaping ConstrObj values.
+  ##
+  ## A constructed object sinks when its canonical value (through
+  ## Moves) is used only as a GetF/SetF receiver or Move source,
+  ## and every field access names a field from the constructor's
+  ## key list (no duplicate keys). Sunk objects allocate scratch
+  ## slots from `scratchBase`: the constructor becomes field-slot
+  ## copies, GetF/SetF become slot loads/stores. The object never
+  ## escapes, so no materialization is needed at exits (whole-proc
+  ## bail reinterprets the chunk and reconstructs it). Returns the
+  ## number of scratch slots consumed.
+  var canon = initTable[int, int]()
+  proc canonOf(v: int): int =
+    var x = v
+    while x in canon:
+      x = canon[x]
+    x
+  for ins in m.instrs:
+    if ins.op == opcRMove and ins.srcVals.len >= 1 and
+       ins.defVals.len == 1 and ins.defVals[0] >= 0 and
+       ins.srcVals[0] >= 0:
+      canon[ins.defVals[0]] = canonOf(ins.srcVals[0])
+  result = 0
+  for ci in 0 ..< m.instrs.len:
+    if m.instrs[ci].op != opcRConstrObj or
+       m.instrs[ci].defVals.len != 1 or m.instrs[ci].defVals[0] < 0:
+      continue
+    let cv = canonOf(m.instrs[ci].defVals[0])
+    let strKeys = cached.strKeys[m.instrs[ci].pc]
+    if strKeys.len == 0:
+      continue
+    # GetF/SetF arg2 is a field ordinal into the constructor's
+    # field list, so positions map directly; duplicate field
+    # names stay unambiguous under ordinal addressing.
+    var ok = true
+    for other in m.instrs:
+      for j, sv in other.srcVals:
+        if sv < 0 or canonOf(sv) != cv:
+          continue
+        let allowed = other.op == opcRMove or
+          (other.op == opcRGetF and j == 0) or
+          (other.op == opcRSetF and j == 0)
+        if not allowed:
+          ok = false
+          break
+      if not ok:
+        break
+      if other.op in {opcRGetF, opcRSetF} and other.srcVals.len > 0 and
+         other.srcVals[0] >= 0 and canonOf(other.srcVals[0]) == cv and
+         (other.arg2.int < 0 or other.arg2.int >= strKeys.len):
+        ok = false
+        break
+    if not ok:
+      continue
+    var slots: seq[int] = @[]
+    for pi in 0 ..< strKeys.len:
+      slots.add(scratchBase + result + pi)
+    result += slots.len
+    m.instrs[ci].sunkInit = true
+    m.instrs[ci].sinkFields = slots
+    for other in m.instrs.mitems:
+      if other.op in {opcRGetF, opcRSetF} and other.srcVals.len > 0 and
+         other.srcVals[0] >= 0 and canonOf(other.srcVals[0]) == cv:
+        other.sinkField = slots[other.arg2.int]
 
 proc verifyIr*(m: IrModule): seq[string] =
   ## Structural verification of a recorded module. Returns human
