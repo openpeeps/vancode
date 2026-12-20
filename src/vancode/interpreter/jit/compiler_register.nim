@@ -1112,6 +1112,10 @@ proc computeLapSites(vm: Vm, cached: CachedOps, lo, hi: int,
 proc fragUsesDefs(oc: Opcode, cached: CachedOps, pc: int):
   tuple[uses: seq[int], defs: seq[int]]
 proc fragLiveIn(cached: CachedOps, frameSize: int): seq[seq[bool]]
+proc selectPins(cached: CachedOps, loPc, hiPc: int, frameSize: int,
+    liveIn: seq[seq[bool]],
+    hoistedAccess: Table[int, seq[int]] = initTable[int, seq[int]]()):
+    Table[int, int]
 
 proc lapSlotIndices(cached: CachedOps, inStates: seq[seq[int]],
     callTps: seq[Proc], loPc, hiPc, frameSize: int,
@@ -1303,6 +1307,8 @@ defineEmitRanges:
           mbC = mbC or (1'i32 shl f.ord)
         nregCallSlotImm(jit.a, cast[pointer](jitBoxReturnSlot),
           slot + emitOffset, mbC)
+        if emitOffset == 0 and slot in pinOf:
+          nregPinLoadSlot(jit.a, slot, pinOf[slot])
         var staleC: seq[int] = @[]
         for k, v in gFwd.pairs:
           if v == slot: staleC.add(k)
@@ -1327,10 +1333,12 @@ defineEmitRanges:
           mbN = mbN or (1'i32 shl f.ord)
         nregCallSlotImm(jit.a, cast[pointer](jitSlotToFloatBitsNorm),
           slot + emitOffset, mbN)
+        if emitOffset == 0 and slot in pinOf:
+          nregPinLoadSlot(jit.a, slot, pinOf[slot])
     # Pinned slots (whole-proc x64 only): dual-write keeps memory
     # authoritative for every non-pin reader (bridges, compaction,
     # exits); pin-aware loads/stores keep the register current.
-    let pinCountE = if pinOf.len > 0: 2 else: 0
+    let pinCountE = pinOf.len
     proc loadSlot(a: var Assembler, slot: int) =
       if emitOffset == 0 and slot in pinOf:
         nregLoadPin(a, slot, pinOf[slot])
@@ -1433,6 +1441,8 @@ defineEmitRanges:
         if shouldBox(r):
           nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
             r + emitOffset, tyFloat.int32)
+          if emitOffset == 0 and r in pinOf:
+            nregPinLoadSlot(jit.a, r, pinOf[r])
       if prevPc >= 0:
         let poc = cached.opcodes[prevPc]
         if poc == opcRCallD:
@@ -1616,8 +1626,12 @@ defineEmitRanges:
             of opcREqB, opcREqI: 5'i32
             of opcRLessI: 6'i32
             else: 7'i32
+          let pinAI = if emitOffset == 0:
+            pinOf.getOrDefault(aRegI, 0) else: 0
+          let pinBI = if emitOffset == 0:
+            pinOf.getOrDefault(bRegI, 0) else: 0
           nregBinInt(jit.a, opI, cached.regDst(pc) + emitOffset,
-            aRegI + emitOffset, bRegI + emitOffset)
+            aRegI + emitOffset, bRegI + emitOffset, pinAI, pinBI)
         of opcRAddF, opcRSubF, opcRMultF, opcRDivF,
            opcREqF, opcRLessF, opcRGreaterF:
           requireKinds(pc, cached.regA(pc),
@@ -2528,6 +2542,10 @@ defineEmitRanges:
                  rk in {skBool, skFloat}:
               nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
                 retReg + emitOffset, rk.kindToTypeId)
+            if emitOffset == 0 and retReg in pinOf:
+              # Boxing conversions above mutated the slot in place;
+              # refresh the pin before the pin-aware load.
+              nregPinLoadSlot(jit.a, retReg, pinOf[retReg])
             loadSlot(jit.a, retReg + emitOffset)
             nregReturnVal(jit.a, pinCountE)
         of opcRReturnVoid:
@@ -2546,6 +2564,8 @@ defineEmitRanges:
                  (hk != skFloat or boxedFloats):
               nregCallSlotImm(jit.a, cast[pointer](jitToFloatBits),
                 haltSrc + emitOffset, hk.kindToTypeId)
+            if emitOffset == 0 and haltSrc in pinOf:
+              nregPinLoadSlot(jit.a, haltSrc, pinOf[haltSrc])
             loadSlot(jit.a, haltSrc + emitOffset)
             nregReturnVal(jit.a, pinCountE)
           else:
@@ -2565,6 +2585,25 @@ defineEmitRanges:
             gFwd.del(slotC.int)
           nregCallSlotImm(jit.a, cast[pointer](jitSlotFloatToInt),
             slotC.int, maskC)
+      if emitOffset == 0 and pinOf.len > 0:
+        # Universal dual-write coherence: reload a pinned slot's
+        # register from memory after any defining pc. Covers
+        # lane-internal stores and in-place conversions above;
+        # memory stays authoritative for every non-pin reader.
+        let dP = cached.regDst(pc)
+        var defP = false
+        case oc
+        of opcRStoreG, opcRSetF, opcRSetI, opcRSetJ, opcRJump,
+           opcRJumpBack, opcRJumpIfTrue, opcRJumpIfFalse,
+           opcRReturnVal, opcRReturnVoid, opcRHalt, opcRNoop,
+           opcRTryBegin, opcRTryEnd, opcRThrow:
+          discard
+        of opcRCallD:
+          defP = callTps[pc] != nil and callTps[pc].hasResult
+        else:
+          defP = dP >= 0 and dP < frameSize
+        if defP and dP in pinOf:
+          nregPinLoadSlot(jit.a, dP, pinOf[dP])
       prevPc = pc
 
 proc regFibShape*(vm: Vm, theProc: Proc, cached: CachedOps): bool =
@@ -3062,69 +3101,14 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
       stderr.writeLine "[jit-register] intconv ", theProc.name,
         " pc=", pcI, " convs=", convsI
 
-  # Pinned loop-carried slots (whole-proc x64, plain attempts):
-  # headconv slots (raw float at the header every lap) whose
-  # in-loop writers are Moves, result-bearing calls, or direct
-  # float-lane DynOps — all dual-written to the pin register, so
-  # memory stays authoritative for every non-pin reader.
+  # Pinned loop-carried slots (generalized dual-write pinning):
+  # top-3 loop-carried slots in r13/r14/r15. Memory stays
+  # authoritative (post-def reload in emitRange), so any def kind
+  # qualifies; selection is by access score weighted by loop depth.
   var pinOf = initTable[int, int]()
   when defined(amd64):
-    if not boxedFloats:
-      proc isFloatBinDirectP(pc2: int): bool =
-        let dop2 = DynOpId(cached.arg2[pc2].int32)
-        if dop2.int32 notin {dopSub.int32, dopMul.int32, dopDiv.int32,
-            dopLt.int32, dopGt.int32, dopMod.int32, dopLe.int32,
-            dopGe.int32}: return false
-        let aM2 = encodedAt(encInStates[pc2], cached.regA(pc2))
-        if aM2.len == 0: return false
-        if not (aM2 == {efRawFloat} or
-            (aM2 - {efRawInt, efRawBool}).len == 0): return false
-        if cached.arg2[pc2].int32 < dopNeg.int32:
-          let bM2 = encodedAt(encInStates[pc2], cached.regB(pc2))
-          if bM2.len == 0: return false
-          if not (bM2 == {efRawFloat} or
-              (bM2 - {efRawInt, efRawBool}).len == 0): return false
-        true
-      var candSlots: seq[int] = @[]
-      var candHead = initTable[int, int]()
-      for h, convs in headConversions.pairs:
-        for (slotC, _) in convs:
-          if slotC.int notin candSlots:
-            candSlots.add(slotC.int)
-            candHead[slotC.int] = h
-          elif h < candHead[slotC.int]:
-            candHead[slotC.int] = h
-      for s in candSlots:
-        if pinOf.len >= 2: break
-        let headPc = candHead[s]
-        if kindAt(inStates[headPc], s) != skFloat: continue
-        var okP = true
-        for pc2 in 0 ..< n:
-          if not reached[pc2] or pc2 < headPc: continue
-          let oc2 = cached.opcodes[pc2]
-          var isDefP = false
-          case oc2
-          of opcRStoreG, opcRSetF, opcRSetI, opcRSetJ, opcRJump,
-             opcRJumpBack, opcRJumpIfTrue, opcRJumpIfFalse,
-             opcRReturnVal, opcRReturnVoid, opcRHalt, opcRNoop,
-             opcRTryBegin, opcRTryEnd, opcRThrow:
-            discard
-          of opcRCallD:
-            isDefP = callTps[pc2] != nil and callTps[pc2].hasResult
-          else:
-            let d2 = cached.regDst(pc2)
-            isDefP = d2 >= 0 and d2 < frameSize
-          if not isDefP or cached.regDst(pc2) != s: continue
-          case oc2
-          of opcRMove, opcRCallD:
-            discard
-          of opcRDynOp:
-            if not isFloatBinDirectP(pc2): okP = false
-          else:
-            okP = false
-          if not okP: break
-        if okP:
-          pinOf[s] = if pinOf.len == 0: 13 else: 14
+    pinOf = selectPins(cached, 0, n - 1, frameSize,
+      fragLiveIn(cached, frameSize))
   when defined(features.vancode.jitLog):
     if pinOf.len > 0:
       stderr.writeLine "[jit-register] pinned ", theProc.name,
@@ -3179,7 +3163,7 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
           break
       if ownerScript != nil:
         break
-    nregPrologue(jit.a, if pinOf.len > 0: 2 else: 0)
+    nregPrologue(jit.a, pinOf.len)
     if boxedFloats:
       # Entry convention: bridge/interpreter packing delivers raw
       # float bits for float-declared params; box them in place so
@@ -3191,6 +3175,8 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
             i < boxSlots.len and boxSlots[i]:
           nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
             i, tyFloat.int32)
+    for (sP, rP) in pinOf.pairs:
+      nregPinLoadSlot(jit.a, sP, rP)
     emitRange(vm, jit, theProc, isMain, cached, chunk, ownerScript,
       nil, initTable[int, int](), inStates,
       callTps, labelFor, allocFrameSize, origFrameSize, 0, "", selfHoles,
@@ -3397,6 +3383,80 @@ proc fragLiveIn(cached: CachedOps, frameSize: int): seq[seq[bool]] =
       if newIn != result[pc]:
         result[pc] = newIn
         changed = true
+
+proc selectPins(cached: CachedOps, loPc, hiPc: int, frameSize: int,
+    liveIn: seq[seq[bool]],
+    hoistedAccess: Table[int, seq[int]] = initTable[int, seq[int]]()):
+    Table[int, int] =
+  ## Generalized dual-write pinning selection (x64 only): top-3
+  ## loop-carried slots by access score weighted by loop depth.
+  ## Memory stays authoritative (post-def reload in emitRange), so
+  ## any slot qualifies; hoisted_global scratch slots pass their
+  ## access pcs via hoistedAccess and qualify when accessed inside
+  ## a back-edge range.
+  result = initTable[int, int]()
+  when defined(amd64):
+    var backs: seq[tuple[top, back: int]] = @[]
+    for pc in loPc .. hiPc:
+      case cached.opcodes[pc]
+      of opcRJump, opcRJumpBack, opcRJumpIfTrue, opcRJumpIfFalse:
+        let t = cached.jumpTargets[pc]
+        if t >= loPc and t <= pc:
+          backs.add((t, pc))
+      else:
+        discard
+    proc depthOf(pc: int): int =
+      for (t, b) in backs:
+        if t <= pc and pc <= b: inc result
+    var scores = initTable[int, int]()
+    var carried = initTable[int, bool]()
+    for pc in loPc .. hiPc:
+      let w = 1 + depthOf(pc)
+      let ocS = cached.opcodes[pc]
+      # Only pin-aware reads benefit (loadSlot template and
+      # float-lane pin operands); lane-internal memory reads do
+      # not. Defs cost (dual-write + reload per def).
+      let pinUse = ocS in {opcRMove, opcRJumpIfTrue, opcRJumpIfFalse,
+        opcRReturnVal, opcRDynOp, opcRCallD, opcRAddI, opcRSubI,
+        opcRMultI, opcRDivI, opcRModI, opcRNegI, opcREqI, opcRLessI,
+        opcRGreaterI, opcREqB}
+      let (uses, defs) = fragUsesDefs(ocS, cached, pc)
+      if pinUse:
+        for s in uses:
+          if s >= 0 and s < frameSize:
+            scores[s] = scores.getOrDefault(s, 0) + 2 * w
+      for s in defs:
+        if s >= 0 and s < frameSize:
+          scores[s] = scores.getOrDefault(s, 0) - w
+    for (t, b) in backs:
+      if t < liveIn.len:
+        for s in 0 ..< frameSize:
+          if s < liveIn[t].len and liveIn[t][s] and
+              not carried.getOrDefault(s, false):
+            for pc in t .. b:
+              if s in fragUsesDefs(cached.opcodes[pc], cached, pc).defs:
+                carried[s] = true
+                break
+    for s, pcs in hoistedAccess.pairs:
+      for pc in pcs:
+        if depthOf(pc) > 0:
+          carried[s] = true
+          scores[s] = scores.getOrDefault(s, 0) + 2 * (1 + depthOf(pc))
+    var cands: seq[tuple[slot, score: int]] = @[]
+    for s, sc in scores.pairs:
+      if carried.getOrDefault(s, false) and sc > 0:
+        cands.add((s, sc))
+    # Insertion sort by (score desc, slot asc); candidate lists are tiny.
+    for i in 1 ..< cands.len:
+      var j = i
+      while j > 0 and (cands[j].score > cands[j - 1].score or
+          (cands[j].score == cands[j - 1].score and
+           cands[j].slot < cands[j - 1].slot)):
+        swap(cands[j], cands[j - 1])
+        dec j
+    let pinRegs = [13, 14, 15]
+    for i in 0 ..< min(pinRegs.len, cands.len):
+      result[cands[i].slot] = pinRegs[i]
 
 proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
     fragPtr: pointer, boxedFloats: bool): ForeignProc =
@@ -3787,6 +3847,21 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
       modes.add((i, mode))
     if okD:
       fragDeoptModes[pc] = modes
+  # Fragment pinning selection (dual-write; see selectPins).
+  var hoistedAccess = initTable[int, seq[int]]()
+  for (gn, slotH) in hoistedG.pairs:
+    var pcsH: seq[int] = @[]
+    for pc in frag.topPc .. frag.backPc:
+      if cached.opcodes[pc] in {opcRLoadG, opcRStoreG} and
+          chunk.strings[cached.arg2[pc].int.uint16] == gn:
+        pcsH.add(pc)
+    hoistedAccess[slotH] = pcsH
+  let fragPinOf = selectPins(cached, frag.topPc, frag.backPc, frameSize,
+    liveIn, hoistedAccess)
+  when defined(features.vancode.jitLog):
+    if fragPinOf.len > 0:
+      stderr.writeLine "[jit-register] frag pinned top=", frag.topPc,
+        " slots=", fragPinOf
   for pc in frag.topPc .. frag.backPc:
     let oc = cached.opcodes[pc]
     if (oc in {opcRJumpIfTrue, opcRJumpIfFalse} and
@@ -3929,7 +4004,9 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
         inc nextLbl
     proc labelOf(t: int): int =
       labelFor.getOrDefault(t, -1)
-    nregPrologue(jit.a)
+    nregPrologue(jit.a, fragPinOf.len)
+    for (sP, rP) in fragPinOf.pairs:
+      nregPinLoadSlot(jit.a, sP, rP)
     var fragHoles: seq[int] = @[]
     var fragSkip = -1
     emitRangeTrace(vm, jit, nil, false, cached, chunk, script,
@@ -3937,17 +4014,20 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
       allocFrameSize, frameSize, 0, "", fragHoles, fragSkip,
       frag.topPc, frag.backPc + 1, fragSeeds, fragLapSites, fragLapBacks,
       boxedFloats, fragBox, hoistedG, encInStates,
-      fragDirect = fragDirect, fragDeopt = deoptLblFor)
+      fragDirect = fragDirect, fragDeopt = deoptLblFor,
+      pinOf = fragPinOf)
     # Side-exit stubs: each exit edge jumps to its stub with any
     # condition consumed; report that exit pc and return.
     for ep in frag.exitPcs:
       nregLabel(jit.a, exitLblFor[ep])
+      nregPopPins(jit.a, fragPinOf.len)
       nregReturnImm(jit.a, ep.int64)
     # Snapshot-exit (deopt) stubs: report `-jitDeoptBase - pc`; the
     # closure materializes live slots at pc and the VM resumes
     # interpreting there.
     for pcD, lblD in deoptLblFor:
       nregLabel(jit.a, lblD)
+      nregPopPins(jit.a, fragPinOf.len)
       nregReturnImm(jit.a, (-jitDeoptBase - pcD).int64)
   except FloatRiskBail:
     jit.a.execBuf.destroy()

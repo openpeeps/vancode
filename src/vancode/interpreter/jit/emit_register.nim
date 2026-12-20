@@ -41,8 +41,8 @@ proc nregStore*(a: var Assembler, slot: int) =
       str x9, [x19, disp]
 
 proc nregLoadPin*(a: var Assembler, slot: int, reg: int) =
-  ## rax = pinned register `reg` (13/14, x64 only; ARM64 falls
-  ## back to the slot load since pinning is x64-only).
+  ## rax = pinned register `reg` (13/14/15, x64 only; ARM64 falls
+  ## back to the slot load since pinning is x64-only for now).
   when defined(amd64):
     if reg == 13:
       dynasm a:
@@ -52,6 +52,10 @@ proc nregLoadPin*(a: var Assembler, slot: int, reg: int) =
       dynasm a:
         arch x64
         mov rax, r14
+    elif reg == 15:
+      dynasm a:
+        arch x64
+        mov rax, r15
     else:
       nregLoad(a, slot)
   else:
@@ -68,6 +72,10 @@ proc nregPinFromRax*(a: var Assembler, reg: int) =
       dynasm a:
         arch x64
         mov r14, rax
+    elif reg == 15:
+      dynasm a:
+        arch x64
+        mov r15, rax
 
 proc nregPinLoadSlot*(a: var Assembler, slot: int, reg: int) =
   ## Pinned register = frame slot value (pin entry load).
@@ -81,6 +89,10 @@ proc nregPinLoadSlot*(a: var Assembler, slot: int, reg: int) =
       dynasm a:
         arch x64
         mov r14, [rbx + disp]
+    elif reg == 15:
+      dynasm a:
+        arch x64
+        mov r15, [rbx + disp]
 
 proc nregConst*(a: var Assembler, slot: int, imm: int64) =
   ## Frame slot = imm64 immediate, no register pressure beyond rax.
@@ -136,18 +148,50 @@ proc nregDec*(a: var Assembler, slot: int) =
       sub x9, x9, 1
       str x9, [x19, disp]
 
-proc nregBinInt*(a: var Assembler, op: int32, dst, sa, sb: int) =
+proc nregBinInt*(a: var Assembler, op: int32, dst, sa, sb: int,
+    pinA: int = 0, pinB: int = 0) =
   ## dst = sa `op` sb on raw slot bits. Op: 0 add, 1 sub, 2 mul,
   ## 3 div, 4 mod, 5 eq, 6 lt, 7 gt. Div/mod mirror the stack
   ## frontend's typed semantics exactly (idiv/sdiv on raw bits).
+  ## pinA/pinB (13/14/15) read pinned operands from their home
+  ## registers instead of memory; dst coherence is the caller's
+  ## post-def reload.
   let dDst = dst * 8
   let dA = sa * 8
   let dB = sb * 8
   when defined(amd64):
-    dynasm a:
-      arch x64
-      mov rax, [rbx + dA]
-      mov rcx, [rbx + dB]
+    if pinA == 13:
+      dynasm a:
+        arch x64
+        mov rax, r13
+    elif pinA == 14:
+      dynasm a:
+        arch x64
+        mov rax, r14
+    elif pinA == 15:
+      dynasm a:
+        arch x64
+        mov rax, r15
+    else:
+      dynasm a:
+        arch x64
+        mov rax, [rbx + dA]
+    if pinB == 13:
+      dynasm a:
+        arch x64
+        mov rcx, r13
+    elif pinB == 14:
+      dynasm a:
+        arch x64
+        mov rcx, r14
+    elif pinB == 15:
+      dynasm a:
+        arch x64
+        mov rcx, r15
+    else:
+      dynasm a:
+        arch x64
+        mov rcx, [rbx + dB]
     case op
     of 0:
       dynasm a:
@@ -877,52 +921,66 @@ proc nregJumpCondFwd*(a: var Assembler, slot: int, target: int,
         arch aarch64
         b.ne fwd(lbl)
 
+proc pinPad*(pins: int): bool {.inline.} =
+  ## True when prologue needs a dummy push after the pin pushes to
+  ## preserve 16-byte call alignment (base pushes: 3 SysV, 5
+  ## Windows; pins=2 keeps the historical odd total, no pad).
+  when defined(amd64):
+    when defined(windows):
+      ((5 + pins) mod 2) == 0
+    else:
+      ((3 + pins) mod 2) == 0
+  else:
+    false
+
+proc nregPopPins*(a: var Assembler, pins: int) =
+  ## Pop pin registers (and the alignment dummy) pushed by
+  ## nregPrologue, without returning. Fragment exit/deopt stubs
+  ## pop pins before their return-immediate.
+  when defined(amd64):
+    if pins > 0:
+      if pinPad(pins):
+        dynasm a:
+          arch x64
+          pop rcx
+      if pins >= 3:
+        dynasm a:
+          arch x64
+          pop r15
+      if pins >= 2:
+        dynasm a:
+          arch x64
+          pop r14
+      dynasm a:
+        arch x64
+        pop r13
+  else:
+    discard
+
 proc nregReturnVal*(a: var Assembler, pins: int = 0) =
   ## Return with the result already in rax/x0: frame teardown
   ## only (the slot-direct counterpart of `nreturnVal`, which
   ## pops its operand into rax first). `pins` mirrors
-  ## nregPrologue: 2 pushes r13/r14 last, so they pop first
-  ## (Windows order interleaves rsi/rdi pushes after r13/r14...
-  ## see nregPrologue; pops reverse the push order exactly).
+  ## nregPrologue: pin pushes (+ alignment dummy) are last, so
+  ## they pop first; pops reverse the push order exactly.
   when defined(amd64):
+    nregPopPins(a, pins)
     when defined(windows):
-      if pins > 0:
-        dynasm a:
-          arch x64
-          pop r14
-          pop r13
-          pop rdi
-          pop rsi
-          pop r12
-          pop rbx
-          pop rbp
-          ret()
-      else:
-        dynasm a:
-          arch x64
-          pop rdi
-          pop rsi
-          pop r12
-          pop rbx
-          pop rbp
-          ret()
+      dynasm a:
+        arch x64
+        pop rdi
+        pop rsi
+        pop r12
+        pop rbx
+        pop rbp
+        ret()
     else:
-      if pins > 0:
-        dynasm a:
-          arch x64
-          pop r14
-          pop r13
-          pop r12
-          pop rbx
-          pop rbp
-          ret()
-      else:
-        dynasm a:
-          arch x64
-          pop r12
-          pop rbx
-          pop rbp
-          ret()
+      dynasm a:
+        arch x64
+        pop r12
+        pop rbx
+        pop rbp
+        ret()
   else:
     dynasm a:
       arch aarch64
@@ -4736,8 +4794,9 @@ proc regJitFinish*(s: var RegJit): ExecutableBuffer =
   s.a.finalize()
 
 proc nregPrologue*(a: var Assembler, pins: int = 0) =
-  ## `pins` = 2 also pushes r13/r14 (callee-saved pin registers);
-  ## two extra pushes preserve 16-byte call alignment on both ABIs.
+  ## `pins` > 0 also pushes r13/r14/r15 (callee-saved pin
+  ## registers, by count) plus an alignment dummy when parity
+  ## requires (see pinPad), preserving 16-byte call alignment.
   when defined(amd64):
     when defined(windows):
       dynasm a:
@@ -4754,11 +4813,6 @@ proc nregPrologue*(a: var Assembler, pins: int = 0) =
         push rsi
         push rdi
         mov rbx, rcx
-      if pins > 0:
-        dynasm a:
-          arch x64
-          push r13
-          push r14
     else:
       dynasm a:
         arch x64
@@ -4769,11 +4823,23 @@ proc nregPrologue*(a: var Assembler, pins: int = 0) =
         push rbx
         push r12
         mov rbx, rdi
-      if pins > 0:
+    if pins > 0:
+      if pins >= 1:
         dynasm a:
           arch x64
           push r13
+      if pins >= 2:
+        dynasm a:
+          arch x64
           push r14
+      if pins >= 3:
+        dynasm a:
+          arch x64
+          push r15
+      if pinPad(pins):
+        dynasm a:
+          arch x64
+          push rcx
   else:
     # ARM64 entry is x0=flatArgs, x1=argc on BOTH SysV and Windows
     # (Windows ARM64 uses X0-X7 like AAPCS64, no shadow space), so no
