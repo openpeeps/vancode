@@ -933,7 +933,7 @@ macro defineEmitRanges(def: untyped): untyped =
   result = newStmtList(whole, traced)
 
 defineEmitRanges:
-  proc emitRange(vm: Vm, jit: var NimJit, theProc: Proc, isMain: bool,
+  proc emitRange(vm: Vm, jit: var RegJit, theProc: Proc, isMain: bool,
       cached: CachedOps, chunk: Chunk, ownerScript: Script,
       frag: ptr LoopFragment, exitLblFor: Table[int, int],
       inStates: seq[seq[int]],
@@ -1040,9 +1040,9 @@ defineEmitRanges:
           for (slotC, tagC) in headConversions[pc]:
             nregCallSlotImm(jit.a, cast[pointer](jitDynToFloatBits),
               slotC.int, tagC)
-        ndefLabel(jit.a, labelFor[pc])
+        nregLabel(jit.a, labelFor[pc])
         if pc in lapSites:
-          nringLapMark(jit.a, cast[pointer](jitRingMarkLap), lapSites[pc])
+          nregRingLapMark(jit.a, cast[pointer](jitRingMarkLap), lapSites[pc])
       extendableCase "jitEmit":
         case oc
         of opcRNoop:
@@ -1542,7 +1542,7 @@ defineEmitRanges:
           flushCache()
           let tgtJ = cached.jumpTargets[pc]
           if tgtJ in exitLblFor:
-            njumpFwd(jit.a, exitLblFor[tgtJ])
+            nregJumpFwd(jit.a, exitLblFor[tgtJ])
           else:
             let lbl = labelOf(tgtJ)
             if lbl < 0:
@@ -1553,16 +1553,16 @@ defineEmitRanges:
                 let lapIdx = lapSlotIndices(cached, inStates, callTps,
                   tgtJ, pc, frameSize, hoistedG)
                 if lapIdx.len >= frameSize:
-                  nringLapCompact(jit.a,
+                  nregRingLapCompact(jit.a,
                     cast[pointer](jitRingCompactLap),
                     lapBackEdges[pc], frameSize)
                 else:
-                  nringLapCompactIndexed(jit.a,
+                  nregRingLapCompactIndexed(jit.a,
                     cast[pointer](jitRingCompactLapIndexed),
                     lapBackEdges[pc], jitImmortalTypes(lapIdx),
                     lapIdx.len)
-              njumpBack(jit.a, lbl)
-            else: njumpFwd(jit.a, lbl)
+              nregJumpBack(jit.a, lbl)
+            else: nregJumpFwd(jit.a, lbl)
         of opcRJumpBack:
           flushCache()
           let lbl2 = labelOf(cached.jumpTargets[pc])
@@ -1573,13 +1573,13 @@ defineEmitRanges:
             let lapIdx2 = lapSlotIndices(cached, inStates, callTps,
               cached.jumpTargets[pc], pc, frameSize, hoistedG)
             if lapIdx2.len >= frameSize:
-              nringLapCompact(jit.a, cast[pointer](jitRingCompactLap),
+              nregRingLapCompact(jit.a, cast[pointer](jitRingCompactLap),
                 lapBackEdges[pc], frameSize)
             else:
-              nringLapCompactIndexed(jit.a,
+              nregRingLapCompactIndexed(jit.a,
                 cast[pointer](jitRingCompactLapIndexed),
                 lapBackEdges[pc], jitImmortalTypes(lapIdx2), lapIdx2.len)
-          njumpBack(jit.a, lbl2)
+          nregJumpBack(jit.a, lbl2)
         of opcRJumpIfFalse, opcRJumpIfTrue:
           let tgtC = cached.jumpTargets[pc]
           let lbl3 = exitLblFor.getOrDefault(tgtC, labelOf(tgtC))
@@ -1730,7 +1730,7 @@ defineEmitRanges:
             # into the param slots (countdown, so overlapping arg
             # and param ranges stay safe), and jump to the proc top
             # (label 0); the trailing ReturnVal is dead after it.
-            nringCheckpoint(jit.a, cast[pointer](jitRingCheckpoint))
+            nregRingCheckpoint(jit.a, cast[pointer](jitRingCheckpoint))
             let tailPkinds = getProcParamKinds(theProc)
             for ai in countdown(argc - 1, 0):
               let wantT =
@@ -1746,9 +1746,9 @@ defineEmitRanges:
             if boxedFloats:
               for ai in 0 ..< argc:
                 boxDstFloat(ai)
-            nringCheckpoint(jit.a, cast[pointer](jitRingDropCheckpoint))
+            nregRingCheckpoint(jit.a, cast[pointer](jitRingDropCheckpoint))
             skipReturnAt = pc + 1
-            njumpBack(jit.a, 0)
+            nregJumpBack(jit.a, 0)
           elif tp == theProc and not isMain:
             # Direct self-call (mirrors the stack frontend): ring
             # checkpoint scopes callee roots, args convert to the
@@ -1756,7 +1756,7 @@ defineEmitRanges:
             # full frame, and the call goes straight to this buffer
             # (address patched after finish). Tail-shaped self calls
             # stay on the bridge below.
-            nringCheckpoint(jit.a, cast[pointer](jitRingCheckpoint))
+            nregRingCheckpoint(jit.a, cast[pointer](jitRingCheckpoint))
             let selfPkinds = getProcParamKinds(theProc)
             var selfSlots = newSeq[int](argc)
             var selfWants = newSeq[int32](argc)
@@ -1773,7 +1773,7 @@ defineEmitRanges:
             selfHoles.add(nregCallSelfFlat(jit.a,
               cast[pointer](jitConvertSlot), selfSlots, selfWants,
               selfHaves, frameSize))
-            nringCommit(jit.a, cast[pointer](jitRingCommit))
+            nregRingCommit(jit.a, cast[pointer](jitRingCommit))
             if tp.hasResult:
               nregStore(jit.a, cached.regDst(pc) + emitOffset)
               if boxedFloats and resultKindOf(tp) == skFloat:
@@ -2031,10 +2031,10 @@ proc regFibShape*(vm: Vm, theProc: Proc, cached: CachedOps): bool =
 proc compileFibIterativeRegister*(): pointer =
   ## Emit the shared iterative-fib loop (`nfib`, same machine code
   ## the stack frontend installs behind its detector guard).
-  var jit = initNimJit()
+  var jit = initRegJit()
   try:
     nfib(jit.a)
-    var codeBuf = nimJitFinish(jit)
+    var codeBuf = regJitFinish(jit)
     if codeBuf.length == 0:
       codeBuf.destroy()
       return nil
@@ -2287,7 +2287,7 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
   if boxedFloats:
     boxSlots = computeBoxSlots(cached, 0, n - 1, inStates,
       computeFloatRisky(cached, 0, n - 1, callTps, frameSize, @[]))
-  var jit = initNimJit()
+  var jit = initRegJit()
   var selfHoles: seq[int] = @[]
   try:
     var labelFor = initTable[int, int]()
@@ -2321,7 +2321,7 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
           break
       if ownerScript != nil:
         break
-    nprologue(jit.a)
+    nregPrologue(jit.a)
     if boxedFloats:
       # Entry convention: bridge/interpreter packing delivers raw
       # float bits for float-declared params; box them in place so
@@ -2351,7 +2351,7 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
     jit.a.execBuf.destroy()
     return nil
 
-  var codeBuf = nimJitFinish(jit)
+  var codeBuf = regJitFinish(jit)
   if selfHoles.len > 0 and codeBuf.length > 0:
     makeWritable(codeBuf.mem, codeBuf.mappedSize)
     for h in selfHoles:
@@ -2812,7 +2812,7 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
 
   let (fragLapSites, fragLapBacks) = computeLapSites(vm, cached,
     frag.topPc, frag.backPc, inStates, callTps, nil, hoistedG)
-  var jit = initNimJit()
+  var jit = initRegJit()
   try:
     var labelFor = initTable[int, int]()
     labelFor[frag.topPc] = 0
@@ -2831,7 +2831,7 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
       inc nextLbl
     proc labelOf(t: int): int =
       labelFor.getOrDefault(t, -1)
-    nprologue(jit.a)
+    nregPrologue(jit.a)
     var fragHoles: seq[int] = @[]
     var fragSkip = -1
     emitRangeTrace(vm, jit, nil, false, cached, chunk, script,
@@ -2842,7 +2842,7 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
     # Side-exit stubs: each exit edge jumps to its stub with any
     # condition consumed; report that exit pc and return.
     for ep in frag.exitPcs:
-      ndefLabel(jit.a, exitLblFor[ep])
+      nregLabel(jit.a, exitLblFor[ep])
       nregReturnImm(jit.a, ep.int64)
   except FloatRiskBail:
     jit.a.execBuf.destroy()
@@ -2857,7 +2857,7 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
     jit.a.execBuf.destroy()
     return nil
 
-  var codeBuf = nimJitFinish(jit)
+  var codeBuf = regJitFinish(jit)
   if codeBuf.length == 0:
     logBail("empty code buffer in fragment " & $frag.topPc & ".." &
       $frag.backPc)

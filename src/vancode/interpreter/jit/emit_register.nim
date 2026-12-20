@@ -3700,3 +3700,339 @@ else:
       dst[k * 4 + 1] = cast[byte]((chunk shr 3) and 0xFF)
       dst[k * 4 + 2] = (dst[k * 4 + 2] and 0xE0) or
         cast[byte]((chunk shr 11) and 0x1F)
+
+
+## Register-backend frame/label/ring helpers ported from the
+## shared emitter (same machine code, register-backend names):
+## prologue/epilogue conventions and lap ring calls marshal
+## through argument registers, never the operand stack.
+
+proc nregLabel*(a: var Assembler, n: int) =
+  ## Bind jump-target label number n (VanCode numbering).
+  a.localLabel("L" & $n)
+
+
+type RegJit* = object
+  a*: Assembler
+
+proc initRegJit*(): RegJit =
+  when defined(amd64):
+    result.a = newAssembler(akX64)
+  else:
+    result.a = newAssembler(akAarch64)
+
+proc regJitFinish*(s: var RegJit): ExecutableBuffer =
+  s.a.finalize()
+
+proc nregPrologue*(a: var Assembler) =
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        # Frame setup: save rbp/rbx/r12/rsi/rdi, point rbx at flatArgs.
+        # Windows x64 entry: rcx=flatArgs (rdx=argc). rsi/rdi are
+        # callee-saved on Windows (caller-saved on SysV) and the guards
+        # use rsi as scratch, so both must be preserved; saving both
+        # keeps the 5-push frame 16-byte aligned.
+        push rbp
+        mov rbp, rsp
+        push rbx
+        push r12
+        push rsi
+        push rdi
+        mov rbx, rcx
+    else:
+      dynasm a:
+        arch x64
+        # Frame setup: save rbp/rbx/r12, point rbx at the flatArgs base
+        # SysV entry: rdi=flatArgs (rsi=argc)
+        push rbp
+        mov rbp, rsp
+        push rbx
+        push r12
+        mov rbx, rdi
+  else:
+    # ARM64 entry is x0=flatArgs, x1=argc on BOTH SysV and Windows
+    # (Windows ARM64 uses X0-X7 like AAPCS64, no shadow space), so no
+    # `when defined(windows)` split is needed here or in the x0-x3
+    # bridge trampolines below. Both Windows runners in CI execute the
+    # x64 emitter above (even windows-11-arm builds amd64 binaries that
+    # run emulated), which is why the Windows x64 fix covers both.
+    dynasm a:
+      arch aarch64
+      # Frame setup: save fp/lr plus x19/x20, point x19 at flatArgs
+      stp x29, x30, [sp, -48], pre
+      mov x29, sp
+      str x19, [sp, 16]
+      str x20, [sp, 24]
+      mov x19, x0
+
+
+proc nregJumpFwd*(a: var Assembler, target: int) =
+  let lbl = "L" & $target
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      # Unconditional forward jump to a VanCode-numbered label
+      jmp fwd(lbl)
+  else:
+    dynasm a:
+      arch aarch64
+      b fwd(lbl)
+
+proc nregJumpBack*(a: var Assembler, target: int) =
+  let lbl = "L" & $target
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      # Unconditional backward jump (loop back-edge)
+      jmp bwd(lbl)
+  else:
+    dynasm a:
+      arch aarch64
+      b bwd(lbl)
+
+
+proc nregRingCheckpoint*(a: var Assembler, fn: pointer) =
+  ## Push the ring watermark for a native-to-native call
+  ## (`jitRingCheckpoint`). No stack effect; rax is clobbered (no live
+  ## value at the call-prep point).
+  let fnAddr = cast[int64](fn)
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+    else:
+      dynasm a:
+        arch x64
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+
+
+proc nregRingCommit*(a: var Assembler, fn: pointer) =
+  ## Re-root the self-call result in rax (`jitRingCommit`): discards the
+  ## callee's ring temporaries, keeps ancestor tags alive. No stack
+  ## effect (result stays in rax for `ncallFinish`).
+  let fnAddr = cast[int64](fn)
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        mov rcx, rax
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+    else:
+      dynasm a:
+        arch x64
+        mov rdi, rax
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+
+
+proc nregRingLapMark*(a: var Assembler, fn: pointer, site: int32) =
+  ## Record the lap-start ring position (`jitRingMarkLap`): emits a
+  ## call with the site id as the sole argument. No stack effect and
+  ## no live TOS at the emission points (loop headers flush first);
+  ## caller-saved regs are clobbered.
+  let fnAddr = cast[int64](fn)
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        mov ecx, site
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+    else:
+      dynasm a:
+        arch x64
+        mov edi, site
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      mov x0, site
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+
+
+proc nregRingLapCompactIndexed*(a: var Assembler, fn: pointer, site: int32,
+    idxPtr: pointer, nIdx: int) =
+  ## Indexed-collect variant of `nregRingLapCompact`
+  ## (`jitRingCompactLapIndexed`): passes the frame-slot base, the
+  ## immortal slot-index array, its length, and the site id.
+  let fnAddr = cast[int64](fn)
+  let idxAddr = cast[int64](idxPtr)
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        mov rcx, rbx
+        movabs rdx, idxAddr
+        mov r8d, nIdx
+        mov r9d, site
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+    else:
+      dynasm a:
+        arch x64
+        mov rdi, rbx
+        movabs rsi, idxAddr
+        mov edx, nIdx
+        mov ecx, site
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    let i0 = int(cast[uint64](idxAddr) and 0xFFFF'u64)
+    let i1 = int((cast[uint64](idxAddr) shr 16) and 0xFFFF'u64)
+    let i2 = int((cast[uint64](idxAddr) shr 32) and 0xFFFF'u64)
+    let i3 = int((cast[uint64](idxAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      mov x0, x19
+      movz x1, i0
+      movk x1, i1, lsl, 16
+      movk x1, i2, lsl, 32
+      movk x1, i3, lsl, 48
+      mov x2, nIdx
+      mov x3, site
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+
+
+proc nregRingLapCompact*(a: var Assembler, fn: pointer, site: int32,
+    count: int) =
+  ## Compact the lap's ring temporaries (`jitRingCompactLap`): passes
+  ## the flatArgs base (rbx on x64, x19 on ARM64) as the frame-slot
+  ## array, the slot count, and the site id. No stack effect; the
+  ## alignment sequence preserves the base register across the call.
+  let fnAddr = cast[int64](fn)
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        mov rcx, rbx
+        mov edx, count
+        mov r8d, site
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+    else:
+      dynasm a:
+        arch x64
+        mov rdi, rbx
+        mov esi, count
+        mov edx, site
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      mov x0, x19
+      mov x1, count
+      mov x2, site
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+
+
