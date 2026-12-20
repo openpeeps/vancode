@@ -1246,35 +1246,16 @@ defineEmitRanges:
             nregFloatBin(jit.a, laneOpF, cached.regDst(pc) + emitOffset,
               aRegF + emitOffset, bRegF + emitOffset,
               encAV == 1, encBV == 1, pc, laneTag)
-          elif cachedSlot == bRegF and aRegF != bRegF:
-            pushReg(aRegF)
-            emitDynFloatLane(jit.a, laneOpF, laneFnF, kindsF, pc,
-              laneTag, topInReg = true, untagged = untagF,
-              floatDirect = directF, aEnc = encAV, bEnc = encBV)
-          elif cachedSlot == aRegF:
-            ntosFlush(jit.a)
-            if aRegF != bRegF:
-              loadTos(bRegF)
-            emitDynFloatLane(jit.a, laneOpF, laneFnF, kindsF, pc,
-              laneTag, topInReg = true, untagged = untagF,
-              floatDirect = directF, aEnc = encAV, bEnc = encBV)
           else:
             flushCache()
-            pushReg(aRegF)
-            pushReg(bRegF)
-            emitDynFloatLane(jit.a, laneOpF, laneFnF, kindsF, pc, laneTag,
-              untagged = untagF, floatDirect = directF,
-              aEnc = encAV, bEnc = encBV)
-          if directF:
-            if shouldBox(cached.regDst(pc)) and oc in {opcRAddF,
-                opcRSubF, opcRMultF, opcRDivF}:
-              nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
-                cached.regDst(pc) + emitOffset, tyFloat.int32)
-          else:
-            if shouldBox(cached.regDst(pc)) and oc in {opcRAddF,
-                opcRSubF, opcRMultF, opcRDivF}:
-              nboxSlot(jit.a, cast[pointer](jitBoxSlot), tyFloat.int32)
-            refillCache(cached.regDst(pc))
+            nregFloatLaneGuarded(jit.a, laneFnF, laneOpF, kindsF,
+              cached.regDst(pc) + emitOffset,
+              aRegF + emitOffset, bRegF + emitOffset, pc, laneTag,
+              untagF)
+          if shouldBox(cached.regDst(pc)) and oc in {opcRAddF,
+              opcRSubF, opcRMultF, opcRDivF}:
+            nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
+              cached.regDst(pc) + emitOffset, tyFloat.int32)
         of opcRNegI:
           requireKinds(pc, cached.regA(pc), {skInt, skBool, skUnknown})
           flushCache()
@@ -1490,13 +1471,15 @@ defineEmitRanges:
                 cached.regDst(pc) + emitOffset, tyFloat.int32)
               slotDone = true
             else:
-              stageTosFloat()
-              emitDynFloatLane(jit.a, 5'i32,
-                cast[pointer](jitDynOpAddBridge), kindsPacked, pc, laneTag,
-                topInReg = true,
-                untagged = untagD, floatDirect = directD,
-                aEnc = encADV, bEnc = encBDV)
-              nboxSlot(jit.a, cast[pointer](jitBoxSlot), tyFloat.int32)
+              flushCache()
+              nregFloatLaneGuarded(jit.a,
+                cast[pointer](jitDynOpAddBridge), 5'i32, kindsPacked,
+                cached.regDst(pc) + emitOffset,
+                aRegD + emitOffset, bRegD + emitOffset, pc, laneTag,
+                untagD)
+              nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
+                cached.regDst(pc) + emitOffset, tyFloat.int32)
+              slotDone = true
           elif dynIsBin and dynIntLaneOp(dynOpId) and
                dynIntLaneKindOk(ka.kindToTypeId) and
                dynIntLaneKindOk(kb.kindToTypeId):
@@ -1539,11 +1522,12 @@ defineEmitRanges:
                 encADV == 1, encBDV == 1, pc, laneTag)
               slotDone = true
             else:
-              stageTosFloat()
-              emitDynFloatLane(jit.a, laneOp, laneFn, kindsPacked, pc,
-                laneTag, topInReg = true,
-                untagged = untagD, floatDirect = directD,
-                aEnc = encADV, bEnc = encBDV)
+              flushCache()
+              nregFloatLaneGuarded(jit.a, laneFn, laneOp, kindsPacked,
+                cached.regDst(pc) + emitOffset,
+                aRegD + emitOffset, bRegD + emitOffset, pc, laneTag,
+                untagD)
+              slotDone = true
           else:
             guardFloat(pc, aRegD)
             if dynIsBin: guardFloat(pc, bRegD)
