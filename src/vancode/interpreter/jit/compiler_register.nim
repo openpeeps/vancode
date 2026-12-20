@@ -977,7 +977,10 @@ defineEmitRanges:
       encInStates: seq[seq[EncodedMask]] = @[],
       headConversions: Table[int, seq[tuple[slot: int32,
         tag: int32]]] = initTable[int, seq[tuple[slot: int32,
-        tag: int32]]]()) =
+        tag: int32]]](),
+      intConversions: Table[int, seq[tuple[slot: int32,
+        mask: int32]]] = initTable[int, seq[tuple[slot: int32,
+        mask: int32]]]()) =
     ## Emit native code for pcs pcLo..<pcHi of `cached`. Slot indexes
     ## are remapped by `emitOffset` (0 for the compiled proc body,
     ## the inline scratch base for inlined leaf bodies). Emission
@@ -1997,6 +2000,15 @@ defineEmitRanges:
           # via jitAllow extend this case and emit above;
           # anything else bails to the interpreter.
           bail("no lowering pc=" & $pc & " op=" & $oc)
+      if emitOffset == 0 and pc in intConversions:
+        # Back-edge int-canonical conversion: runs right after the
+        # defining Move, before any consumer reads the slot.
+        for (slotC, maskC) in intConversions[pc]:
+          flushCache()
+          if slotC.int in gFwd:
+            gFwd.del(slotC.int)
+          nregCallSlotImm(jit.a, cast[pointer](jitSlotFloatToInt),
+            slotC.int, maskC)
       prevPc = pc
 
 proc regFibShape*(vm: Vm, theProc: Proc, cached: CachedOps): bool =
@@ -2250,7 +2262,10 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
       if ik != skUnknown:
         inlineKinds[pc] = ik
   proc runDataflow(conv: Table[int, seq[tuple[slot: int32,
-      tag: int32]]]): RegDataflowResult =
+      tag: int32]]],
+      convI: Table[int, seq[tuple[slot: int32,
+      mask: int32]]] = initTable[int, seq[tuple[slot: int32,
+      mask: int32]]]()): RegDataflowResult =
     var inStates = newSeq[seq[int]](n)
     var encInStates = newSeq[seq[EncodedMask]](n)
     var reached = newSeq[bool](n)
@@ -2293,6 +2308,20 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
         var outEnc = encInStates[pc]
         transferEncodedKinds(cached.opcodes[pc], cached, pc,
           inStates[pc], outEnc, callTpPc, inlineRkPc, boxedFloats)
+        if pc in convI:
+          # Back-edge int-canonical conversion applied right after
+          # this pc: raw float bits become raw ints (integral) or
+          # tagged floats (box-on-failure in jitSlotFloatToInt).
+          for (slotC, _) in convI[pc]:
+            var m = encodedAt(outEnc, slotC.int)
+            m.excl(efRawFloat)
+            m.incl(efRawInt)
+            m.incl(efTaggedFloat)
+            outEnc.setEncoded(slotC.int, m)
+            # The slot may now hold raw int bits, so a float kind
+            # from the Move source must not survive into typed
+            # consumers; the value kind is unknown from here on.
+            outSt.setKind(slotC.int, skUnknown)
         kindOut[pc] = outSt
         encOut[pc] = outEnc
         for succ in successors(pc):
@@ -2334,6 +2363,8 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
   var reached = firstRun.reached
   var headConversions = initTable[int, seq[tuple[slot: int32,
     tag: int32]]]()
+  var intConversions = initTable[int, seq[tuple[slot: int32,
+    mask: int32]]]()
   # Loop-head entry conversions: a slot whose back-edge value is
   # already a float (raw or tagged) but whose first-entry value may
   # arrive in another encoding converts once on the preheader edge
@@ -2386,8 +2417,69 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
           continue
         if encodedAt(encInStates[h], s) == {efRawFloat}: continue
         headConversions.mgetOrPut(h, @[]).add((s.int32, tagC))
-  if headConversions.len > 0:
-    let rerun = runDataflow(headConversions)
+    # Back-edge int-canonical conversions: the mirror image for a
+    # loop-carried unknown-kind slot whose head mask gains raw
+    # float bits only from Moves inside the loop (preheader entry
+    # is raw-float-free). Every other writer of the slot must
+    # already be raw-float-free, the Move source masks must be
+    # numeric-only, and converting integral floats to raw ints at
+    # the Move (boxing failures tagged) keeps the slot canonical
+    # at the header, so int-lane consumers stop bailing.
+    for h, blist in backs.pairs:
+      var nonBack: seq[int] = @[]
+      for p in preds.getOrDefault(h):
+        if not (cached.opcodes[p] == opcRJumpBack and
+            cached.jumpTargets[p] == h):
+          nonBack.add(p)
+      if nonBack.len != 1 or nonBack[0] != h - 1: continue
+      var backMax = h
+      for pb in blist:
+        if pb > backMax: backMax = pb
+      for s in 0 ..< frameSize:
+        let headMask = encodedAt(firstRun.encInStates[h], s)
+        if efRawFloat notin headMask: continue
+        if kindAt(firstRun.inStates[h], s) != skUnknown: continue
+        let preMask = encodedAt(firstRun.encOut[h - 1], s)
+        if preMask.len == 0 or efRawFloat in preMask: continue
+        var found: seq[int] = @[]
+        var allClean = true
+        for pc2 in 0 ..< n:
+          if not reached[pc2]: continue
+          let oc2 = cached.opcodes[pc2]
+          var isDef = false
+          case oc2
+          of opcRStoreG, opcRSetF, opcRSetI, opcRSetJ, opcRJump,
+             opcRJumpBack, opcRJumpIfTrue, opcRJumpIfFalse,
+             opcRReturnVal, opcRReturnVoid, opcRHalt, opcRNoop,
+             opcRTryBegin, opcRTryEnd, opcRThrow:
+            discard
+          of opcRCallD:
+            isDef = callTps[pc2] != nil and callTps[pc2].hasResult
+          else:
+            let d2 = cached.regDst(pc2)
+            isDef = d2 >= 0 and d2 < frameSize
+          if not isDef or cached.regDst(pc2) != s: continue
+          let wm = encodedAt(firstRun.encOut[pc2], s)
+          if efRawFloat notin wm: continue
+          if oc2 == opcRMove and h <= pc2 and pc2 <= backMax and
+              kindAt(firstRun.kindOut[pc2], s) in {skUnknown, skFloat} and
+              (wm - {efRawInt, efRawFloat, efTaggedInt,
+                efTaggedFloat}).len == 0:
+            found.add(pc2)
+          else:
+            allClean = false
+            break
+        if not allClean or found.len == 0: continue
+        for pc2 in found:
+          let wm = encodedAt(firstRun.encOut[pc2], s)
+          var maskBits = 0'i32
+          for f in wm:
+            maskBits = maskBits or (1'i32 shl f.ord)
+          let cand = (s.int32, maskBits)
+          if cand notin intConversions.mgetOrPut(pc2, @[]):
+            intConversions[pc2].add(cand)
+  if headConversions.len > 0 or intConversions.len > 0:
+    let rerun = runDataflow(headConversions, intConversions)
     inStates = rerun.inStates
     encInStates = rerun.encInStates
     reached = rerun.reached
@@ -2403,6 +2495,9 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
     for h, convs in headConversions.pairs:
       stderr.writeLine "[jit-register] headconv ", theProc.name,
         " head=", h, " convs=", convs
+    for pcI, convsI in intConversions.pairs:
+      stderr.writeLine "[jit-register] intconv ", theProc.name,
+        " pc=", pcI, " convs=", convsI
 
   let (lapSites, lapBackEdges) = computeLapSites(vm, cached, 0, n - 1,
     inStates, callTps, theProc, initTable[int, int]())
@@ -2467,7 +2562,8 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
       nil, initTable[int, int](), inStates,
       callTps, labelFor, allocFrameSize, origFrameSize, 0, "", selfHoles,
       skipReturnAt, 0, n, @[], lapSites, lapBackEdges, boxedFloats,
-      boxSlots, initTable[int, int](), encInStates, headConversions)
+      boxSlots, initTable[int, int](), encInStates, headConversions,
+      intConversions)
 
   except FloatRiskBail:
     jit.a.execBuf.destroy()

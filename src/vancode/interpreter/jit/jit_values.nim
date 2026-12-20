@@ -537,6 +537,30 @@ proc jitBoxReturnSlotRef*(slot: int64, mask: int32): int64 {.cdecl, exportc.} =
       return jitRootValue(initValue(cast[float64](slot)))
   jitRootValue(initValue(slot))
 
+proc jitSlotFloatToInt*(slot: int64, mask: int32): int64 {.cdecl, exportc.} =
+  ## Back-edge int-canonical conversion for a loop-carried slot
+  ## whose encoded mask may include raw float bits: tagged slots
+  ## pass through; genuine float bits (nonzero exponent, high word
+  ## not all-ones, mirroring the guarded float lanes) convert to a
+  ## raw int when the value is integral and exactly representable
+  ## in int64, and root as a tagged float otherwise so downstream
+  ## bridges decode them exactly. Exponent-ambiguous bits (small
+  ## raw ints, 0.0) pass through unchanged. `mask` bits are
+  ## EncodedForm ordinals.
+  let (v, ok) = jitTryUnroot(slot)
+  if ok: return slot
+  if (mask and (1 shl efRawFloat.ord)) != 0:
+    let hi = (cast[uint64](slot) shr 32).uint32
+    let exp = (hi shr 20) and 0x7FF'u32
+    if exp != 0 and hi != 0xFFFFFFFF'u32:
+      let f = cast[float64](slot)
+      if f >= -9223372036854775808.0 and f < 9223372036854775808.0:
+        let i = f.int64
+        if i.float == f:
+          return i
+      return jitRootValue(initValue(f))
+  slot
+
 proc jitJumpCond*(slot: int64, kind: int32): int64 {.cdecl, exportc.} =
   ## Interpreter-exact jump truthiness for a slot whose static kind is
   ## not a raw int/bool. Tagged bools from `any`-returning calls are
