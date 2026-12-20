@@ -28,7 +28,7 @@ type
     enableHotCodeDetection*: bool
     hotProcThreshold*: int = 10
     hotChunkThreshold*: int = 100
-    hotLoopThreshold*: int = 500
+    hotLoopThreshold*: int = 56
     captureStackTraces*: bool = false
       ## Opt-in stack traces: when true, error routing (explicit
       ## `opcThrow` and converted engine defects) snapshots the call

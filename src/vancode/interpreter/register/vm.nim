@@ -675,6 +675,10 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
     ## loop hot counts); `vm` stays the public base type.
   var
     regs: seq[Value] = newSeqOfCap[Value](VMInitialPreallocatedStackSize)
+    regsData: ptr UncheckedArray[Value] = nil
+      ## Unchecked view of `regs` for the step loop (bounds checks
+      ## removed; ensureRegs guarantees frame capacity). Refreshed
+      ## whenever the seq grows or is reassigned.
     callStack: seq[CallFrame] = newSeqOfCap[CallFrame](256)
     script = script
     currentChunk  = startChunk
@@ -709,6 +713,8 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
       regs.setLen(n)
       for i in oldLen..<n:
         regs[i] = Value(typeId: tyNil)
+    if regs.len > 0:
+      regsData = cast[ptr UncheckedArray[Value]](addr regs[0])
 
   for a in args:
     regs.add(a)
@@ -743,6 +749,8 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         "interpret: cannot step a coroutine in state " & $stepping.state)
     stepping.state = csRunning
   ensureRegs(frameBase + co.frameSize)
+  if regs.len > 0:
+    regsData = cast[ptr UncheckedArray[Value]](addr regs[0])
 
   when defined(features.vancode.jit):
     # Main-chunk JIT, mirroring the stack VM: run natively instead of
@@ -941,7 +949,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           else:
             p.jitForeign(nil, 0)
         if p.hasResult:
-          regs[frameBase + dst] = jitResult
+          regsData[frameBase + dst] = jitResult
         # Step over the call (the loop-bottom increment would land on
         # the result-consuming instruction): `continue` at the next
         # opcode, which for tail position is the `opcRReturnVal`
@@ -955,9 +963,9 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
        co.regDst(pcIdx + 1) == dst:
       var tailArgs = newSeq[Value](bindArgc)
       for i in 0..<bindArgc:
-        tailArgs[i] = regs[frameBase + argBase + bindOff + i]
+        tailArgs[i] = regsData[frameBase + argBase + bindOff + i]
       for i in 0..<bindArgc:
-        regs[frameBase + i] = tailArgs[i]
+        regsData[frameBase + i] = tailArgs[i]
       ensureRegs(frameBase + max(co.frameSize, p.paramCount))
       pcIdx = 0
       continue
@@ -984,7 +992,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         let cb = vm.pendingCallback
         vm.pendingCallback = nil
         if p.hasResult:
-          regs[frameBase + dst] = callResult
+          regsData[frameBase + dst] = callResult
         let cbId = cb.procVal.procId
         let cbScriptStr = cb.procVal.procScript
         var cbScript: Script = nil
@@ -1006,7 +1014,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
             pcIdx = 0
             continue
       if p.hasResult:
-        regs[frameBase + dst] = callResult
+        regsData[frameBase + dst] = callResult
 
   template interpretStep() {.dirty.} =
     # Dirty (verbatim injection): the body keeps the exact name bindings
@@ -1103,7 +1111,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
       if fit and exitPcs.len > 0:
         var kinds = newSeq[int32](co.frameSize)
         for ri in 0 ..< co.frameSize:
-          let rv = regs[frameBase + ri]
+          let rv = regsData[frameBase + ri]
           kinds[ri] = if rv == nil: tyNil.int32 else: rv.typeId.int32
         rvm.loopFragments[recKey] =
           LoopFragment(topPc: recTop, backPc: recBack, exitPcs: exitPcs,
@@ -1127,44 +1135,44 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
       of opcRNoop:
         discard
       of opcRLoadTrue:
-        regs[frameBase + co.regDst(pcIdx)] = initValue(true)
+        regsData[frameBase + co.regDst(pcIdx)] = initValue(true)
       of opcRLoadFalse:
-        regs[frameBase + co.regDst(pcIdx)] = initValue(false)
+        regsData[frameBase + co.regDst(pcIdx)] = initValue(false)
       of opcRLoadNil:
-        regs[frameBase + co.regDst(pcIdx)] =
+        regsData[frameBase + co.regDst(pcIdx)] =
           initObject(co.arg2[pcIdx].uint16, nilObject)
       of opcRLoadJNil:
-        regs[frameBase + co.regDst(pcIdx)] = initValue(newJNull())
+        regsData[frameBase + co.regDst(pcIdx)] = initValue(newJNull())
       of opcRLoadI:
-        regs[frameBase + co.regDst(pcIdx)] = initValue(co.arg2[pcIdx])
+        regsData[frameBase + co.regDst(pcIdx)] = initValue(co.arg2[pcIdx])
       of opcRLoadF:
-        regs[frameBase + co.regDst(pcIdx)] =
+        regsData[frameBase + co.regDst(pcIdx)] =
           initValue(cast[float64](co.arg2[pcIdx]))
       of opcRLoadS:
-        regs[frameBase + co.regDst(pcIdx)] =
+        regsData[frameBase + co.regDst(pcIdx)] =
           initValue(co.getArg2Str(pcIdx, currentChunk))
       of opcRLoadPointer:
-        regs[frameBase + co.regDst(pcIdx)] =
+        regsData[frameBase + co.regDst(pcIdx)] =
           initValue(cast[pointer](0), "")
       of opcRLoadG:
-        regs[frameBase + co.regDst(pcIdx)] =
+        regsData[frameBase + co.regDst(pcIdx)] =
           vm.globals[co.getArg2Str(pcIdx, currentChunk)]
       of opcRStoreG:
         vm.globals[co.getArg2Str(pcIdx, currentChunk)] =
-          regs[frameBase + co.regDst(pcIdx)]
+          regsData[frameBase + co.regDst(pcIdx)]
       of opcRLoadProc:
-        regs[frameBase + co.regDst(pcIdx)] =
+        regsData[frameBase + co.regDst(pcIdx)] =
           initValue(co.arg3[pcIdx].int, co.getArg2Str(pcIdx, currentChunk))
       of opcRMove:
-        regs[frameBase + co.regDst(pcIdx)] =
-          regs[frameBase + co.regA(pcIdx)]
+        regsData[frameBase + co.regDst(pcIdx)] =
+          regsData[frameBase + co.regA(pcIdx)]
       #
       # Arithmetic (int lanes read `.intVal` directly, like the stack VM;
       # float lanes promote ints, like the stack VM)
       #
       of opcRAddI, opcRSubI, opcRMultI, opcRDivI, opcRModI:
-        let aAI = regs[frameBase + co.regA(pcIdx)].intVal
-        let bAI = regs[frameBase + co.regB(pcIdx)].intVal
+        let aAI = regsData[frameBase + co.regA(pcIdx)].intVal
+        let bAI = regsData[frameBase + co.regB(pcIdx)].intVal
         let rAI = case oc
           of opcRAddI: aAI + bAI
           of opcRSubI: aAI - bAI
@@ -1172,10 +1180,10 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           of opcRDivI: aAI div bAI
           of opcRModI: aAI mod bAI
           else: 0
-        regs[frameBase + co.regDst(pcIdx)] = initValue(rAI)
+        regsData[frameBase + co.regDst(pcIdx)] = initValue(rAI)
       of opcRAddF, opcRSubF, opcRMultF, opcRDivF:
-        let aAF = regs[frameBase + co.regA(pcIdx)]
-        let bAF = regs[frameBase + co.regB(pcIdx)]
+        let aAF = regsData[frameBase + co.regA(pcIdx)]
+        let bAF = regsData[frameBase + co.regB(pcIdx)]
         let av = if aAF.typeId == tyInt: aAF.intVal.float else: aAF.floatVal
         let bv = if bAF.typeId == tyInt: bAF.intVal.float else: bAF.floatVal
         let rAF = case oc
@@ -1184,63 +1192,63 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           of opcRMultF: av * bv
           of opcRDivF: av / bv
           else: 0.0
-        regs[frameBase + co.regDst(pcIdx)] = initValue(rAF)
+        regsData[frameBase + co.regDst(pcIdx)] = initValue(rAF)
       of opcRNegI:
-        regs[frameBase + co.regDst(pcIdx)] =
-          initValue(-regs[frameBase + co.regA(pcIdx)].intVal)
+        regsData[frameBase + co.regDst(pcIdx)] =
+          initValue(-regsData[frameBase + co.regA(pcIdx)].intVal)
       of opcRNegF:
-        regs[frameBase + co.regDst(pcIdx)] =
-          initValue(-regs[frameBase + co.regA(pcIdx)].floatVal)
+        regsData[frameBase + co.regDst(pcIdx)] =
+          initValue(-regsData[frameBase + co.regA(pcIdx)].floatVal)
       of opcRInvB:
-        regs[frameBase + co.regDst(pcIdx)] =
-          initValue(not regs[frameBase + co.regA(pcIdx)].boolVal)
+        regsData[frameBase + co.regDst(pcIdx)] =
+          initValue(not regsData[frameBase + co.regA(pcIdx)].boolVal)
       of opcRInc:
         let r = frameBase + co.regDst(pcIdx)
-        regs[r] = initValue(regs[r].intVal + 1)
+        regsData[r] = initValue(regsData[r].intVal + 1)
       of opcRDec:
         let r = frameBase + co.regDst(pcIdx)
-        regs[r] = initValue(regs[r].intVal - 1)
+        regsData[r] = initValue(regsData[r].intVal - 1)
       #
       # Comparisons / strings
       #
       of opcREqB:
-        regs[frameBase + co.regDst(pcIdx)] = initValue(
-          regs[frameBase + co.regA(pcIdx)].boolVal ==
-          regs[frameBase + co.regB(pcIdx)].boolVal)
+        regsData[frameBase + co.regDst(pcIdx)] = initValue(
+          regsData[frameBase + co.regA(pcIdx)].boolVal ==
+          regsData[frameBase + co.regB(pcIdx)].boolVal)
       of opcREqI:
-        regs[frameBase + co.regDst(pcIdx)] = initValue(
-          regs[frameBase + co.regA(pcIdx)].intVal ==
-          regs[frameBase + co.regB(pcIdx)].intVal)
+        regsData[frameBase + co.regDst(pcIdx)] = initValue(
+          regsData[frameBase + co.regA(pcIdx)].intVal ==
+          regsData[frameBase + co.regB(pcIdx)].intVal)
       of opcRLessI:
-        regs[frameBase + co.regDst(pcIdx)] = initValue(
-          regs[frameBase + co.regA(pcIdx)].intVal <
-          regs[frameBase + co.regB(pcIdx)].intVal)
+        regsData[frameBase + co.regDst(pcIdx)] = initValue(
+          regsData[frameBase + co.regA(pcIdx)].intVal <
+          regsData[frameBase + co.regB(pcIdx)].intVal)
       of opcRGreaterI:
-        regs[frameBase + co.regDst(pcIdx)] = initValue(
-          regs[frameBase + co.regA(pcIdx)].intVal >
-          regs[frameBase + co.regB(pcIdx)].intVal)
+        regsData[frameBase + co.regDst(pcIdx)] = initValue(
+          regsData[frameBase + co.regA(pcIdx)].intVal >
+          regsData[frameBase + co.regB(pcIdx)].intVal)
       of opcREqF, opcRLessF, opcRGreaterF:
-        let aCF = regs[frameBase + co.regA(pcIdx)]
-        let bCF = regs[frameBase + co.regB(pcIdx)]
+        let aCF = regsData[frameBase + co.regA(pcIdx)]
+        let bCF = regsData[frameBase + co.regB(pcIdx)]
         let av = if aCF.typeId == tyInt: aCF.intVal.float else: aCF.floatVal
         let bv = if bCF.typeId == tyInt: bCF.intVal.float else: bCF.floatVal
         let rCF = case oc
           of opcREqF: av == bv
           of opcRLessF: av < bv
           else: av > bv
-        regs[frameBase + co.regDst(pcIdx)] = initValue(rCF)
+        regsData[frameBase + co.regDst(pcIdx)] = initValue(rCF)
       of opcREqS:
-        regs[frameBase + co.regDst(pcIdx)] = initValue(
-          strFlat(regs[frameBase + co.regA(pcIdx)]) ==
-          strFlat(regs[frameBase + co.regB(pcIdx)]))
+        regsData[frameBase + co.regDst(pcIdx)] = initValue(
+          strFlat(regsData[frameBase + co.regA(pcIdx)]) ==
+          strFlat(regsData[frameBase + co.regB(pcIdx)]))
       of opcRConcatStr:
-        let aCS = regs[frameBase + co.regA(pcIdx)]
-        let bCS = regs[frameBase + co.regB(pcIdx)]
+        let aCS = regsData[frameBase + co.regA(pcIdx)]
+        let bCS = regsData[frameBase + co.regB(pcIdx)]
         var resultCS = strConcatValues(aCS, bCS)
         if aCS != nil and bCS != nil and aCS.typeId == tyString and
            bCS.typeId == tyString:
           strCombineMeta(resultCS, aCS, bCS)
-        regs[frameBase + co.regDst(pcIdx)] = resultCS
+        regsData[frameBase + co.regDst(pcIdx)] = resultCS
       #
       # Arrays / objects / JSON / dynamic shapes
       #
@@ -1250,9 +1258,9 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         if count > 0:
           let first = frameBase + co.regA(pcIdx)
           for i in 0..<count:
-            arr.objectVal.fields[i] = regs[first + i].toStorage
+            arr.objectVal.fields[i] = regsData[first + i].toStorage
           arrKindRecompute(arr.objectVal)
-        regs[frameBase + co.regDst(pcIdx)] = arr
+        regsData[frameBase + co.regDst(pcIdx)] = arr
       of opcRConstrObj:
         let count = co.arg2[pcIdx].int
         var obj = initObject(tyObjectStorage, count)
@@ -1262,28 +1270,28 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           for i in 0 ..< count:
             if i < keys.len:
               obj.objectVal.keys.add(currentChunk.strings[keys[i]])
-            obj.objectVal.fields[i] = regs[first + i].toStorage
+            obj.objectVal.fields[i] = regsData[first + i].toStorage
           arrKindRecompute(obj.objectVal)
-        regs[frameBase + co.regDst(pcIdx)] = obj
+        regsData[frameBase + co.regDst(pcIdx)] = obj
       of opcRGetF:
-        let recvGF = regs[frameBase + co.regA(pcIdx)]
-        regs[frameBase + co.regDst(pcIdx)] =
+        let recvGF = regsData[frameBase + co.regA(pcIdx)]
+        regsData[frameBase + co.regDst(pcIdx)] =
           recvGF.objectVal.fields[co.arg2[pcIdx].int].toValue
       of opcRSetF:
-        storeFieldValue(regs[frameBase + co.regDst(pcIdx)], co.arg2[pcIdx].int,
-                        regs[frameBase + co.regA(pcIdx)])
+        storeFieldValue(regsData[frameBase + co.regDst(pcIdx)], co.arg2[pcIdx].int,
+                        regsData[frameBase + co.regA(pcIdx)])
       of opcRGetI:
-        let idxGI = regs[frameBase + co.arg2[pcIdx].int].intVal
-        let recvGI = regs[frameBase + co.regA(pcIdx)]
-        regs[frameBase + co.regDst(pcIdx)] =
+        let idxGI = regsData[frameBase + co.arg2[pcIdx].int].intVal
+        let recvGI = regsData[frameBase + co.regA(pcIdx)]
+        regsData[frameBase + co.regDst(pcIdx)] =
           recvGI.objectVal.fields[idxGI].toValue
       of opcRSetI:
-        let idxSI = regs[frameBase + co.regA(pcIdx)].intVal
-        storeFieldValue(regs[frameBase + co.regDst(pcIdx)], idxSI.int,
-                        regs[frameBase + co.arg2[pcIdx].int])
+        let idxSI = regsData[frameBase + co.regA(pcIdx)].intVal
+        storeFieldValue(regsData[frameBase + co.regDst(pcIdx)], idxSI.int,
+                        regsData[frameBase + co.arg2[pcIdx].int])
       of opcRGetJ:
-        let keyGJ = regs[frameBase + co.arg2[pcIdx].int]
-        let objGJ = regs[frameBase + co.regA(pcIdx)]
+        let keyGJ = regsData[frameBase + co.arg2[pcIdx].int]
+        let objGJ = regsData[frameBase + co.regA(pcIdx)]
         var jsonValue: JsonNode
         case keyGJ.typeId
         of tyInt:
@@ -1291,11 +1299,11 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         of tyString:
           jsonValue = objGJ.jsonVal[strFlat(keyGJ)]
         else: discard
-        regs[frameBase + co.regDst(pcIdx)] = initValue(jsonValue)
+        regsData[frameBase + co.regDst(pcIdx)] = initValue(jsonValue)
       of opcRSetJ:
-        let valSJ = regs[frameBase + co.arg2[pcIdx].int]
-        let keySJ = regs[frameBase + co.regA(pcIdx)]
-        let recvSJ = regs[frameBase + co.regDst(pcIdx)]
+        let valSJ = regsData[frameBase + co.arg2[pcIdx].int]
+        let keySJ = regsData[frameBase + co.regA(pcIdx)]
+        let recvSJ = regsData[frameBase + co.regDst(pcIdx)]
         if recvSJ == nil or recvSJ.typeId != tyJsonStorage or
            recvSJ.jsonVal == nil:
           raise newException(FieldDefect, "opcRSetJ on non-JSON value")
@@ -1314,32 +1322,32 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         else:
           raise newException(FieldDefect, "opcRSetJ on non-container JSON")
       of opcRGetDyn:
-        regs[frameBase + co.regDst(pcIdx)] = dynGetProp(
-          regs[frameBase + co.regA(pcIdx)],
-          regs[frameBase + co.arg2[pcIdx].int])
+        regsData[frameBase + co.regDst(pcIdx)] = dynGetProp(
+          regsData[frameBase + co.regA(pcIdx)],
+          regsData[frameBase + co.arg2[pcIdx].int])
       of opcRSetDyn:
-        regs[frameBase + co.regDst(pcIdx)] = dynSetProp(
-          regs[frameBase + co.regA(pcIdx)],
-          regs[frameBase + co.regB(pcIdx)],
-          regs[frameBase + co.arg2[pcIdx].int])
+        regsData[frameBase + co.regDst(pcIdx)] = dynSetProp(
+          regsData[frameBase + co.regA(pcIdx)],
+          regsData[frameBase + co.regB(pcIdx)],
+          regsData[frameBase + co.arg2[pcIdx].int])
       of opcRDynOp:
         let opId = DynOpId(co.arg2[pcIdx].int)
         if opId.int < dopNeg.int:
-          regs[frameBase + co.regDst(pcIdx)] = dynBinaryOp(opId,
-            regs[frameBase + co.regA(pcIdx)],
-            regs[frameBase + co.regB(pcIdx)])
+          regsData[frameBase + co.regDst(pcIdx)] = dynBinaryOp(opId,
+            regsData[frameBase + co.regA(pcIdx)],
+            regsData[frameBase + co.regB(pcIdx)])
         else:
-          regs[frameBase + co.regDst(pcIdx)] = dynUnaryOp(opId,
-            regs[frameBase + co.regA(pcIdx)])
+          regsData[frameBase + co.regDst(pcIdx)] = dynUnaryOp(opId,
+            regsData[frameBase + co.regA(pcIdx)])
       of opcRPatOp:
         let opId = PatOpId(co.arg2[pcIdx].int)
         if opId.int < popArrTail.int:
-          regs[frameBase + co.regDst(pcIdx)] = dynPatOp(opId,
-            regs[frameBase + co.regA(pcIdx)], nil)
+          regsData[frameBase + co.regDst(pcIdx)] = dynPatOp(opId,
+            regsData[frameBase + co.regA(pcIdx)], nil)
         else:
-          regs[frameBase + co.regDst(pcIdx)] = dynPatOp(opId,
-            regs[frameBase + co.regA(pcIdx)],
-            regs[frameBase + co.regB(pcIdx)])
+          regsData[frameBase + co.regDst(pcIdx)] = dynPatOp(opId,
+            regsData[frameBase + co.regA(pcIdx)],
+            regsData[frameBase + co.regB(pcIdx)])
       #
       # Modules
       #
@@ -1360,7 +1368,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         let tgt = co.jumpTargets[pcIdx]
         if tgt >= 0: pcIdx = tgt - 1
       of opcRJumpIfTrue:
-        let val = regs[frameBase + co.regDst(pcIdx)]
+        let val = regsData[frameBase + co.regDst(pcIdx)]
         let cond =
           if val == nil: false
           else:
@@ -1374,7 +1382,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           if tgt >= 0:
             pcIdx = tgt - 1
       of opcRJumpIfFalse:
-        let val = regs[frameBase + co.regDst(pcIdx)]
+        let val = regsData[frameBase + co.regDst(pcIdx)]
         let cond =
           if val == nil: false
           else:
@@ -1462,13 +1470,13 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         if tryHandlers.len > 0:
           discard tryHandlers.pop()
       of opcRThrow:
-        let thrownVal = regs[frameBase + co.regDst(pcIdx)]
+        let thrownVal = regsData[frameBase + co.regDst(pcIdx)]
         if not unwindToHandler(thrownVal):
           captureVmTrace()
           raise newException(CatchableError,
             throwDisplay(thrownVal) & vmTraceSuffix())
       of opcRCatchValue:
-        regs[frameBase + co.regDst(pcIdx)] = routedValue
+        regsData[frameBase + co.regDst(pcIdx)] = routedValue
       #
       # Calls
       #
@@ -1513,7 +1521,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         let calleeReg = co.regA(pcIdx)
         let argBase = co.arg2[pcIdx].int
         let argc = co.arg3[pcIdx].int
-        let procVal = regs[frameBase + calleeReg]
+        let procVal = regsData[frameBase + calleeReg]
         if procVal.typeId != tyProc:
           raise newException(ValueError, "opcRCallI: expected a proc value")
         let pId = procVal.procVal.procId
@@ -1529,7 +1537,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         let p = targetScript.procs[pId]
         execCall(p, targetScript, dst, argBase, argc)
       of opcRReturnVal:
-        let rv = regs[frameBase + co.regDst(pcIdx)]
+        let rv = regsData[frameBase + co.regDst(pcIdx)]
         if stepping != nil:
           stepping.state = csCompleted
           stepping.result = rv
@@ -1541,13 +1549,13 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
             coro.result = rv
             restoreCoroActivation()
             if activationDst >= 0:
-              regs[frameBase + activationDst] = rv
+              regsData[frameBase + activationDst] = rv
           else:
             return rv
         else:
           restoreFrame()
           if restoredDst >= 0:
-            regs[frameBase + restoredDst] = rv
+            regsData[frameBase + restoredDst] = rv
       of opcRReturnVoid:
         if stepping != nil:
           stepping.state = csCompleted
@@ -1559,7 +1567,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           coro.result = Value(typeId: tyNil)
           restoreCoroActivation()
           if activationDst >= 0:
-            regs[frameBase + activationDst] = Value(typeId: tyNil)
+            regsData[frameBase + activationDst] = Value(typeId: tyNil)
         elif callStack.len == 0:
           return Value(typeId: tyNil)
         else:
@@ -1577,14 +1585,14 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           raise newException(ValueError,
             "opcRCreateCoro: only native procs can be used as coroutines")
         let coro = Coroutine(state: csCreated, callee: p, script: script)
-        regs[frameBase + co.regDst(pcIdx)] =
+        regsData[frameBase + co.regDst(pcIdx)] =
           initValue[Coroutine](tyCoroutine, coro)
       of opcRCoroResume:
         let dst = co.regDst(pcIdx)
         let coroR = co.regA(pcIdx)
         let argBase = co.arg2[pcIdx].int
         let argc = co.arg3[pcIdx].int
-        let coroVal = regs[frameBase + coroR]
+        let coroVal = regsData[frameBase + coroR]
         if coroVal.typeId != tyCoroutine:
           raise newException(ValueError,
             "opcRCoroResume: expected a coroutine value, got typeId " & $coroVal.typeId)
@@ -1603,7 +1611,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           vm.activeCoroutine = coro
           var coroRegs = newSeqOfCap[Value](VMInitialPreallocatedStackSize)
           for i in 0..<paramCount:
-            coroRegs.add(regs[frameBase + argBase + i])
+            coroRegs.add(regsData[frameBase + argBase + i])
           regs = coroRegs
           frameBase = 0
           callStack = newSeqOfCap[CallFrame](256)
@@ -1628,6 +1636,8 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           script = coro.script
           vm.activeCoroutine = coro
           coro.state = csRunning
+          if regs.len > 0:
+            regsData = cast[ptr UncheckedArray[Value]](addr regs[0])
           continue
         of csRunning:
           raise newException(ValueError,
@@ -1636,7 +1646,7 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           raise newException(ValueError,
             "opcRCoroResume: coroutine is already completed")
       of opcRCoroYield:
-        let val = regs[frameBase + co.regDst(pcIdx)]
+        let val = regsData[frameBase + co.regDst(pcIdx)]
         if stepping != nil:
           stepping.savedStack = regs
           stepping.savedCallStack = callStack
@@ -1660,12 +1670,12 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         coro.state = csSuspended
         restoreCoroActivation()
         if activationDst >= 0:
-          regs[frameBase + activationDst] = val
+          regsData[frameBase + activationDst] = val
       of opcRHalt:
         let src = co.regDst(pcIdx)
         let hv =
           if src == 0xFFFF: Value(typeId: tyNil)
-          else: regs[frameBase + src]
+          else: regsData[frameBase + src]
         if stepping != nil:
           stepping.state = csCompleted
           stepping.result = hv
