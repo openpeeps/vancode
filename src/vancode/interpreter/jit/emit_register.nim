@@ -365,6 +365,62 @@ proc nregFloatBin*(a: var Assembler, op: int32, dst, sa, sb: int,
         str x9, [x19, dDst]
       a.localLabel(doneLbl)
 
+proc nregCallPtrSlotImm*(a: var Assembler, fn: pointer,
+    ptrVal: int64, slot: int, imm: int32) =
+  ## fn(ptrVal, [slot], imm); result left in rax/x0.
+  let disp = slot * 8
+  let fnAddr = cast[int64](fn)
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        movabs rcx, ptrVal
+        mov rdx, [rbx + disp]
+        mov r8d, imm
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+    else:
+      dynasm a:
+        arch x64
+        movabs rdi, ptrVal
+        mov rsi, [rbx + disp]
+        mov edx, imm
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+  else:
+    let p0 = int(cast[uint64](ptrVal) and 0xFFFF'u64)
+    let p1 = int((cast[uint64](ptrVal) shr 16) and 0xFFFF'u64)
+    let p2 = int((cast[uint64](ptrVal) shr 32) and 0xFFFF'u64)
+    let p3 = int((cast[uint64](ptrVal) shr 48) and 0xFFFF'u64)
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      movz x0, p0
+      movk x0, p1, lsl, 16
+      movk x0, p2, lsl, 32
+      movk x0, p3, lsl, 48
+      ldr x1, [x19, disp]
+      mov x2, imm
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+
 proc nregBridge3s*(a: var Assembler, fn: pointer, sa, sb, sc: int,
     kinds: int32) =
   ## rax/x0 = fn([sa], [sb], [sc], kinds).
@@ -508,6 +564,65 @@ proc nregNegF*(a: var Assembler, dst, src: int, isFloat: bool) =
       movk x10, 32768, lsl, 48
       eor x9, x9, x10
       str x9, [x19, dDst]
+
+proc nregJumpCondFwd*(a: var Assembler, slot: int, target: int,
+    ifFalse: bool) =
+  ## Conditional forward jump on a raw slot value tested against 0.
+  let disp = slot * 8
+  let lbl = "L" & $target
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      cmp qword [rbx + disp], 0
+    if ifFalse:
+      dynasm a:
+        arch x64
+        je fwd(lbl)
+    else:
+      dynasm a:
+        arch x64
+        jne fwd(lbl)
+  else:
+    dynasm a:
+      arch aarch64
+      ldr x9, [x19, disp]
+      cmp x9, 0
+    if ifFalse:
+      dynasm a:
+        arch aarch64
+        b.eq fwd(lbl)
+    else:
+      dynasm a:
+        arch aarch64
+        b.ne fwd(lbl)
+
+proc nregReturnVal*(a: var Assembler) =
+  ## Return with the result already in rax/x0: frame teardown
+  ## only (the slot-direct counterpart of `nreturnVal`, which
+  ## pops its operand into rax first).
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        pop rdi
+        pop rsi
+        pop r12
+        pop rbx
+        pop rbp
+        ret()
+    else:
+      dynasm a:
+        arch x64
+        pop r12
+        pop rbx
+        pop rbp
+        ret()
+  else:
+    dynasm a:
+      arch aarch64
+      ldp x19, x20, [sp, 16]
+      ldp x29, x30, [sp], 48
+      ret()
 
 proc nregNegI*(a: var Assembler, dst, src: int) =
   let dSrc = src * 8

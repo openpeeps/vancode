@@ -1113,8 +1113,8 @@ defineEmitRanges:
             # Hoisted global: the scratch slot carries the loop
             # value (entry pack / exit writeback in the closure).
             flushCache()
-            ntosLoadLocal(jit.a, hoistedG[cached.arg2[pc].int])
-            setCached(cached.regDst(pc))
+            nregLoad(jit.a, hoistedG[cached.arg2[pc].int])
+            nregStore(jit.a, cached.regDst(pc) + emitOffset)
             var staleH: seq[int] = @[]
             for k, v in gFwd.pairs:
               if v == cached.regDst(pc): staleH.add(k)
@@ -1127,18 +1127,15 @@ defineEmitRanges:
               # resolves to the global's current value.
               let fwdSlot = gFwd[gidL]
               if fwdSlot != dstL:
-                if cachedSlot == fwdSlot:
-                  setCached(dstL)
-                else:
-                  flushCache()
-                  loadTos(fwdSlot)
-                  setCached(dstL)
+                flushCache()
+                nregLoad(jit.a, fwdSlot + emitOffset)
+                nregStore(jit.a, dstL + emitOffset)
             else:
               flushCache()
-              npushG(jit.a,
-                jitImmortalStr(chunk.strings[gidL.uint16]),
-                cast[pointer](jitBridgePushG))
-              refillCache(dstL)
+              nregCallPtr(jit.a, cast[pointer](jitBridgePushG),
+                cast[int64](jitImmortalStr(
+                  chunk.strings[gidL.uint16])))
+              nregStore(jit.a, dstL + emitOffset)
             var staleL: seq[int] = @[]
             for k, v in gFwd.pairs:
               if v == dstL: staleL.add(k)
@@ -1154,18 +1151,15 @@ defineEmitRanges:
         of opcRStoreG:
           if frag != nil and cached.arg2[pc].int in hoistedG:
             let scratchG = hoistedG[cached.arg2[pc].int]
-            if cachedSlot == cached.regDst(pc):
-              ntosStoreLocal(jit.a, scratchG)
-            else:
-              flushCache()
-              pushReg(cached.regDst(pc))
-              npopL(jit.a, scratchG)
+            flushCache()
+            nregLoad(jit.a, cached.regDst(pc) + emitOffset)
+            nregStore(jit.a, scratchG)
           else:
             flushCache()
-            pushReg(cached.regDst(pc))
-            npopG(jit.a,
-              jitImmortalStr(chunk.strings[cached.arg2[pc].uint16]),
-              cast[pointer](jitBridgePopG),
+            nregCallPtrSlotImm(jit.a, cast[pointer](jitBridgePopG),
+              cast[int64](jitImmortalStr(
+                chunk.strings[cached.arg2[pc].uint16])),
+              cached.regDst(pc) + emitOffset,
               kindOf(pc, cached.regDst(pc)).kindToTypeId)
             let gidS = cached.arg2[pc].int
             let dstS = cached.regDst(pc)
@@ -1661,19 +1655,13 @@ defineEmitRanges:
               " target=" & $tgtC)
           let condReg = cached.regDst(pc)
           let ck = kindOf(pc, condReg)
-          if ck in {skInt, skBool} and cachedSlot == condReg:
-            # Condition is TOS-live: test the register directly, no
-            # stack traffic. Store the slot first: the taken edge
-            # lands on code that may read the condition slot from
-            # memory (e.g. `&&` join registers are live after the
-            # short-circuit jump), and the fallthrough cache state
-            # at the join must match memory on every edge.
-            ntosStoreLocal(jit.a, condReg + emitOffset)
-            cachedSlot = -1
-            if oc == opcRJumpIfFalse:
-              ntosJumpFwdF(jit.a, lbl3)
-            else:
-              ntosJumpFwdT(jit.a, lbl3)
+          if ck in {skInt, skBool}:
+            # Raw condition: test the slot in memory directly.
+            # flushCache stores any dirty cached slot home first,
+            # so both edges observe memory-consistent state.
+            flushCache()
+            nregJumpCondFwd(jit.a, condReg + emitOffset, lbl3,
+              oc == opcRJumpIfFalse)
           else:
             if cachedSlot == condReg:
               ntosFlush(jit.a)
@@ -1930,49 +1918,41 @@ defineEmitRanges:
           else:
             let retReg = cached.regDst(pc)
             guardFloat(pc, retReg)
-            if cachedSlot == retReg:
-              ntosFlush(jit.a)
-              cachedSlot = -1
-            else:
-              flushCache()
-              pushReg(retReg)
+            flushCache()
             let rk = kindOf(pc, retReg)
             if theProc != nil and
                (theProc.jitReturnString or theProc.jitReturnRef):
-              nboxSlot(jit.a, cast[pointer](jitBoxSlot), rk.kindToTypeId)
+              nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
+                retReg + emitOffset, rk.kindToTypeId)
             elif theProc != nil and theProc.jitReturnFloat and
                  (rk != skFloat or boxedFloats):
-              ntoFloatBits(jit.a, cast[pointer](jitToFloatBits),
-                           rk.kindToTypeId)
+              nregCallSlotImm(jit.a, cast[pointer](jitToFloatBits),
+                retReg + emitOffset, rk.kindToTypeId)
             elif theProc != nil and
                  not (theProc.jitReturnBool or theProc.jitReturnFloat) and
                  rk in {skBool, skFloat}:
-              nboxSlot(jit.a, cast[pointer](jitBoxSlot), rk.kindToTypeId)
-            nreturnVal(jit.a)
+              nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
+                retReg + emitOffset, rk.kindToTypeId)
+            nregLoad(jit.a, retReg + emitOffset)
+            nregReturnVal(jit.a)
         of opcRReturnVoid:
           flushCache()
           nreturnVoid(jit.a)
         of opcRHalt:
           let haltSrc = cached.regDst(pc)
-          if haltSrc != 0xFFFF:
-            if cachedSlot == haltSrc:
-              ntosFlush(jit.a)
-              cachedSlot = -1
-            else:
-              flushCache()
-              pushReg(haltSrc)
-          else:
-            flushCache()
+          flushCache()
           if haltSrc != 0xFFFF:
             let hk = kindOf(pc, haltSrc)
             if theProc != nil and
                (theProc.jitReturnString or theProc.jitReturnRef):
-              nboxSlot(jit.a, cast[pointer](jitBoxSlot), hk.kindToTypeId)
+              nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
+                haltSrc + emitOffset, hk.kindToTypeId)
             elif theProc != nil and theProc.jitReturnFloat and
                  (hk != skFloat or boxedFloats):
-              ntoFloatBits(jit.a, cast[pointer](jitToFloatBits),
-                           hk.kindToTypeId)
-            nreturnVal(jit.a)
+              nregCallSlotImm(jit.a, cast[pointer](jitToFloatBits),
+                haltSrc + emitOffset, hk.kindToTypeId)
+            nregLoad(jit.a, haltSrc + emitOffset)
+            nregReturnVal(jit.a)
           else:
             nreturnVoid(jit.a)
         else:
