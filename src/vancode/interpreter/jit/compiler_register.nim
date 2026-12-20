@@ -563,6 +563,14 @@ proc convertElidable*(enc: EncodedMask, have: SlotKind,
   of tyAny.int32: have == skInt and (enc - {efRawInt}).len == 0
   else: false
 
+proc intPreferable*(enc: EncodedMask, want: int32): bool =
+  ## Argument encodings are numeric-only (int/float, raw or
+  ## tagged), so an integral value packs as a raw int under a
+  ## tyAny want via jitConvertSlotIntPrefer instead of rooting
+  ## as a tagged float.
+  want == tyAny.int32 and enc.len > 0 and
+    (enc - {efRawInt, efRawFloat, efTaggedInt, efTaggedFloat}).len == 0
+
 proc encodedFromSampleKind*(t: int32,
     boxedFloats: bool = true): EncodedMask =
   ## Entry encodings for one sampled fragment slot type, following the
@@ -2165,9 +2173,14 @@ defineEmitRanges:
               if wantT != haveT and
                   not convertElidable(encOf(pc, argBase + ai),
                     kindOf(pc, argBase + ai), wantT):
-                guardFloat(pc, argBase + ai)
-                nregCallSlot2Imm(jit.a, cast[pointer](jitConvertSlot),
-                  argBase + ai + emitOffset, wantT, haveT)
+                if intPreferable(encOf(pc, argBase + ai), wantT):
+                  nregCallSlot2Imm(jit.a,
+                    cast[pointer](jitConvertSlotIntPrefer),
+                    argBase + ai + emitOffset, wantT, haveT)
+                else:
+                  guardFloat(pc, argBase + ai)
+                  nregCallSlot2Imm(jit.a, cast[pointer](jitConvertSlot),
+                    argBase + ai + emitOffset, wantT, haveT)
                 storeSlot(jit.a, argBase + ai + emitOffset)
               loadSlot(jit.a, argBase + ai + emitOffset)
               storeSlot(jit.a, ai + emitOffset)
@@ -2189,23 +2202,27 @@ defineEmitRanges:
             var selfSlots = newSeq[int](argc)
             var selfWants = newSeq[int32](argc)
             var selfHaves = newSeq[int32](argc)
+            var selfConvFn = cast[pointer](jitConvertSlot)
             for ai in 0 ..< argc:
               let want =
                 if ai < selfPkinds.len: selfPkinds[ai] else: tyAny.int32
               let have = argKinds[ai]
-              if want != have and
-                  not convertElidable(encOf(pc, argBase + ai),
-                    kindOf(pc, argBase + ai), want):
+              let encA = encOf(pc, argBase + ai)
+              if want == have or
+                  convertElidable(encA, kindOf(pc, argBase + ai), want):
+                # Identity conversion: bake want == have so the
+                # flat helper skips the conversion call.
+                selfWants[ai] = have
+              elif intPreferable(encA, want):
+                selfWants[ai] = want
+                selfConvFn = cast[pointer](jitConvertSlotIntPrefer)
+              else:
                 guardFloat(pc, argBase + ai)
                 selfWants[ai] = want
-              else:
-                # Identity conversion (or already matching): bake
-                # want == have so the flat helper skips the call.
-                selfWants[ai] = have
               selfSlots[ai] = argBase + ai + emitOffset
               selfHaves[ai] = have
             selfHoles.add(nregCallSelfFlat(jit.a,
-              cast[pointer](jitConvertSlot), selfSlots, selfWants,
+              selfConvFn, selfSlots, selfWants,
               selfHaves, frameSize))
             nregRingCommit(jit.a, cast[pointer](jitRingCommit))
             if tp.hasResult:

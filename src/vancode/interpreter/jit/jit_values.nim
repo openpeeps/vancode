@@ -366,6 +366,38 @@ proc jitConvertSlot*(slot: int64, want: int32, have: int32): int64 {.cdecl, expo
       of tyInt: result = v.intVal
       else: result = jitRootValue(v)
 
+proc jitConvertSlotIntPrefer*(slot: int64, want: int32,
+    have: int32): int64 {.cdecl, exportc.} =
+  ## jitConvertSlot with an integral-float preference for `any`
+  ## params: integral floats fitting int64 exactly pack as raw
+  ## ints (the tyAny convention keeps ints raw), so numeric
+  ## self-call arguments stop arriving as tagged floats and the
+  ## callee's int lanes stay on their fast paths. Untagged float
+  ## bits under an `any` have-kind are shape-checked directly
+  ## (jitSlotToValue would misread them as huge ints); every
+  ## other case delegates to jitConvertSlot unchanged.
+  if want != tyAny.int32:
+    return jitConvertSlot(slot, want, have)
+  let (rv, rok) = jitTryUnroot(slot)
+  if rok:
+    if rv != nil and rv.typeId == tyFloat:
+      let f = rv.floatVal
+      if f >= -9223372036854775808.0 and f < 9223372036854775808.0:
+        let i = f.int64
+        if i.float == f:
+          return i
+    return jitConvertSlot(slot, want, have)
+  let hi = (cast[uint64](slot) shr 32).uint32
+  let exp = (hi shr 20) and 0x7FF'u32
+  if exp != 0 and hi != 0xFFFFFFFF'u32:
+    let f = cast[float64](slot)
+    if f >= -9223372036854775808.0 and f < 9223372036854775808.0:
+      let i = f.int64
+      if i.float == f:
+        return i
+    return jitRootValue(initValue(f))
+  jitConvertSlot(slot, want, have)
+
 ## Abstract native-slot kinds shared by the stack and register JIT
 ## frontends (moved here from compiler_nim so both compilers can
 ## track them; the stack compiler sees them via compiler_bridge's
