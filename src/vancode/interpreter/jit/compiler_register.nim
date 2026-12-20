@@ -418,6 +418,9 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
     elif dynIsBin and regIntLaneOp(dynOpId) and
         (not boxedFloats or
          dynOpId notin {dopSub.int32, dopMul.int32}) and
+        (dynOpId notin {dopSub.int32, dopMul.int32} or
+         (efRawFloat notin srcEnc(cached.regA(pc)) and
+          efRawFloat notin srcEnc(cached.regB(pc)))) and
         dynIntLaneKindOk(ka.kindToTypeId) and
         dynIntLaneKindOk(kb.kindToTypeId):
       if dop in {dopEq, dopNe}:
@@ -490,6 +493,8 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
       let b6D = dynIsBin and regIntLaneOp(dynOpId) and
         (not boxedFloats or
          dynOpId notin {dopSub.int32, dopMul.int32}) and
+        (dynOpId notin {dopSub.int32, dopMul.int32} or
+         (efRawFloat notin aPreD and efRawFloat notin bPreD)) and
         dynIntLaneKindOk(ka.kindToTypeId) and
         dynIntLaneKindOk(kb.kindToTypeId)
       let intDirDD = aPreD.len > 0 and bPreD.len > 0 and
@@ -1204,7 +1209,9 @@ defineEmitRanges:
       intConversions: Table[int, seq[tuple[slot: int32,
         mask: int32]]] = initTable[int, seq[tuple[slot: int32,
         mask: int32]]](),
-      pinOf: Table[int, int] = initTable[int, int]()) =
+      pinOf: Table[int, int] = initTable[int, int](),
+      fragDirect: Table[int, tuple[items: int,
+        len: int]] = initTable[int, tuple[items: int, len: int]]()) =
     ## Emit native code for pcs pcLo..<pcHi of `cached`. Slot indexes
     ## are remapped by `emitOffset` (0 for the compiled proc body,
     ## the inline scratch base for inlined leaf bodies). Emission
@@ -1785,6 +1792,11 @@ defineEmitRanges:
           else:
             guardFloat(pc, cached.arg2[pc].int)
           flushCache()
+          let (dItemsC, dLenC) = if emitOffset == 0 and
+              pc in fragDirect:
+            (fragDirect[pc].items, fragDirect[pc].len)
+          else:
+            (-1, -1)
           nregGetDyn(jit.a, cast[pointer](jitGetDynSlow),
                   kindOf(pc, cached.regA(pc)).kindToTypeId or
                   (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8),
@@ -1792,7 +1804,8 @@ defineEmitRanges:
                   cached.regA(pc) + emitOffset,
                   cached.arg2[pc].int + emitOffset, pc,
                   cast[pointer](jitBoxByteStr),
-                  cast[pointer](jitBoxSlot), not boxedFloats)
+                  cast[pointer](jitBoxSlot), not boxedFloats,
+                  dItemsC, dLenC)
         of opcRSetDyn:
           convertRisky(pc, cached.regA(pc), true)
           when defined(amd64):
@@ -1940,6 +1953,8 @@ defineEmitRanges:
           elif dynIsBin and regIntLaneOp(dynOpId) and
                (not boxedFloats or
                 dynOpId notin {dopSub.int32, dopMul.int32}) and
+               (dynOpId notin {dopSub.int32, dopMul.int32} or
+                (efRawFloat notin encAD and efRawFloat notin encBD)) and
                dynIntLaneKindOk(ka.kindToTypeId) and
                dynIntLaneKindOk(kb.kindToTypeId):
             let intDirD = encAD.len > 0 and encBD.len > 0 and
@@ -3654,6 +3669,90 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
             " sampled=" & $sampled & " ak=" & $ak & " pc=" & $pc)
           return nil
 
+  # Fragment array-receiver specialization (guard-hoisted direct
+  # loads): GetDyn receivers whose value is loop-invariant —
+  # the entry value (never defined in the lap) or a global loaded
+  # by LoadG and never stored in the body — validate once at
+  # closure entry (failure returns the -2 guard protocol and the
+  # lap interprets); in-loop loads then skip receiver resolution
+  # with a per-access bounds check and bridge fallback. Any store
+  # op in the body disqualifies all receivers (items may realloc).
+  var fragDirect = initTable[int, tuple[items: int, len: int]]()
+  var fragSpecSlots: seq[tuple[recv, items, len: int]] = @[]
+  var fragSpecGlobals: seq[tuple[gname: string, items, len: int]] = @[]
+  if not boxedFloats:
+    block:
+      proc isDefD(q: int): bool =
+        let ocq = cached.opcodes[q]
+        case ocq
+        of opcRStoreG, opcRSetF, opcRSetI, opcRSetJ, opcRJump,
+           opcRJumpBack, opcRJumpIfTrue, opcRJumpIfFalse,
+           opcRReturnVal, opcRReturnVoid, opcRHalt, opcRNoop,
+           opcRTryBegin, opcRTryEnd, opcRThrow:
+          false
+        of opcRCallD:
+          callTps[q] != nil and callTps[q].hasResult
+        else:
+          let d2 = cached.regDst(q)
+          d2 >= 0 and d2 < frameSize
+      var hasStoreD = false
+      var storedGidsD = initTable[int, bool]()
+      for q in frag.topPc .. frag.backPc:
+        case cached.opcodes[q]
+        of opcRSetDyn, opcRSetI, opcRSetJ:
+          hasStoreD = true
+        of opcRStoreG:
+          storedGidsD[cached.arg2[q].int] = true
+        else:
+          discard
+      if not hasStoreD:
+        proc specForSlot(recv: int): tuple[items: int, len: int] =
+          for t in fragSpecSlots:
+            if t.recv == recv: return (t.items, t.len)
+          let itemsS = allocFrameSize
+          let lenS = allocFrameSize + 1
+          allocFrameSize += 2
+          fragSpecSlots.add((recv, itemsS, lenS))
+          (itemsS, lenS)
+        proc specForGlobal(gid: int): tuple[items: int, len: int] =
+          let gname = chunk.strings[gid.uint16]
+          for t in fragSpecGlobals:
+            if t.gname == gname: return (t.items, t.len)
+          let itemsS = allocFrameSize
+          let lenS = allocFrameSize + 1
+          allocFrameSize += 2
+          fragSpecGlobals.add((gname, itemsS, lenS))
+          (itemsS, lenS)
+        for q in frag.topPc .. frag.backPc:
+          if cached.opcodes[q] != opcRGetDyn: continue
+          let recv = cached.regA(q)
+          let keyS = cached.arg2[q].int
+          if recv < 0 or recv >= frameSize or keyS < 0 or
+              keyS >= frameSize: continue
+          if kindAt(inStates[q], keyS) != skInt: continue
+          var defCount = 0
+          var loadGGid = -1
+          var qualifies = true
+          for qq in frag.topPc .. frag.backPc:
+            if not isDefD(qq) or cached.regDst(qq) != recv: continue
+            inc defCount
+            if cached.opcodes[qq] == opcRLoadG:
+              let g = cached.arg2[qq].int
+              if loadGGid < 0:
+                loadGGid = g
+              elif loadGGid != g:
+                qualifies = false
+            else:
+              qualifies = false
+          if not qualifies: continue
+          if defCount == 0:
+            # Entry value: sampled array kind required.
+            if recv >= frag.kinds.len or
+                frag.kinds[recv] != tyArrayObject.int32: continue
+            fragDirect[q] = specForSlot(recv)
+          elif loadGGid >= 0 and
+              loadGGid notin storedGidsD:
+            fragDirect[q] = specForGlobal(loadGGid)
   let (fragLapSites, fragLapBacks) = computeLapSites(vm, cached,
     frag.topPc, frag.backPc, inStates, callTps, nil, chunk, hoistedG)
   var jit = initRegJit()
@@ -3682,7 +3781,8 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
       addr frag, exitLblFor, inStates, callTps, labelFor,
       allocFrameSize, frameSize, 0, "", fragHoles, fragSkip,
       frag.topPc, frag.backPc + 1, fragSeeds, fragLapSites, fragLapBacks,
-      boxedFloats, fragBox, hoistedG, encInStates)
+      boxedFloats, fragBox, hoistedG, encInStates,
+      fragDirect = fragDirect)
     # Side-exit stubs: each exit edge jumps to its stub with any
     # condition consumed; report that exit pc and return.
     for ep in frag.exitPcs:
@@ -3725,6 +3825,8 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
   let hoistedNamesF = hoistedNames
   let hoistedKindsF = hoistedKinds
   let hoistedSlotsF = hoistedSlots
+  let fragSpecSlotsF = fragSpecSlots
+  let fragSpecGlobalsF = fragSpecGlobals
   let vmPtrF = cast[pointer](vm)
   let frameSizeF = frameSize
   let allocFrameSizeF = allocFrameSize
@@ -3784,6 +3886,28 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
           if boxedF: jitRootValue(gv)
           else: cast[int64](gv.floatVal)
         else: jitRootValue(gv)
+    # Array-receiver specialization validation (guard-hoisted
+    # direct loads): cache items pointer + length per validated
+    # receiver; any non-array makes the whole entry guard fail
+    # and the lap interprets.
+    for (recvS, itemsS, lenS) in fragSpecSlotsF:
+      let rv = args[recvS]
+      if rv == nil or rv.typeId != tyArrayObject:
+        return initValue(-2'i64)
+      let arrObj = rv.objectVal
+      if arrObj == nil or arrObj.isForeign or arrObj.fields.len == 0:
+        return initValue(-2'i64)
+      flat[itemsS] = cast[int64](addr arrObj.fields[0])
+      flat[lenS] = arrObj.fields.len.int64
+    for (gnameS, itemsS, lenS) in fragSpecGlobalsF:
+      let gv = if gnameS in vxF.globals: vxF.globals[gnameS] else: nil
+      if gv == nil or gv.typeId != tyArrayObject:
+        return initValue(-2'i64)
+      let arrObj = gv.objectVal
+      if arrObj == nil or arrObj.isForeign or arrObj.fields.len == 0:
+        return initValue(-2'i64)
+      flat[itemsS] = cast[int64](addr arrObj.fields[0])
+      flat[lenS] = arrObj.fields.len.int64
     type JitFn = proc (flatArgs: ptr int64, argc: int): int64 {.cdecl.}
     let r = cast[JitFn](codePtr)(addr flat[0], frameSizeF.cint)
     if r.int notin exitPcsF:

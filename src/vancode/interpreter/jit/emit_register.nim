@@ -2990,7 +2990,8 @@ proc nregSetF*(a: var Assembler, slowFn: pointer, kinds: int32,
 
 proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
     dst, sRecv, sKey: int, pc: int, boxFn: pointer,
-    boxSlotFn: pointer, floatElem: bool) =
+    boxSlotFn: pointer, floatElem: bool,
+    directItems: int = -1, directLen: int = -1) =
   ## dst = [sRecv][sKey]: slot-direct port of `ngetDyn` fast
   ## paths (raw/float keys, IntOnly arrays, general-array
   ## int/float elements when `floatElem`, ASCII rope strings
@@ -3007,6 +3008,7 @@ proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
   let genLbl = "gdG" & $pc
   let genFloatLbl = "gdGF" & $pc
   let genTarget = if floatElem: genLbl else: slowLbl
+  let dirFloatLbl = "gdDF" & $pc
   let keyKind = ((kinds shr 8) and 0xFF).int32
   let boxAddr = cast[int64](boxFn)
   let ringBase = jitRingBase()
@@ -3096,6 +3098,37 @@ proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
         ucomisd xmm0, xmm1
         jp fwd(slowLbl)
         jne fwd(slowLbl)
+    if directItems >= 0:
+      # Entry-validated array receiver (fragment specialization):
+      # items pointer + length cached in scratch slots at closure
+      # entry; bounds still checked per access, exotic elements
+      # and out-of-range keys take the shared slow bridge.
+      let dItems = directItems * 8
+      let dLen = directLen * 8
+      dynasm a:
+        arch x64
+        mov rax, r12
+        test rax, rax
+        jl fwd(slowLbl)
+        cmp rax, [rbx + dLen]
+        jae fwd(slowLbl)
+        mov rcx, [rbx + dItems]
+        `shl` rax, 4
+        add rcx, rax
+        mov rax, [rcx]
+        cmp rax, tyFloat
+        je fwd(dirFloatLbl)
+        cmp rax, tyInt
+        jne fwd(slowLbl)
+        mov rax, [rcx + offVsInt]
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+      a.localLabel(dirFloatLbl)
+      dynasm a:
+        arch x64
+        mov rax, [rcx + offVsInt]
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
     dynasm a:
       arch x64
       mov rax, r12
@@ -3235,8 +3268,40 @@ proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
     nregStore(a, dst)
     a.localLabel(doneLbl)
   else:
-    nregBridge2(a, slowFn, sRecv, sKey, kinds)
-    nregStore(a, dst)
+    if directItems >= 0:
+      let dItems = directItems * 8
+      let dLen = directLen * 8
+      dynasm a:
+        arch aarch64
+        ldr x11, [x19, dKey]
+        cmp x11, 0
+        b.lt fwd(slowLbl)
+        ldr x12, [x19, dLen]
+        cmp x11, x12
+        b.hs fwd(slowLbl)
+        ldr x13, [x19, dItems]
+        lsl x14, x11, 4
+        add x13, x13, x14
+        ldr x14, [x13]
+        cmp x14, tyFloat
+        b.eq fwd(dirFloatLbl)
+        cmp x14, tyInt
+        b.ne fwd(slowLbl)
+        ldr x9, [x13, offVsInt]
+        str x9, [x19, dDst]
+        b fwd(doneLbl)
+      a.localLabel(dirFloatLbl)
+      dynasm a:
+        arch aarch64
+        ldr x9, [x13, offVsInt]
+        str x9, [x19, dDst]
+      a.localLabel(slowLbl)
+      nregBridge2(a, slowFn, sRecv, sKey, kinds)
+      nregStore(a, dst)
+      a.localLabel(doneLbl)
+    else:
+      nregBridge2(a, slowFn, sRecv, sKey, kinds)
+      nregStore(a, dst)
 
 proc nregSetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
     dst, sRecv, sKey, sVal: int, pc: int, boxFn: pointer) =
