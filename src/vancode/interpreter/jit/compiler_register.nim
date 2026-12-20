@@ -1428,7 +1428,18 @@ defineEmitRanges:
             let d = cached.regDst(q)
             if d >= 0 and d < fsL and not liveOutL[q][d]:
               deadLoad[q] = true
-    for pc in pcLo ..< pcHi:
+    let irmE = block:
+      if emitOffset == 0 and pcHi - pcLo <= 2048 and frameSize <= 512:
+        let cand = recordIr(cached, pcLo, pcHi, frameSize)
+        if verifyIr(cand).len == 0: cand else: IrModule()
+      else:
+        IrModule()
+    when defined(features.vancode.jitLog):
+      if irmE.instrs.len > 0:
+        stderr.writeLine "[ir] replay instrs=", irmE.instrs.len
+    var pcIter = pcLo
+    while pcIter < pcHi:
+      let pc = if irmE.instrs.len > 0: irmE.instrs[pcIter - pcLo].pc else: pcIter
       let oc = cached.opcodes[pc]
       template flushCache() =
         discard
@@ -2605,6 +2616,7 @@ defineEmitRanges:
         if defP and dP in pinOf:
           nregPinLoadSlot(jit.a, dP, pinOf[dP])
       prevPc = pc
+      inc pcIter
 
 proc regFibShape*(vm: Vm, theProc: Proc, cached: CachedOps): bool =
   ## Register-backend fib detector (mirror of the stack frontend's
