@@ -2853,7 +2853,6 @@ defineEmitRanges:
       inc pcIter
     let unrollF = block:
       if irmE.instrs.len == 0 or pcHi - pcLo > 512 or pcHi <= pcLo or
-         (frag != nil and (pcHi - 1) in lapBackEdges) or
          cached.opcodes[pcHi - 1] != opcRJumpBack or
          cached.jumpTargets[pcHi - 1] != pcLo:
         1
