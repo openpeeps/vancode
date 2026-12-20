@@ -1002,12 +1002,16 @@ defineEmitRanges:
       # Reached pcs only: dead epilogue returns sit past an analysis
       # sink (kind kBottom) and never execute. In boxed retries
       # float slots travel tagged, so the hazard this guards
-      # cannot arise and the check is disabled.
+      # cannot arise and the check is disabled. The per-pc encoded
+      # mask decides: a risky slot whose mask at this pc excludes
+      # raw float bits decodes correctly under tyAny packing on
+      # every encoding it can actually hold here.
       if not boxedFloats and pc < inStates.len and slot >= 0 and
           slot < inStates[pc].len and
           inStates[pc][slot] != kBottom and
           kindOf(pc, slot) == skUnknown and
-          slot < floatRisky.len and floatRisky[slot]:
+          slot < floatRisky.len and floatRisky[slot] and
+          efRawFloat in encOf(pc, slot):
         raise newException(FloatRiskBail,
           "float-risk bridge slot " & $slot & " pc " & $pc)
     for pc in pcLo ..< pcHi:
