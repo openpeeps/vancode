@@ -793,7 +793,7 @@ proc computeBoxSlots(cached: CachedOps, lo, hi: int,
 
 proc regLapBodyMayRoot(vm: Vm, cached: CachedOps, lo, hi: int,
     states: seq[seq[int]], callTps: seq[Proc], theProc: Proc,
-    hoistedG: Table[int, int]): bool =
+    chunkX: Chunk, hoistedG: Table[string, int]): bool =
   ## Whether loop body pcs lo..hi can root ring temporaries worth
   ## releasing per lap, mirroring the stack frontend's
   ## lapBodyMayRoot/lapCallInfoMethod classification for calls:
@@ -846,7 +846,7 @@ proc regLapBodyMayRoot(vm: Vm, cached: CachedOps, lo, hi: int,
             # bridge for this call, which may root temporaries.
             return true
           if regLapBodyMayRoot(vm, ccI, 0, ccI.opcodes.len - 1, sub,
-              @[], tp, hoistedG):
+              @[], tp, tp.chunk, hoistedG):
             return true
           continue
       return true
@@ -861,7 +861,8 @@ proc regLapBodyMayRoot(vm: Vm, cached: CachedOps, lo, hi: int,
       return true
     of opcRLoadG:
       # Hoisted globals load from a scratch slot and root nothing.
-      if cached.arg2[pc].int notin hoistedG:
+      if chunkX == nil or
+          chunkX.strings[cached.arg2[pc].int.uint16] notin hoistedG:
         return true
     of opcRDynOp:
       let opId = DynOpId(cached.arg2[pc].int)
@@ -880,7 +881,7 @@ proc regLapBodyMayRoot(vm: Vm, cached: CachedOps, lo, hi: int,
 
 proc computeLapSites(vm: Vm, cached: CachedOps, lo, hi: int,
     states: seq[seq[int]], callTps: seq[Proc], theProc: Proc,
-    hoistedG: Table[int, int]):
+    chunkX: Chunk, hoistedG: Table[string, int]):
     tuple[sites: Table[int, int32], backs: Table[int, int32]] =
   ## Lap-compaction sites for back-edges in lo..hi whose body may
   ## root ring temporaries. Self-calling procs skip (their ring use
@@ -898,11 +899,11 @@ proc computeLapSites(vm: Vm, cached: CachedOps, lo, hi: int,
     if tgt < lo or tgt >= pc: continue
     if oc == opcRJump and tgt notin result.sites and
         not regLapBodyMayRoot(vm, cached, tgt, pc, states, callTps,
-          theProc, hoistedG):
+          theProc, chunkX, hoistedG):
       continue
     if oc == opcRJumpBack and
         not regLapBodyMayRoot(vm, cached, tgt, pc, states, callTps,
-          theProc, hoistedG):
+          theProc, chunkX, hoistedG):
       continue
     if tgt notin result.sites:
       result.sites[tgt] = jitAllocLapSite()
@@ -914,7 +915,7 @@ proc fragLiveIn(cached: CachedOps, frameSize: int): seq[seq[bool]]
 
 proc lapSlotIndices(cached: CachedOps, inStates: seq[seq[int]],
     callTps: seq[Proc], loPc, hiPc, frameSize: int,
-    hoistedG: Table[int, int] = initTable[int, int]()): seq[int32] =
+    hoistedG: Table[string, int] = initTable[string, int]()): seq[int32] =
   ## Frame slots the indexed lap compaction must collect for the
   ## loop [loPc, hiPc]: slots whose value can be observed outside
   ## the lap's own straight-line flow: live at the loop boundary
@@ -1000,7 +1001,7 @@ defineEmitRanges:
       lapSites: Table[int, int32] = initTable[int, int32](),
       lapBackEdges: Table[int, int32] = initTable[int, int32](),
       boxedFloats: bool = false, boxSlots: seq[bool] = @[],
-      hoistedG: Table[int, int] = initTable[int, int](),
+      hoistedG: Table[string, int] = initTable[string, int](),
       encInStates: seq[seq[EncodedMask]] = @[],
       headConversions: Table[int, seq[tuple[slot: int32,
         tag: int32]]] = initTable[int, seq[tuple[slot: int32,
@@ -1153,11 +1154,14 @@ defineEmitRanges:
               chunk.strings[cached.arg2[pc].uint16])))
           nregStore(jit.a, cached.regDst(pc) + emitOffset)
         of opcRLoadG:
-          if frag != nil and cached.arg2[pc].int in hoistedG:
+          let hgNameL = chunk.strings[cached.arg2[pc].int.uint16]
+          if frag != nil and hgNameL in hoistedG:
             # Hoisted global: the scratch slot carries the loop
             # value (entry pack / exit writeback in the closure).
+            # Keyed by name: inlined leaf bodies resolve gids in
+            # their own chunk's string table.
             flushCache()
-            nregLoad(jit.a, hoistedG[cached.arg2[pc].int])
+            nregLoad(jit.a, hoistedG[hgNameL])
             nregStore(jit.a, cached.regDst(pc) + emitOffset)
             var staleH: seq[int] = @[]
             for k, v in gFwd.pairs:
@@ -1193,8 +1197,9 @@ defineEmitRanges:
             nregLoad(jit.a, srcM + emitOffset)
             nregStore(jit.a, dstM + emitOffset)
         of opcRStoreG:
-          if frag != nil and cached.arg2[pc].int in hoistedG:
-            let scratchG = hoistedG[cached.arg2[pc].int]
+          let hgNameS = chunk.strings[cached.arg2[pc].int.uint16]
+          if frag != nil and hgNameS in hoistedG:
+            let scratchG = hoistedG[hgNameS]
             flushCache()
             nregLoad(jit.a, cached.regDst(pc) + emitOffset)
             nregStore(jit.a, scratchG)
@@ -2534,7 +2539,7 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
         " pc=", pcI, " convs=", convsI
 
   let (lapSites, lapBackEdges) = computeLapSites(vm, cached, 0, n - 1,
-    inStates, callTps, theProc, initTable[int, int]())
+    inStates, callTps, theProc, chunk, initTable[string, int]())
   let origFrameSize = frameSize
   var allocFrameSize = frameSize
   for pc in 0 ..< n:
@@ -2596,7 +2601,7 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
       nil, initTable[int, int](), inStates,
       callTps, labelFor, allocFrameSize, origFrameSize, 0, "", selfHoles,
       skipReturnAt, 0, n, @[], lapSites, lapBackEdges, boxedFloats,
-      boxSlots, initTable[int, int](), encInStates, headConversions,
+      boxSlots, initTable[string, int](), encInStates, headConversions,
       intConversions)
 
   except FloatRiskBail:
@@ -2893,9 +2898,9 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
   # instead of paying a LoadG/StoreG bridge per lap. Skipped
   # when the body makes a non-inlined call (the callee could
   # observe or mutate the live global table behind the slots).
-  var hoistedG = initTable[int, int]()
-  var hoistedKindOf = initTable[int, SlotKind]()
-  var hoistedTypeOf = initTable[int, int32]()
+  var hoistedG = initTable[string, int]()
+  var hoistedKindOf = initTable[string, SlotKind]()
+  var hoistedTypeOf = initTable[string, int32]()
   var hoistedNames: seq[string] = @[]
   var hoistedKinds: seq[int32] = @[]
   var hoistedSlots: seq[int] = @[]
@@ -2908,24 +2913,35 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
     elif cached.opcodes[pc] == opcRCallI:
       mayHoist = false
   if mayHoist:
+    # Hoisting is keyed by global name, not chunk-local gid, so
+    # globals touched only inside inlined leaf bodies (xrand's
+    # xs in montecarlo) hoist too: scan proven-inlined callees'
+    # bodies one level down (leaf shapes admit no nested native
+    # calls, so one level is exhaustive for inlined code).
+    proc addHoisted(gname: string) =
+      if gname in vm.globals and gname notin hoistedG:
+        hoistedG[gname] = allocFrameSize
+        hoistedNames.add(gname)
+        let gv = vm.globals[gname]
+        let gt = if gv == nil: tyNil.int32 else: gv.typeId.int32
+        hoistedKinds.add(gt)
+        hoistedKindOf[gname] = kindFromTypeId(gt)
+        hoistedTypeOf[gname] = gt
+        hoistedSlots.add(allocFrameSize)
+        inc allocFrameSize
     for pc in frag.topPc .. frag.backPc:
       let oc2 = cached.opcodes[pc]
       if oc2 in {opcRLoadG, opcRStoreG}:
-        let gid = cached.arg2[pc].int
-        if gid notin hoistedG:
-          let gname = chunk.strings[gid.uint16]
-          if gname in vm.globals:
-            hoistedG[gid] = allocFrameSize
-            hoistedNames.add(gname)
-            let gv = vm.globals[gname]
-            hoistedKinds.add(if gv == nil: tyNil.int32
-              else: gv.typeId.int32)
-            hoistedKindOf[gid] = kindFromTypeId(
-              if gv == nil: tyNil.int32 else: gv.typeId.int32)
-            hoistedTypeOf[gid] = if gv == nil: tyNil.int32
-              else: gv.typeId.int32
-            hoistedSlots.add(allocFrameSize)
-            inc allocFrameSize
+        addHoisted(chunk.strings[cached.arg2[pc].int.uint16])
+      elif oc2 == opcRCallD:
+        let tp2 = callTps[pc]
+        if tp2 != nil and tp2.chunk != nil and
+            inlineProvenEligible(vm, tp2, nil):
+          let cc2 = vm.getCachedOps(tp2.chunk)
+          for pc3 in 0 ..< cc2.opcodes.len:
+            if cc2.opcodes[pc3] in {opcRLoadG, opcRStoreG}:
+              addHoisted(tp2.chunk.strings[
+                cc2.arg2[pc3].int.uint16])
 
   # Kind analysis over the range, seeded from sampled kinds at the
   # top and merged around the back-edge to a fixpoint.
@@ -2985,11 +3001,11 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
       if cached.opcodes[pc] == opcRLoadG:
         # Hoisted globals carry their sampled kind into the body
         # so lane selection sees the steady-state types.
-        let gid2 = cached.arg2[pc].int
-        if gid2 in hoistedKindOf:
-          st.setKind(cached.regDst(pc), hoistedKindOf[gid2])
+        let hgName2 = chunk.strings[cached.arg2[pc].int.uint16]
+        if hgName2 in hoistedKindOf:
+          st.setKind(cached.regDst(pc), hoistedKindOf[hgName2])
           outEnc.setEncoded(cached.regDst(pc),
-            encodedFromHoistedKind(hoistedTypeOf[gid2], boxedFloats))
+            encodedFromHoistedKind(hoistedTypeOf[hgName2], boxedFloats))
       for succ in fragSuccessors(pc):
         if inStates[succ].len == 0:
           inStates[succ] = st
@@ -3074,7 +3090,7 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
           return nil
 
   let (fragLapSites, fragLapBacks) = computeLapSites(vm, cached,
-    frag.topPc, frag.backPc, inStates, callTps, nil, hoistedG)
+    frag.topPc, frag.backPc, inStates, callTps, nil, chunk, hoistedG)
   var jit = initRegJit()
   try:
     var labelFor = initTable[int, int]()
