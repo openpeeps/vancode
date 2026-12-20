@@ -365,6 +365,113 @@ proc nregFloatBin*(a: var Assembler, op: int32, dst, sa, sb: int,
         str x9, [x19, dDst]
       a.localLabel(doneLbl)
 
+proc nregBridge3s*(a: var Assembler, fn: pointer, sa, sb, sc: int,
+    kinds: int32) =
+  ## rax/x0 = fn([sa], [sb], [sc], kinds).
+  let dA = sa * 8
+  let dB = sb * 8
+  let dC = sc * 8
+  let fnAddr = cast[int64](fn)
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        mov rcx, [rbx + dA]
+        mov rdx, [rbx + dB]
+        mov r8, [rbx + dC]
+        mov r9d, kinds
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+    else:
+      dynasm a:
+        arch x64
+        mov rdi, [rbx + dA]
+        mov rsi, [rbx + dB]
+        mov rdx, [rbx + dC]
+        mov ecx, kinds
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      ldr x0, [x19, dA]
+      ldr x1, [x19, dB]
+      ldr x2, [x19, dC]
+      mov x3, kinds
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+
+proc nregBridge2i2*(a: var Assembler, fn: pointer, sa, sb: int,
+    imm1, imm2: int32) =
+  ## rax/x0 = fn([sa], [sb], imm1, imm2).
+  let dA = sa * 8
+  let dB = sb * 8
+  let fnAddr = cast[int64](fn)
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        mov rcx, [rbx + dA]
+        mov rdx, [rbx + dB]
+        mov r8d, imm1
+        mov r9d, imm2
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+    else:
+      dynasm a:
+        arch x64
+        mov rdi, [rbx + dA]
+        mov rsi, [rbx + dB]
+        mov edx, imm1
+        mov ecx, imm2
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      ldr x0, [x19, dA]
+      ldr x1, [x19, dB]
+      mov x2, imm1
+      mov x3, imm2
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+
 proc nregNegF*(a: var Assembler, dst, src: int, isFloat: bool) =
   ## dst = -src on a proven-raw numeric slot: float bits flip the
   ## sign bit; int slots convert first, then flip.

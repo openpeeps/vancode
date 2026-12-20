@@ -1318,45 +1318,42 @@ defineEmitRanges:
           guardFloat(pc, cached.regA(pc))
           guardFloat(pc, cached.regB(pc))
           flushCache()
-          pushReg(cached.regA(pc))
-          pushReg(cached.regB(pc))
-          npushI(jit.a, (kindOf(pc, cached.regA(pc)).kindToTypeId or
-            (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8)).int)
-          nbridge3(jit.a, cast[pointer](jitEqStrSlow))
-          refillCache(cached.regDst(pc))
+          nregBridge2(jit.a, cast[pointer](jitEqStrSlow),
+            cached.regA(pc) + emitOffset, cached.regB(pc) + emitOffset,
+            kindOf(pc, cached.regA(pc)).kindToTypeId or
+            (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8))
+          nregStore(jit.a, cached.regDst(pc) + emitOffset)
         of opcRConcatStr:
           guardFloat(pc, cached.regA(pc))
           guardFloat(pc, cached.regB(pc))
           flushCache()
-          pushReg(cached.regA(pc))
-          pushReg(cached.regB(pc))
-          npushI(jit.a, (kindOf(pc, cached.regA(pc)).kindToTypeId or
-            (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8)).int)
-          nbridge3(jit.a, cast[pointer](jitConcatStrSlow))
-          refillCache(cached.regDst(pc))
+          nregBridge2(jit.a, cast[pointer](jitConcatStrSlow),
+            cached.regA(pc) + emitOffset, cached.regB(pc) + emitOffset,
+            kindOf(pc, cached.regA(pc)).kindToTypeId or
+            (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8))
+          nregStore(jit.a, cached.regDst(pc) + emitOffset)
         of opcRGetJ:
           guardFloat(pc, cached.regA(pc))
           guardFloat(pc, cached.arg2[pc].int)
           flushCache()
-          pushReg(cached.regA(pc))
-          pushReg(cached.arg2[pc].int)
-          npushI(jit.a, (kindOf(pc, cached.regA(pc)).kindToTypeId or
-            (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8)).int)
-          nbridge3(jit.a, cast[pointer](jitGetJsonSlow))
-          refillCache(cached.regDst(pc))
+          nregBridge2(jit.a, cast[pointer](jitGetJsonSlow),
+            cached.regA(pc) + emitOffset,
+            cached.arg2[pc].int + emitOffset,
+            kindOf(pc, cached.regA(pc)).kindToTypeId or
+            (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8))
+          nregStore(jit.a, cached.regDst(pc) + emitOffset)
         of opcRSetJ:
           guardFloat(pc, cached.regDst(pc))
           guardFloat(pc, cached.regA(pc))
           guardFloat(pc, cached.arg2[pc].int)
           flushCache()
-          pushReg(cached.regDst(pc))
-          pushReg(cached.regA(pc))
-          pushReg(cached.arg2[pc].int)
-          npushI(jit.a, (kindOf(pc, cached.regDst(pc)).kindToTypeId or
+          nregBridge3s(jit.a, cast[pointer](jitSetJsonSlow),
+            cached.regDst(pc) + emitOffset,
+            cached.regA(pc) + emitOffset,
+            cached.arg2[pc].int + emitOffset,
+            kindOf(pc, cached.regDst(pc)).kindToTypeId or
             (kindOf(pc, cached.regA(pc)).kindToTypeId shl 8) or
-            (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 16)).int)
-          nbridge4(jit.a, cast[pointer](jitSetJsonSlow))
-          ndiscard(jit.a, 1)
+            (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 16))
         of opcRGetF:
           guardFloat(pc, cached.regA(pc))
           flushCache()
@@ -1542,8 +1539,13 @@ defineEmitRanges:
           else:
             guardFloat(pc, aRegD)
             if dynIsBin: guardFloat(pc, bRegD)
-            stageStack()
-            nDynOp(jit.a, jitDynOpSlow, dynOpId, kindsPacked, pc)
+            flushCache()
+            nregBridge2i2(jit.a, cast[pointer](jitDynOpSlow),
+              aRegD + emitOffset,
+              (if dynIsBin: bRegD else: aRegD) + emitOffset,
+              kindsPacked, dynOpId)
+            nregStore(jit.a, cached.regDst(pc) + emitOffset)
+            slotDone = true
           if slotDone:
             if shouldBox(cached.regDst(pc)) and dynOpId in
                 {dopSub.int32, dopMul.int32,
@@ -1560,18 +1562,19 @@ defineEmitRanges:
             refillCache(cached.regDst(pc))
         of opcRPatOp:
           flushCache()
-          pushReg(cached.regA(pc))
           var kb2 = skInt
           let bPat = cached.regB(pc)
           guardFloat(pc, cached.regA(pc))
+          var sbPat = cached.regA(pc)
           if bPat != 0xFFFF:
             guardFloat(pc, bPat)
             kb2 = kindOf(pc, bPat)
-            pushReg(bPat)
-          nPatOp(jit.a, jitPatOpSlow, cached.arg2[pc].int32,
-                 kindOf(pc, cached.regA(pc)).kindToTypeId or
-                 (kb2.kindToTypeId shl 8), pc)
-          refillCache(cached.regDst(pc))
+            sbPat = bPat
+          nregBridge2i2(jit.a, cast[pointer](jitPatOpSlow),
+            cached.regA(pc) + emitOffset, sbPat + emitOffset,
+            kindOf(pc, cached.regA(pc)).kindToTypeId or
+            (kb2.kindToTypeId shl 8), cached.arg2[pc].int32)
+          nregStore(jit.a, cached.regDst(pc) + emitOffset)
         of opcRConstrArray:
           flushCache()
           let cntA = cached.arg2[pc].int
