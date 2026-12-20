@@ -270,6 +270,14 @@ proc nregFloatBin*(a: var Assembler, op: int32, dst, sa, sb: int,
         dynasm a:
           arch x64
           sete al
+      elif op == 9:
+        dynasm a:
+          arch x64
+          setbe al
+      elif op == 10:
+        dynasm a:
+          arch x64
+          setae al
       else:
         dynasm a:
           arch x64
@@ -355,6 +363,14 @@ proc nregFloatBin*(a: var Assembler, op: int32, dst, sa, sb: int,
         dynasm a:
           arch aarch64
           cset x9, eq
+      elif op == 9:
+        dynasm a:
+          arch aarch64
+          cset x9, le
+      elif op == 10:
+        dynasm a:
+          arch aarch64
+          cset x9, ge
       else:
         dynasm a:
           arch aarch64
@@ -1622,6 +1638,24 @@ proc nregFloatLaneGuarded*(a: var Assembler, slowFn: pointer,
         movzx eax, al
         mov [rbx + dDst], rax
         jmp fwd(doneLbl)
+    of 9:
+      dynasm a:
+        arch x64
+        ucomisd xmm0, xmm1
+        jp fwd(slowLbl)
+        setbe al
+        movzx eax, al
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+    of 10:
+      dynasm a:
+        arch x64
+        ucomisd xmm0, xmm1
+        jp fwd(slowLbl)
+        setae al
+        movzx eax, al
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
     else:
       dynasm a:
         arch x64
@@ -1835,6 +1869,22 @@ proc nregFloatLaneGuarded*(a: var Assembler, slowFn: pointer,
         fcmp d0, d1
         b.vs fwd(slowLbl)
         cset x9, lt
+        str x9, [x19, dDst]
+        b fwd(doneLbl)
+    of 9:
+      dynasm a:
+        arch aarch64
+        fcmp d0, d1
+        b.vs fwd(slowLbl)
+        cset x9, le
+        str x9, [x19, dDst]
+        b fwd(doneLbl)
+    of 10:
+      dynasm a:
+        arch aarch64
+        fcmp d0, d1
+        b.vs fwd(slowLbl)
+        cset x9, ge
         str x9, [x19, dDst]
         b fwd(doneLbl)
     else:
@@ -2745,7 +2795,7 @@ proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
     nregStore(a, dst)
 
 proc nregSetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
-    dst, sRecv, sKey, sVal: int, pc: int) =
+    dst, sRecv, sKey, sVal: int, pc: int, boxFn: pointer) =
   ## [sRecv][sKey] = sVal, dst = stored value slot: slot-direct
   ## port of `nsetDyn` fast paths (compiler-proven int values and
   ## runtime-resolved int values into in-bounds plain arrays);
@@ -2755,6 +2805,11 @@ proc nregSetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
   let doneLbl = "rdD" & $pc & "s"
   let valRawLbl = "rdV" & $pc & "r"
   let valOkLbl = "rdV" & $pc & "o"
+  let keyFloatLbl = "rdK" & $pc & "f"
+  let keyBitsLbl = "rdK" & $pc & "b"
+  let keyConvLbl = "rdK" & $pc & "c"
+  let keyRawLbl = "rdK" & $pc & "r"
+  let keyFailLbl = "rdK" & $pc & "x"
   let valKind = ((kinds shr 16) and 0xFF).int32
   let ringBase = jitRingBase()
   let epochBase = jitRingEpochBase()
@@ -2772,7 +2827,47 @@ proc nregSetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
         mov rax, r12
         `shr` rax, 32
         test eax, eax
-        jnz fwd(slowLbl)
+        jz fwd(keyRawLbl)
+        mov ecx, r12d
+        `and` ecx, jitRingMask
+        `shl` rcx, 3
+        movabs r8, ringBase
+        add r8, rcx
+        mov r9, [r8]
+        `shr` rcx, 1
+        movabs r8, epochBase
+        add r8, rcx
+        cmp [r8], eax
+        jne fwd(keyBitsLbl)
+        test r9, r9
+        jz fwd(keyFailLbl)
+        mov rax, [r9]
+        cmp rax, tyFloat
+        jne fwd(keyFailLbl)
+        movsd xmm0, [r9 + offValObj]
+        jmp fwd(keyConvLbl)
+      a.localLabel(keyBitsLbl)
+      dynasm a:
+        arch x64
+        mov ecx, eax
+        `shr` ecx, 20
+        `and` ecx, 0x7ff
+        jz fwd(keyFailLbl)
+        cmp eax, -1
+        je fwd(keyFailLbl)
+        movq xmm0, r12
+      a.localLabel(keyConvLbl)
+      dynasm a:
+        arch x64
+        cvttsd2si r12, xmm0
+        cvtsi2sd xmm1, r12
+        ucomisd xmm0, xmm1
+        jp fwd(keyFailLbl)
+        jne fwd(keyFailLbl)
+        mov [rbx + dKey], r12
+      a.localLabel(keyRawLbl)
+      dynasm a:
+        arch x64
         mov rax, rsi
         `shr` rax, 32
         test eax, eax
@@ -2813,6 +2908,8 @@ proc nregSetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
         mov [r10 + offVsInt], r11
         mov [rbx + dDst], r11
         jmp fwd(doneLbl)
+      a.localLabel(keyFailLbl)
+      nregCallSlotImm(a, boxFn, sKey, tyFloat.int32)
       a.localLabel(slowLbl)
       nregBridge3s(a, slowFn, sRecv, sKey, sVal, kinds)
       nregStore(a, dst)
@@ -2855,7 +2952,47 @@ proc nregSetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
         mov rax, r12
         `shr` rax, 32
         test eax, eax
-        jnz fwd(slowLbl)
+        jz fwd(keyRawLbl)
+        mov ecx, r12d
+        `and` ecx, jitRingMask
+        `shl` rcx, 3
+        movabs r8, ringBase
+        add r8, rcx
+        mov r9, [r8]
+        `shr` rcx, 1
+        movabs r8, epochBase
+        add r8, rcx
+        cmp [r8], eax
+        jne fwd(keyBitsLbl)
+        test r9, r9
+        jz fwd(keyFailLbl)
+        mov rax, [r9]
+        cmp rax, tyFloat
+        jne fwd(keyFailLbl)
+        movsd xmm0, [r9 + offValObj]
+        jmp fwd(keyConvLbl)
+      a.localLabel(keyBitsLbl)
+      dynasm a:
+        arch x64
+        mov ecx, eax
+        `shr` ecx, 20
+        `and` ecx, 0x7ff
+        jz fwd(keyFailLbl)
+        cmp eax, -1
+        je fwd(keyFailLbl)
+        movq xmm0, r12
+      a.localLabel(keyConvLbl)
+      dynasm a:
+        arch x64
+        cvttsd2si r12, xmm0
+        cvtsi2sd xmm1, r12
+        ucomisd xmm0, xmm1
+        jp fwd(keyFailLbl)
+        jne fwd(keyFailLbl)
+        mov [rbx + dKey], r12
+      a.localLabel(keyRawLbl)
+      dynasm a:
+        arch x64
         mov rax, rsi
         `shr` rax, 32
         test eax, eax
@@ -2896,6 +3033,8 @@ proc nregSetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
         mov [r10 + offVsInt], rdx
         mov [rbx + dDst], r11
         jmp fwd(doneLbl)
+      a.localLabel(keyFailLbl)
+      nregCallSlotImm(a, boxFn, sKey, tyFloat.int32)
       a.localLabel(slowLbl)
       nregBridge3s(a, slowFn, sRecv, sKey, sVal, kinds)
       nregStore(a, dst)

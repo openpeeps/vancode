@@ -1363,7 +1363,13 @@ defineEmitRanges:
                   cast[pointer](jitBoxByteStr))
         of opcRSetDyn:
           guardFloat(pc, cached.regA(pc))
-          guardFloat(pc, cached.regB(pc))
+          when defined(amd64):
+            # nregSetDyn resolves float keys inline and boxes the
+            # key slot on conversion failure, so the slow bridge
+            # never decodes raw float bits under a tyAny tag here.
+            discard
+          else:
+            guardFloat(pc, cached.regB(pc))
           guardFloat(pc, cached.arg2[pc].int)
           flushCache()
           nregSetDyn(jit.a, cast[pointer](jitSetDynSlow),
@@ -1373,7 +1379,8 @@ defineEmitRanges:
                   cached.regDst(pc) + emitOffset,
                   cached.regA(pc) + emitOffset,
                   cached.regB(pc) + emitOffset,
-                  cached.arg2[pc].int + emitOffset, pc)
+                  cached.arg2[pc].int + emitOffset, pc,
+                  cast[pointer](jitBoxSlot))
         of opcRDynOp:
           let dynOpId = cached.arg2[pc].int32
           let dynIsBin = dynOpId < dopNeg.int32
@@ -1453,7 +1460,8 @@ defineEmitRanges:
                 kindsPacked, cached.regDst(pc) + emitOffset,
                 aRegD + emitOffset, bRegD + emitOffset, pc, laneTag)
           elif dynOpId in {dopSub.int32, dopMul.int32, dopDiv.int32,
-              dopLt.int32, dopGt.int32, dopMod.int32}:
+              dopLt.int32, dopGt.int32, dopMod.int32, dopLe.int32,
+              dopGe.int32}:
             # Float lane: slot-direct forms from the encoded masks.
             let laneOp = case DynOpId(dynOpId)
               of dopSub: 0'i32
@@ -1461,6 +1469,8 @@ defineEmitRanges:
               of dopDiv: 2'i32
               of dopLt: 3'i32
               of dopMod: 8'i32
+              of dopLe: 9'i32
+              of dopGe: 10'i32
               else: 4'i32
             let laneFn = case DynOpId(dynOpId)
               of dopSub: cast[pointer](jitDynOpSub)
@@ -1468,6 +1478,8 @@ defineEmitRanges:
               of dopDiv: cast[pointer](jitDynOpDiv)
               of dopLt: cast[pointer](jitDynOpLt)
               of dopMod: cast[pointer](jitDynOpMod)
+              of dopLe: cast[pointer](jitDynOpLe)
+              of dopGe: cast[pointer](jitDynOpGe)
               else: cast[pointer](jitDynOpGt)
             if directD:
               flushCache()
