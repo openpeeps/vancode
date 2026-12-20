@@ -1150,6 +1150,17 @@ defineEmitRanges:
           let ka = kindOf(pc, aRegD)
           let kindsPacked = ka.kindToTypeId or (kb.kindToTypeId shl 8)
           if dynIsBin and dynOpId == dopAdd.int32 and
+             ((ka == skRef and kb == skInt) or
+              (kb == skRef and ka == skInt)):
+            # Int-lane-first add: the ref side is tagged, so the
+            # lane's runtime resolve (tagged tyInt computes, other
+            # tagged values fall back with tyAny packing) is exact.
+            # Loop-carried accumulators through inlined calls stay
+            # skRef in the kind analysis; without this they pay the
+            # string-add bridge per iteration.
+            emitDynOpIntLane(jit.a, dynOpId,
+              cast[pointer](jitDynOpSlow), kindsPacked, pc, laneTag)
+          elif dynIsBin and dynOpId == dopAdd.int32 and
              (ka == skRef or kb == skRef):
             # String-add lane (mirrors the stack frontend).
             nfloatBinop(jit.a, cast[pointer](jitDynStrAdd), kindsPacked)
