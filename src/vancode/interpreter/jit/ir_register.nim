@@ -1,0 +1,359 @@
+# VanCode - A fast, extensible bytecode generator and VM for building
+# Domain-Specific Languages (DSLs), or general-purpose programming language
+#
+# Powered by Nim.
+#
+# (c) 2025 George Lemon | MIT License
+#          Made by Humans from OpenPeeps
+#          https://github.com/openpeeps/vancode
+
+## IR recording layer for the register JIT (IR-1a: recording seam only).
+##
+## The recorder walks register bytecode (`CachedOps`) over a pc range
+## once and produces a flat instruction list. Semantics live on the
+## instructions themselves: original pc, opcode, def/use value ids,
+## control successors, effect class, raw arguments. Analysis facts
+## (kinds, encoded masks, pins, hoisted globals) are NOT part of the
+## instruction meaning; later milestones carry them in side tables
+## keyed by instruction id so passes can invalidate and recompute them.
+##
+## Value model: every def creates a fresh value id; reads reference
+## the reaching def id (slot-versioned during the linear recording
+## walk, entry values for reads with no earlier def in pc order).
+## Value ids are independent of frame slots; `slot` on a value is
+## only the migration mapping used by the first lowering.
+##
+## This module deliberately does not lower anything yet. `verifyIr`
+## checks structural validity (targets, reaching defs, effect
+## consistency) so later passes can trust the recorded form.
+
+import std/[tables, sets, sequtils]
+import ../[chunk, value, vm]
+
+type
+  IrEffect* = enum
+    iePure     ## no side effect, no trap: freely foldable/deletable
+    ieTrap     ## may trap (div/mod by zero class): never speculated
+    ieRead     ## reads memory/globals (may trap on bad shapes)
+    ieWrite    ## writes memory/globals
+    ieCall     ## host/native call: may mutate anything reachable
+    ieControl  ## jumps, returns, halts, try edges
+    ieUnknown  ## unclassified: treated as all of the above
+
+  IrValue* = object
+    defPc*: int    ## original pc of the def, -1 for entry/live-in values
+    slot*: int     ## home frame slot (migration mapping), -1 if none
+
+  IrInstr* = object
+    pc*: int
+    op*: Opcode
+    defSlots*: seq[int]  ## frame slots defined (usually 0 or 1)
+    defVals*: seq[int]   ## value ids defined, parallel to defSlots
+    srcSlots*: seq[int]  ## frame slots read, parallel to srcVals
+    srcVals*: seq[int]   ## reaching value ids read (-1 when outside frame)
+    succs*: seq[int]     ## successor original pcs (fallthrough + targets)
+    effect*: IrEffect
+    arg2*: int64         ## raw operand fields, copied for lowering parity
+    arg3*: int64
+
+  IrModule* = object
+    instrs*: seq[IrInstr]      ## in pc order over [loPc, hiPc)
+    values*: seq[IrValue]      ## indexed by value id
+    entryVals*: seq[int]       ## per-slot entry value id, -1 when none
+    frameSize*: int
+    loPc*: int
+    hiPc*: int
+
+proc fragUsesDefs*(oc: Opcode, cached: CachedOps, pc: int):
+    tuple[uses: seq[int], defs: seq[int]] =
+  ## Register use/def sets for liveness (see `fragLiveIn` in
+  ## compiler_register). Moved here so the IR recorder and the
+  ## existing analyses share one definition.
+  template both(u: int, d: int) =
+    if u >= 0 and u < 0xFFFF: result.uses.add(u)
+    if d >= 0 and d < 0xFFFF: result.defs.add(d)
+  template useOnly(u: int) =
+    if u >= 0 and u < 0xFFFF: result.uses.add(u)
+  template defOnly(d: int) =
+    if d >= 0 and d < 0xFFFF: result.defs.add(d)
+  case oc
+  of opcRLoadTrue, opcRLoadFalse, opcRLoadNil, opcRLoadJNil,
+     opcRLoadPointer, opcRLoadProc, opcRLoadI, opcRLoadF, opcRLoadS,
+     opcRLoadG, opcRCatchValue, opcRCreateCoro:
+    defOnly(cached.regDst(pc))
+  of opcRMove:
+    both(cached.regA(pc), cached.regDst(pc))
+  of opcRStoreG, opcRThrow, opcRCoroYield:
+    useOnly(cached.regDst(pc))
+  of opcRInc, opcRDec:
+    both(cached.regDst(pc), cached.regDst(pc))
+  of opcRAddI, opcRSubI, opcRMultI, opcRDivI, opcRModI,
+     opcRAddF, opcRSubF, opcRMultF, opcRDivF,
+     opcREqB, opcREqI, opcRLessI, opcRGreaterI,
+     opcREqF, opcRLessF, opcRGreaterF, opcREqS, opcRConcatStr:
+    both(cached.regA(pc), cached.regDst(pc))
+    useOnly(cached.regB(pc))
+  of opcRNegI, opcRNegF, opcRInvB:
+    both(cached.regA(pc), cached.regDst(pc))
+  of opcRGetF:
+    both(cached.regA(pc), cached.regDst(pc))
+  of opcRSetF:
+    useOnly(cached.regDst(pc))
+    useOnly(cached.regA(pc))
+  of opcRGetI, opcRGetJ, opcRGetDyn:
+    both(cached.regA(pc), cached.regDst(pc))
+    useOnly(cached.arg2[pc].int)
+  of opcRSetI, opcRSetJ:
+    useOnly(cached.regDst(pc))
+    useOnly(cached.regA(pc))
+    useOnly(cached.arg2[pc].int)
+  of opcRSetDyn:
+    both(cached.regA(pc), cached.regDst(pc))
+    useOnly(cached.regB(pc))
+    useOnly(cached.arg2[pc].int)
+  of opcRDynOp, opcRPatOp:
+    both(cached.regA(pc), cached.regDst(pc))
+    useOnly(cached.regB(pc))
+  of opcRConstrArray, opcRConstrObj:
+    defOnly(cached.regDst(pc))
+    for i in 0 ..< cached.arg2[pc].int:
+      useOnly(cached.regA(pc) + i)
+  of opcRJumpIfTrue, opcRJumpIfFalse:
+    useOnly(cached.regDst(pc))
+  of opcRCallD:
+    defOnly(cached.regDst(pc))
+    let argBase = cached.regA(pc)
+    for i in 0 ..< (cached.arg3[pc] and 0xFF).int:
+      useOnly(argBase + i)
+  of opcRCallI:
+    defOnly(cached.regDst(pc))
+    useOnly(cached.regA(pc))
+    for i in 0 ..< cached.arg3[pc].int:
+      useOnly(cached.arg2[pc].int + i)
+  of opcRReturnVal:
+    useOnly(cached.regDst(pc))
+  of opcRHalt:
+    useOnly(cached.regDst(pc))
+  of opcRCoroResume:
+    defOnly(cached.regDst(pc))
+    useOnly(cached.regA(pc))
+    for i in 0 ..< cached.arg3[pc].int:
+      useOnly(cached.arg2[pc].int + i)
+  else:
+    discard
+
+proc irEffectOf*(oc: Opcode): IrEffect =
+  ## Conservative effect class per opcode. `iePure` requires no side
+  ## effect and no trap under interpreter semantics; floating-point
+  ## division follows IEEE (inf/NaN results), never a trap. Anything
+  ## not proven pure here must be treated as effectful by passes.
+  case oc
+  of opcRNoop, opcRMove,
+     opcRLoadTrue, opcRLoadFalse, opcRLoadI, opcRLoadF, opcRLoadS,
+     opcRAddI, opcRSubI, opcRMultI,
+     opcRAddF, opcRSubF, opcRMultF, opcRDivF,
+     opcRNegI, opcRNegF, opcRInvB, opcRInc, opcRDec,
+     opcREqB, opcREqI, opcRLessI, opcRGreaterI,
+     opcREqF, opcRLessF, opcRGreaterF, opcREqS:
+    iePure
+  of opcRDivI, opcRModI:
+    ieTrap
+  of opcRLoadNil, opcRLoadJNil, opcRLoadPointer, opcRLoadProc,
+     opcRLoadG, opcRCatchValue, opcRGetF, opcRGetI, opcRGetJ, opcRGetDyn:
+    ieRead
+  of opcRStoreG, opcRSetF, opcRSetI, opcRSetJ, opcRSetDyn:
+    ieWrite
+  of opcRCallD, opcRCallI, opcRCoroYield, opcRCoroResume, opcRCreateCoro:
+    ieCall
+  of opcRJump, opcRJumpBack, opcRJumpIfTrue, opcRJumpIfFalse,
+     opcRReturnVal, opcRReturnVoid, opcRHalt,
+     opcRTryBegin, opcRTryEnd, opcRThrow:
+    ieControl
+  else:
+    ieUnknown
+
+proc recordIr*(cached: CachedOps, loPc, hiPc, frameSize: int): IrModule =
+  ## Record [loPc, hiPc) of `cached` into IR.
+  ##
+  ## Phase 1 computes reaching definitions per (pc, slot) over the
+  ## recorded graph (entry sentinel -2 for range-entry values).
+  ## Phase 2 assigns value ids: one per (slot, defpc), one entry
+  ## value per slot, and one merge (phi) value per (slot, pc) whose
+  ## reaching set at a use is not a singleton. Instructions store
+  ## reaching value ids for reads, so def/use chains are correct at
+  ## joins and back-edges independent of the linear pc walk.
+  ## Successors are raw original pcs (range-exit edges included).
+  let n = hiPc - loPc
+  var irm = IrModule(frameSize: frameSize, loPc: loPc, hiPc: hiPc,
+    entryVals: newSeqWith(frameSize, -1))
+  if n <= 0:
+    return irm
+  var succsTab = newSeq[seq[int]](n)
+  var predsTab = newSeq[seq[int]](n)
+  for pc in loPc ..< hiPc:
+    let oc = cached.opcodes[pc]
+    let i = pc - loPc
+    case oc
+    of opcRJump, opcRJumpBack:
+      succsTab[i].add(cached.jumpTargets[pc])
+    of opcRReturnVal, opcRReturnVoid, opcRHalt:
+      discard
+    of opcRJumpIfTrue, opcRJumpIfFalse:
+      succsTab[i].add(cached.jumpTargets[pc])
+      if pc + 1 < hiPc:
+        succsTab[i].add(pc + 1)
+    else:
+      if pc + 1 < hiPc:
+        succsTab[i].add(pc + 1)
+    for s in succsTab[i]:
+      if s >= loPc and s < hiPc:
+        predsTab[s - loPc].add(i)
+  var reachIn = newSeq[seq[HashSet[int]]](n)
+  var reachOut = newSeq[seq[HashSet[int]]](n)
+  for i in 0 ..< n:
+    reachIn[i] = newSeq[HashSet[int]](frameSize)
+    reachOut[i] = newSeq[HashSet[int]](frameSize)
+  for slot in 0 ..< frameSize:
+    reachIn[0][slot].incl(-2)
+  var changed = true
+  var rounds = 0
+  while changed and rounds < 1000:
+    changed = false
+    inc rounds
+    for i in 0 ..< n:
+      let pc = loPc + i
+      if i > 0:
+        for slot in 0 ..< frameSize:
+          var newIn: HashSet[int]
+          for p in predsTab[i]:
+            newIn = newIn.union(reachOut[p][slot])
+          if newIn != reachIn[i][slot]:
+            reachIn[i][slot] = newIn
+            changed = true
+      reachOut[i] = reachIn[i]
+      let (_, defs) = fragUsesDefs(cached.opcodes[pc], cached, pc)
+      for d in defs:
+        if d >= 0 and d < frameSize:
+          reachOut[i][d] = initHashSet[int]()
+          reachOut[i][d].incl(pc)
+  var byDef = initTable[tuple[slot, defPc: int], int]()
+  var byEntry = initTable[int, int]()
+  var byMerge = initTable[tuple[slot, pc: int], int]()
+  proc valueForDef(slot, defPc: int): int =
+    if defPc < 0:
+      if slot in byEntry:
+        return byEntry[slot]
+      let id = irm.values.len
+      irm.values.add(IrValue(defPc: -1, slot: slot))
+      byEntry[slot] = id
+      irm.entryVals[slot] = id
+      return id
+    let key = (slot, defPc)
+    if key in byDef:
+      return byDef[key]
+    let id = irm.values.len
+    irm.values.add(IrValue(defPc: defPc, slot: slot))
+    byDef[key] = id
+    id
+  proc valueForMerge(slot, pc: int): int =
+    let key = (slot, pc)
+    if key in byMerge:
+      return byMerge[key]
+    let id = irm.values.len
+    irm.values.add(IrValue(defPc: pc, slot: slot))
+    byMerge[key] = id
+    id
+  for pc in loPc ..< hiPc:
+    let i = pc - loPc
+    let oc = cached.opcodes[pc]
+    let (uses, defs) = fragUsesDefs(oc, cached, pc)
+    var ins = IrInstr(pc: pc, op: oc, effect: irEffectOf(oc),
+      arg2: cached.arg2[pc], arg3: cached.arg3[pc], succs: succsTab[i])
+    for u in uses:
+      ins.srcSlots.add(u)
+      if u < 0 or u >= frameSize:
+        ins.srcVals.add(-1)
+      else:
+        let reach = reachIn[i][u]
+        if reach.len == 1:
+          for d in reach:
+            ins.srcVals.add(valueForDef(u, d))
+            break
+        else:
+          ins.srcVals.add(valueForMerge(u, pc))
+    for d in defs:
+      ins.defSlots.add(d)
+      if d >= 0 and d < frameSize:
+        ins.defVals.add(valueForDef(d, pc))
+      else:
+        ins.defVals.add(-1)
+    irm.instrs.add(ins)
+  result = irm
+
+proc verifyIr*(m: IrModule): seq[string] =
+  ## Structural verification of a recorded module. Returns human
+  ## readable errors (empty = valid). Checks: contiguous pc coverage,
+  ## successor targets, def/use consistency, reaching defs for every
+  ## src value, and effect-class consistency with `irEffectOf`.
+  let n = m.hiPc - m.loPc
+  if m.instrs.len != n:
+    result.add("instr count " & $m.instrs.len & " != range " & $n)
+    return
+  var idxOf = newSeqWith(n, -1)
+  for i, ins in m.instrs:
+    if ins.pc != m.loPc + i:
+      result.add("instr " & $i & " pc=" & $ins.pc & " expected " & $(m.loPc + i))
+    else:
+      idxOf[i] = i
+  for i, ins in m.instrs:
+    discard i
+    if ins.effect != irEffectOf(ins.op):
+      result.add("pc=" & $ins.pc & " effect mismatch")
+    for j, d in ins.defSlots:
+      let v = ins.defVals[j]
+      if v >= 0:
+        if v >= m.values.len:
+          result.add("pc=" & $ins.pc & " def value " & $v & " out of range")
+        elif m.values[v].defPc != ins.pc or m.values[v].slot != d:
+          result.add("pc=" & $ins.pc & " def value " & $v & " metadata mismatch")
+    for s in ins.succs:
+      if s >= m.loPc and s < m.hiPc and idxOf[s - m.loPc] < 0:
+        result.add("pc=" & $ins.pc & " successor " & $s & " not recorded")
+  # Reaching-defs fixpoint over the recorded graph. Entry values are
+  # available at the range head; out-of-range successors are exits.
+  var avail = newSeq[HashSet[int]](n)
+  for v in m.entryVals:
+    if v >= 0:
+      avail[0].incl(v)
+  # Merge (phi) values are owned by no instruction def: seed them at
+  # their pc so uses at joins and loop heads resolve.
+  var isDef = newSeq[bool](m.values.len)
+  for ins in m.instrs:
+    for v in ins.defVals:
+      if v >= 0 and v < isDef.len:
+        isDef[v] = true
+  for vid, val in m.values:
+    if not isDef[vid] and val.defPc >= m.loPc and val.defPc < m.hiPc:
+      avail[val.defPc - m.loPc].incl(vid)
+  var changed = true
+  var rounds = 0
+  while changed and rounds < 1000:
+    changed = false
+    inc rounds
+    for i, ins in m.instrs:
+      var outSet = avail[i]
+      for v in ins.defVals:
+        if v >= 0:
+          outSet.incl(v)
+      for s in ins.succs:
+        if s >= m.loPc and s < m.hiPc:
+          let j = s - m.loPc
+          for v in outSet:
+            if v notin avail[j]:
+              avail[j].incl(v)
+              changed = true
+  for i, ins in m.instrs:
+    for j, v in ins.srcVals:
+      if v >= 0 and v notin avail[i]:
+        result.add("pc=" & $ins.pc & " use of value " & $v &
+          " (slot=" & $ins.srcSlots[j] & ") has no reaching def")

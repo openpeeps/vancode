@@ -1,0 +1,152 @@
+# IR recording seam tests (IR-1a): `jit/ir_register.nim` records
+# register bytecode into IR and verifies structural validity
+# (targets, reaching defs, effect classes). No lowering yet.
+#
+# Run: clue build tests/test_ir_register.nim -d:features.vancode.registerVm
+
+import unittest
+import std/[options, tables]
+import ../src/vancode/interpreter/[ast, codegen, chunk, value, vm, sym]
+import ../src/vancode/interpreter/stdlib/syslib
+import ../src/vancode/interpreter/stdlib/utils
+import ../src/vancode/interpreter/jit/jit
+import ../src/vancode/interpreter/jit/compiler
+import ../src/vancode/interpreter/jit/ir_register
+
+when not defined(features.vancode.registerVm):
+  suite "ir register":
+    test "skipped in stack builds":
+      skip()
+else:
+  proc newEnv(file = "irreg"): tuple[script: Script, module: Module,
+      chunk: Chunk, gen: CodeGen] =
+    let c = newChunk(file)
+    let s = newScript(c)
+    let m = newModule(file, some(file))
+    m.initSystemTypes()
+    s.initSystemOps(m)
+    let g = initCompiler(s, m, c, nil, nil)
+    (s, m, c, g)
+
+  proc mkVar(name: string, typ: string, val: Node): Node =
+    let ty = if typ.len == 0: newEmpty() else: newIdent(typ)
+    newTree(nkVar, newTree(nkBlock, newIdentDefs([newIdent(name)], ty, val)))
+
+  proc mkFormal(ret: string,
+      params: openArray[tuple[name, typ: string]]): Node =
+    let r = if ret.len == 0: newEmpty() else: newIdent(ret)
+    result = newTree(nkFormalParams, r)
+    for (n, t) in params:
+      result.add(newIdentDefs([newIdent(n)], newIdent(t), newEmpty()))
+
+  proc mkProcNode(name, ret: string, formal: Node, body: Node): Node =
+    newTree(nkProc, newIdent(name), newEmpty(), formal, body)
+
+  proc genAll(e: auto, nodes: seq[Node]): tuple[script: Script, chunk: Chunk] =
+    let ast = Ast(sourcePath: "irreg", nodes: nodes)
+    e.gen.genScript(ast, none(string))
+    (e.script, e.chunk)
+
+  proc capCall(name: string, arg: Node): Node =
+    newTree(nkCall, newIdent(name), arg)
+
+  proc sumToProg(): seq[Node] =
+    let formal = mkFormal("int", [("n", "int")])
+    let body = newTree(nkBlock,
+      mkVar("s", "int", newIntLit(0)),
+      mkVar("i", "int", newIntLit(1)),
+      newTree(nkWhile,
+        newTree(nkInfix, newIdent("<="), newIdent("i"), newIdent("n")),
+        newTree(nkBlock,
+          newTree(nkInfix, newIdent("="), newIdent("s"),
+            newTree(nkInfix, newIdent("+"), newIdent("s"), newIdent("i"))),
+          newTree(nkInfix, newIdent("="), newIdent("i"),
+            newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))),
+      newTree(nkReturn, newIdent("s")))
+    @[mkProcNode("sumTo", "int", formal, body),
+      capCall("cap", newTree(nkCall, newIdent("sumTo"), newIntLit(10)))]
+
+  suite "ir recording":
+    test "effect classes are conservative":
+      check irEffectOf(opcRAddI) == iePure
+      check irEffectOf(opcRDivI) == ieTrap
+      check irEffectOf(opcRModI) == ieTrap
+      check irEffectOf(opcRCallD) == ieCall
+      check irEffectOf(opcRStoreG) == ieWrite
+      check irEffectOf(opcRLoadG) == ieRead
+      check irEffectOf(opcRJumpBack) == ieControl
+      check irEffectOf(opcRDynOp) == ieUnknown
+
+    test "whole proc records and verifies":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+      let (scr, mainChunk) = e.genAll(sumToProg())
+      let machine = newVirtualMachine(VMPreferences(
+        enableHotCodeDetection: true, hotProcThreshold: 2))
+      var procChunk: Chunk = nil
+      for p in scr.procs:
+        if p.name == "sumto":
+          procChunk = p.chunk
+      check procChunk != nil
+      let cached = machine.getCachedOps(procChunk)
+      let m = recordIr(cached, 0, cached.opcodes.len, cached.frameSize)
+      check m.instrs.len == cached.opcodes.len
+      check verifyIr(m).len == 0
+      var sawPure = false
+      for ins in m.instrs:
+        if ins.op == opcRAddI and ins.effect == iePure:
+          sawPure = true
+          check ins.srcVals.len == 2
+          check ins.defVals.len == 1
+          check m.values[ins.defVals[0]].defPc == ins.pc
+      check sawPure
+      discard mainChunk
+
+    test "fragment range records and verifies":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+      discard e.genAll(sumToProg())
+      let machine = newVirtualMachine(VMPreferences(
+        enableHotCodeDetection: true, hotProcThreshold: 2))
+      var procChunk: Chunk = nil
+      for p in e.script.procs:
+        if p.name == "sumto":
+          procChunk = p.chunk
+      check procChunk != nil
+      let cached = machine.getCachedOps(procChunk)
+      var topPc = -1
+      var backPc = -1
+      for pc, oc in cached.opcodes:
+        if oc == opcRJumpBack:
+          backPc = pc
+          topPc = cached.jumpTargets[pc]
+      check topPc >= 0 and backPc > topPc
+      let m = recordIr(cached, topPc, backPc + 1, cached.frameSize)
+      check m.loPc == topPc
+      check m.instrs.len == backPc + 1 - topPc
+      check verifyIr(m).len == 0
+
+    test "hand-built chunk versions defs":
+      let machine = newVirtualMachine(VMPreferences(
+        enableHotCodeDetection: true, hotProcThreshold: 2))
+      var ch = newChunk("irhand")
+      ch.emit(opcRLoadI); ch.emit(0'u16); ch.emit(40'i64)
+      ch.emit(opcRLoadI); ch.emit(1'u16); ch.emit(2'i64)
+      ch.emit(opcRAddI); ch.emit(2'u16); ch.emit(0'u16); ch.emit(1'u16)
+      ch.emit(opcRReturnVal); ch.emit(2'u16)
+      let cached = machine.getCachedOps(ch)
+      let m = recordIr(cached, 0, cached.opcodes.len, cached.frameSize)
+      check verifyIr(m).len == 0
+      var addPc = -1
+      for ins in m.instrs:
+        if ins.op == opcRAddI:
+          addPc = ins.pc
+          check ins.srcVals.len == 2
+          check m.values[ins.srcVals[0]].defPc == 0
+          check m.values[ins.srcVals[1]].defPc == 1
+          check ins.defSlots == @[2]
+      check addPc == 2

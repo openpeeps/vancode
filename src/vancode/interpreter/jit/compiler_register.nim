@@ -30,7 +30,7 @@ import pkg/voodoo/extensibles
 import dynasm
 
 import ../[chunk, value, vm]
-import ./compiler_bridge, ./emit_register
+import ./compiler_bridge, ./emit_register, ./ir_register
 
 type
   RegDataflowResult = tuple[inStates: seq[seq[int]],
@@ -1109,8 +1109,6 @@ proc computeLapSites(vm: Vm, cached: CachedOps, lo, hi: int,
       result.sites[tgt] = jitAllocLapSite()
     result.backs[pc] = result.sites[tgt]
 
-proc fragUsesDefs(oc: Opcode, cached: CachedOps, pc: int):
-  tuple[uses: seq[int], defs: seq[int]]
 proc fragLiveIn(cached: CachedOps, frameSize: int): seq[seq[bool]]
 proc selectPins(cached: CachedOps, loPc, hiPc: int, frameSize: int,
     liveIn: seq[seq[bool]],
@@ -2834,6 +2832,15 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
         $pc & " op=" & $oc & " in " & theProc.name)
       return nil
 
+  when defined(features.vancode.jitLog):
+    block:
+      let irm = recordIr(cached, 0, n, frameSize)
+      let errs = verifyIr(irm)
+      stderr.writeLine "[ir] ", theProc.name, " instrs=", irm.instrs.len,
+        " values=", irm.values.len, " verifyErrors=", errs.len
+      for e in errs:
+        stderr.writeLine "[ir]   ", e
+
   # Kind dataflow: entry state seeded from declared param kinds,
   # meet at joins, iterate to fixpoint (kinds only degrade upward
   # through meet, so this terminates quickly on proc-sized CFGs).
@@ -3262,82 +3269,6 @@ proc resolveFragmentCall(vm: Vm, script: Script, chunk: Chunk,
     return owner.procs[procId]
   nil
 
-
-proc fragUsesDefs(oc: Opcode, cached: CachedOps, pc: int):
-    tuple[uses: seq[int], defs: seq[int]] =
-  ## Register use/def sets for liveness (see `fragLiveIn`).
-  template both(u: int, d: int) =
-    if u >= 0 and u < 0xFFFF: result.uses.add(u)
-    if d >= 0 and d < 0xFFFF: result.defs.add(d)
-  template useOnly(u: int) =
-    if u >= 0 and u < 0xFFFF: result.uses.add(u)
-  template defOnly(d: int) =
-    if d >= 0 and d < 0xFFFF: result.defs.add(d)
-  case oc
-  of opcRLoadTrue, opcRLoadFalse, opcRLoadNil, opcRLoadJNil,
-     opcRLoadPointer, opcRLoadProc, opcRLoadI, opcRLoadF, opcRLoadS,
-     opcRLoadG, opcRCatchValue, opcRCreateCoro:
-    defOnly(cached.regDst(pc))
-  of opcRMove:
-    both(cached.regA(pc), cached.regDst(pc))
-  of opcRStoreG, opcRThrow, opcRCoroYield:
-    useOnly(cached.regDst(pc))
-  of opcRInc, opcRDec:
-    both(cached.regDst(pc), cached.regDst(pc))
-  of opcRAddI, opcRSubI, opcRMultI, opcRDivI, opcRModI,
-     opcRAddF, opcRSubF, opcRMultF, opcRDivF,
-     opcREqB, opcREqI, opcRLessI, opcRGreaterI,
-     opcREqF, opcRLessF, opcRGreaterF, opcREqS, opcRConcatStr:
-    both(cached.regA(pc), cached.regDst(pc))
-    useOnly(cached.regB(pc))
-  of opcRNegI, opcRNegF, opcRInvB:
-    both(cached.regA(pc), cached.regDst(pc))
-  of opcRGetF:
-    both(cached.regA(pc), cached.regDst(pc))
-  of opcRSetF:
-    useOnly(cached.regDst(pc))
-    useOnly(cached.regA(pc))
-  of opcRGetI, opcRGetJ, opcRGetDyn:
-    both(cached.regA(pc), cached.regDst(pc))
-    useOnly(cached.arg2[pc].int)
-  of opcRSetI, opcRSetJ:
-    useOnly(cached.regDst(pc))
-    useOnly(cached.regA(pc))
-    useOnly(cached.arg2[pc].int)
-  of opcRSetDyn:
-    both(cached.regA(pc), cached.regDst(pc))
-    useOnly(cached.regB(pc))
-    useOnly(cached.arg2[pc].int)
-  of opcRDynOp, opcRPatOp:
-    both(cached.regA(pc), cached.regDst(pc))
-    useOnly(cached.regB(pc))
-  of opcRConstrArray, opcRConstrObj:
-    defOnly(cached.regDst(pc))
-    for i in 0 ..< cached.arg2[pc].int:
-      useOnly(cached.regA(pc) + i)
-  of opcRJumpIfTrue, opcRJumpIfFalse:
-    useOnly(cached.regDst(pc))
-  of opcRCallD:
-    defOnly(cached.regDst(pc))
-    let argBase = cached.regA(pc)
-    for i in 0 ..< (cached.arg3[pc] and 0xFF).int:
-      useOnly(argBase + i)
-  of opcRCallI:
-    defOnly(cached.regDst(pc))
-    useOnly(cached.regA(pc))
-    for i in 0 ..< cached.arg3[pc].int:
-      useOnly(cached.arg2[pc].int + i)
-  of opcRReturnVal:
-    useOnly(cached.regDst(pc))
-  of opcRHalt:
-    useOnly(cached.regDst(pc))
-  of opcRCoroResume:
-    defOnly(cached.regDst(pc))
-    useOnly(cached.regA(pc))
-    for i in 0 ..< cached.arg3[pc].int:
-      useOnly(cached.arg2[pc].int + i)
-  else:
-    discard
 
 proc fragLiveIn(cached: CachedOps, frameSize: int): seq[seq[bool]] =
   ## Backward liveness over the whole chunk: liveIn[pc][slot] is
