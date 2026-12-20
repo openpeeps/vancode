@@ -643,6 +643,115 @@ else:
           ranNative = true
       check ranNative
 
+    test "fragment stays exact under alternating kind flips":
+      let e = newEnv()
+      var capsF: seq[float64] = @[]
+      e.script.addProc(e.module, "capF", @[paramDef("v", ttyFloat)], ttyVoid,
+        proc (a: StackView, c: int): Value = capsF.add(a[0].floatVal))
+      e.script.addProc(e.module, "anyZero", @[], ttyAny,
+        proc (a: StackView, c: int): Value = initValue(0'i64))
+      e.script.addProc(e.module, "anyOne", @[], ttyAny,
+        proc (a: StackView, c: int): Value = initValue(1'i64))
+      e.script.addProc(e.module, "anyOneHalf", @[], ttyAny,
+        proc (a: StackView, c: int): Value = initValue(1.5))
+      e.script.addProc(e.module, "addAny",
+        @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyAny,
+        proc (a: StackView, c: int): Value =
+          let num = proc (v: Value): float64 =
+            if v.typeId == tyFloat: v.floatVal
+            elif v.typeId == tyInt: float64(v.intVal)
+            else: 0.0
+          if a[0].typeId == tyInt and a[1].typeId == tyInt:
+            result = initValue(a[0].intVal + a[1].intVal)
+          else:
+            result = initValue(num(a[0]) + num(a[1])))
+      # x alternates int/float every lap: the entry guard fails on
+      # alternating laps, resampling recompiles until the cap, then
+      # the fragment disables and the interpreter finishes exact.
+      let evenBlk = newTree(nkBlock,
+        newTree(nkInfix, newIdent("="), newIdent("x"), newTree(nkCall, newIdent("anyOne"))))
+      let oddBlk = newTree(nkBlock,
+        newTree(nkInfix, newIdent("="), newIdent("x"), newTree(nkCall, newIdent("anyOneHalf"))))
+      let toggleIf = newTree(nkIf,
+        newTree(nkInfix, newIdent("=="),
+          newTree(nkInfix, newIdent("%"), newIdent("i"), newIntLit(2)),
+          newIntLit(0)),
+        evenBlk, oddBlk)
+      let prog: seq[Node] = @[
+        mkVar("x", "", newTree(nkCall, newIdent("anyZero"))),
+        mkVar("s", "", newTree(nkCall, newIdent("anyZero"))),
+        mkVar("i", "int", newIntLit(0)),
+        newTree(nkWhile,
+          newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(2000)),
+          newTree(nkBlock, toggleIf,
+            newTree(nkInfix, newIdent("="), newIdent("s"),
+              newTree(nkCall, newIdent("addAny"), newIdent("s"),
+                newIdent("x"))),
+            newTree(nkInfix, newIdent("="), newIdent("i"),
+              newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))),
+        capCall("capF", newIdent("s"))]
+      let (_, machine) = e.runJitLoop(prog)
+      # 1000 laps x = 1 (int) + 1000 laps x = 1.5 (float) = 2500.0,
+      # regardless of which laps ran natively.
+      check capsF == @[2500.0]
+      # Any-typed slots analyze as unknown kinds, so lanes stay
+      # guarded (bridges) instead of entry-guard resampling; the
+      # contract asserted here is exactness under flips, with the
+      # fragment live natively. Concrete-kind resampling is covered
+      # by the JS snap_* synthetics at the carne level.
+      var sawNative = false
+      for frag in cast[RegisterVm](machine).loopFragments.values:
+        if frag.fn != nil:
+          sawNative = true
+      check sawNative
+
+    test "fragment stays exact after a mid-run kind flip":
+      let e = newEnv()
+      var capsF: seq[float64] = @[]
+      e.script.addProc(e.module, "capF", @[paramDef("v", ttyFloat)], ttyVoid,
+        proc (a: StackView, c: int): Value = capsF.add(a[0].floatVal))
+      e.script.addProc(e.module, "anyZero", @[], ttyAny,
+        proc (a: StackView, c: int): Value = initValue(0'i64))
+      e.script.addProc(e.module, "anyOne", @[], ttyAny,
+        proc (a: StackView, c: int): Value = initValue(1'i64))
+      e.script.addProc(e.module, "anyOneHalf", @[], ttyAny,
+        proc (a: StackView, c: int): Value = initValue(1.5))
+      e.script.addProc(e.module, "addAny",
+        @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyAny,
+        proc (a: StackView, c: int): Value =
+          let num = proc (v: Value): float64 =
+            if v.typeId == tyFloat: v.floatVal
+            elif v.typeId == tyInt: float64(v.intVal)
+            else: 0.0
+          if a[0].typeId == tyInt and a[1].typeId == tyInt:
+            result = initValue(a[0].intVal + a[1].intVal)
+          else:
+            result = initValue(num(a[0]) + num(a[1])))
+      let flipIf = newTree(nkIf,
+        newTree(nkInfix, newIdent("=="), newIdent("i"), newIntLit(10000)),
+        newTree(nkBlock,
+          newTree(nkInfix, newIdent("="), newIdent("x"), newTree(nkCall, newIdent("anyOneHalf")))))
+      let prog: seq[Node] = @[
+        mkVar("x", "", newTree(nkCall, newIdent("anyZero"))),
+        mkVar("s", "", newTree(nkCall, newIdent("anyZero"))),
+        mkVar("i", "int", newIntLit(0)),
+        newTree(nkWhile,
+          newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(20000)),
+          newTree(nkBlock, flipIf,
+            newTree(nkInfix, newIdent("="), newIdent("s"),
+              newTree(nkCall, newIdent("addAny"), newIdent("s"),
+                newIdent("x"))),
+            newTree(nkInfix, newIdent("="), newIdent("i"),
+              newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))),
+        capCall("capF", newIdent("s"))]
+      let (_, machine) = e.runJitLoop(prog)
+      check capsF == @[15000.0]
+      var sawNative = false
+      for frag in cast[RegisterVm](machine).loopFragments.values:
+        if frag.fn != nil:
+          sawNative = true
+      check sawNative
+
     test "tiny leaf callee inlines into compiled caller":
       let e = newEnv()
       var caps: seq[int64] = @[]

@@ -26,6 +26,20 @@
 ## This module deliberately does not lower anything yet. `verifyIr`
 ## checks structural validity (targets, reaching defs, effect
 ## consistency) so later passes can trust the recorded form.
+##
+## Deopt contract (binding on later passes): every guard/deopt exit
+## must resume the interpreter with exact state at the original pc.
+## Current exit kinds: entry-guard failure (fragment closure returns
+## -2; VM interprets the lap, guard streak drives kind resampling,
+## capped, then disable), snapshot deopt (stub returns
+## -jitDeoptBase - pc; live slots materialized per-pc decode modes,
+## hoisted globals flushed; streak disables at cap), method bail
+## flag (whole-proc closure reinterprets the chunk), and ordinary
+## lap/proc exits. A pass may move, duplicate, sink, or delete an
+## operation only if the resume mapping at its original pc still
+## reconstructs exact state, traps included. Slots whose analysis
+## kind is unknown stay on guarded lanes; entry-guard resampling
+## engages only for concrete-kind live-in slots.
 
 import std/[tables, sets, sequtils]
 import ../[chunk, value, vm]
