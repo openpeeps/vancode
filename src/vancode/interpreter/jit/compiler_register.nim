@@ -913,11 +913,16 @@ defineEmitRanges:
               kindOf(pc, cached.regDst(pc)).kindToTypeId)
             let gidS = cached.arg2[pc].int
             let dstS = cached.regDst(pc)
-            var staleS: seq[int] = @[]
-            for k, v in gFwd.pairs:
-              if v == dstS: staleS.add(k)
-            for k in staleS: gFwd.del(k)
-            gFwd[gidS] = dstS
+            if kindOf(pc, dstS) == skRef:
+              # Slot holds a tagged encoding (a forwarded LoadG
+              # would reproduce it exactly). Raw float/int/bool
+              # bits must never be forwarded: consumers would
+              # misread them (float bits as a huge int).
+              var staleS: seq[int] = @[]
+              for k, v in gFwd.pairs:
+                if v == dstS: staleS.add(k)
+              for k in staleS: gFwd.del(k)
+              gFwd[gidS] = dstS
         of opcRInc:
           flushCache()
           requireKinds(pc, cached.regDst(pc), {skInt})
