@@ -630,6 +630,12 @@ proc convertElidable*(enc: EncodedMask, have: SlotKind,
   of tyAny.int32: have == skInt and (enc - {efRawInt}).len == 0
   else: false
 
+proc directCallEligible*(tp: Proc, argc: int): bool =
+  ## Direct compiled-to-compiled call eligibility: native proc
+  ## already compiled (native entry published), arity matches.
+  tp != nil and tp.kind == pkNative and tp.jitForeign != nil and
+    tp.chunk != nil and argc == tp.paramCount and tp.jitMaxLocal > 0
+
 proc intPreferable*(enc: EncodedMask, want: int32): bool =
   ## Argument encodings are numeric-only (int/float, raw or
   ## tagged), so an integral value packs as a raw int under a
@@ -2360,6 +2366,49 @@ defineEmitRanges:
               storeSlot(jit.a, cached.regDst(pc) + emitOffset)
               if boxedFloats and resultKindOf(tp) == skFloat:
                 boxDstFloat(cached.regDst(pc))
+          elif tp.kind == pkNative and tp.jitForeign != nil and
+              tp.chunk != nil and argc == tp.paramCount and
+              emitOffset == 0:
+            # Direct compiled-to-compiled call: build the callee
+            # frame in the scratch region above this frame (sized
+            # at prescan from jitMaxLocal), call its native entry
+            # directly. Ring checkpoint scopes callee roots like
+            # the self-call path; the result rides rax raw.
+            nregRingCheckpoint(jit.a, cast[pointer](jitRingCheckpoint))
+            let dirPkinds = getProcParamKinds(tp)
+            var dirSlots = newSeq[int](argc)
+            var dirWants = newSeq[int32](argc)
+            var dirHaves = newSeq[int32](argc)
+            var dirProbe = newSeq[bool](argc)
+            var dirConvFn = cast[pointer](jitConvertSlot)
+            for ai in 0 ..< argc:
+              let want =
+                if ai < dirPkinds.len: dirPkinds[ai] else: tyAny.int32
+              let have = argKinds[ai]
+              let encA = encOf(pc, argBase + ai)
+              let kindA = kindOf(pc, argBase + ai)
+              if want == have or convertElidable(encA, kindA, want):
+                dirWants[ai] = have
+              elif intPreferable(encA, want):
+                dirWants[ai] = want
+                dirConvFn = cast[pointer](jitConvertSlotIntPrefer)
+              else:
+                guardFloat(pc, argBase + ai)
+                dirWants[ai] = want
+              dirSlots[ai] = argBase + ai + emitOffset
+              dirHaves[ai] = have
+              dirProbe[ai] = want == tyAny.int32 and
+                (kindA == skInt or
+                 (kindA == skFloat and encA.len > 0 and
+                  (encA - {efRawInt, efRawFloat, efTaggedFloat}).len == 0))
+            let codePtr = atomicLoadN(addr tp.jitCodePtr, AtomicAcquire)
+            nregCallDirect(jit.a, cast[pointer](codePtr), inlineBase,
+              dirSlots, dirWants, dirHaves, dirConvFn, dirProbe, $pc)
+            nregRingCommit(jit.a, cast[pointer](jitRingCommit))
+            if tp.hasResult:
+              storeSlot(jit.a, cached.regDst(pc) + emitOffset)
+              if boxedFloats and resultKindOf(tp) == skFloat:
+                boxDstFloat(cached.regDst(pc))
           else:
             let intr = if tp.kind == pkForeign and tp.hasResult:
               regIntrinsicFor(tp.name) else: (nil, skUnknown)
@@ -3058,6 +3107,9 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
       let (okI, ccI, _) = inlineShapeEligible(vm, callTps[pc], theProc)
       if okI:
         allocFrameSize = max(allocFrameSize, origFrameSize + ccI.frameSize)
+      if directCallEligible(callTps[pc], (cached.arg3[pc] and 0xFF).int):
+        allocFrameSize = max(allocFrameSize,
+          origFrameSize + callTps[pc].jitMaxLocal)
   var boxSlots = newSeq[bool](0)
   if boxedFloats:
     boxSlots = computeBoxSlots(cached, 0, n - 1, inStates,
@@ -3403,6 +3455,8 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
       let (okI, ccI, _) = inlineShapeEligible(vm, tp, nil)
       if okI:
         allocFrameSize = max(allocFrameSize, frameSize + ccI.frameSize)
+      if directCallEligible(tp, (cached.arg3[pc] and 0xFF).int):
+        allocFrameSize = max(allocFrameSize, frameSize + tp.jitMaxLocal)
 
   # Global hoisting (mirrors the stack trace tier): loop-carried
   # globals travel in scratch slots above the inline region

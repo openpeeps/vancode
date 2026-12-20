@@ -4190,6 +4190,198 @@ proc nregCallFlat*(a: var Assembler, fn: pointer, procArg: int64,
           arch aarch64
           ldr xzr, [sp], 16
 
+proc nregCallDirect*(a: var Assembler, codePtr: pointer,
+    frameBase: int, slots: seq[int], wants, haves: seq[int32],
+    convFn: pointer, probeInt: seq[bool] = @[], tag: string = "") =
+  ## Direct compiled-to-compiled call: arguments convert (or
+  ## probe-skip) into the callee frame built in this frame's
+  ## scratch region at slot `frameBase`, then the callee native
+  ## entry runs with flatArgs pointing at that region. Result
+  ## stays in rax/x9. No native stack frame is reserved (the
+  ## region is caller frame slots, allocated at compile time).
+  let nArgs = slots.len
+  let convAddr = cast[int64](convFn)
+  let codeAddr = cast[int64](codePtr)
+  let frameOff = frameBase * 8
+  when defined(amd64):
+    for i, s in slots:
+      let dSlot = s * 8
+      let dOff = frameOff + i * 8
+      if i < wants.len and wants[i] != haves[i]:
+        when defined(windows):
+          if i < probeInt.len and probeInt[i]:
+            let rawLbl = "dcP" & tag & "_" & $i & "r"
+            let doneLbl = "dcP" & tag & "_" & $i & "d"
+            dynasm a:
+              arch x64
+              mov rcx, [rbx + dSlot]
+              mov rax, rcx
+              mov r10, rax
+              `shr` r10, 32
+              test r10d, r10d
+              jz fwd(rawLbl)
+              mov edx, wants[i]
+              mov r8d, haves[i]
+              push rbx
+              mov rbx, rsp
+              `and` rsp, -16
+              sub rsp, 32
+              movabs rax, convAddr
+              call rax
+              mov rsp, rbx
+              pop rbx
+              mov [rbx + dOff], rax
+              jmp fwd(doneLbl)
+            a.localLabel(rawLbl)
+            dynasm a:
+              arch x64
+              mov [rbx + dOff], rax
+            a.localLabel(doneLbl)
+          else:
+            dynasm a:
+              arch x64
+              mov rcx, [rbx + dSlot]
+              mov edx, wants[i]
+              mov r8d, haves[i]
+              push rbx
+              mov rbx, rsp
+              `and` rsp, -16
+              sub rsp, 32
+              movabs rax, convAddr
+              call rax
+              mov rsp, rbx
+              pop rbx
+              mov [rbx + dOff], rax
+        else:
+          if i < probeInt.len and probeInt[i]:
+            let rawLbl = "dcP" & tag & "_" & $i & "r"
+            let doneLbl = "dcP" & tag & "_" & $i & "d"
+            dynasm a:
+              arch x64
+              mov rax, [rbx + dSlot]
+              mov rcx, rax
+              `shr` rcx, 32
+              test ecx, ecx
+              jz fwd(rawLbl)
+              mov rdi, rax
+              mov esi, wants[i]
+              mov edx, haves[i]
+              push rbx
+              mov rbx, rsp
+              `and` rsp, -16
+              movabs rax, convAddr
+              call rax
+              mov rsp, rbx
+              pop rbx
+              mov [rbx + dOff], rax
+              jmp fwd(doneLbl)
+            a.localLabel(rawLbl)
+            dynasm a:
+              arch x64
+              mov [rbx + dOff], rax
+            a.localLabel(doneLbl)
+          else:
+            dynasm a:
+              arch x64
+              mov rdi, [rbx + dSlot]
+              mov esi, wants[i]
+              mov edx, haves[i]
+              push rbx
+              mov rbx, rsp
+              `and` rsp, -16
+              movabs rax, convAddr
+              call rax
+              mov rsp, rbx
+              pop rbx
+              mov [rbx + dOff], rax
+      else:
+        dynasm a:
+          arch x64
+          mov rax, [rbx + dSlot]
+          mov [rbx + dOff], rax
+    when defined(windows):
+      dynasm a:
+        arch x64
+        lea rcx, [rbx + frameOff]
+        mov edx, nArgs
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, codeAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+    else:
+      dynasm a:
+        arch x64
+        lea rdi, [rbx + frameOff]
+        mov esi, nArgs
+        movabs rax, codeAddr
+        call rax
+  else:
+    for i, s in slots:
+      let dSlot = s * 8
+      let dOff = frameOff + i * 8
+      if i < wants.len and wants[i] != haves[i]:
+        let c0 = int(cast[uint64](convAddr) and 0xFFFF'u64)
+        let c1 = int((cast[uint64](convAddr) shr 16) and 0xFFFF'u64)
+        let c2 = int((cast[uint64](convAddr) shr 32) and 0xFFFF'u64)
+        let c3 = int((cast[uint64](convAddr) shr 48) and 0xFFFF'u64)
+        if i < probeInt.len and probeInt[i]:
+          let rawLbl = "dcP" & tag & "_" & $i & "r"
+          let doneLbl = "dcP" & tag & "_" & $i & "d"
+          dynasm a:
+            arch aarch64
+            ldr x0, [x19, dSlot]
+            lsr x1, x0, 32
+            cbz x1, fwd(rawLbl)
+            mov x1, wants[i]
+            mov x2, haves[i]
+            movz x16, c0
+            movk x16, c1, lsl, 16
+            movk x16, c2, lsl, 32
+            movk x16, c3, lsl, 48
+            blr x16
+            str x0, [x19, dOff]
+            b fwd(doneLbl)
+          a.localLabel(rawLbl)
+          dynasm a:
+            arch aarch64
+            str x0, [x19, dOff]
+          a.localLabel(doneLbl)
+        else:
+          dynasm a:
+            arch aarch64
+            ldr x0, [x19, dSlot]
+            mov x1, wants[i]
+            mov x2, haves[i]
+            movz x16, c0
+            movk x16, c1, lsl, 16
+            movk x16, c2, lsl, 32
+            movk x16, c3, lsl, 48
+            blr x16
+            str x0, [x19, dOff]
+      else:
+        dynasm a:
+          arch aarch64
+          ldr x9, [x19, dSlot]
+          str x9, [x19, dOff]
+    let p0 = int(cast[uint64](codeAddr) and 0xFFFF'u64)
+    let p1 = int((cast[uint64](codeAddr) shr 16) and 0xFFFF'u64)
+    let p2 = int((cast[uint64](codeAddr) shr 32) and 0xFFFF'u64)
+    let p3 = int((cast[uint64](codeAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      add x0, x19, frameOff
+      mov x1, nArgs
+      movz x16, p0
+      movk x16, p1, lsl, 16
+      movk x16, p2, lsl, 32
+      movk x16, p3, lsl, 48
+      blr x16
+      mov x9, x0
+
 proc nregCallSelfFlat*(a: var Assembler, convFn: pointer,
     slots: seq[int], wants, haves: seq[int32], frameSlots: int,
     probeInt: seq[bool] = @[], tag: string = ""): int =
