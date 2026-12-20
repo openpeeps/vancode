@@ -41,6 +41,8 @@ type
     ## (float results travel tagged) instead of abandoning it to
     ## the interpreter.
 
+when defined(features.vancode.jitLog):
+  var fragEntries, fragGuardFails, fragRuns: int
 template bail() =
   raise newException(RegBail, "register JIT bail")
 
@@ -132,7 +134,20 @@ proc transferKinds(oc: Opcode, cached: CachedOps, pc: int,
      opcRLessF, opcRGreaterF, opcREqS:
     st.setKind(dst(), skBool)
   of opcRDynOp:
-    st.setKind(dst(), dynOpResultKind(DynOpId(cached.arg2[pc].int)))
+    let dop = DynOpId(cached.arg2[pc].int)
+    if dop == dopAdd:
+      # Operand-refined result kind (the trace walk's inference):
+      # provably numeric-int operands take the int lane, whose
+      # result travels raw int (slow path packs tagged-or-int, so
+      # resolve-first consumers stay exact on runtime surprises).
+      # Without this, back-edge meets degrade loop-carried int
+      # accumulators to unknown and every lap goes generic-bridge.
+      let ka = srcK(cached.regA(pc))
+      let kb = srcK(cached.regB(pc))
+      st.setKind(dst(), if ka in {skInt, skBool} and
+          kb in {skInt, skBool}: skInt else: skUnknown)
+    else:
+      st.setKind(dst(), dynOpResultKind(dop))
   of opcRPatOp:
     st.setKind(dst(), patOpResultKind(PatOpId(cached.arg2[pc].int),
                                      srcK(cached.regA(pc))))
@@ -388,7 +403,8 @@ proc computeBoxSlots(cached: CachedOps, lo, hi: int,
           changed = true
 
 proc regLapBodyMayRoot(vm: Vm, cached: CachedOps, lo, hi: int,
-    states: seq[seq[int]], callTps: seq[Proc], theProc: Proc): bool =
+    states: seq[seq[int]], callTps: seq[Proc], theProc: Proc,
+    hoistedG: Table[int, int]): bool =
   ## Whether loop body pcs lo..hi can root ring temporaries (bridge
   ## calls, ref-producing ops), mirroring the stack frontend's
   ## lapBodyMayRoot gate: numeric lane-only bodies skip compaction
@@ -412,15 +428,19 @@ proc regLapBodyMayRoot(vm: Vm, cached: CachedOps, lo, hi: int,
             seeds.add(kindAt(states[pc], aBase + ai))
           let sub = analyzeLeaf(ccI, seeds)
           if regLapBodyMayRoot(vm, ccI, 0, ccI.opcodes.len - 1, sub,
-              @[], theProc):
+              @[], theProc, hoistedG):
             return true
           continue
       return true
     of opcRGetDyn, opcRSetDyn, opcRGetI, opcRSetI, opcRGetF, opcRSetF,
        opcRGetJ, opcRSetJ, opcREqS, opcRConcatStr, opcRPatOp,
-       opcRConstrArray, opcRConstrObj, opcRLoadG, opcRLoadS, opcRLoadNil,
+       opcRConstrArray, opcRConstrObj, opcRLoadS, opcRLoadNil,
        opcRLoadJNil, opcRLoadPointer, opcRLoadProc:
       return true
+    of opcRLoadG:
+      # Hoisted globals load from a scratch slot and root nothing.
+      if cached.arg2[pc].int notin hoistedG:
+        return true
     of opcRDynOp:
       let opId = DynOpId(cached.arg2[pc].int)
       # Only string-producing dynops root ring temporaries on their
@@ -437,7 +457,8 @@ proc regLapBodyMayRoot(vm: Vm, cached: CachedOps, lo, hi: int,
   false
 
 proc computeLapSites(vm: Vm, cached: CachedOps, lo, hi: int,
-    states: seq[seq[int]], callTps: seq[Proc], theProc: Proc):
+    states: seq[seq[int]], callTps: seq[Proc], theProc: Proc,
+    hoistedG: Table[int, int]):
     tuple[sites: Table[int, int32], backs: Table[int, int32]] =
   ## Lap-compaction sites for back-edges in lo..hi whose body may
   ## root ring temporaries. Self-calling procs skip (their ring use
@@ -454,10 +475,12 @@ proc computeLapSites(vm: Vm, cached: CachedOps, lo, hi: int,
     let tgt = cached.jumpTargets[pc]
     if tgt < lo or tgt >= pc: continue
     if oc == opcRJump and tgt notin result.sites and
-        not regLapBodyMayRoot(vm, cached, tgt, pc, states, callTps, theProc):
+        not regLapBodyMayRoot(vm, cached, tgt, pc, states, callTps,
+          theProc, hoistedG):
       continue
     if oc == opcRJumpBack and
-        not regLapBodyMayRoot(vm, cached, tgt, pc, states, callTps, theProc):
+        not regLapBodyMayRoot(vm, cached, tgt, pc, states, callTps,
+          theProc, hoistedG):
       continue
     if tgt notin result.sites:
       result.sites[tgt] = jitAllocLapSite()
@@ -498,7 +521,8 @@ defineEmitRanges:
       pcLo: int, pcHi: int, seedRisky: seq[bool] = @[],
       lapSites: Table[int, int32] = initTable[int, int32](),
       lapBackEdges: Table[int, int32] = initTable[int, int32](),
-      boxedFloats: bool = false, boxSlots: seq[bool] = @[]) =
+      boxedFloats: bool = false, boxSlots: seq[bool] = @[],
+      hoistedG: Table[int, int] = initTable[int, int]()) =
     ## Emit native code for pcs pcLo..<pcHi of `cached`. Slot indexes
     ## are remapped by `emitOffset` (0 for the compiled proc body,
     ## the inline scratch base for inlined leaf bodies). The operand
@@ -636,11 +660,18 @@ defineEmitRanges:
             cast[pointer](jitBridgePushStr))
           refillCache(cached.regDst(pc))
         of opcRLoadG:
-          flushCache()
-          npushG(jit.a,
-            jitImmortalStr(chunk.strings[cached.arg2[pc].uint16]),
-            cast[pointer](jitBridgePushG))
-          refillCache(cached.regDst(pc))
+          if frag != nil and cached.arg2[pc].int in hoistedG:
+            # Hoisted global: the scratch slot carries the loop
+            # value (entry pack / exit writeback in the closure).
+            flushCache()
+            ntosLoadLocal(jit.a, hoistedG[cached.arg2[pc].int])
+            setCached(cached.regDst(pc))
+          else:
+            flushCache()
+            npushG(jit.a,
+              jitImmortalStr(chunk.strings[cached.arg2[pc].uint16]),
+              cast[pointer](jitBridgePushG))
+            refillCache(cached.regDst(pc))
         of opcRMove:
           let dstM = cached.regDst(pc)
           let srcM = cached.regA(pc)
@@ -652,12 +683,21 @@ defineEmitRanges:
               loadTos(srcM)
               setCached(dstM)
         of opcRStoreG:
-          flushCache()
-          pushReg(cached.regDst(pc))
-          npopG(jit.a,
-            jitImmortalStr(chunk.strings[cached.arg2[pc].uint16]),
-            cast[pointer](jitBridgePopG),
-            kindOf(pc, cached.regDst(pc)).kindToTypeId)
+          if frag != nil and cached.arg2[pc].int in hoistedG:
+            let scratchG = hoistedG[cached.arg2[pc].int]
+            if cachedSlot == cached.regDst(pc):
+              ntosStoreLocal(jit.a, scratchG)
+            else:
+              flushCache()
+              pushReg(cached.regDst(pc))
+              npopL(jit.a, scratchG)
+          else:
+            flushCache()
+            pushReg(cached.regDst(pc))
+            npopG(jit.a,
+              jitImmortalStr(chunk.strings[cached.arg2[pc].uint16]),
+              cast[pointer](jitBridgePopG),
+              kindOf(pc, cached.regDst(pc)).kindToTypeId)
         of opcRInc:
           flushCache()
           requireKinds(pc, cached.regDst(pc), {skInt})
@@ -1141,7 +1181,7 @@ defineEmitRanges:
               selfHoles,
               skipReturnAt, 0, inlEnd - 1, inlSeeds,
               initTable[int, int32](), initTable[int, int32](),
-              boxedFloats, leafBox)
+              boxedFloats, leafBox, hoistedG)
             if tp.hasResult:
               ntosLoadLocal(jit.a,
                 inlineBase + inlCached.regDst(inlEnd - 1))
@@ -1391,7 +1431,7 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
             changed = true
 
   let (lapSites, lapBackEdges) = computeLapSites(vm, cached, 0, n - 1,
-    inStates, callTps, theProc)
+    inStates, callTps, theProc, initTable[int, int]())
   let origFrameSize = frameSize
   var allocFrameSize = frameSize
   for pc in 0 ..< n:
@@ -1690,25 +1730,44 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
     ## Fragment frame plus inline scratch region (sized in the
     ## prescan below; pack/unpack still cover only frameSize).
   var callTps = newSeq[Proc](n)
+  template fragReject(msg: string) =
+    when defined(features.vancode.jitLog):
+      stderr.writeLine "[jit-register] fragment prescan reject: ", msg,
+        " pc=", pc, " op=", oc
   for pc in frag.topPc .. frag.backPc:
     let oc = cached.opcodes[pc]
     if oc in unsupportedRegOps or
        oc in {opcRReturnVal, opcRReturnVoid, opcRHalt}:
+      fragReject("unsupported op")
       return nil
-    if not jitRegAdmitted(oc): return nil
+    if not jitRegAdmitted(oc):
+      fragReject("op not admitted")
+      return nil
     if oc == opcRJump:
       let t = cached.jumpTargets[pc]
-      if t == pc or t < frag.topPc: return nil
-      if t > frag.backPc and t notin frag.exitPcs: return nil
+      if t == pc or t < frag.topPc:
+        fragReject("bad jump target")
+        return nil
+      if t > frag.backPc and t notin frag.exitPcs:
+        fragReject("jump escapes fragment")
+        return nil
     if oc in {opcRJumpIfTrue, opcRJumpIfFalse}:
       let t = cached.jumpTargets[pc]
-      if t <= pc: return nil
-      if t > frag.backPc and t notin frag.exitPcs: return nil
+      if t <= pc:
+        fragReject("backward conditional")
+        return nil
+      if t > frag.backPc and t notin frag.exitPcs:
+        fragReject("conditional escapes fragment")
+        return nil
     if oc == opcRJumpBack:
       let t = cached.jumpTargets[pc]
       if pc == frag.backPc:
-        if t != frag.topPc: return nil
-      elif t < frag.topPc or t >= pc: return nil
+        if t != frag.topPc:
+          fragReject("back-edge mismatch")
+          return nil
+      elif t < frag.topPc or t >= pc:
+        fragReject("bad inner back-edge")
+        return nil
     if oc == opcRCallD:
       let tp = resolveFragmentCall(vm, script, chunk, cached, pc)
       if tp == nil: return nil
@@ -1716,6 +1775,43 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
       let (okI, ccI, _) = inlineEligible(vm, tp, nil)
       if okI:
         allocFrameSize = max(allocFrameSize, frameSize + ccI.frameSize)
+
+  # Global hoisting (mirrors the stack trace tier): loop-carried
+  # globals travel in scratch slots above the inline region
+  # instead of paying a LoadG/StoreG bridge per lap. Skipped
+  # when the body makes a non-inlined call (the callee could
+  # observe or mutate the live global table behind the slots).
+  var hoistedG = initTable[int, int]()
+  var hoistedKindOf = initTable[int, SlotKind]()
+  var hoistedNames: seq[string] = @[]
+  var hoistedKinds: seq[int32] = @[]
+  var hoistedSlots: seq[int] = @[]
+  var mayHoist = true
+  for pc in frag.topPc .. frag.backPc:
+    if cached.opcodes[pc] == opcRCallD:
+      let tp2 = callTps[pc]
+      if tp2 != nil:
+        let (okI2, _, _) = inlineEligible(vm, tp2, nil)
+        if not okI2: mayHoist = false
+    elif cached.opcodes[pc] == opcRCallI:
+      mayHoist = false
+  if mayHoist:
+    for pc in frag.topPc .. frag.backPc:
+      let oc2 = cached.opcodes[pc]
+      if oc2 in {opcRLoadG, opcRStoreG}:
+        let gid = cached.arg2[pc].int
+        if gid notin hoistedG:
+          let gname = chunk.strings[gid.uint16]
+          if gname in vm.globals:
+            hoistedG[gid] = allocFrameSize
+            hoistedNames.add(gname)
+            let gv = vm.globals[gname]
+            hoistedKinds.add(if gv == nil: tyNil.int32
+              else: gv.typeId.int32)
+            hoistedKindOf[gid] = kindFromTypeId(
+              if gv == nil: tyNil.int32 else: gv.typeId.int32)
+            hoistedSlots.add(allocFrameSize)
+            inc allocFrameSize
 
   # Kind analysis over the range, seeded from sampled kinds at the
   # top and merged around the back-edge to a fixpoint.
@@ -1749,6 +1845,12 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
       var st = inStates[pc]
       transferKinds(cached.opcodes[pc], cached, pc, st,
         if cached.opcodes[pc] == opcRCallD: callTps[pc] else: nil)
+      if cached.opcodes[pc] == opcRLoadG:
+        # Hoisted globals carry their sampled kind into the body
+        # so lane selection sees the steady-state types.
+        let gid2 = cached.arg2[pc].int
+        if gid2 in hoistedKindOf:
+          st.setKind(cached.regDst(pc), hoistedKindOf[gid2])
       for succ in fragSuccessors(pc):
         if inStates[succ].len == 0:
           inStates[succ] = st
@@ -1782,6 +1884,15 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
   if boxedFloats:
     fragBox = computeBoxSlots(cached, frag.topPc, frag.backPc,
       inStates, fragRisky)
+  when defined(features.vancode.jitLog):
+    for pc in frag.topPc .. frag.backPc:
+      stderr.writeLine "[jit-register] fragop pc=", pc, " op=",
+        cached.opcodes[pc], " dst=", cached.regDst(pc), " a=",
+        cached.regA(pc), " b=", cached.regB(pc), " arg2=",
+        cached.arg2[pc], " arg3=", cached.arg3[pc], " dstKind=",
+        kindAt(inStates[pc], cached.regDst(pc)), " aKind=",
+        kindAt(inStates[pc], cached.regA(pc)), " bKind=",
+        kindAt(inStates[pc], cached.regB(pc))
   let liveIn = fragLiveIn(cached, frameSize)
   for pc in frag.topPc .. frag.backPc:
     let oc = cached.opcodes[pc]
@@ -1810,10 +1921,15 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
             sampled != tyFloat.int32 and fragRisky[i] and
             not (boxedFloats and i < fragBox.len and fragBox[i]):
           bad = true
-        if bad: return nil
+        if bad:
+          when defined(features.vancode.jitLog):
+            stderr.writeLine "[jit-register] fragment stability " &
+              "reject slot=", i, " sampled=", sampled, " ak=", ak,
+              " pc=", pc
+          return nil
 
   let (fragLapSites, fragLapBacks) = computeLapSites(vm, cached,
-    frag.topPc, frag.backPc, inStates, callTps, nil)
+    frag.topPc, frag.backPc, inStates, callTps, nil, hoistedG)
   var jit = initNimJit()
   try:
     var labelFor = initTable[int, int]()
@@ -1840,7 +1956,7 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
       addr frag, exitLblFor, inStates, callTps, labelFor,
       allocFrameSize, frameSize, 0, "", fragHoles, fragSkip,
       frag.topPc, frag.backPc + 1, fragSeeds, fragLapSites, fragLapBacks,
-      boxedFloats, fragBox)
+      boxedFloats, fragBox, hoistedG)
     # Side-exit stubs: each exit edge jumps to its stub with any
     # condition consumed; report that exit pc and return.
     for ep in frag.exitPcs:
@@ -1868,9 +1984,22 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
   jitTrackCodeBuf(codeBuf.mem, codeBuf.length)
   jitTrackNimBuf(codeBuf)
   let codePtr = cast[pointer](codeBuf.mem)
+  when defined(features.vancode.jitLog):
+    stderr.writeLine "[jit-register] fragment code len=",
+      codeBuf.length, " ptr=", cast[int](codePtr)
+    var hexs = ""
+    let bytes = cast[ptr UncheckedArray[uint8]](codePtr)
+    for bi in 0 ..< min(codeBuf.length, 512):
+      hexs.add("0123456789abcdef"[bytes[bi] shr 4]); hexs.add("0123456789abcdef"[bytes[bi] and 15])
+    stderr.writeLine "[jit-register] fragment code hex=", hexs
   let kindsCopy = frag.kinds
   let boxedF = boxedFloats
   let fragBoxF = fragBox
+  let liveInTopF = liveIn[frag.topPc]
+  let hoistedNamesF = hoistedNames
+  let hoistedKindsF = hoistedKinds
+  let hoistedSlotsF = hoistedSlots
+  let vmPtrF = cast[pointer](vm)
   let frameSizeF = frameSize
   let allocFrameSizeF = allocFrameSize
   let exitPcsF = frag.exitPcs
@@ -1879,24 +2008,64 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
     # allocFrameSizeF wide (fragment window + inline scratch);
     # only the window slots are packed/unpacked.
     var flat = newSeq[int64](allocFrameSizeF)
+    when defined(features.vancode.jitLog):
+      inc fragEntries
+      if fragEntries mod 1_000_000 == 0:
+        stderr.writeLine "[jit-register] fragments entries=",
+          fragEntries, " guardFails=", fragGuardFails, " runs=",
+          fragRuns
     for i in 0 ..< frameSizeF:
       let v = args[i]
       let actual = if v == nil: tyNil.int32 else: v.typeId.int32
       let want = if i < kindsCopy.len: kindsCopy[i] else: tyAny.int32
-      if actual != want:
+      # Entry guard covers live-in slots only: dead temps hold
+      # stale values whose kinds vary lap to lap, and the body
+      # overwrites them before any read.
+      if actual != want and i < liveInTopF.len and liveInTopF[i]:
+        when defined(features.vancode.jitLog):
+          inc fragGuardFails
+          if fragGuardFails mod 1_000_000 == 0:
+            stderr.writeLine "[jit-register] fragment guardFails=",
+              fragGuardFails, " entries=", fragEntries
         return initValue(-2'i64)
-      flat[i] = case want
-        of tyInt.int32: v.intVal
-        of tyBool.int32: v.boolVal.ord.int64
+      flat[i] =
+        if v == nil: jitRootValue(nil)
+        else:
+          # Mismatched slots reach here only when dead at loop top
+          # (guard above returns -2 for live-in mismatches); pack
+          # them by actual kind -- the body overwrites them before
+          # any read, so the bits are never decoded.
+          case (if actual == want: want else: actual)
+          of tyInt.int32: v.intVal
+          of tyBool.int32: v.boolVal.ord.int64
+          of tyFloat.int32:
+            if boxedF and actual == want and i < fragBoxF.len and
+                fragBoxF[i]:
+              jitRootValue(v)
+            else: cast[int64](v.floatVal)
+          else: jitRootValue(v)
+    let vxF = cast[Vm](vmPtrF)
+    for h in 0 ..< hoistedSlotsF.len:
+      let gv = if hoistedNamesF[h] in vxF.globals:
+        vxF.globals[hoistedNamesF[h]] else: nil
+      let actualH = if gv == nil: tyNil.int32 else: gv.typeId.int32
+      if actualH != hoistedKindsF[h]:
+        return initValue(-2'i64)
+      flat[hoistedSlotsF[h]] = case hoistedKindsF[h]
+        of tyInt.int32: gv.intVal
+        of tyBool.int32: gv.boolVal.ord.int64
         of tyFloat.int32:
-          if boxedF and i < fragBoxF.len and fragBoxF[i]:
-            jitRootValue(v)
-          else: cast[int64](v.floatVal)
-        else: jitRootValue(v)
+          if boxedF: jitRootValue(gv)
+          else: cast[int64](gv.floatVal)
+        else: jitRootValue(gv)
     type JitFn = proc (flatArgs: ptr int64, argc: int): int64 {.cdecl.}
     let r = cast[JitFn](codePtr)(addr flat[0], frameSizeF.cint)
     if r.int notin exitPcsF:
       return initValue(-2'i64)
+    when defined(features.vancode.jitLog):
+      inc fragRuns
+      if fragRuns mod 1_000_000 == 0:
+        stderr.writeLine "[jit-register] fragment runs=", fragRuns
     # Write the frame window back through the view. Tagged
     # content unroots first (bridge-packed refs/numerics are
     # exact); raw slots decode by sampled kind (stability-checked
@@ -1911,6 +2080,17 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
         elif want == tyFloat.int32: initValue(cast[float64](flat[i]))
         elif want == tyNil.int32: Value(typeId: tyNil)
         else: initValue(flat[i])
+    for h in 0 ..< hoistedSlotsF.len:
+      let slotH = flat[hoistedSlotsF[h]]
+      let (hv, hok) = jitTryUnroot(slotH)
+      vxF.globals[hoistedNamesF[h]] = if hok: hv
+        elif hoistedKindsF[h] == tyInt.int32: initValue(slotH)
+        elif hoistedKindsF[h] == tyBool.int32:
+          Value(typeId: tyBool, boolVal: slotH != 0)
+        elif hoistedKindsF[h] == tyFloat.int32:
+          initValue(cast[float64](slotH))
+        elif hoistedKindsF[h] == tyNil.int32: Value(typeId: tyNil)
+        else: initValue(slotH)
     initValue(r)
 
 proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,

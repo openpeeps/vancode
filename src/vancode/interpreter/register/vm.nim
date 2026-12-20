@@ -39,6 +39,9 @@ when defined(features.vancode.writeStackOps):
 import ../vmutils
 export vmutils
 
+when defined(features.vancode.jitLog):
+  import std/syncio
+
 type
   LoopFragment* = object
     ## A validated loop fragment: pcs topPc..backPc with internal
@@ -1026,6 +1029,14 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           fragPtr.fn = vm.jit.compileFragmentHook(
             cast[pointer](vm), cast[pointer](script),
             cast[pointer](currentChunk), cast[pointer](fragPtr))
+          when defined(features.vancode.jitLog):
+            if fragPtr.fn != nil:
+              stderr.writeLine "[jit-register] fragment compiled " &
+                "top=", fragPtr.topPc, " back=", fragPtr.backPc
+            else:
+              stderr.writeLine "[jit-register] fragment compile " &
+                "returned nil top=", fragPtr.topPc, " back=",
+                fragPtr.backPc
           if fragPtr.fn == nil:
             fragPtr.failed = true
         if fragPtr.fn != nil and
@@ -1100,6 +1111,9 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
         if recTop notin co.fragTops:
           co.fragTops.add(recTop)
       else:
+        when defined(features.vancode.jitLog):
+          stderr.writeLine "[jit-register] fragment record rejected" &
+            " top=", recTop, " back=", recBack, " exits=", exitPcs.len
         rvm.loopFragmentBad[recKey] = true
 
     # Main opcode dispatch. The `vmInterpretCase` anchor mirrors the
