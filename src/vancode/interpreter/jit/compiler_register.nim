@@ -110,15 +110,14 @@ proc regIntrinsicFor*(name: string):
 proc regIntrinsicArity*(fn: pointer): int =
   ## Arity for slot-bridge intrinsic emission in this frontend, by
   ## bridge identity (mirrors the stack frontend's intrinsicClass
-  ## classification). 0 = keep the generic bridge (string-index
-  ## reads and anything unlisted).
+  ## classification). 0 = keep the generic bridge.
   if fn == nil: return 0
   if fn in [cast[pointer](jitArithSub), cast[pointer](jitArithMul),
       cast[pointer](jitArithDiv), cast[pointer](jitArithMod),
       cast[pointer](jitFloatAdd), cast[pointer](jitCmpLt),
       cast[pointer](jitCmpLe), cast[pointer](jitCmpGt),
       cast[pointer](jitCmpGe), cast[pointer](jitCmpEq),
-      cast[pointer](jitCmpNe)]:
+      cast[pointer](jitCmpNe), cast[pointer](jitStrCharCodeAt)]:
     return 2
   if fn in [cast[pointer](jitMathFloor), cast[pointer](jitMathCeil),
       cast[pointer](jitMathTrunc), cast[pointer](jitMathAbs),
