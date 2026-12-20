@@ -1444,6 +1444,7 @@ defineEmitRanges:
         labelPcs.add(k)
       discard markDeadPure(irmE, liveOutL, labelPcs)
       discard foldConsts(irmE)
+      discard forwardLoads(irmE, labelPcs)
     template flushCache() =
       discard
     template loopBottom() =
@@ -1799,15 +1800,22 @@ defineEmitRanges:
             (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8))
           storeSlot(jit.a, cached.regDst(pc) + emitOffset)
         of opcRGetJ:
-          guardFloat(pc, cached.regA(pc))
-          guardFloat(pc, cached.arg2[pc].int)
-          flushCache()
-          nregBridge2(jit.a, cast[pointer](jitGetJsonSlow),
-            cached.regA(pc) + emitOffset,
-            cached.arg2[pc].int + emitOffset,
-            kindOf(pc, cached.regA(pc)).kindToTypeId or
-            (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8))
-          storeSlot(jit.a, cached.regDst(pc) + emitOffset)
+          if irmE.instrs.len > 0 and
+             irmE.instrs[pcIter - pcLo].fwdFromSlot >= 0:
+            flushCache()
+            loadSlot(jit.a,
+              irmE.instrs[pcIter - pcLo].fwdFromSlot + emitOffset)
+            storeSlot(jit.a, cached.regDst(pc) + emitOffset)
+          else:
+            guardFloat(pc, cached.regA(pc))
+            guardFloat(pc, cached.arg2[pc].int)
+            flushCache()
+            nregBridge2(jit.a, cast[pointer](jitGetJsonSlow),
+              cached.regA(pc) + emitOffset,
+              cached.arg2[pc].int + emitOffset,
+              kindOf(pc, cached.regA(pc)).kindToTypeId or
+              (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8))
+            storeSlot(jit.a, cached.regDst(pc) + emitOffset)
         of opcRSetJ:
           guardFloat(pc, cached.regDst(pc))
           guardFloat(pc, cached.regA(pc))
@@ -1821,13 +1829,20 @@ defineEmitRanges:
             (kindOf(pc, cached.regA(pc)).kindToTypeId shl 8) or
             (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 16))
         of opcRGetF:
-          guardFloat(pc, cached.regA(pc))
-          flushCache()
-          nregGetF(jit.a, cast[pointer](jitGetFieldSlow),
-                kindOf(pc, cached.regA(pc)).kindToTypeId,
-                cached.arg2[pc].int,
-                cached.regDst(pc) + emitOffset,
-                cached.regA(pc) + emitOffset, pc)
+          if irmE.instrs.len > 0 and
+             irmE.instrs[pcIter - pcLo].fwdFromSlot >= 0:
+            flushCache()
+            loadSlot(jit.a,
+              irmE.instrs[pcIter - pcLo].fwdFromSlot + emitOffset)
+            storeSlot(jit.a, cached.regDst(pc) + emitOffset)
+          else:
+            guardFloat(pc, cached.regA(pc))
+            flushCache()
+            nregGetF(jit.a, cast[pointer](jitGetFieldSlow),
+                  kindOf(pc, cached.regA(pc)).kindToTypeId,
+                  cached.arg2[pc].int,
+                  cached.regDst(pc) + emitOffset,
+                  cached.regA(pc) + emitOffset, pc)
         of opcRSetF:
           guardFloat(pc, cached.regDst(pc))
           guardFloat(pc, cached.regA(pc))
@@ -1839,15 +1854,22 @@ defineEmitRanges:
                 cached.regDst(pc) + emitOffset,
                 cached.regA(pc) + emitOffset, pc)
         of opcRGetI:
-          guardFloat(pc, cached.regA(pc))
-          guardFloat(pc, cached.arg2[pc].int)
-          flushCache()
-          nregGetI(jit.a, cast[pointer](jitGetItemSlow),
-                kindOf(pc, cached.regA(pc)).kindToTypeId or
-                (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8),
-                cached.regDst(pc) + emitOffset,
-                cached.regA(pc) + emitOffset,
-                cached.arg2[pc].int + emitOffset, pc)
+          if irmE.instrs.len > 0 and
+             irmE.instrs[pcIter - pcLo].fwdFromSlot >= 0:
+            flushCache()
+            loadSlot(jit.a,
+              irmE.instrs[pcIter - pcLo].fwdFromSlot + emitOffset)
+            storeSlot(jit.a, cached.regDst(pc) + emitOffset)
+          else:
+            guardFloat(pc, cached.regA(pc))
+            guardFloat(pc, cached.arg2[pc].int)
+            flushCache()
+            nregGetI(jit.a, cast[pointer](jitGetItemSlow),
+                  kindOf(pc, cached.regA(pc)).kindToTypeId or
+                  (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8),
+                  cached.regDst(pc) + emitOffset,
+                  cached.regA(pc) + emitOffset,
+                  cached.arg2[pc].int + emitOffset, pc)
         of opcRSetI:
           guardFloat(pc, cached.regDst(pc))
           guardFloat(pc, cached.regA(pc))

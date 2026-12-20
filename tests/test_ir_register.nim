@@ -190,3 +190,42 @@ else:
       check m.instrs[2].hasFold and m.instrs[2].foldVal == 42
       check m.instrs[3].hasFold and m.instrs[3].foldVal == 43
       check not m.instrs[0].hasFold
+
+    test "forwardLoads replicates repeated field reads":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+      let obj = newTree(nkObjectStorage,
+        newTree(nkColon, newIdent("x"), newIntLit(41)))
+      let body = newTree(nkBlock,
+        mkVar("o", "", obj),
+        newTree(nkReturn,
+          newTree(nkInfix, newIdent("+"),
+            newTree(nkDot, newIdent("o"), newIdent("x")),
+            newTree(nkDot, newIdent("o"), newIdent("x")))))
+      let prog: seq[Node] = @[
+        mkProcNode("getx2", "int", mkFormal("int", []), body),
+        capCall("cap", newTree(nkCall, newIdent("getx2")))]
+      discard e.genAll(prog)
+      let machine = newVirtualMachine(VMPreferences(
+        enableHotCodeDetection: true, hotProcThreshold: 2))
+      var procChunk: Chunk = nil
+      for p in e.script.procs:
+        if p.name == "getx2":
+          procChunk = p.chunk
+      check procChunk != nil
+      let cached = machine.getCachedOps(procChunk)
+      var m = recordIr(cached, 0, cached.opcodes.len, cached.frameSize)
+      var labels: seq[int] = @[]
+      for t in cached.jumpTargets:
+        if t >= 0 and t notin labels:
+          labels.add(t)
+      let hits = forwardLoads(m, labels)
+      check hits >= 1
+      var sawFwd = false
+      for ins in m.instrs:
+        if ins.op == opcRGetF and ins.fwdFromSlot >= 0:
+          sawFwd = true
+      check sawFwd
+      check verifyIr(m).len == 0

@@ -70,6 +70,7 @@ type
     dead*: bool        ## marked by passes (e.g. DCE): lowering skips the body
     hasFold*: bool     ## foldConsts proved a constant result
     foldVal*: int64    ## constant result when hasFold
+    fwdFromSlot*: int  ## forwardLoads: holder slot for replicated loads, -1 none
     arg2*: int64         ## raw operand fields, copied for lowering parity
     arg3*: int64
 
@@ -285,7 +286,8 @@ proc recordIr*(cached: CachedOps, loPc, hiPc, frameSize: int): IrModule =
     let oc = cached.opcodes[pc]
     let (uses, defs) = fragUsesDefs(oc, cached, pc)
     var ins = IrInstr(pc: pc, op: oc, effect: irEffectOf(oc),
-      arg2: cached.arg2[pc], arg3: cached.arg3[pc], succs: succsTab[i])
+      arg2: cached.arg2[pc], arg3: cached.arg3[pc], succs: succsTab[i],
+      fwdFromSlot: -1)
     for u in uses:
       ins.srcSlots.add(u)
       if u < 0 or u >= frameSize:
@@ -375,6 +377,58 @@ proc foldConsts*(m: var IrModule): int =
         inc result
     else:
       discard
+
+proc forwardLoads*(m: var IrModule, labelPcs: seq[int]): int =
+  ## Conservative available-loads forwarding for GetF/GetI/GetJ.
+  ##
+  ## Entries key (receiver value id, key) -> holder value id, valid
+  ## only within a straight-line segment: cleared at label pcs, on
+  ## any ieCall/ieWrite/ieUnknown instruction (aliasing through
+  ## other slots or callees is unproven, so writes clear everything).
+  ## Only load-to-load replication forwards: a stored slot's bits
+  ## are not necessarily the encoding a later load returns (json
+  ## loads construct json Values from raw stored values), so writes
+  ## never seed entries. A hit also requires the holder value to
+  ## still be current in its home slot.
+  ## GetF/SetF keys are constant string-table indices (negative
+  ## namespace); GetI/SetI/GetJ/SetJ keys are index/key value ids.
+  ## DynOp/container-dynamic accesses never participate.
+  ## Records `fwdFromSlot` on replicated loads; returns hit count.
+  var labels = initHashSet[int]()
+  for p in labelPcs:
+    labels.incl(p)
+  var entries = initTable[tuple[recv, key: int], int]()
+  var slotCur = newSeqWith(m.frameSize, -1)
+  result = 0
+  for ins in m.instrs.mitems:
+    if ins.pc in labels:
+      entries.clear()
+    case ins.op
+    of opcRGetF, opcRGetI, opcRGetJ:
+      let recvVal = ins.srcVals[0]
+      let keyVal = if ins.op == opcRGetF: -1 - ins.arg2.int
+        else: ins.srcVals[1]
+      let keyOk = recvVal >= 0 and
+        (ins.op == opcRGetF or keyVal >= 0)
+      var hit = -1
+      if keyOk and (recvVal, keyVal) in entries:
+        let hv = entries[(recvVal, keyVal)]
+        let hs = m.values[hv].slot
+        if hs >= 0 and hs < slotCur.len and slotCur[hs] == hv:
+          hit = hs
+      if hit >= 0:
+        ins.fwdFromSlot = hit
+        inc result
+      elif keyOk and ins.defVals.len == 1 and ins.defVals[0] >= 0:
+        entries[(recvVal, keyVal)] = ins.defVals[0]
+    of opcRSetF, opcRSetI, opcRSetJ:
+      entries.clear()
+    else:
+      if ins.effect in {ieCall, ieWrite, ieUnknown}:
+        entries.clear()
+    for j, d in ins.defSlots:
+      if d >= 0 and d < slotCur.len and j < ins.defVals.len:
+        slotCur[d] = ins.defVals[j]
 
 proc verifyIr*(m: IrModule): seq[string] =
   ## Structural verification of a recorded module. Returns human
