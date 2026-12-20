@@ -1179,7 +1179,7 @@ proc nregDynIntBin*(a: var Assembler, slowFn: pointer, op: DynOpId,
         ldr x9, [x19, dA]
         ldr x10, [x19, dB]
         mul x11, x9, x10
-        smulh x12, x9, x10
+        db 0x2C, 0x7D, 0x4A, 0x9B # smulh x12, x9, x10 (dynasm lacks smulh)
         asr x13, x11, 63
         cmp x12, x13
         b.ne fwd(slowLbl)
@@ -1217,8 +1217,12 @@ proc nregDynIntBin*(a: var Assembler, slowFn: pointer, op: DynOpId,
     of dopBitAnd, dopBitOr, dopBitXor:
       dynasm a:
         arch aarch64
-        ldrsw x9, [x19, dA]
-        ldrsw x10, [x19, dB]
+        ldr w9, [x19, dA]
+        lsl x9, x9, 32
+        asr x9, x9, 32
+        ldr w10, [x19, dB]
+        lsl x10, x10, 32
+        asr x10, x10, 32
       case op
       of dopBitAnd:
         dynasm a:
@@ -1239,7 +1243,9 @@ proc nregDynIntBin*(a: var Assembler, slowFn: pointer, op: DynOpId,
     of dopShl, dopShr, dopUshr:
       dynasm a:
         arch aarch64
-        ldrsw x9, [x19, dA]
+        ldr w9, [x19, dA]
+        lsl x9, x9, 32
+        asr x9, x9, 32
         ldr x10, [x19, dB]
         `and` x10, x10, 31
       case op
@@ -1264,11 +1270,15 @@ proc nregDynIntBin*(a: var Assembler, slowFn: pointer, op: DynOpId,
       dynasm a:
         arch aarch64
         ldr x9, [x19, dA]
-        ldrsw x11, [x19, dA]
+        ldr w11, [x19, dA]
+        lsl x11, x11, 32
+        asr x11, x11, 32
         cmp x9, x11
         b.ne fwd(slowLbl)
         ldr x10, [x19, dB]
-        ldrsw x12, [x19, dB]
+        ldr w12, [x19, dB]
+        lsl x12, x12, 32
+        asr x12, x12, 32
         cmp x10, x12
         b.ne fwd(slowLbl)
         cbz x10, fwd(slowLbl)
@@ -3950,7 +3960,7 @@ proc nregDynIntLaneGuarded*(a: var Assembler, slowFn: pointer,
       dynasm a:
         arch aarch64
         mul x11, x10, x9
-        smulh x12, x10, x9
+        db 0x4C, 0x7D, 0x49, 0x9B # smulh x12, x10, x9 (dynasm lacks smulh)
         asr x13, x11, 63
         cmp x12, x13
         b.ne fwd(slowLbl)
