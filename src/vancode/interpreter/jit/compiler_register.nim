@@ -1551,7 +1551,7 @@ defineEmitRanges:
       if emitOffset == 0 and pc in labelFor:
         flushCache()
         gFwd.clear
-        if pc in headConversions:
+        if (rep == 0 or pc != pcLo) and pc in headConversions:
           # Preheader entry conversion: runs on the fallthrough
           # path only (back-edges jump straight to the label).
           for (slotC, tagC) in headConversions[pc]:
@@ -1559,7 +1559,7 @@ defineEmitRanges:
               slotC.int, tagC)
             if emitOffset == 0 and slotC.int in pinOf:
               nregPinLoadSlot(jit.a, slotC.int, pinOf[slotC.int])
-        if irmE.instrs.len > 0 and pc in irmE.licmAt:
+        if (rep == 0 or pc != pcLo) and irmE.instrs.len > 0 and pc in irmE.licmAt:
           # LICM preheader: hoisted loads execute once on the
           # fallthrough edge (back-edges jump straight to the label).
           for li in irmE.licmAt[pc]:
@@ -2853,7 +2853,7 @@ defineEmitRanges:
       inc pcIter
     let unrollF = block:
       if irmE.instrs.len == 0 or pcHi - pcLo > 512 or pcHi <= pcLo or
-         frag != nil or
+         (frag != nil and (pcHi - 1) in lapBackEdges) or
          cached.opcodes[pcHi - 1] != opcRJumpBack or
          cached.jumpTargets[pcHi - 1] != pcLo:
         1
