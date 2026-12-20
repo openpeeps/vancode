@@ -192,6 +192,216 @@ proc nregBinInt*(a: var Assembler, op: int32, dst, sa, sb: int) =
       arch aarch64
       str x9, [x19, dDst]
 
+proc nregFloatBin*(a: var Assembler, op: int32, dst, sa, sb: int,
+    aFloat, bFloat: bool, pc: int, tag: string) =
+  ## dst = sa `op` sb on proven-raw numeric slots (floatDirect
+  ## forms only; callers gate on encoded masks). Op numbering
+  ## matches `emitDynFloatLane`: 0 sub, 1 mul, 2 div, 3 lt, 4 gt,
+  ## 5 add, 6 eq, 8 mod (JS remainder). `aFloat`/`bFloat` select
+  ## bits-move vs int-convert per operand. Unordered comparisons
+  ## materialize false, exactly like the guarded lane.
+  let dDst = dst * 8
+  let dA = sa * 8
+  let dB = sb * 8
+  let zeroLbl = "rfZ" & $pc & tag
+  let doneLbl = "rfD" & $pc & tag
+  when defined(amd64):
+    if aFloat:
+      dynasm a:
+        arch x64
+        movsd xmm0, [rbx + dA]
+    else:
+      dynasm a:
+        arch x64
+        cvtsi2sd xmm0, qword [rbx + dA]
+    if bFloat:
+      dynasm a:
+        arch x64
+        movsd xmm1, [rbx + dB]
+    else:
+      dynasm a:
+        arch x64
+        cvtsi2sd xmm1, qword [rbx + dB]
+    case op
+    of 0:
+      dynasm a:
+        arch x64
+        subsd xmm0, xmm1
+        movsd [rbx + dDst], xmm0
+    of 1:
+      dynasm a:
+        arch x64
+        mulsd xmm0, xmm1
+        movsd [rbx + dDst], xmm0
+    of 2:
+      dynasm a:
+        arch x64
+        divsd xmm0, xmm1
+        movsd [rbx + dDst], xmm0
+    of 5:
+      dynasm a:
+        arch x64
+        addsd xmm0, xmm1
+        movsd [rbx + dDst], xmm0
+    of 8:
+      dynasm a:
+        arch x64
+        movsd xmm2, xmm0
+        divsd xmm2, xmm1
+        roundsd xmm2, xmm2, 3
+        mulsd xmm2, xmm1
+        subsd xmm0, xmm2
+        movsd [rbx + dDst], xmm0
+    else:
+      dynasm a:
+        arch x64
+        ucomisd xmm0, xmm1
+        jp fwd(zeroLbl)
+      if op == 3:
+        dynasm a:
+          arch x64
+          setb al
+      elif op == 6:
+        dynasm a:
+          arch x64
+          sete al
+      else:
+        dynasm a:
+          arch x64
+          seta al
+      dynasm a:
+        arch x64
+        movzx eax, al
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+      a.localLabel(zeroLbl)
+      dynasm a:
+        arch x64
+        `xor` eax, eax
+        mov [rbx + dDst], rax
+      a.localLabel(doneLbl)
+  else:
+    dynasm a:
+      arch aarch64
+      ldr x9, [x19, dA]
+    if aFloat:
+      dynasm a:
+        arch aarch64
+        fmov d0, x9
+    else:
+      dynasm a:
+        arch aarch64
+        scvtf d0, x9
+    dynasm a:
+      arch aarch64
+      ldr x10, [x19, dB]
+    if bFloat:
+      dynasm a:
+        arch aarch64
+        fmov d1, x10
+    else:
+      dynasm a:
+        arch aarch64
+        scvtf d1, x10
+    case op
+    of 0:
+      dynasm a:
+        arch aarch64
+        fsub d0, d0, d1
+        fmov x9, d0
+        str x9, [x19, dDst]
+    of 1:
+      dynasm a:
+        arch aarch64
+        fmul d0, d0, d1
+        fmov x9, d0
+        str x9, [x19, dDst]
+    of 2:
+      dynasm a:
+        arch aarch64
+        fdiv d0, d0, d1
+        fmov x9, d0
+        str x9, [x19, dDst]
+    of 5:
+      dynasm a:
+        arch aarch64
+        fadd d0, d0, d1
+        fmov x9, d0
+        str x9, [x19, dDst]
+    of 8:
+      dynasm a:
+        arch aarch64
+        fdiv d2, d0, d1
+        frintz d2, d2
+        fmul d2, d2, d1
+        fsub d0, d0, d2
+        fmov x9, d0
+        str x9, [x19, dDst]
+    else:
+      dynasm a:
+        arch aarch64
+        fcmp d0, d1
+        b.vs fwd(zeroLbl)
+      if op == 3:
+        dynasm a:
+          arch aarch64
+          cset x9, lt
+      elif op == 6:
+        dynasm a:
+          arch aarch64
+          cset x9, eq
+      else:
+        dynasm a:
+          arch aarch64
+          cset x9, gt
+      dynasm a:
+        arch aarch64
+        str x9, [x19, dDst]
+        b fwd(doneLbl)
+      a.localLabel(zeroLbl)
+      dynasm a:
+        arch aarch64
+        movz x9, 0
+        str x9, [x19, dDst]
+      a.localLabel(doneLbl)
+
+proc nregNegF*(a: var Assembler, dst, src: int, isFloat: bool) =
+  ## dst = -src on a proven-raw numeric slot: float bits flip the
+  ## sign bit; int slots convert first, then flip.
+  let dSrc = src * 8
+  let dDst = dst * 8
+  let signMask = cast[int64](0x8000_0000_0000_0000'u64)
+  when defined(amd64):
+    if isFloat:
+      dynasm a:
+        arch x64
+        mov rax, [rbx + dSrc]
+    else:
+      dynasm a:
+        arch x64
+        cvtsi2sd xmm0, qword [rbx + dSrc]
+        movq rax, xmm0
+    dynasm a:
+      arch x64
+      movabs rcx, signMask
+      `xor` rax, rcx
+      mov [rbx + dDst], rax
+  else:
+    dynasm a:
+      arch aarch64
+      ldr x9, [x19, dSrc]
+    if not isFloat:
+      dynasm a:
+        arch aarch64
+        scvtf d0, x9
+        fmov x9, d0
+    dynasm a:
+      arch aarch64
+      movz x10, 0
+      movk x10, 32768, lsl, 48
+      eor x9, x9, x10
+      str x9, [x19, dDst]
+
 proc nregNegI*(a: var Assembler, dst, src: int) =
   let dSrc = src * 8
   let dDst = dst * 8
