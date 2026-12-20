@@ -1575,37 +1575,29 @@ defineEmitRanges:
           let cntA = cached.arg2[pc].int
           let firstA = cached.regA(pc)
           var ck = newSeq[int32](cntA)
+          var slotsA = newSeq[int](cntA)
           for i in 0 ..< cntA:
-            pushReg(firstA + i)
             ck[i] = kindOf(pc, firstA + i).kindToTypeId
-          if cntA > 0:
-            emitCallArgsNim(jit.a, cntA)
-          else:
-            ncallAlloc(jit.a, 0)
-          ncallInvokeTyped(jit.a, cntA, cntA,
-            cast[pointer](jitConstrArrayFlat), jitImmortalTypes(ck), nil)
-          ncallFinish(jit.a, jitCallDropBytes(cntA))
-          refillCache(cached.regDst(pc))
+            slotsA[i] = firstA + i + emitOffset
+          nregCallFlat(jit.a, cast[pointer](jitConstrArrayFlat),
+            cntA.int64, jitImmortalTypes(ck), slotsA)
+          nregStore(jit.a, cached.regDst(pc) + emitOffset)
         of opcRConstrObj:
           flushCache()
           let cntO = cached.arg2[pc].int
           let firstO = cached.regA(pc)
           var ck2 = newSeq[int32](cntO)
+          var slotsO = newSeq[int](cntO)
           for i in 0 ..< cntO:
-            pushReg(firstO + i)
             ck2[i] = kindOf(pc, firstO + i).kindToTypeId
+            slotsO[i] = firstO + i + emitOffset
           var keys: seq[string]
           for kid in cached.strKeys[pc]:
             keys.add(chunk.strings[kid])
-          if cntO > 0:
-            emitCallArgsNim(jit.a, cntO)
-          else:
-            ncallAlloc(jit.a, 0)
-          ncallInvokeTyped(jit.a, cntO, cntO,
-            cast[pointer](jitConstrObjFlat),
-            cast[pointer](jitImmortalConstrMeta(ck2, keys)), nil)
-          ncallFinish(jit.a, jitCallDropBytes(cntO))
-          refillCache(cached.regDst(pc))
+          nregCallFlat(jit.a, cast[pointer](jitConstrObjFlat),
+            cntO.int64,
+            cast[pointer](jitImmortalConstrMeta(ck2, keys)), slotsO)
+          nregStore(jit.a, cached.regDst(pc) + emitOffset)
         of opcRJump:
           flushCache()
           let tgtJ = cached.jumpTargets[pc]
@@ -1680,16 +1672,15 @@ defineEmitRanges:
           let argcI = cached.arg3[pc].int
           var argKindsI = newSeq[int32](argcI + 1)
           argKindsI[0] = kindOf(pc, calleeReg).kindToTypeId
-          pushReg(calleeReg)
+          var slotsI = newSeq[int](argcI + 1)
+          slotsI[0] = calleeReg + emitOffset
           for i in 0 ..< argcI:
-            pushReg(argBaseI + i)
+            slotsI[i + 1] = argBaseI + i + emitOffset
             argKindsI[i + 1] = kindOf(pc, argBaseI + i).kindToTypeId
-          emitCallArgsNim(jit.a, argcI + 1)
-          ncallInvokeTyped(jit.a, argcI + 1, 0,
-            cast[pointer](jitCallIndirectFlat),
-            jitImmortalTypes(argKindsI), cast[pointer](ownerScript))
-          ncallFinish(jit.a, jitCallDropBytes(argcI + 1))
-          refillCache(cached.regDst(pc))
+          nregCallFlat(jit.a, cast[pointer](jitCallIndirectFlat),
+            cast[int64](cast[pointer](ownerScript)),
+            jitImmortalTypes(argKindsI), slotsI)
+          nregStore(jit.a, cached.regDst(pc) + emitOffset)
         of opcRCallD:
           flushCache()
           let tp = callTps[pc]
