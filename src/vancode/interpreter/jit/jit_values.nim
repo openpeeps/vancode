@@ -499,6 +499,16 @@ proc jitToFloatBits*(slot: int64, kind: int32): int64 {.cdecl, exportc.} =
   of tyBool: result = cast[int64]((if vv.boolVal: 1.0 else: 0.0))
   else: result = cast[int64](0.0)
 
+proc jitDynToFloatBits*(slot: int64, kind: int32): int64 {.cdecl, exportc.} =
+  ## Resolve one slot with `dynToNumber` semantics (strings parse,
+  ## nil and exotics become NaN) and return raw float bits. Used for
+  ## loop-entry conversion of numeric-carried slots: converting once
+  ## with the same coercion the DynOp lanes would apply per op is
+  ## exact because `dynToNumber` is pure in this VM.
+  let (v, ok) = jitTryUnroot(slot)
+  let vv = if ok: v else: jitSlotToValue(slot, kind)
+  cast[int64](dynToNumber(vv))
+
 proc jitJumpCond*(slot: int64, kind: int32): int64 {.cdecl, exportc.} =
   ## Interpreter-exact jump truthiness for a slot whose static kind is
   ## not a raw int/bool. Tagged bools from `any`-returning calls are

@@ -214,10 +214,10 @@ else:
         kindSt[i] = skUnknown.ord
         encSt[i] = encAll
       transferEncodedKinds(opcRDynOp, cc, 0, kindSt, encSt)
-      check efRawFloat in encSt[3]
-      check efTaggedFloat in encSt[3]
-      check efRawInt in encSt[3]
-      check efTaggedRef in encSt[3]
+      check encSt[3] == {efRawFloat}
+      transferEncodedKinds(opcRDynOp, cc, 0, kindSt, encSt,
+        nil, skUnknown, true)
+      check encSt[3] == {efRawFloat, efTaggedFloat}
 
     test "seeded inline result kind follows argument kinds":
       var leaf = newChunk("bump")

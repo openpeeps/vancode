@@ -33,6 +33,10 @@ import ../[chunk, value, vm]
 import ./compiler_bridge, ./emit_nim
 
 type
+  RegDataflowResult = tuple[inStates: seq[seq[int]],
+    encInStates: seq[seq[EncodedMask]], reached: seq[bool],
+    kindOut: seq[seq[int]], encOut: seq[seq[EncodedMask]]]
+
   RegBail = object of CatchableError
     ## Internal control flow: abandon this compile attempt.
 
@@ -249,14 +253,18 @@ proc transferKinds(oc: Opcode, cached: CachedOps, pc: int,
 
 proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
     kindSt: seq[int], encSt: var seq[EncodedMask],
-    callTarget: Proc = nil, inlineRk: SlotKind = skUnknown) =
+    callTarget: Proc = nil, inlineRk: SlotKind = skUnknown,
+    boxedFloats: bool = false) =
   ## Shadow encoded-state transfer for one register instruction.
   ## `kindSt` is the pre-instruction abstract kind state used by
-  ## `transferKinds`; this proc does not mutate it and emission does
-  ## not consume the result yet. Masks include slow-path and boxed
-  ## retry encodings whenever the corresponding producer can emit
-  ## them, so a proven-raw mask is meant to be a sound subset, not a
-  ## guess from the value kind alone.
+  ## `transferKinds`; this proc does not mutate it. Masks include
+  ## slow-path encodings for the current compile attempt: float
+  ## producers are raw-only in a plain compile and gain the tagged
+  ## float form in a boxed retry, where `shouldBox` may box them.
+  ## A proven-raw mask is meant to be a sound subset, not a guess
+  ## from the value kind alone.
+  template floatArithMask(): EncodedMask =
+    (if boxedFloats: {efRawFloat, efTaggedFloat} else: {efRawFloat})
   template dst(): int = cached.regDst(pc)
   template srcEnc(r: int): EncodedMask = encodedAt(encSt, r)
   template srcK(r: int): SlotKind = kindAt(kindSt, r)
@@ -266,7 +274,7 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
   of opcRLoadI:
     encSt.setEncoded(dst(), {efRawInt})
   of opcRLoadF:
-    encSt.setEncoded(dst(), {efRawFloat, efTaggedFloat})
+    encSt.setEncoded(dst(), floatArithMask())
   of opcRLoadNil, opcRLoadJNil, opcRLoadS, opcRLoadProc, opcRLoadPointer,
      opcRConstrArray, opcRConstrObj, opcRConcatStr:
     encSt.setEncoded(dst(), {efTaggedRef})
@@ -279,7 +287,7 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
      opcRDivI, opcRModI:
     encSt.setEncoded(dst(), {efRawInt})
   of opcRAddF, opcRSubF, opcRMultF, opcRDivF, opcRNegF:
-    encSt.setEncoded(dst(), {efRawFloat, efTaggedFloat})
+    encSt.setEncoded(dst(), floatArithMask())
   of opcRInvB, opcREqB, opcREqI, opcRLessI, opcRGreaterI, opcREqF,
      opcRLessF, opcRGreaterF:
     encSt.setEncoded(dst(), {efRawBool})
@@ -293,46 +301,50 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
     var kb = skInt
     if dynIsBin: kb = srcK(cached.regB(pc))
     var mask: EncodedMask
+    # Result masks follow `dynBinaryOp`/`dynUnaryOp` result types and
+    # `jitDynOpSlow` packing: arithmetic always yields a float value
+    # (raw bits, or tagged float when a boxed retry boxes the slot),
+    # comparisons always yield a bool (raw 0/1), bitwise/shift ops
+    # always yield an int (raw), and add yields int (raw), float
+    # (tagged), or string (tagged) by runtime operand types.
+    const addMask = {efRawInt, efTaggedFloat, efTaggedRef}
     if dynIsBin and dop == dopAdd and
         ((ka == skRef and kb == skInt) or
          (kb == skRef and ka == skInt)):
-      # Int-lane-first add: fast path raw int, slow path packs by
-      # `jitPackSlotValue` (floats tagged, ints raw).
-      mask = {efRawInt, efTaggedFloat, efTaggedBool, efTaggedRef}
+      mask = addMask
     elif dynIsBin and dop == dopAdd and (ka == skRef or kb == skRef):
-      # String lane with the same `jitDynOpSlow` fallback packing.
-      mask = {efRawInt, efTaggedFloat, efTaggedBool, efTaggedRef}
+      mask = addMask
     elif dynIsBin and dop == dopAdd and ka == skFloat and kb == skFloat:
-      # Float-add lane boxes its raw result back to tagged float;
-      # the slow fallback can still produce the pack-by-value forms.
-      mask = {efTaggedFloat, efRawInt, efTaggedBool, efTaggedRef}
+      # Float-add lane boxes its raw result back to tagged float.
+      mask = addMask
     elif dynIsBin and dynIntLaneOp(dynOpId) and
         dynIntLaneKindOk(ka.kindToTypeId) and
         dynIntLaneKindOk(kb.kindToTypeId):
       if dop in {dopEq, dopNe}:
-        mask = {efRawBool, efRawInt, efTaggedFloat, efTaggedRef}
+        mask = {efRawBool}
+      elif dop == dopMod:
+        mask = {efRawInt, efRawFloat}
+        if boxedFloats: mask.incl(efTaggedFloat)
+      elif dop == dopAdd:
+        mask = addMask
       else:
-        mask = {efRawInt, efTaggedFloat, efTaggedBool, efTaggedRef}
+        mask = {efRawInt}
     elif dop in {dopSub, dopMul, dopDiv, dopLt, dopGt, dopMod}:
       if dop in {dopLt, dopGt}:
-        mask = {efRawBool, efRawInt, efTaggedFloat, efTaggedRef}
+        mask = {efRawBool}
       else:
-        # Raw float bits on the lane path; tagged float covers the
-        # boxed retry and non-float slow results pack by value.
-        mask = {efRawFloat, efTaggedFloat, efRawInt, efTaggedBool,
-          efTaggedRef}
+        mask = floatArithMask()
     else:
       case dop
       of dopSub, dopMul, dopDiv, dopMod, dopPow, dopNeg, dopPos:
-        mask = {efRawFloat, efTaggedFloat, efRawInt, efTaggedBool,
-          efTaggedRef}
+        mask = floatArithMask()
       of dopEq, dopNe, dopLt, dopLe, dopGt, dopGe, dopNot:
-        mask = {efRawBool, efRawInt, efTaggedFloat, efTaggedRef}
+        mask = {efRawBool}
       of dopAdd:
-        mask = {efRawInt, efTaggedFloat, efTaggedBool, efTaggedRef}
+        mask = addMask
       of dopBitAnd, dopBitOr, dopBitXor, dopShl, dopShr, dopUshr,
          dopBitNot:
-        mask = {efRawInt, efTaggedFloat, efTaggedBool, efTaggedRef}
+        mask = {efRawInt}
       of dopTypeof:
         mask = {efTaggedRef}
       else:
@@ -370,7 +382,7 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
             isIntrinsic = true
         if isIntrinsic:
           case rk
-          of skFloat: mask = {efRawFloat, efTaggedFloat}
+          of skFloat: mask = floatArithMask()
           of skBool: mask = {efRawBool}
           of skInt: mask = {efRawInt, efRawFloat, efTaggedRef}
           else: mask = encAll
@@ -917,7 +929,11 @@ defineEmitRanges:
       lapSites: Table[int, int32] = initTable[int, int32](),
       lapBackEdges: Table[int, int32] = initTable[int, int32](),
       boxedFloats: bool = false, boxSlots: seq[bool] = @[],
-      hoistedG: Table[int, int] = initTable[int, int]()) =
+      hoistedG: Table[int, int] = initTable[int, int](),
+      encInStates: seq[seq[EncodedMask]] = @[],
+      headConversions: Table[int, seq[tuple[slot: int32,
+        tag: int32]]] = initTable[int, seq[tuple[slot: int32,
+        tag: int32]]]()) =
     ## Emit native code for pcs pcLo..<pcHi of `cached`. Slot indexes
     ## are remapped by `emitOffset` (0 for the compiled proc body,
     ## the inline scratch base for inlined leaf bodies). The operand
@@ -928,6 +944,17 @@ defineEmitRanges:
     ## it home; every bridge/call/label/jump boundary flushes.
     template kindOf(pc: int, slot: int): SlotKind =
       kindAt(inStates[pc], slot)
+    proc encOf(pc: int, slot: int): EncodedMask =
+      if pc < encInStates.len: encodedAt(encInStates[pc], slot)
+      else: encAll
+    proc laneDirect(m: EncodedMask): tuple[direct: bool, enc: int32] =
+      ## `emitDynFloatLane` floatDirect proof for one operand mask:
+      ## singleton raw float (bits move) or raw int/bool only
+      ## (convert). Anything tagged or mixed stays guarded.
+      if m == {efRawFloat}: (true, 1'i32)
+      elif m.len > 0 and (m - {efRawInt, efRawBool}).len == 0:
+        (true, 0'i32)
+      else: (false, 0'i32)
     template requireKinds(pc: int, slot: int, allowed: set[SlotKind]) =
       if kindOf(pc, slot) notin allowed:
         raise newException(RegBail, "kind " & $kindOf(pc, slot) &
@@ -1015,6 +1042,13 @@ defineEmitRanges:
       if emitOffset == 0 and pc in labelFor:
         flushCache()
         gFwd.clear
+        if pc in headConversions:
+          # Preheader entry conversion: runs on the fallthrough
+          # path only (back-edges jump straight to the label).
+          for (slotC, tagC) in headConversions[pc]:
+            pushReg(slotC.int)
+            ntoFloatBits(jit.a, cast[pointer](jitDynToFloatBits), tagC)
+            popReg(slotC.int)
         ndefLabel(jit.a, labelFor[pc])
         if pc in lapSites:
           nringLapMark(jit.a, cast[pointer](jitRingMarkLap), lapSites[pc])
@@ -1223,21 +1257,31 @@ defineEmitRanges:
             else: cast[pointer](jitFloatGreater)
           let kindsF = kindOf(pc, aRegF).kindToTypeId or
             (kindOf(pc, bRegF).kindToTypeId shl 8)
+          let encAF = encOf(pc, aRegF)
+          let encBF = encOf(pc, bRegF)
+          let (dirAF, encAV) = laneDirect(encAF)
+          let (dirBF, encBV) = laneDirect(encBF)
+          let untagF = encodedRawOnly(encAF) and encodedRawOnly(encBF)
+          let directF = dirAF and dirBF
           if cachedSlot == bRegF and aRegF != bRegF:
             pushReg(aRegF)
             emitDynFloatLane(jit.a, laneOpF, laneFnF, kindsF, pc,
-              laneTag, topInReg = true)
+              laneTag, topInReg = true, untagged = untagF,
+              floatDirect = directF, aEnc = encAV, bEnc = encBV)
           elif cachedSlot == aRegF:
             ntosFlush(jit.a)
             if aRegF != bRegF:
               loadTos(bRegF)
             emitDynFloatLane(jit.a, laneOpF, laneFnF, kindsF, pc,
-              laneTag, topInReg = true)
+              laneTag, topInReg = true, untagged = untagF,
+              floatDirect = directF, aEnc = encAV, bEnc = encBV)
           else:
             flushCache()
             pushReg(aRegF)
             pushReg(bRegF)
-            emitDynFloatLane(jit.a, laneOpF, laneFnF, kindsF, pc, laneTag)
+            emitDynFloatLane(jit.a, laneOpF, laneFnF, kindsF, pc, laneTag,
+              untagged = untagF, floatDirect = directF,
+              aEnc = encAV, bEnc = encBV)
           if shouldBox(cached.regDst(pc)) and oc in {opcRAddF,
               opcRSubF, opcRMultF, opcRDivF}:
             nboxSlot(jit.a, cast[pointer](jitBoxSlot), tyFloat.int32)
@@ -1389,6 +1433,13 @@ defineEmitRanges:
             pushReg(bRegD)
           let ka = kindOf(pc, aRegD)
           let kindsPacked = ka.kindToTypeId or (kb.kindToTypeId shl 8)
+          let encAD = encOf(pc, aRegD)
+          let encBD = if dynIsBin: encOf(pc, bRegD) else: encAll
+          let (dirAD, encADV) = laneDirect(encAD)
+          let (dirBD, encBDV) = laneDirect(encBD)
+          let untagD = encodedRawOnly(encAD) and
+            (not dynIsBin or encodedRawOnly(encBD))
+          let directD = dirAD and (not dynIsBin or dirBD)
           if dynIsBin and dynOpId == dopAdd.int32 and
              ((ka == skRef and kb == skInt) or
               (kb == skRef and ka == skInt)):
@@ -1415,7 +1466,9 @@ defineEmitRanges:
             when defined(features.vancode.jitLog):
               stderr.writeLine "[jit-register] dynop float-add lane pc=", pc
             emitDynFloatLane(jit.a, 5'i32,
-              cast[pointer](jitDynOpAddBridge), kindsPacked, pc, laneTag)
+              cast[pointer](jitDynOpAddBridge), kindsPacked, pc, laneTag,
+              untagged = untagD, floatDirect = directD,
+              aEnc = encADV, bEnc = encBDV)
             nboxSlot(jit.a, cast[pointer](jitBoxSlot), tyFloat.int32)
           elif dynIsBin and dynIntLaneOp(dynOpId) and
                dynIntLaneKindOk(ka.kindToTypeId) and
@@ -1440,7 +1493,9 @@ defineEmitRanges:
               of dopLt: cast[pointer](jitDynOpLt)
               of dopMod: cast[pointer](jitDynOpMod)
               else: cast[pointer](jitDynOpGt)
-            emitDynFloatLane(jit.a, laneOp, laneFn, kindsPacked, pc, laneTag)
+            emitDynFloatLane(jit.a, laneOp, laneFn, kindsPacked, pc, laneTag,
+              untagged = untagD, floatDirect = directD,
+              aEnc = encADV, bEnc = encBDV)
           else:
             guardFloat(pc, aRegD)
             if dynIsBin: guardFloat(pc, bRegD)
@@ -1657,6 +1712,21 @@ defineEmitRanges:
                   inlCached, lpc)
             let inlStates = analyzeLeaf(inlCached, seedKinds,
               leafCallTps)
+            var inlEncStates = newSeq[seq[EncodedMask]](
+              inlCached.opcodes.len)
+            block:
+              var stEncL = newSeq[EncodedMask](inlCached.frameSize)
+              for ai in 0 ..< argc:
+                stEncL.setEncoded(ai,
+                  encOf(pc, argBase + ai))
+              for lpc in 0 ..< inlCached.opcodes.len:
+                var snapE = newSeq[EncodedMask](stEncL.len)
+                for ei in 0 ..< stEncL.len: snapE[ei] = stEncL[ei]
+                inlEncStates[lpc] = snapE
+                transferEncodedKinds(inlCached.opcodes[lpc],
+                  inlCached, lpc, inlStates[lpc], stEncL,
+                  if lpc < leafCallTps.len: leafCallTps[lpc] else: nil,
+                  skUnknown, boxedFloats)
             var leafBox = newSeq[bool](0)
             if boxedFloats:
               leafBox = computeBoxSlots(inlCached, 0, inlEnd - 1,
@@ -1675,7 +1745,7 @@ defineEmitRanges:
               selfHoles,
               skipReturnAt, 0, inlEnd - 1, inlSeeds,
               initTable[int, int32](), initTable[int, int32](),
-              boxedFloats, leafBox, hoistedG)
+              boxedFloats, leafBox, hoistedG, inlEncStates)
             if tp.hasResult:
               ntosLoadLocal(jit.a,
                 inlineBase + inlCached.regDst(inlEnd - 1))
@@ -2092,21 +2162,8 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
   # Kind dataflow: entry state seeded from declared param kinds,
   # meet at joins, iterate to fixpoint (kinds only degrade upward
   # through meet, so this terminates quickly on proc-sized CFGs).
-  var inStates = newSeq[seq[int]](n)
-  var encInStates = newSeq[seq[EncodedMask]](n)
-  var reached = newSeq[bool](n)
-  block:
-    var entry = newSeq[int](frameSize)
-    var encEntry = newSeq[EncodedMask](frameSize)
-    for i in 0 ..< frameSize: entry[i] = kBottom
-    let pkinds = getProcParamKinds(theProc)
-    for i in 0 ..< min(theProc.paramCount, frameSize):
-      let pk = if i < pkinds.len: pkinds[i] else: tyAny.int32
-      entry[i] = kindFromTypeId(pk).ord
-      encEntry[i] = encodedFromParamKind(pk)
-    inStates[0] = entry
-    encInStates[0] = encEntry
-    reached[0] = true
+  # Runs once to discover loop-head entry conversions, then again
+  # with them applied on the preheader edges (see below).
   proc successors(pc: int): seq[int] =
     let oc = cached.opcodes[pc]
     case oc
@@ -2126,53 +2183,148 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
       let ik = inlineResultKind(vm, callTps[pc], theProc)
       if ik != skUnknown:
         inlineKinds[pc] = ik
-  var changed = true
-  var passes = 0
-  while changed and passes < 64:
-    changed = false
-    inc passes
+  proc runDataflow(conv: Table[int, seq[tuple[slot: int32,
+      tag: int32]]]): RegDataflowResult =
+    var inStates = newSeq[seq[int]](n)
+    var encInStates = newSeq[seq[EncodedMask]](n)
+    var reached = newSeq[bool](n)
+    var kindOut = newSeq[seq[int]](n)
+    var encOut = newSeq[seq[EncodedMask]](n)
+    block:
+      var entry = newSeq[int](frameSize)
+      var encEntry = newSeq[EncodedMask](frameSize)
+      for i in 0 ..< frameSize: entry[i] = kBottom
+      let pkinds = getProcParamKinds(theProc)
+      for i in 0 ..< min(theProc.paramCount, frameSize):
+        let pk = if i < pkinds.len: pkinds[i] else: tyAny.int32
+        entry[i] = kindFromTypeId(pk).ord
+        encEntry[i] = encodedFromParamKind(pk)
+      inStates[0] = entry
+      encInStates[0] = encEntry
+      reached[0] = true
+    var changed = true
+    var passes = 0
+    while changed and passes < 64:
+      changed = false
+      inc passes
+      for pc in 0 ..< n:
+        if not reached[pc]: continue
+        var outSt = inStates[pc]
+        let callTpPc = if cached.opcodes[pc] == opcRCallD: callTps[pc]
+          else: nil
+        var inlineRkPc = inlineKinds.getOrDefault(pc, skUnknown)
+        if callTpPc != nil and inlineRkPc == skUnknown:
+          # Seeded proof from the current argument kinds. On the
+          # first pass around a loop this still sees the precise
+          # entry kinds, so a loop-carried int accumulator keeps an
+          # int result kind at the back-edge instead of degrading
+          # through the tagged-return convention.
+          let argcPc = (cached.arg3[pc] and 0xFF).int
+          let seedPc = callArgKinds(inStates[pc], cached.regA(pc), argcPc)
+          inlineRkPc = inlineSeededResultKind(vm, callTpPc, theProc, seedPc)
+        transferKinds(cached.opcodes[pc], cached, pc, outSt,
+          callTpPc, inlineRkPc)
+        var outEnc = encInStates[pc]
+        transferEncodedKinds(cached.opcodes[pc], cached, pc,
+          inStates[pc], outEnc, callTpPc, inlineRkPc, boxedFloats)
+        kindOut[pc] = outSt
+        encOut[pc] = outEnc
+        for succ in successors(pc):
+          if succ < 0 or succ >= n: continue
+          var edgeSt = outSt
+          var edgeEnc = outEnc
+          if succ == pc + 1 and succ in conv:
+            # Loop-head entry conversion on the preheader edge:
+            # the slot arrives as raw float bits from here on.
+            for (slotC, tagC) in conv[succ]:
+              edgeSt.setKind(slotC.int, skFloat)
+              edgeEnc.setEncoded(slotC.int, {efRawFloat})
+          if not reached[succ]:
+            reached[succ] = true
+            inStates[succ] = edgeSt
+            encInStates[succ] = edgeEnc
+            changed = true
+          else:
+            var merged = inStates[succ]
+            var diff = false
+            for i in 0 ..< frameSize:
+              let m = meetKind(merged[i], edgeSt[i])
+              if m != merged[i]:
+                merged[i] = m
+                diff = true
+            if diff:
+              inStates[succ] = merged
+              changed = true
+            var mergedEnc = encInStates[succ]
+            if joinEncodedState(mergedEnc, edgeEnc, frameSize):
+              encInStates[succ] = mergedEnc
+              changed = true
+    result = (inStates: inStates, encInStates: encInStates,
+      reached: reached, kindOut: kindOut, encOut: encOut)
+  let firstRun = runDataflow(initTable[int, seq[tuple[slot: int32,
+    tag: int32]]]())
+  var inStates = firstRun.inStates
+  var encInStates = firstRun.encInStates
+  var reached = firstRun.reached
+  var headConversions = initTable[int, seq[tuple[slot: int32,
+    tag: int32]]]()
+  # Loop-head entry conversions: a slot whose back-edge value is
+  # already a float (raw or tagged) but whose first-entry value may
+  # arrive in another encoding converts once on the preheader edge
+  # via `jitDynToFloatBits`, after which the slot is raw float at
+  # the header every lap. Only single-preheader heads whose sole
+  # non-back-edge predecessor is the fallthrough pc qualify, so
+  # the conversion placed before the head label runs exactly on
+  # loop entry. The `tyAny` tag resolves tagged forms and decodes
+  # raw ints through `dynToNumber`; it is only used when the
+  # preheader mask excludes raw float bits (which `tyAny` would
+  # misread as a huge int). The `tyFloat` tag covers preheader
+  # masks that are already float-only.
+  block:
+    var preds = initTable[int, seq[int]]()
+    var backs = initTable[int, seq[int]]()
     for pc in 0 ..< n:
       if not reached[pc]: continue
-      var outSt = inStates[pc]
-      let callTpPc = if cached.opcodes[pc] == opcRCallD: callTps[pc]
-        else: nil
-      var inlineRkPc = inlineKinds.getOrDefault(pc, skUnknown)
-      if callTpPc != nil and inlineRkPc == skUnknown:
-        # Seeded proof from the current argument kinds. On the
-        # first pass around a loop this still sees the precise
-        # entry kinds, so a loop-carried int accumulator keeps an
-        # int result kind at the back-edge instead of degrading
-        # through the tagged-return convention.
-        let argcPc = (cached.arg3[pc] and 0xFF).int
-        let seedPc = callArgKinds(inStates[pc], cached.regA(pc), argcPc)
-        inlineRkPc = inlineSeededResultKind(vm, callTpPc, theProc, seedPc)
-      transferKinds(cached.opcodes[pc], cached, pc, outSt,
-        callTpPc, inlineRkPc)
-      var outEnc = encInStates[pc]
-      transferEncodedKinds(cached.opcodes[pc], cached, pc,
-        inStates[pc], outEnc, callTpPc, inlineRkPc)
       for succ in successors(pc):
-        if succ < 0 or succ >= n: continue
-        if not reached[succ]:
-          reached[succ] = true
-          inStates[succ] = outSt
-          encInStates[succ] = outEnc
-          changed = true
+        if succ >= 0 and succ < n:
+          preds.mgetOrPut(succ, @[]).add(pc)
+      if cached.opcodes[pc] == opcRJumpBack:
+        let h = cached.jumpTargets[pc]
+        if h > 0 and h < n:
+          backs.mgetOrPut(h, @[]).add(pc)
+    for h, blist in backs.pairs:
+      var nonBack: seq[int] = @[]
+      for p in preds.getOrDefault(h):
+        if not (cached.opcodes[p] == opcRJumpBack and
+            cached.jumpTargets[p] == h):
+          nonBack.add(p)
+      if nonBack.len != 1 or nonBack[0] != h - 1: continue
+      for s in 0 ..< frameSize:
+        var backOk = true
+        for pcB in blist:
+          let bm = encodedAt(firstRun.encOut[pcB], s)
+          if bm.len == 0 or
+              (bm - {efRawFloat, efTaggedFloat}).len > 0:
+            backOk = false
+            break
+        if not backOk: continue
+        let preMask = encodedAt(firstRun.encOut[h - 1], s)
+        let preKind = kindAt(firstRun.kindOut[h - 1], s)
+        var tagC = 0'i32
+        if preMask.len > 0 and efRawFloat notin preMask:
+          tagC = tyAny.int32
+        elif preKind == skFloat and preMask.len > 0 and
+            (preMask - {efRawFloat, efTaggedFloat}).len == 0:
+          tagC = tyFloat.int32
         else:
-          var merged = inStates[succ]
-          var diff = false
-          for i in 0 ..< frameSize:
-            let m = meetKind(merged[i], outSt[i])
-            if m != merged[i]:
-              merged[i] = m
-              diff = true
-          if diff:
-            inStates[succ] = merged
-            changed = true
-          var mergedEnc = encInStates[succ]
-          if joinEncodedState(mergedEnc, outEnc, frameSize):
-            encInStates[succ] = mergedEnc
-            changed = true
+          continue
+        if encodedAt(encInStates[h], s) == {efRawFloat}: continue
+        headConversions.mgetOrPut(h, @[]).add((s.int32, tagC))
+  if headConversions.len > 0:
+    let rerun = runDataflow(headConversions)
+    inStates = rerun.inStates
+    encInStates = rerun.encInStates
+    reached = rerun.reached
   when defined(features.vancode.jitLog):
     for pc in 0 ..< n:
       if reached[pc]:
@@ -2182,6 +2334,9 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
           encodedAt(encInStates[pc], cached.regDst(pc)), " aEnc=",
           encodedAt(encInStates[pc], cached.regA(pc)), " bEnc=",
           encodedAt(encInStates[pc], cached.regB(pc))
+    for h, convs in headConversions.pairs:
+      stderr.writeLine "[jit-register] headconv ", theProc.name,
+        " head=", h, " convs=", convs
 
   let (lapSites, lapBackEdges) = computeLapSites(vm, cached, 0, n - 1,
     inStates, callTps, theProc, initTable[int, int]())
@@ -2247,7 +2402,7 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
       nil, initTable[int, int](), inStates,
       callTps, labelFor, allocFrameSize, origFrameSize, 0, "", selfHoles,
       skipReturnAt, 0, n, @[], lapSites, lapBackEdges, boxedFloats,
-      boxSlots)
+      boxSlots, initTable[int, int](), encInStates, headConversions)
 
   except FloatRiskBail:
     jit.a.execBuf.destroy()
@@ -2620,7 +2775,7 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
         fragCallTp, fragInlineRk)
       var outEnc = encInStates[pc]
       transferEncodedKinds(cached.opcodes[pc], cached, pc,
-        inStates[pc], outEnc, fragCallTp, fragInlineRk)
+        inStates[pc], outEnc, fragCallTp, fragInlineRk, boxedFloats)
       if cached.opcodes[pc] == opcRLoadG:
         # Hoisted globals carry their sampled kind into the body
         # so lane selection sees the steady-state types.
@@ -2742,7 +2897,7 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
       addr frag, exitLblFor, inStates, callTps, labelFor,
       allocFrameSize, frameSize, 0, "", fragHoles, fragSkip,
       frag.topPc, frag.backPc + 1, fragSeeds, fragLapSites, fragLapBacks,
-      boxedFloats, fragBox, hoistedG)
+      boxedFloats, fragBox, hoistedG, encInStates)
     # Side-exit stubs: each exit edge jumps to its stub with any
     # condition consumed; report that exit pc and return.
     for ep in frag.exitPcs:
