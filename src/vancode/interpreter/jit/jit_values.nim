@@ -676,3 +676,14 @@ proc jitBoxSlot*(slot: int64, kind: int32): int64 {.cdecl, exportc.} =
   of tyBool: result = jitRootValue(Value(typeId: tyBool, boolVal: slot != 0))
   of tyFloat: result = jitRootValue(initValue(cast[float64](slot)))
   else: result = jitRootValue(initValue(slot))
+
+proc hexBytes*(bytes: openArray[byte], maxLen: int): string =
+  ## Lowercase hex dump of the first `maxLen` bytes (diagnostics).
+  const hexDigits: array[16, char] =
+    ['0', '1', '2', '3', '4', '5', '6', '7',
+     '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+  let n = min(maxLen, bytes.len)
+  result = newStringOfCap(n * 2)
+  for i in 0 ..< n:
+    result.add(hexDigits[bytes[i] shr 4])
+    result.add(hexDigits[bytes[i] and 0xF])

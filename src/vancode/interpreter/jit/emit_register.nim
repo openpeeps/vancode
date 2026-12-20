@@ -2267,13 +2267,13 @@ proc nregFloatLaneGuarded*(a: var Assembler, slowFn: pointer,
     a.localLabel(doneLbl)
 
 proc nregGetI*(a: var Assembler, slowFn: pointer, kinds: int32,
-    dst, sArr, sIdx: int, pc: int) =
+    dst, sArr, sIdx: int, pc: int, tag: string = "") =
   ## dst = [sArr][sIdx]: slot-direct port of `ngetI` (tagged
   ## array + int index fast paths, marshaled slow bridge
   ## otherwise). Labels are pc-suffixed.
-  let slowLbl = "rgS" & $pc
-  let doneLbl = "rgD" & $pc
-  let tagCheckLbl = "rgT" & $pc
+  let slowLbl = "rgS" & $pc & tag
+  let doneLbl = "rgD" & $pc & tag
+  let tagCheckLbl = "rgT" & $pc & tag
   let slowAddr = cast[int64](slowFn)
   let ringBase = jitRingBase()
   let epochBase = jitRingEpochBase()
@@ -2423,12 +2423,12 @@ proc nregGetI*(a: var Assembler, slowFn: pointer, kinds: int32,
     a.localLabel(doneLbl)
 
 proc nregSetI*(a: var Assembler, slowFn: pointer, kinds: int32,
-    sArr, sIdx, sVal: int, pc: int) =
+    sArr, sIdx, sVal: int, pc: int, tag: string = "") =
   ## [sArr][sIdx] = sVal: slot-direct port of `nsetI`. The
   ## int-store fast path applies only when the packed value kind
   ## is tyInt; all other stores marshal straight to the bridge.
-  let slowLbl = "rsS" & $pc
-  let doneLbl = "rsD" & $pc
+  let slowLbl = "rsS" & $pc & tag
+  let doneLbl = "rsD" & $pc & tag
   let slowAddr = cast[int64](slowFn)
   let valKind = ((kinds shr 16) and 0xFF).int32
   let ringBase = jitRingBase()
@@ -2670,11 +2670,11 @@ proc nregConvertPreferInline*(a: var Assembler, fn: pointer, slot: int,
     a.localLabel(doneLbl)
 
 proc nregGetF*(a: var Assembler, slowFn: pointer, objKind: int32,
-    fieldId: int, dst, sObj: int, pc: int) =
+    fieldId: int, dst, sObj: int, pc: int, tag: string = "") =
   ## dst = [sObj].fieldId: slot-direct port of `ngetF`.
-  let slowLbl = "rgS" & $pc & "f"
-  let doneLbl = "rgD" & $pc & "f"
-  let tagCheckLbl = "rgT" & $pc & "f"
+  let slowLbl = "rgS" & $pc & "f" & tag
+  let doneLbl = "rgD" & $pc & "f" & tag
+  let tagCheckLbl = "rgT" & $pc & "f" & tag
   let ringBase = jitRingBase()
   let epochBase = jitRingEpochBase()
   let intOnlyK = arrIntOnly.int
@@ -2813,12 +2813,12 @@ proc nregGetF*(a: var Assembler, slowFn: pointer, objKind: int32,
     a.localLabel(doneLbl)
 
 proc nregSetF*(a: var Assembler, slowFn: pointer, kinds: int32,
-    fieldId: int, sObj, sVal: int, pc: int) =
+    fieldId: int, sObj, sVal: int, pc: int, tag: string = "") =
   ## [sObj].fieldId = sVal: int fast path slot-direct; every
   ## other value kind marshals to the slow bridge, which
   ## maintains the object kind exactly.
-  let slowLbl = "rsS" & $pc & "f"
-  let doneLbl = "rsD" & $pc & "f"
+  let slowLbl = "rsS" & $pc & "f" & tag
+  let doneLbl = "rsD" & $pc & "f" & tag
   let valKind = ((kinds shr 8) and 0xFF).int32
   let ringBase = jitRingBase()
   let epochBase = jitRingEpochBase()
@@ -2922,7 +2922,7 @@ proc nregSetF*(a: var Assembler, slowFn: pointer, kinds: int32,
       # Unknown/ref/float value kinds: object guard chain, then an
       # int-only value guard (raw slots store as int; tagged ints
       # resolve and store; everything else takes the bridge).
-      let rawLbl = "rsR" & $pc & "f"
+      let rawLbl = "rsR" & $pc & "f" & tag
       dynasm a:
         arch x64
         mov r11, [rbx + dVal]
@@ -3059,25 +3059,25 @@ proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
     dst, sRecv, sKey: int, pc: int, boxFn: pointer,
     boxSlotFn: pointer, floatElem: bool,
     directItems: int = -1, directLen: int = -1,
-    deoptLbl: int = -1) =
+    deoptLbl: int = -1, tag: string = "") =
   ## dst = [sRecv][sKey]: slot-direct port of `ngetDyn` fast
   ## paths (raw/float keys, IntOnly arrays, general-array
   ## int/float elements when `floatElem`, ASCII rope strings
   ## boxed via `boxFn(byte)`); marshaled slow bridge otherwise.
   ## ARM64 currently marshals straight to the bridge.
-  let slowLbl = "rdS" & $pc
-  let doneLbl = "rdD" & $pc
-  let strLbl = "rdT" & $pc
-  let fltLbl = "rdF" & $pc
-  let keyBitsLbl = "gdK" & $pc & "b"
-  let keyConvLbl = "gdK" & $pc & "c"
-  let keyRawLbl = "gdK" & $pc & "r"
-  let keyFailLbl = "gdK" & $pc & "x"
-  let genLbl = "gdG" & $pc
-  let genFloatLbl = "gdGF" & $pc
+  let slowLbl = "rdS" & $pc & tag
+  let doneLbl = "rdD" & $pc & tag
+  let strLbl = "rdT" & $pc & tag
+  let fltLbl = "rdF" & $pc & tag
+  let keyBitsLbl = "gdK" & $pc & "b" & tag
+  let keyConvLbl = "gdK" & $pc & "c" & tag
+  let keyRawLbl = "gdK" & $pc & "r" & tag
+  let keyFailLbl = "gdK" & $pc & "x" & tag
+  let genLbl = "gdG" & $pc & tag
+  let genFloatLbl = "gdGF" & $pc & tag
   let genTarget = if floatElem: genLbl else: slowLbl
-  let dirFloatLbl = "gdDF" & $pc
-  let dirDeoptLbl = "gdDD" & $pc
+  let dirFloatLbl = "gdDF" & $pc & tag
+  let dirDeoptLbl = "gdDD" & $pc & tag
   let deoptStr = "L" & $deoptLbl
   let dirSlowTarget = if deoptLbl >= 0: dirDeoptLbl else: slowLbl
   let keyKind = ((kinds shr 8) and 0xFF).int32
@@ -3386,21 +3386,21 @@ proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
       nregStore(a, dst)
 
 proc nregSetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
-    dst, sRecv, sKey, sVal: int, pc: int, boxFn: pointer) =
+    dst, sRecv, sKey, sVal: int, pc: int, boxFn: pointer, tag: string = "") =
   ## [sRecv][sKey] = sVal, dst = stored value slot: slot-direct
   ## port of `nsetDyn` fast paths (compiler-proven int values and
   ## runtime-resolved int values into in-bounds plain arrays);
   ## marshaled slow bridge otherwise. ARM64 marshals straight to
   ## the bridge for now.
-  let slowLbl = "rdS" & $pc & "s"
-  let doneLbl = "rdD" & $pc & "s"
-  let valRawLbl = "rdV" & $pc & "r"
-  let valOkLbl = "rdV" & $pc & "o"
-  let keyFloatLbl = "rdK" & $pc & "f"
-  let keyBitsLbl = "rdK" & $pc & "b"
-  let keyConvLbl = "rdK" & $pc & "c"
-  let keyRawLbl = "rdK" & $pc & "r"
-  let keyFailLbl = "rdK" & $pc & "x"
+  let slowLbl = "rdS" & $pc & "s" & tag
+  let doneLbl = "rdD" & $pc & "s" & tag
+  let valRawLbl = "rdV" & $pc & "r" & tag
+  let valOkLbl = "rdV" & $pc & "o" & tag
+  let keyFloatLbl = "rdK" & $pc & "f" & tag
+  let keyBitsLbl = "rdK" & $pc & "b" & tag
+  let keyConvLbl = "rdK" & $pc & "c" & tag
+  let keyRawLbl = "rdK" & $pc & "r" & tag
+  let keyFailLbl = "rdK" & $pc & "x" & tag
   let valKind = ((kinds shr 16) and 0xFF).int32
   let ringBase = jitRingBase()
   let epochBase = jitRingEpochBase()

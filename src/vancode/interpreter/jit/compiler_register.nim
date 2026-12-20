@@ -1459,6 +1459,7 @@ defineEmitRanges:
     template flushCache() =
       discard
     template emitBody() =
+      let laneTag = laneTag & "_" & $rep
       pc = if irmE.instrs.len > 0: irmE.instrs[pcIter - pcLo].pc else: pcIter
       let oc = cached.opcodes[pc]
       template boxDstFloat(r: int) =
@@ -1965,7 +1966,7 @@ defineEmitRanges:
                   kindOf(pc, cached.regA(pc)).kindToTypeId,
                   cached.arg2[pc].int,
                   cached.regDst(pc) + emitOffset,
-                  cached.regA(pc) + emitOffset, pc)
+                  cached.regA(pc) + emitOffset, pc, laneTag)
         of opcRSetF:
           if irmE.instrs.len > 0 and
              irmE.instrs[pcIter - pcLo].sinkField >= 0:
@@ -1982,7 +1983,7 @@ defineEmitRanges:
                   (kindOf(pc, cached.regA(pc)).kindToTypeId shl 8),
                   cached.arg2[pc].int,
                   cached.regDst(pc) + emitOffset,
-                  cached.regA(pc) + emitOffset, pc)
+                  cached.regA(pc) + emitOffset, pc, laneTag)
         of opcRGetI:
           if irmE.instrs.len > 0 and
              irmE.instrs[pcIter - pcLo].fwdFromSlot >= 0:
@@ -1999,7 +2000,7 @@ defineEmitRanges:
                   (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8),
                   cached.regDst(pc) + emitOffset,
                   cached.regA(pc) + emitOffset,
-                  cached.arg2[pc].int + emitOffset, pc)
+                  cached.arg2[pc].int + emitOffset, pc, laneTag)
         of opcRSetI:
           guardFloat(pc, cached.regDst(pc))
           guardFloat(pc, cached.regA(pc))
@@ -2011,7 +2012,7 @@ defineEmitRanges:
                 (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 16),
                 cached.regDst(pc) + emitOffset,
                 cached.regA(pc) + emitOffset,
-                cached.arg2[pc].int + emitOffset, pc)
+                cached.arg2[pc].int + emitOffset, pc, laneTag)
         of opcRGetDyn:
           if irmE.instrs.len > 0 and
              irmE.instrs[pcIter - pcLo].licmFrom >= 0:
@@ -2050,7 +2051,7 @@ defineEmitRanges:
                     cached.arg2[pc].int + emitOffset, pc,
                     cast[pointer](jitBoxByteStr),
                     cast[pointer](jitBoxSlot), not boxedFloats,
-                    dItemsC, dLenC, dLblC)
+                    dItemsC, dLenC, dLblC, laneTag)
         of opcRSetDyn:
           convertRisky(pc, cached.regA(pc), true)
           when defined(amd64):
@@ -2070,7 +2071,7 @@ defineEmitRanges:
                   cached.regA(pc) + emitOffset,
                   cached.regB(pc) + emitOffset,
                   cached.arg2[pc].int + emitOffset, pc,
-                  cast[pointer](jitBoxSlot))
+                  cast[pointer](jitBoxSlot), laneTag)
         of opcRDynOp:
           let dynOpId = cached.arg2[pc].int32
           let dynIsBin = dynOpId < dopNeg.int32
@@ -4308,11 +4309,9 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
   when defined(features.vancode.jitLog):
     stderr.writeLine "[jit-register] fragment code len=",
       codeBuf.length, " ptr=", cast[int](codePtr)
-    var hexs = ""
     let bytes = cast[ptr UncheckedArray[uint8]](codePtr)
-    for bi in 0 ..< min(codeBuf.length, 512):
-      hexs.add("0123456789abcdef"[bytes[bi] shr 4]); hexs.add("0123456789abcdef"[bytes[bi] and 15])
-    stderr.writeLine "[jit-register] fragment code hex=", hexs
+    stderr.writeLine "[jit-register] fragment code hex=",
+      hexBytes(bytes.toOpenArray(0, codeBuf.length - 1), 512)
   let kindsCopy = frag.kinds
   let boxedF = boxedFloats
   let fragBoxF = fragBox
