@@ -154,6 +154,10 @@ var jitLapMarkValid: seq[bool]
 var jitLapLiveStart: seq[uint32]
 var jitLapLiveEnd: seq[uint32]
 var jitLapLiveValid: seq[bool]
+var jitLapAnchor: seq[uint32]
+var jitLapAnchorValid: seq[bool]
+var jitLapChainPos: seq[uint32]
+var jitLapChainValid: seq[bool]
 var jitLapScratchVals: seq[Value]
 var jitLapScratchSlots: seq[int]
 var jitLapSiteCounter = 0
@@ -170,6 +174,10 @@ proc jitAllocLapSite*(): int32 =
     jitLapLiveStart.setLen(jitLapSiteCounter)
     jitLapLiveEnd.setLen(jitLapSiteCounter)
     jitLapLiveValid.setLen(jitLapSiteCounter)
+    jitLapAnchor.setLen(jitLapSiteCounter)
+    jitLapAnchorValid.setLen(jitLapSiteCounter)
+    jitLapChainPos.setLen(jitLapSiteCounter)
+    jitLapChainValid.setLen(jitLapSiteCounter)
 
 proc jitRingMarkLap*(site: int32) {.cdecl, exportc.} =
   ## Record the current ring position as a loop-lap start.
@@ -226,6 +234,70 @@ proc jitRingCompactLap*(slotsPtr: pointer, count: int32,
   jitLapLiveStart[site.int] = startPos.uint32
   jitLapLiveEnd[site.int] = jitValueRingPos.uint32
   jitLapLiveValid[site.int] = true
+  jitLapMarks[site.int] = jitValueRingPos.uint32
+
+proc jitRingCompactLapAmortized*(slotsPtr: pointer, count: int32,
+    site: int32) {.cdecl, exportc.} =
+  ## Amortized variant for the register frontend: per-lap compaction
+  ## scans every frame slot plus the lap's ring segment, which
+  ## dominates tight loops routing tagged temporaries every lap.
+  ## While the segment since the live anchor stays below a quarter
+  ## ring turn, laps just extend the chain (the header mark must
+  ## continue exactly where the previous back-edge stopped, which
+  ## keeps recursive/fresh invocations on the immediate path); once
+  ## the segment grows past the threshold, compact from the anchor
+  ## exactly like `jitRingCompactLap`. Dead roots retained between
+  ## compactions are bounded by the threshold.
+  if site < 0 or site.int >= jitLapMarks.len:
+    return
+  if not jitLapMarkValid[site.int]:
+    jitRingMarkLap(site)
+    return
+  let lapStart = jitLapMarks[site.int].int
+  let continuous = jitLapChainValid[site.int] and
+    lapStart == jitLapChainPos[site.int].int
+  let startPos =
+    if continuous and jitLapAnchorValid[site.int]:
+      jitLapAnchor[site.int].int
+    else:
+      lapStart
+  let segLen = (jitValueRingPos - startPos) mod jitValueRingSize
+  if segLen > jitValueRingSize - min(4096, jitValueRingSize div 4):
+    jitLapMarks[site.int] = jitValueRingPos.uint32
+    jitLapLiveValid[site.int] = false
+    jitLapAnchorValid[site.int] = false
+    jitLapChainPos[site.int] = jitValueRingPos.uint32
+    jitLapChainValid[site.int] = true
+    return
+  if continuous and jitLapAnchorValid[site.int] and segLen < 4096:
+    jitLapChainPos[site.int] = jitValueRingPos.uint32
+    jitLapChainValid[site.int] = true
+    return
+  let slots = cast[ptr UncheckedArray[int64]](slotsPtr)
+  jitLapScratchVals.setLen(0)
+  jitLapScratchSlots.setLen(0)
+  for i in 0 ..< count.int:
+    let (v, ok) = jitTryUnroot(slots[i])
+    if ok:
+      jitLapScratchVals.add(v)
+      jitLapScratchSlots.add(i)
+  var p = startPos
+  for k in 0 ..< segLen:
+    jitValueRing[p] = nil
+    jitRingEpoch[p] = 0
+    p = (p + 1) mod jitValueRingSize
+  jitValueRingPos = startPos
+  for j, v in jitLapScratchVals:
+    slots[jitLapScratchSlots[j]] = jitRootValue(v)
+  jitLapScratchVals.setLen(0)
+  jitLapScratchSlots.setLen(0)
+  jitLapLiveStart[site.int] = startPos.uint32
+  jitLapLiveEnd[site.int] = jitValueRingPos.uint32
+  jitLapLiveValid[site.int] = true
+  jitLapAnchor[site.int] = startPos.uint32
+  jitLapAnchorValid[site.int] = true
+  jitLapChainPos[site.int] = jitValueRingPos.uint32
+  jitLapChainValid[site.int] = true
   jitLapMarks[site.int] = jitValueRingPos.uint32
 
 proc jitClearRingSaves*() =

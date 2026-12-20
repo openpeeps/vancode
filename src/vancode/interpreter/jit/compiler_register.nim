@@ -1125,7 +1125,7 @@ defineEmitRanges:
             if lbl < 0: bail()
             if tgtJ <= pc:
               if pc in lapBackEdges:
-                nringLapCompact(jit.a, cast[pointer](jitRingCompactLap),
+                nringLapCompact(jit.a, cast[pointer](jitRingCompactLapAmortized),
                   lapBackEdges[pc], frameSize)
               njumpBack(jit.a, lbl)
             else: njumpFwd(jit.a, lbl)
@@ -1134,7 +1134,7 @@ defineEmitRanges:
           let lbl2 = labelOf(cached.jumpTargets[pc])
           if lbl2 < 0: bail()
           if pc in lapBackEdges:
-            nringLapCompact(jit.a, cast[pointer](jitRingCompactLap),
+            nringLapCompact(jit.a, cast[pointer](jitRingCompactLapAmortized),
               lapBackEdges[pc], frameSize)
           njumpBack(jit.a, lbl2)
         of opcRJumpIfFalse, opcRJumpIfTrue:
