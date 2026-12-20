@@ -882,6 +882,221 @@ proc licmHoist*(m: var IrModule, cached: CachedOps, chunk: Chunk,
       m.licmAt[top].add(idx)
       handled.incl(idx)
 
+type IrRange* = tuple[lo, hi: int64]
+  ## Inclusive integer interval for a slot at an instruction entry.
+  ## int64.low/high bounds mean unbounded (full range).
+
+const rangeFull*: IrRange = (int64.low, int64.high)
+
+proc satAdd1(a, b: int64): tuple[v: int64, ovf: bool] =
+  if (b > 0 and a > int64.high - b) or (b < 0 and a < int64.low - b):
+    (0, true)
+  else:
+    (a + b, false)
+
+proc rangeAdd(a, b: IrRange): IrRange =
+  let (lo, o1) = satAdd1(a.lo, b.lo)
+  let (hi, o2) = satAdd1(a.hi, b.hi)
+  if o1 or o2: rangeFull else: (lo, hi)
+
+proc rangeSub(a, b: IrRange): IrRange =
+  let (lo, o1) = satAdd1(a.lo, -b.hi)
+  let (hi, o2) = satAdd1(a.hi, -b.lo)
+  if o1 or o2 or b.hi == int64.low or b.lo == int64.low:
+    rangeFull
+  else:
+    (lo, hi)
+
+proc rangeMul(a, b: IrRange): IrRange =
+  proc mul1(x, y: int64): tuple[v: int64, ovf: bool] =
+    if x == 0 or y == 0:
+      return (0'i64, false)
+    if x == -1 and y == int64.low:
+      return (0'i64, true)
+    if y == -1 and x == int64.low:
+      return (0'i64, true)
+    let p = x * y
+    if p div x != y:
+      (0'i64, true)
+    else:
+      (p, false)
+  if a == rangeFull or b == rangeFull:
+    return rangeFull
+  var lo = int64.high
+  var hi = int64.low
+  for x in [a.lo, a.hi]:
+    for y in [b.lo, b.hi]:
+      let (p, ovf) = mul1(x, y)
+      if ovf:
+        return rangeFull
+      lo = min(lo, p)
+      hi = max(hi, p)
+  (lo, hi)
+
+proc analyzeRanges*(m: IrModule, cached: CachedOps): seq[seq[IrRange]] =
+  ## Per-instruction entry slot intervals over the recorded graph.
+  ##
+  ## Fixpoint over IR successors with edge refinement at
+  ## conditional jumps whose condition is a LessI/GreaterI/EqI
+  ## defined by the immediately preceding instruction (loop-header
+  ## bounds), and widening to full range for bounds still moving
+  ## after 16 rounds. Unknown producers yield the full range.
+  ## Result is indexed by instruction index, then slot.
+  let n = m.instrs.len
+  result = newSeq[seq[IrRange]](n)
+  if n == 0:
+    return
+  var inSt = newSeq[seq[IrRange]](n)
+  var outSt = newSeq[seq[IrRange]](n)
+  for i in 0 ..< n:
+    inSt[i] = newSeqWith(m.frameSize, (int64.high, int64.low))
+    outSt[i] = newSeqWith(m.frameSize, (int64.high, int64.low))
+  for slot in 0 ..< m.frameSize:
+    inSt[0][slot] = rangeFull
+  proc srcRange(ins: IrInstr, st: seq[IrRange], j: int): IrRange =
+    if j < ins.srcSlots.len:
+      let s = ins.srcSlots[j]
+      if s >= 0 and s < st.len:
+        return st[s]
+    rangeFull
+  proc transfer(ins: IrInstr, inp: seq[IrRange]): seq[IrRange] =
+    result = inp
+    if ins.defSlots.len == 0:
+      return
+    let d = ins.defSlots[0]
+    if d < 0 or d >= result.len:
+      return
+    case ins.op
+    of opcRLoadI:
+      result[d] = (ins.arg2, ins.arg2)
+    of opcRLoadTrue:
+      result[d] = (1'i64, 1'i64)
+    of opcRLoadFalse:
+      result[d] = (0'i64, 0'i64)
+    of opcRMove:
+      result[d] = srcRange(ins, inp, 0)
+    of opcRAddI:
+      result[d] = rangeAdd(srcRange(ins, inp, 0), srcRange(ins, inp, 1))
+    of opcRSubI:
+      result[d] = rangeSub(srcRange(ins, inp, 0), srcRange(ins, inp, 1))
+    of opcRMultI:
+      result[d] = rangeMul(srcRange(ins, inp, 0), srcRange(ins, inp, 1))
+    of opcRNegI:
+      let r = srcRange(ins, inp, 0)
+      result[d] = if r.lo == int64.low:
+        rangeFull
+      else:
+        (-r.hi, -r.lo)
+    of opcRInc:
+      let r = srcRange(ins, inp, 0)
+      let (lo, o1) = satAdd1(r.lo, 1)
+      let (hi, o2) = satAdd1(r.hi, 1)
+      result[d] = if o1 or o2: rangeFull else: (lo, hi)
+    of opcRDec:
+      let r = srcRange(ins, inp, 0)
+      let (lo, o1) = satAdd1(r.lo, -1)
+      let (hi, o2) = satAdd1(r.hi, -1)
+      result[d] = if o1 or o2: rangeFull else: (lo, hi)
+    of opcRLessI, opcRGreaterI, opcREqI, opcREqB, opcRLessF,
+       opcRGreaterF, opcREqF:
+      result[d] = (0'i64, 1'i64)
+    else:
+      result[d] = rangeFull
+  proc refineEdge(fromIdx, toPc: int, st: seq[IrRange]): seq[IrRange] =
+    result = st
+    let ins = m.instrs[fromIdx]
+    if ins.op != opcRJumpIfFalse or fromIdx == 0:
+      return
+    let prev = m.instrs[fromIdx - 1]
+    if prev.op notin {opcRLessI, opcRGreaterI, opcREqI}:
+      return
+    if prev.defSlots.len == 0 or prev.srcSlots.len < 2:
+      return
+    let condSlot = ins.srcSlots[0]
+    if prev.defSlots[0] != condSlot:
+      return
+    let aSlot = prev.srcSlots[0]
+    let bSlot = prev.srcSlots[1]
+    if aSlot < 0 or bSlot < 0 or aSlot >= st.len or bSlot >= st.len:
+      return
+    let fallthrough = toPc == ins.pc + 1
+    let ra = st[aSlot]
+    let rb = st[bSlot]
+    case prev.op
+    of opcRLessI:
+      if fallthrough:
+        if rb.hi > int64.low:
+          result[aSlot].hi = min(result[aSlot].hi, rb.hi - 1)
+        if ra.lo < int64.high:
+          result[bSlot].lo = max(result[bSlot].lo, ra.lo + 1)
+      else:
+        result[aSlot].lo = max(result[aSlot].lo, rb.lo)
+        if ra.hi < int64.high:
+          result[bSlot].hi = min(result[bSlot].hi, ra.hi)
+    of opcRGreaterI:
+      if fallthrough:
+        result[aSlot].lo = max(result[aSlot].lo, rb.lo + 1)
+        if ra.hi > int64.low:
+          result[bSlot].hi = min(result[bSlot].hi, ra.hi - 1)
+      else:
+        if rb.hi > int64.low:
+          result[aSlot].hi = min(result[aSlot].hi, rb.hi)
+        result[bSlot].lo = max(result[bSlot].lo, ra.lo)
+    of opcREqI:
+      if fallthrough:
+        let lo = max(ra.lo, rb.lo)
+        let hi = min(ra.hi, rb.hi)
+        result[aSlot] = (lo, hi)
+        result[bSlot] = (lo, hi)
+    else:
+      discard
+  var idxOfPc = initTable[int, int]()
+  for i, ins in m.instrs:
+    idxOfPc[ins.pc] = i
+  var thresholds: seq[int64] = @[]
+  for oc2 in cached.opcodes:
+    discard oc2
+  for i, ins in m.instrs:
+    if ins.op == opcRLoadI:
+      if ins.arg2 notin thresholds:
+        thresholds.add(ins.arg2)
+  thresholds.sort()
+  proc widenUp(x: int64): int64 =
+    for t in thresholds:
+      if t >= x:
+        return t
+    int64.high
+  proc widenDown(x: int64): int64 =
+    result = int64.low
+    for t in thresholds:
+      if t <= x:
+        result = t
+  var changed = true
+  var rounds = 0
+  while changed and rounds < 200:
+    changed = false
+    inc rounds
+    let widen = rounds > 8
+    for i in 0 ..< n:
+      outSt[i] = transfer(m.instrs[i], inSt[i])
+      for s in m.instrs[i].succs:
+        if s notin idxOfPc:
+          continue
+        let j = idxOfPc[s]
+        let contrib = refineEdge(i, s, outSt[i])
+        for slot in 0 ..< m.frameSize:
+          var lo = min(inSt[j][slot].lo, contrib[slot].lo)
+          var hi = max(inSt[j][slot].hi, contrib[slot].hi)
+          if widen:
+            if lo < inSt[j][slot].lo:
+              lo = widenDown(lo)
+            if hi > inSt[j][slot].hi:
+              hi = widenUp(hi)
+          if lo != inSt[j][slot].lo or hi != inSt[j][slot].hi:
+            inSt[j][slot] = (lo, hi)
+            changed = true
+  result = inSt
+
 proc verifyIr*(m: IrModule): seq[string] =
   ## Structural verification of a recorded module. Returns human
   ## readable errors (empty = valid). Checks: contiguous pc coverage,

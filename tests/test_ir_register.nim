@@ -368,3 +368,52 @@ else:
       check sawHoist
       check m.licmAt.len >= 1
       check verifyIr(m).len == 0
+
+    test "analyzeRanges refines loop counters":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+      let body = newTree(nkBlock,
+        mkVar("s", "int", newIntLit(0)),
+        mkVar("i", "int", newIntLit(0)),
+        newTree(nkWhile,
+          newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(100)),
+          newTree(nkBlock,
+            newTree(nkInfix, newIdent("="), newIdent("s"),
+              newTree(nkInfix, newIdent("+"), newIdent("s"), newIdent("i"))),
+            newTree(nkInfix, newIdent("="), newIdent("i"),
+              newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))),
+        newTree(nkReturn, newIdent("s")))
+      let prog: seq[Node] = @[
+        mkProcNode("count100", "int", mkFormal("int", []), body),
+        capCall("cap", newTree(nkCall, newIdent("count100")))]
+      discard e.genAll(prog)
+      let machine = newVirtualMachine(VMPreferences(
+        enableHotCodeDetection: true, hotProcThreshold: 2))
+      var procChunk: Chunk = nil
+      for p in e.script.procs:
+        if p.name == "count100":
+          procChunk = p.chunk
+      check procChunk != nil
+      let cached = machine.getCachedOps(procChunk)
+      let m = recordIr(cached, 0, cached.opcodes.len, cached.frameSize)
+      let ranges = analyzeRanges(m, cached)
+      check ranges.len == m.instrs.len
+      var sawLess = false
+      var sawBody = false
+      for idx, ins in m.instrs:
+        if ins.op == opcRLessI and ins.srcSlots.len >= 1:
+          sawLess = true
+          let iSlot = ins.srcSlots[0]
+          check ranges[idx][iSlot].lo == 0
+        if ins.op == opcRAddI and ins.pc > 0 and idx + 1 < m.instrs.len and
+           m.instrs[idx + 1].op == opcRStoreG:
+          discard
+        if ins.op == opcRAddI and ins.srcSlots.len >= 2:
+          # s += i inside the body: i must be refined by the guard.
+          let iSlot = ins.srcSlots[1]
+          if ranges[idx][iSlot].hi <= 100:
+            sawBody = true
+      check sawLess
+      check sawBody
