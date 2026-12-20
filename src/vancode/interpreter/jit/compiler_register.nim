@@ -415,22 +415,28 @@ proc encodedFromParamKind*(t: int32): EncodedMask =
   of tyFloat.int32: {efRawFloat, efTaggedBool, efTaggedRef}
   else: {efRawInt, efTaggedFloat, efTaggedBool, efTaggedRef}
 
-proc encodedFromSampleKind*(t: int32): EncodedMask =
+proc encodedFromSampleKind*(t: int32,
+    boxedFloats: bool = true): EncodedMask =
   ## Entry encodings for one sampled fragment slot type, following the
-  ## fragment closure packing. Floats include the boxed form.
+  ## fragment closure packing for the current attempt. Plain attempts
+  ## pack floats raw; boxed attempts may pack either form.
   case t
   of tyInt.int32: {efRawInt}
   of tyBool.int32: {efRawBool}
-  of tyFloat.int32: {efRawFloat, efTaggedFloat}
+  of tyFloat.int32:
+    if boxedFloats: {efRawFloat, efTaggedFloat} else: {efRawFloat}
   else: {efTaggedRef}
 
-proc encodedFromHoistedKind*(k: SlotKind): EncodedMask =
+proc encodedFromHoistedKind*(k: SlotKind,
+    boxedFloats: bool = true): EncodedMask =
   ## Entry encodings for a hoisted fragment global slot, following the
-  ## fragment closure packing for the sampled global kind.
+  ## fragment closure packing for the sampled global kind. Boxed
+  ## attempts always pack hoisted floats tagged.
   case k
   of skInt: {efRawInt}
   of skBool: {efRawBool}
-  of skFloat: {efRawFloat, efTaggedFloat}
+  of skFloat:
+    if boxedFloats: {efTaggedFloat} else: {efRawFloat}
   of skRef: {efTaggedRef}
   else: encAll
 
@@ -1421,16 +1427,13 @@ defineEmitRanges:
                   (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 16), pc)
           refillCache(cached.regDst(pc))
         of opcRDynOp:
-          flushCache()
           let dynOpId = cached.arg2[pc].int32
           let dynIsBin = dynOpId < dopNeg.int32
           let aRegD = cached.regA(pc)
           let bRegD = cached.regB(pc)
           var kb = skInt
-          pushReg(aRegD)
           if dynIsBin:
             kb = kindOf(pc, bRegD)
-            pushReg(bRegD)
           let ka = kindOf(pc, aRegD)
           let kindsPacked = ka.kindToTypeId or (kb.kindToTypeId shl 8)
           let encAD = encOf(pc, aRegD)
@@ -1440,6 +1443,27 @@ defineEmitRanges:
           let untagD = encodedRawOnly(encAD) and
             (not dynIsBin or encodedRawOnly(encBD))
           let directD = dirAD and (not dynIsBin or dirBD)
+          template stageStack() =
+            flushCache()
+            pushReg(aRegD)
+            if dynIsBin: pushReg(bRegD)
+          template stageTosFloat() =
+            # TOS-resident staging for float lanes: a on the stack,
+            # b in rax (topInReg). A cached operand's frame slot is
+            # stored home first so later reads stay exact.
+            if cachedSlot == bRegD and aRegD != bRegD:
+              ntosStoreLocal(jit.a, bRegD + emitOffset)
+              cachedSlot = -1
+              pushReg(aRegD)
+            elif cachedSlot == aRegD:
+              ntosStoreLocal(jit.a, aRegD + emitOffset)
+              ntosFlush(jit.a)
+              cachedSlot = -1
+              if aRegD != bRegD: loadTos(bRegD)
+            else:
+              flushCache()
+              pushReg(aRegD)
+              loadTos(bRegD)
           if dynIsBin and dynOpId == dopAdd.int32 and
              ((ka == skRef and kb == skInt) or
               (kb == skRef and ka == skInt)):
@@ -1449,11 +1473,13 @@ defineEmitRanges:
             # Loop-carried accumulators through inlined calls stay
             # skRef in the kind analysis; without this they pay the
             # string-add bridge per iteration.
+            stageStack()
             emitDynOpIntLane(jit.a, dynOpId,
               cast[pointer](jitDynOpSlow), kindsPacked, pc, laneTag)
           elif dynIsBin and dynOpId == dopAdd.int32 and
              (ka == skRef or kb == skRef):
             # String-add lane (mirrors the stack frontend).
+            stageStack()
             nfloatBinop(jit.a, cast[pointer](jitDynStrAdd), kindsPacked)
           elif dynIsBin and dynOpId == dopAdd.int32 and
                ka == skFloat and kb == skFloat:
@@ -1465,20 +1491,23 @@ defineEmitRanges:
             # the 3-arg wrapper — bit-identical.
             when defined(features.vancode.jitLog):
               stderr.writeLine "[jit-register] dynop float-add lane pc=", pc
+            stageTosFloat()
             emitDynFloatLane(jit.a, 5'i32,
               cast[pointer](jitDynOpAddBridge), kindsPacked, pc, laneTag,
+              topInReg = true,
               untagged = untagD, floatDirect = directD,
               aEnc = encADV, bEnc = encBDV)
             nboxSlot(jit.a, cast[pointer](jitBoxSlot), tyFloat.int32)
           elif dynIsBin and dynIntLaneOp(dynOpId) and
                dynIntLaneKindOk(ka.kindToTypeId) and
                dynIntLaneKindOk(kb.kindToTypeId):
+            stageStack()
             emitDynOpIntLane(jit.a, dynOpId,
               cast[pointer](jitDynOpSlow), kindsPacked, pc, laneTag)
           elif dynOpId in {dopSub.int32, dopMul.int32, dopDiv.int32,
               dopLt.int32, dopGt.int32, dopMod.int32}:
-            # Guarded float lane (mirrors the stack frontend; no
-            # provenance/TOS shortcuts in this frontend).
+            # Float lane with TOS-resident staging; untagged and
+            # floatDirect forms come from the encoded masks above.
             let laneOp = case DynOpId(dynOpId)
               of dopSub: 0'i32
               of dopMul: 1'i32
@@ -1493,12 +1522,15 @@ defineEmitRanges:
               of dopLt: cast[pointer](jitDynOpLt)
               of dopMod: cast[pointer](jitDynOpMod)
               else: cast[pointer](jitDynOpGt)
+            stageTosFloat()
             emitDynFloatLane(jit.a, laneOp, laneFn, kindsPacked, pc, laneTag,
+              topInReg = true,
               untagged = untagD, floatDirect = directD,
               aEnc = encADV, bEnc = encBDV)
           else:
             guardFloat(pc, aRegD)
             if dynIsBin: guardFloat(pc, bRegD)
+            stageStack()
             nDynOp(jit.a, jitDynOpSlow, dynOpId, kindsPacked, pc)
           if shouldBox(cached.regDst(pc)) and dynOpId in
               {dopSub.int32, dopMul.int32,
@@ -2732,7 +2764,7 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
       entry[i] = (if i < frag.kinds.len: kindFromTypeId(frag.kinds[i])
                   else: skUnknown).ord
       if i < frag.kinds.len:
-        encEntry[i] = encodedFromSampleKind(frag.kinds[i])
+        encEntry[i] = encodedFromSampleKind(frag.kinds[i], boxedFloats)
     inStates[frag.topPc] = entry
     encInStates[frag.topPc] = encEntry
   proc fragSuccessors(pc: int): seq[int] =
@@ -2783,7 +2815,7 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
         if gid2 in hoistedKindOf:
           st.setKind(cached.regDst(pc), hoistedKindOf[gid2])
           outEnc.setEncoded(cached.regDst(pc),
-            encodedFromHoistedKind(hoistedKindOf[gid2]))
+            encodedFromHoistedKind(hoistedKindOf[gid2], boxedFloats))
       for succ in fragSuccessors(pc):
         if inStates[succ].len == 0:
           inStates[succ] = st
