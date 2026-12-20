@@ -1494,9 +1494,12 @@ defineEmitRanges:
                 aRegD + emitOffset, bRegD + emitOffset, pc, laneTag)
               slotDone = true
             else:
-              stageStack()
-              emitDynOpIntLane(jit.a, dynOpId,
-                cast[pointer](jitDynOpSlow), kindsPacked, pc, laneTag)
+              flushCache()
+              nregDynIntLaneGuarded(jit.a,
+                cast[pointer](jitDynOpSlow), DynOpId(dynOpId),
+                kindsPacked, cached.regDst(pc) + emitOffset,
+                aRegD + emitOffset, bRegD + emitOffset, pc, laneTag)
+              slotDone = true
           elif dynOpId in {dopSub.int32, dopMul.int32, dopDiv.int32,
               dopLt.int32, dopGt.int32, dopMod.int32}:
             # Float lane with TOS-resident staging; untagged and

@@ -2903,3 +2903,358 @@ proc nregSetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
   else:
     nregBridge3s(a, slowFn, sRecv, sKey, sVal, kinds)
     nregStore(a, dst)
+
+proc nregDynIntLaneGuarded*(a: var Assembler, slowFn: pointer,
+    op: DynOpId, kinds: int32, dst, sa, sb: int, pc: int, tag: string) =
+  ## Slot-direct guarded DynOp int lane for arbitrary operands:
+  ## both slots resolve to int64s exactly like `emitDynOpIntLane`
+  ## (raw small ints trusted by the static-kind gate, tagged
+  ## tyInt converts, everything else marshals to the slow bridge),
+  ## then the int32/int64 ALU op with overflow and range fallbacks
+  ## to the same bridge. Results store straight to the
+  ## destination slot.
+  let dDst = dst * 8
+  let dA = sa * 8
+  let dB = sb * 8
+  let slowLbl = "rjS" & $pc & tag
+  let doneLbl = "rjD" & $pc & tag
+  when defined(amd64):
+    let ringBase = jitRingBase()
+    let epochBase = jitRingEpochBase()
+    let bRawL = "rjbR" & $pc & tag
+    let bOkL = "rjbO" & $pc & tag
+    let aRawL = "rjaR" & $pc & tag
+    let aOkL = "rjaO" & $pc & tag
+    dynasm a:
+      arch x64
+      mov r12, [rbx + dB]
+      mov rax, r12
+      `shr` rax, 32
+      test eax, eax
+      jz fwd(bRawL)
+      mov ecx, r12d
+      `and` ecx, jitRingMask
+      `shl` rcx, 3
+      movabs r8, ringBase
+      add r8, rcx
+      mov r9, [r8]
+      `shr` rcx, 1
+      movabs r8, epochBase
+      add r8, rcx
+      cmp [r8], eax
+      jne fwd(slowLbl)
+      test r9, r9
+      jz fwd(slowLbl)
+      mov rax, [r9]
+      cmp rax, tyInt
+      jne fwd(slowLbl)
+      mov r12, [r9 + offValObj]
+      jmp fwd(bOkL)
+    a.localLabel(bRawL)
+    a.localLabel(bOkL)
+    dynasm a:
+      arch x64
+      mov r11, [rbx + dA]
+      mov rax, r11
+      `shr` rax, 32
+      test eax, eax
+      jz fwd(aRawL)
+      mov ecx, r11d
+      `and` ecx, jitRingMask
+      `shl` rcx, 3
+      movabs r8, ringBase
+      add r8, rcx
+      mov r9, [r8]
+      `shr` rcx, 1
+      movabs r8, epochBase
+      add r8, rcx
+      cmp [r8], eax
+      jne fwd(slowLbl)
+      test r9, r9
+      jz fwd(slowLbl)
+      mov rax, [r9]
+      cmp rax, tyInt
+      jne fwd(slowLbl)
+      mov r11, [r9 + offValObj]
+      jmp fwd(aOkL)
+    a.localLabel(aRawL)
+    a.localLabel(aOkL)
+    case op
+    of dopAdd:
+      dynasm a:
+        arch x64
+        mov rax, r11
+        add rax, r12
+        jo fwd(slowLbl)
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+    of dopEq:
+      dynasm a:
+        arch x64
+        cmp r11, r12
+        sete al
+        movzx eax, al
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+    of dopNe:
+      dynasm a:
+        arch x64
+        cmp r11, r12
+        setne al
+        movzx eax, al
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+    of dopBitAnd:
+      dynasm a:
+        arch x64
+        mov eax, r11d
+        `and` eax, r12d
+        `shl` rax, 32
+        `sar` rax, 32
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+    of dopBitOr:
+      dynasm a:
+        arch x64
+        mov eax, r11d
+        `or` eax, r12d
+        `shl` rax, 32
+        `sar` rax, 32
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+    of dopBitXor:
+      dynasm a:
+        arch x64
+        mov eax, r11d
+        `xor` eax, r12d
+        `shl` rax, 32
+        `sar` rax, 32
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+    of dopShl:
+      dynasm a:
+        arch x64
+        mov eax, r11d
+        mov ecx, r12d
+        `and` ecx, 31
+        `shl` eax, cl
+        `shl` rax, 32
+        `sar` rax, 32
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+    of dopShr:
+      dynasm a:
+        arch x64
+        mov eax, r11d
+        mov ecx, r12d
+        `and` ecx, 31
+        `sar` eax, cl
+        `shl` rax, 32
+        `sar` rax, 32
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+    of dopUshr:
+      dynasm a:
+        arch x64
+        mov eax, r11d
+        mov ecx, r12d
+        `and` ecx, 31
+        `shr` eax, cl
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+    of dopMod:
+      dynasm a:
+        arch x64
+        mov eax, r11d
+        `shl` rax, 32
+        `sar` rax, 32
+        cmp r11, rax
+        jne fwd(slowLbl)
+        mov eax, r12d
+        `shl` rax, 32
+        `sar` rax, 32
+        cmp r12, rax
+        jne fwd(slowLbl)
+        mov rcx, rax
+        test rcx, rcx
+        jz fwd(slowLbl)
+        mov rax, r11
+        cqo
+        idiv rcx
+        mov rax, rdx
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+    else:
+      discard
+    a.localLabel(slowLbl)
+    nregBridge2i2(a, slowFn, sa, sb, kinds, op.int32)
+    nregStore(a, dst)
+    a.localLabel(doneLbl)
+  else:
+    let ringBase = jitRingBase()
+    let epochBase = jitRingEpochBase()
+    let rb0 = int(cast[uint64](ringBase) and 0xFFFF'u64)
+    let rb1 = int((cast[uint64](ringBase) shr 16) and 0xFFFF'u64)
+    let rb2 = int((cast[uint64](ringBase) shr 32) and 0xFFFF'u64)
+    let rb3 = int((cast[uint64](ringBase) shr 48) and 0xFFFF'u64)
+    let eb0 = int(cast[uint64](epochBase) and 0xFFFF'u64)
+    let eb1 = int((cast[uint64](epochBase) shr 16) and 0xFFFF'u64)
+    let eb2 = int((cast[uint64](epochBase) shr 32) and 0xFFFF'u64)
+    let eb3 = int((cast[uint64](epochBase) shr 48) and 0xFFFF'u64)
+    let bRawL = "rjbR" & $pc & tag
+    let bOkL = "rjbO" & $pc & tag
+    let aRawL = "rjaR" & $pc & tag
+    let aOkL = "rjaO" & $pc & tag
+    dynasm a:
+      arch aarch64
+      ldr x9, [x19, dB]
+      lsr x11, x9, 32
+      cbz x11, fwd(bRawL)
+      `and` x12, x9, jitRingMask
+      lsl x12, x12, 3
+      movz x13, rb0
+      movk x13, rb1, lsl, 16
+      movk x13, rb2, lsl, 32
+      movk x13, rb3, lsl, 48
+      add x13, x13, x12
+      ldr x14, [x13]
+      lsr x12, x12, 1
+      movz x13, eb0
+      movk x13, eb1, lsl, 16
+      movk x13, eb2, lsl, 32
+      movk x13, eb3, lsl, 48
+      add x13, x13, x12
+      ldr w15, [x13]
+      cmp w15, w11
+      b.ne fwd(slowLbl)
+      cbz x14, fwd(slowLbl)
+      ldr x13, [x14]
+      cmp x13, tyInt
+      b.ne fwd(slowLbl)
+      ldr x9, [x14, offValObj]
+    a.localLabel(bRawL)
+    a.localLabel(bOkL)
+    dynasm a:
+      arch aarch64
+      ldr x10, [x19, dA]
+      lsr x11, x10, 32
+      cbz x11, fwd(aRawL)
+      `and` x12, x10, jitRingMask
+      lsl x12, x12, 3
+      movz x13, rb0
+      movk x13, rb1, lsl, 16
+      movk x13, rb2, lsl, 32
+      movk x13, rb3, lsl, 48
+      add x13, x13, x12
+      ldr x14, [x13]
+      lsr x12, x12, 1
+      movz x13, eb0
+      movk x13, eb1, lsl, 16
+      movk x13, eb2, lsl, 32
+      movk x13, eb3, lsl, 48
+      add x13, x13, x12
+      ldr w15, [x13]
+      cmp w15, w11
+      b.ne fwd(slowLbl)
+      cbz x14, fwd(slowLbl)
+      ldr x13, [x14]
+      cmp x13, tyInt
+      b.ne fwd(slowLbl)
+      ldr x10, [x14, offValObj]
+    a.localLabel(aRawL)
+    a.localLabel(aOkL)
+    case op
+    of dopAdd:
+      dynasm a:
+        arch aarch64
+        adds x9, x10, x9
+        b.vs fwd(slowLbl)
+        str x9, [x19, dDst]
+        b fwd(doneLbl)
+    of dopEq:
+      dynasm a:
+        arch aarch64
+        cmp x10, x9
+        cset w9, eq
+        str x9, [x19, dDst]
+        b fwd(doneLbl)
+    of dopNe:
+      dynasm a:
+        arch aarch64
+        cmp x10, x9
+        cset w9, ne
+        str x9, [x19, dDst]
+        b fwd(doneLbl)
+    of dopBitAnd:
+      dynasm a:
+        arch aarch64
+        `and` x13, x10, x9
+        lsl x13, x13, 32
+        asr x13, x13, 32
+        str x13, [x19, dDst]
+        b fwd(doneLbl)
+    of dopBitOr:
+      dynasm a:
+        arch aarch64
+        orr x13, x10, x9
+        lsl x13, x13, 32
+        asr x13, x13, 32
+        str x13, [x19, dDst]
+        b fwd(doneLbl)
+    of dopBitXor:
+      dynasm a:
+        arch aarch64
+        eor x13, x10, x9
+        lsl x13, x13, 32
+        asr x13, x13, 32
+        str x13, [x19, dDst]
+        b fwd(doneLbl)
+    of dopShl:
+      dynasm a:
+        arch aarch64
+        `and` x13, x9, 31
+        lsl x13, x10, x13
+        lsl x13, x13, 32
+        asr x13, x13, 32
+        str x13, [x19, dDst]
+        b fwd(doneLbl)
+    of dopShr:
+      dynasm a:
+        arch aarch64
+        `and` x13, x9, 31
+        lsl x10, x10, 32
+        asr x10, x10, 32
+        asr x10, x10, x13
+        str x10, [x19, dDst]
+        b fwd(doneLbl)
+    of dopUshr:
+      dynasm a:
+        arch aarch64
+        `and` x13, x9, 31
+        lsl x10, x10, 32
+        lsr x10, x10, 32
+        lsr x10, x10, x13
+        str x10, [x19, dDst]
+        b fwd(doneLbl)
+    of dopMod:
+      dynasm a:
+        arch aarch64
+        lsl x13, x10, 32
+        asr x13, x13, 32
+        cmp x10, x13
+        b.ne fwd(slowLbl)
+        lsl x13, x9, 32
+        asr x13, x13, 32
+        cmp x9, x13
+        b.ne fwd(slowLbl)
+        cbz x9, fwd(slowLbl)
+        sdiv x13, x10, x9
+        msub x13, x13, x9, x10
+        str x13, [x19, dDst]
+        b fwd(doneLbl)
+    else:
+      discard
+    a.localLabel(slowLbl)
+    nregBridge2i2(a, slowFn, sa, sb, kinds, op.int32)
+    nregStore(a, dst)
+    a.localLabel(doneLbl)
