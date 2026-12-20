@@ -433,10 +433,22 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
       elif dop in {dopSub, dopMul}:
         # Overflow/probe fallbacks return raw float bits
         # (jitDynOpSlow packs sub/mul results as bits) or tagged
-        # floats on the generic path. When the destination kind
-        # is not skInt the lane stores float bits on the fast
-        # path too, so raw ints never appear.
-        if kindAt(kindSt, dst()) == skInt:
+        # floats on the generic path. When the refined post-kind
+        # (transferKinds) is not skInt the lane stores float bits
+        # on the fast path too, so raw ints never appear; when it
+        # refines to skInt the fast path stores raw ints and only
+        # the overflow fallback adds the float forms. The refined
+        # predicate must mirror transferKinds, not the dst
+        # pre-kind (unknown at loop-header meets).
+        let numFormsM = {efRawInt, efRawFloat, efTaggedInt, efTaggedFloat}
+        let refinedM = (ka in {skInt, skBool} and kb in {skInt, skBool}) or
+          (not boxedFloats and dynIntLaneKindOk(ka.kindToTypeId) and
+           dynIntLaneKindOk(kb.kindToTypeId) and
+           srcEnc(cached.regA(pc)).len > 0 and
+           srcEnc(cached.regB(pc)).len > 0 and
+           (srcEnc(cached.regA(pc)) - numFormsM).len == 0 and
+           (srcEnc(cached.regB(pc)) - numFormsM).len == 0)
+        if refinedM:
           mask = {efRawInt, efRawFloat, efTaggedFloat}
         else:
           mask = {efRawFloat, efTaggedFloat}
@@ -2226,6 +2238,17 @@ defineEmitRanges:
             let intDirD = encAD.len > 0 and encBD.len > 0 and
               (encAD - {efRawInt, efRawBool}).len == 0 and
               (encBD - {efRawInt, efRawBool}).len == 0
+            # dstFloat must follow the transfer post-kind, not the
+            # pre-instruction kind: refined sub/mul results are skInt
+            # downstream even when the loop-header meet leaves the dst
+            # pre-kind unknown, and storing float bits there lets
+            # kind-trusting bridges (tyInt packing) misread them.
+            let dstFloatD = block:
+              var postStD = inStates[pc]
+              transferKinds(oc, cached, pc, postStD, nil, skUnknown,
+                (if pc < encInStates.len: encInStates[pc] else: @[]),
+                boxedFloats)
+              kindAt(postStD, cached.regDst(pc)) != skInt
             when defined(features.vancode.jitLog):
               stderr.writeLine "[jit-register] dynlane pc=", pc,
                 " lane=int intDir=", intDirD, " ka=", ka, " kb=", kb,
@@ -2237,7 +2260,7 @@ defineEmitRanges:
                 DynOpId(dynOpId), kindsPacked,
                 cached.regDst(pc) + emitOffset,
                 aRegD + emitOffset, bRegD + emitOffset, pc, laneTag,
-                kindOf(pc, cached.regDst(pc)) != skInt)
+                dstFloatD)
             else:
               # Guarded int lane probe-fails on genuine float bits
               # and the slow bridge would decode them under the
@@ -2256,7 +2279,7 @@ defineEmitRanges:
                 cast[pointer](jitDynOpSlow), DynOpId(dynOpId),
                 kindsPacked, cached.regDst(pc) + emitOffset,
                 aRegD + emitOffset, bRegD + emitOffset, pc, laneTag,
-                kindOf(pc, cached.regDst(pc)) != skInt)
+                dstFloatD)
           elif dynOpId in {dopSub.int32, dopMul.int32, dopDiv.int32,
               dopLt.int32, dopGt.int32, dopMod.int32, dopLe.int32,
               dopGe.int32}:
