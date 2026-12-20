@@ -1332,21 +1332,21 @@ defineEmitRanges:
         of opcRGetF:
           guardFloat(pc, cached.regA(pc))
           flushCache()
-          pushReg(cached.regA(pc))
-          ngetF(jit.a, jitGetFieldSlow,
+          nregGetF(jit.a, cast[pointer](jitGetFieldSlow),
                 kindOf(pc, cached.regA(pc)).kindToTypeId,
-                cached.arg2[pc].int, pc)
-          refillCache(cached.regDst(pc))
+                cached.arg2[pc].int,
+                cached.regDst(pc) + emitOffset,
+                cached.regA(pc) + emitOffset, pc)
         of opcRSetF:
           guardFloat(pc, cached.regDst(pc))
           guardFloat(pc, cached.regA(pc))
           flushCache()
-          pushReg(cached.regDst(pc))
-          pushReg(cached.regA(pc))
-          nsetF(jit.a, jitSetFieldSlow,
+          nregSetF(jit.a, cast[pointer](jitSetFieldSlow),
                 kindOf(pc, cached.regDst(pc)).kindToTypeId or
                 (kindOf(pc, cached.regA(pc)).kindToTypeId shl 8),
-                cached.arg2[pc].int, pc)
+                cached.arg2[pc].int,
+                cached.regDst(pc) + emitOffset,
+                cached.regA(pc) + emitOffset, pc)
         of opcRGetI:
           guardFloat(pc, cached.regA(pc))
           guardFloat(pc, cached.arg2[pc].int)
