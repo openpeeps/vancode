@@ -5,7 +5,7 @@
 # Run: clue build tests/test_ir_register.nim -d:features.vancode.registerVm
 
 import unittest
-import std/[options, tables]
+import std/[options, tables, sequtils]
 import ../src/vancode/interpreter/[ast, codegen, chunk, value, vm, sym]
 import ../src/vancode/interpreter/stdlib/syslib
 import ../src/vancode/interpreter/stdlib/utils
@@ -421,3 +421,48 @@ else:
             sawBody = true
       check sawLess
       check sawBody
+
+    test "elemIntSpec marks int-keyed loads of a global array":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+      let arrLit = newTree(nkArray,
+        newIntLit(3), newIntLit(1), newIntLit(2))
+      let prog: seq[Node] = @[
+        mkVar("a", "", arrLit),
+        mkVar("s", "int", newIntLit(0)),
+        mkVar("i", "int", newIntLit(0)),
+        newTree(nkWhile,
+          newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(3)),
+          newTree(nkBlock,
+            newTree(nkInfix, newIdent("="), newIdent("s"),
+              newTree(nkInfix, newIdent("+"), newIdent("s"),
+                newTree(nkBracket, newIdent("a"), newIdent("i")))),
+            newTree(nkInfix, newIdent("="), newIdent("i"),
+              newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))),
+        capCall("cap", newIdent("s"))]
+      let (_, mainChunk) = e.genAll(prog)
+      let machine = newVirtualMachine(VMPreferences(
+        enableHotCodeDetection: true, hotProcThreshold: 2))
+      let cached = machine.getCachedOps(mainChunk)
+      var topPc = -1
+      var backPc = -1
+      for pc, oc in cached.opcodes:
+        if oc == opcRJumpBack:
+          backPc = pc
+          topPc = cached.jumpTargets[pc]
+      check topPc >= 0 and backPc > topPc
+      var m = recordIr(cached, topPc, backPc + 1, cached.frameSize)
+      var kindRows = newSeq[seq[int]](cached.opcodes.len)
+      for i in 0 ..< kindRows.len:
+        kindRows[i] = newSeqWith(cached.frameSize, skInt.ord)
+      let specs = elemIntSpec(m, cached, mainChunk, kindRows)
+      check specs.len == 1
+      check specs[0].gname.len > 0
+      var sawElem = false
+      for ins in m.instrs:
+        if ins.op == opcRGetI and ins.elemInt:
+          sawElem = true
+      check sawElem
+      check verifyIr(m).len == 0

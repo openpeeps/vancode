@@ -1450,6 +1450,12 @@ defineEmitRanges:
       let fwdHits = forwardLoads(irmE, labelPcs, encInStates)
       when defined(features.vancode.jitLog):
         stderr.writeLine "[ir] replay fwdHits=", fwdHits
+    var defIdxByVal = initTable[int, int]()
+    if irmE.instrs.len > 0:
+      for iiE, insE in irmE.instrs:
+        for vvE in insE.defVals:
+          if vvE >= 0:
+            defIdxByVal[vvE] = iiE
     template flushCache() =
       discard
     template loopBottom() =
@@ -2047,6 +2053,17 @@ defineEmitRanges:
           if dynIsBin:
             kb = kindOf(pc, bRegD)
           let ka = kindOf(pc, aRegD)
+          let insDynE = if irmE.instrs.len > 0:
+            irmE.instrs[pcIter - pcLo] else: IrInstr()
+          let elemCmpOk = irmE.instrs.len > 0 and dynIsBin and
+            dynOpId in {dopEq.int32, dopLt.int32, dopGt.int32} and
+            insDynE.srcVals.len >= 2 and
+            ((kindOf(pc, aRegD) == skInt) or
+              (insDynE.srcVals[0] in defIdxByVal and
+                irmE.instrs[defIdxByVal[insDynE.srcVals[0]]].elemInt)) and
+            ((kindOf(pc, bRegD) == skInt) or
+              (insDynE.srcVals[1] in defIdxByVal and
+                irmE.instrs[defIdxByVal[insDynE.srcVals[1]]].elemInt))
           let kindsPacked = ka.kindToTypeId or (kb.kindToTypeId shl 8)
           let encAD = encOf(pc, aRegD)
           let encBD = if dynIsBin: encOf(pc, bRegD) else: encAll
@@ -2055,7 +2072,16 @@ defineEmitRanges:
           let untagD = encodedRawOnly(encAD) and
             (not dynIsBin or encodedRawOnly(encBD))
           let directD = dirAD and (not dynIsBin or dirBD)
-          if dynIsBin and dynOpId == dopAdd.int32 and
+          if elemCmpOk:
+            flushCache()
+            let cmpOpE = case DynOpId(dynOpId)
+              of dopEq: 5'i32
+              of dopLt: 6'i32
+              else: 7'i32
+            nregBinInt(jit.a, cmpOpE, cached.regDst(pc) + emitOffset,
+              aRegD + emitOffset, bRegD + emitOffset,
+              pinOf.getOrDefault(aRegD, 0), pinOf.getOrDefault(bRegD, 0))
+          elif dynIsBin and dynOpId == dopAdd.int32 and
              ((ka == skRef and kb == skInt) or
               (kb == skRef and ka == skInt)):
             # Int-lane-first add via the guarded slot int lane: the
@@ -4100,6 +4126,7 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
     frag.topPc, frag.backPc, inStates, callTps, nil, chunk, hoistedG)
   var jit = initRegJit()
   var sinkFieldsF: seq[SunkField] = @[]
+  var elemSpecF: seq[tuple[recv: int, gname: string]] = @[]
   try:
     var labelFor = initTable[int, int]()
     labelFor[frag.topPc] = 0
@@ -4145,6 +4172,10 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
         when defined(features.vancode.jitLog):
           stderr.writeLine "[ir] fragment licm top=", frag.topPc,
             " used=", licmUsedF
+        elemSpecF = elemIntSpec(irmPlanF, cached, chunk, inStates)
+        when defined(features.vancode.jitLog):
+          stderr.writeLine "[ir] fragment elemspec top=", frag.topPc,
+            " specs=", elemSpecF.len
     var fragHoles: seq[int] = @[]
     var fragSkip = -1
     emitRangeTrace(vm, jit, nil, false, cached, chunk, script,
@@ -4207,6 +4238,7 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
   let fragSpecSlotsF = fragSpecSlots
   let fragSpecGlobalsF = fragSpecGlobals
   let sinkFieldsF2 = sinkFieldsF
+  let elemSpecF2 = elemSpecF
   let vmPtrF = cast[pointer](vm)
   let frameSizeF = frameSize
   let allocFrameSizeF = allocFrameSize
@@ -4302,6 +4334,18 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
       if objS == nil or objS.isForeign or posS >= objS.fields.len:
         return initValue(-2'i64)
       flat[scratchS] = jitRootValue(objS.fields[posS].toValue)
+    # Element-kind specialization validation: storage must be
+    # int-only at entry, or the lap interprets (guard -2).
+    for (recvE, gnameE) in elemSpecF2:
+      let rvE = if gnameE.len > 0:
+        (if gnameE in vxF.globals: vxF.globals[gnameE] else: nil)
+      else:
+        args[recvE]
+      if rvE == nil or rvE.typeId != tyArrayObject:
+        return initValue(-2'i64)
+      let objE = rvE.objectVal
+      if objE == nil or objE.isForeign or objE.arrKind != arrIntOnly:
+        return initValue(-2'i64)
     type JitFn = proc (flatArgs: ptr int64, argc: int): int64 {.cdecl.}
     let r = cast[JitFn](codePtr)(addr flat[0], frameSizeF.cint)
     if r <= -jitDeoptBase:

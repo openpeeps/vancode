@@ -79,6 +79,7 @@ type
     keyPc*: int        ## licmHoist: pc of key def to materialize (LoadS/LoadG)
     keySlot*: int      ## licmHoist: key slot materialized preheader
     recvPc*: int       ## licmHoist: pc of LoadG receiver def inside loop, -1 none
+    elemInt*: bool     ## elemIntSpec: element proven raw int by entry validation
     arg2*: int64         ## raw operand fields, copied for lowering parity
     arg3*: int64
 
@@ -1152,6 +1153,218 @@ proc analyzeRanges*(m: IrModule, cached: CachedOps): seq[seq[IrRange]] =
             inSt[j][slot] = (lo, hi)
             changed = true
   result = inSt
+
+proc canonChase(canon: Table[int, int], v: int): int =
+  var x = v
+  while x in canon:
+    x = canon[x]
+  x
+
+proc elemRecvKey(m: IrModule, canon: Table[int, int],
+    definer: Table[int, int], v: int): tuple[kind: int, id: int] =
+  ## kind 0 = entry value id (canonical), 1 = global gid.
+  let cv = canonChase(canon, v)
+  if cv in definer and m.instrs[definer[cv]].op == opcRLoadG:
+    (1, m.instrs[definer[cv]].arg2.int)
+  else:
+    (0, cv)
+
+proc elemKindAt(kindIn: seq[seq[int]], pc, slot: int): int =
+  if pc < kindIn.len and slot >= 0 and slot < kindIn[pc].len:
+    kindIn[pc][slot]
+  else:
+    -1
+
+proc elemIsLoad(m: IrModule, canon: Table[int, int],
+    definer: Table[int, int], kindIn: seq[seq[int]], i: int,
+    key: tuple[kind: int, id: int]): bool =
+  let ins = m.instrs[i]
+  ins.op in {opcRGetDyn, opcRGetI} and ins.srcVals.len >= 2 and
+    elemRecvKey(m, canon, definer, ins.srcVals[0]) == key and
+    elemKindAt(kindIn, ins.pc, ins.srcSlots[1]) == skInt.ord
+
+proc elemProvenIndex(m: IrModule, canon: Table[int, int],
+    definer: Table[int, int], provenQ, v: int): bool =
+  let cv = canonChase(canon, v)
+  if cv == provenQ:
+    return true
+  if cv in definer:
+    let wd = m.instrs[definer[cv]]
+    if wd.op == opcRAddI and wd.srcVals.len >= 2:
+      let c0 = canonChase(canon, wd.srcVals[0])
+      let c1 = canonChase(canon, wd.srcVals[1])
+      let isOne0 = c0 in definer and
+        m.instrs[definer[c0]].op == opcRLoadI and
+        m.instrs[definer[c0]].arg2 == 1
+      let isOne1 = c1 in definer and
+        m.instrs[definer[c1]].op == opcRLoadI and
+        m.instrs[definer[c1]].arg2 == 1
+      return (c0 == provenQ and isOne1) or
+        (c1 == provenQ and isOne0)
+  false
+
+proc elemValOk(m: IrModule, canon: Table[int, int],
+    definer: Table[int, int], kindIn: seq[seq[int]],
+    key: tuple[kind: int, id: int], pc, valSlot, valVal: int): bool =
+  if elemKindAt(kindIn, pc, valSlot) == skInt.ord:
+    return true
+  let cv = canonChase(canon, valVal)
+  cv in definer and
+    elemIsLoad(m, canon, definer, kindIn, definer[cv], key)
+
+proc elemIntSpec*(m: var IrModule, cached: CachedOps, chunk: Chunk,
+    kindIn: seq[seq[int]]): seq[tuple[recv: int, gname: string]] =
+  ## Element-kind specialization planning for fragment receivers.
+  ##
+  ## Groups GetDyn/GetI loads by canonical receiver (entry value,
+  ## or global id for LoadG reloads). The first group passing all
+  ## checks is marked `elemInt` on its int-keyed loads and returned
+  ## as (entrySlot, "") or (-1, globalName) for closure validation
+  ## (storage kind byte == arrIntOnly at fragment entry):
+  ##   - receiver defined outside the range (entry value or LoadG
+  ##     of one gid, never StoreG'd in range);
+  ##   - no ieCall anywhere in the range;
+  ##   - every container write in the range stores a proven-int
+  ##     value (skInt kind, or a load from the candidate receiver
+  ##     itself: induction keeps storage int-only);
+  ##   - writes to the candidate receiver use only indices proven
+  ##     non-resizing by the symbolic LessI(q, len-1) pattern
+  ##     (or there are no such writes).
+  ## Consumers may then treat marked load results as raw ints.
+  var canon = initTable[int, int]()
+  for ins in m.instrs:
+    if ins.op == opcRMove and ins.srcVals.len >= 1 and
+       ins.defVals.len == 1 and ins.defVals[0] >= 0 and
+       ins.srcVals[0] >= 0:
+      canon[ins.defVals[0]] = canonChase(canon, ins.srcVals[0])
+  var definer = initTable[int, int]()
+  for i, ins in m.instrs:
+    for v in ins.defVals:
+      if v >= 0:
+        definer[v] = i
+  result = @[]
+  if m.instrs.len == 0:
+    return
+  var hasCall = false
+  for ins in m.instrs:
+    if ins.effect == ieCall:
+      hasCall = true
+      break
+  if hasCall:
+    return
+  var groupKeys: seq[tuple[kind: int, id: int]] = @[]
+  for i, ins in m.instrs:
+    if ins.op in {opcRGetDyn, opcRGetI} and ins.srcVals.len >= 2 and
+       elemKindAt(kindIn, ins.pc, ins.srcSlots[1]) == skInt.ord:
+      let k = elemRecvKey(m, canon, definer, ins.srcVals[0])
+      if k notin groupKeys:
+        groupKeys.add(k)
+  for key in groupKeys:
+    var marked: seq[int] = @[]
+    for i in 0 ..< m.instrs.len:
+      if elemIsLoad(m, canon, definer, kindIn, i, key):
+        marked.add(i)
+    if marked.len == 0:
+      continue
+    var recvSlot = -1
+    var gid = -1
+    if key.kind == 1:
+      gid = key.id
+    else:
+      let cv = key.id
+      if cv in definer:
+        continue
+      if m.values[cv].defPc >= 0:
+        continue
+      recvSlot = m.values[cv].slot
+      if recvSlot < 0:
+        continue
+    var provenQ = -1
+    var provenCondPc = -1
+    var lenVal = -1
+    for i, ins in m.instrs:
+      discard i
+      if ins.op == opcRGetDyn and ins.defVals.len == 1 and
+         ins.srcVals.len >= 1 and
+         elemRecvKey(m, canon, definer, ins.srcVals[0]) == key:
+        let kv = ins.srcVals[1]
+        if kv in definer:
+          let kd = m.instrs[definer[kv]]
+          if kd.op == opcRLoadS and
+             chunk.strings[kd.arg2.uint16] == "length":
+            lenVal = ins.defVals[0]
+            break
+    if lenVal >= 0:
+      let lenC = canonChase(canon, lenVal)
+      for oins in m.instrs:
+        if oins.op != opcRLessI or oins.srcVals.len < 2:
+          continue
+        let bv = canonChase(canon, oins.srcVals[1])
+        if bv notin definer:
+          continue
+        let bd = m.instrs[definer[bv]]
+        if bd.op != opcRSubI or bd.srcVals.len < 2 or
+           canonChase(canon, bd.srcVals[0]) != lenC:
+          continue
+        let kv1 = canonChase(canon, bd.srcVals[1])
+        if kv1 notin definer:
+          continue
+        let kd = m.instrs[definer[kv1]]
+        if kd.op != opcRLoadI or kd.arg2 != 1:
+          continue
+        provenQ = canonChase(canon, oins.srcVals[0])
+        provenCondPc = oins.pc
+        break
+    var ok = true
+    for oins in m.instrs:
+      if oins.op == opcRStoreG:
+        if gid >= 0 and oins.arg2.int == gid:
+          ok = false
+          break
+        continue
+      if oins.op in {opcRSetF, opcRSetI, opcRSetJ, opcRSetDyn}:
+        let wRecvKey = if oins.srcVals.len > 0 and oins.srcVals[0] >= 0:
+          elemRecvKey(m, canon, definer, oins.srcVals[0])
+        else:
+          (kind: -1, id: -1)
+        let sameRecv = wRecvKey == key
+        if oins.op in {opcRSetF, opcRSetJ} and sameRecv:
+          ok = false
+          break
+        # Operand orders (fragUsesDefs): SetF [recv, val],
+        # SetDyn [recv, key, val] (arg2 is the value slot),
+        # SetI/SetJ [recv, key, val].
+        let valSlot = if oins.op == opcRSetF: oins.srcSlots[1]
+          elif oins.op == opcRSetDyn: oins.srcSlots[2]
+          else: oins.srcSlots[2]
+        let valVal = oins.srcVals[if oins.op == opcRSetF: 1
+          elif oins.op == opcRSetDyn: 2 else: 2]
+        if not elemValOk(m, canon, definer, kindIn, key,
+            oins.pc, valSlot, valVal):
+          ok = false
+          break
+        if sameRecv and oins.op in {opcRSetDyn, opcRSetI}:
+          if provenQ < 0 or oins.pc <= provenCondPc:
+            ok = false
+            break
+          var kv = -1
+          if oins.op == opcRSetDyn:
+            kv = oins.srcVals[1]
+          else:
+            kv = oins.srcVals[1]
+          if kv < 0 or
+             not elemProvenIndex(m, canon, definer, provenQ, kv):
+            ok = false
+            break
+    if not ok:
+      continue
+    for i in marked:
+      m.instrs[i].elemInt = true
+    if gid >= 0:
+      result = @[(-1, chunk.strings[gid.uint16])]
+    else:
+      result = @[(recvSlot, "")]
+    break
 
 proc verifyIr*(m: IrModule): seq[string] =
   ## Structural verification of a recorded module. Returns human
