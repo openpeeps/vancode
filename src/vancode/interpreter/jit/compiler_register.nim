@@ -286,8 +286,26 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
   of opcRLoadNil, opcRLoadJNil, opcRLoadS, opcRLoadProc, opcRLoadPointer,
      opcRConstrArray, opcRConstrObj, opcRConcatStr:
     encSt.setEncoded(dst(), {efTaggedRef})
-  of opcRLoadG, opcRGetF, opcRGetI, opcRGetJ, opcRGetDyn, opcRCatchValue,
-     opcRCoroResume:
+  of opcRLoadG, opcRGetF, opcRGetI, opcRGetJ, opcRGetDyn:
+    # Pack-by-value producers (`jitPackSlotValue` on slow paths,
+    # raw ints on fast paths, tagged forms for everything else):
+    # never raw float/bool bits. Forwarded LoadG sources hold
+    # tagged encodings by the skRef-kind restriction at StoreG.
+    encSt.setEncoded(dst(), {efRawInt, efTaggedInt, efTaggedFloat,
+      efTaggedBool, efTaggedRef})
+    if oc == opcRGetDyn:
+      when defined(amd64):
+        # amd64 GetDyn resolves unknown-kind float keys inline:
+        # integral conversions store raw ints back to the key
+        # slot, failures box it tagged. Raw float bits no longer
+        # reach downstream consumers from this key slot.
+        let keySlot = cached.arg2[pc].int
+        if srcK(keySlot) == skUnknown:
+          var km = srcEnc(keySlot)
+          km.excl(efRawFloat)
+          km.incl(efTaggedFloat)
+          encSt.setEncoded(keySlot, km)
+  of opcRCatchValue, opcRCoroResume:
     encSt.setEncoded(dst(), encAll)
   of opcRMove:
     encSt.setEncoded(dst(), srcEnc(cached.regA(pc)))
@@ -371,6 +389,15 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
     encSt.setEncoded(dst(), mask)
   of opcRSetDyn:
     encSt.setEncoded(dst(), encAll)
+    when defined(amd64):
+      # amd64 SetDyn resolves float keys inline (runtime check,
+      # any static kind) and stores the converted int (or a
+      # tagged float on failure) back to the key slot.
+      let keySlot = cached.regB(pc)
+      var km = srcEnc(keySlot)
+      km.excl(efRawFloat)
+      km.incl(efTaggedFloat)
+      encSt.setEncoded(keySlot, km)
   of opcRCallD:
     if callTarget != nil and callTarget.hasResult:
       var mask: EncodedMask
@@ -1356,7 +1383,12 @@ defineEmitRanges:
                 cached.arg2[pc].int + emitOffset, pc)
         of opcRGetDyn:
           guardFloat(pc, cached.regA(pc))
-          guardFloat(pc, cached.arg2[pc].int)
+          when defined(amd64):
+            # nregGetDyn resolves unknown-kind float keys inline
+            # and boxes the key slot on failure (see nregSetDyn).
+            discard
+          else:
+            guardFloat(pc, cached.arg2[pc].int)
           flushCache()
           nregGetDyn(jit.a, cast[pointer](jitGetDynSlow),
                   kindOf(pc, cached.regA(pc)).kindToTypeId or
@@ -1364,7 +1396,8 @@ defineEmitRanges:
                   cached.regDst(pc) + emitOffset,
                   cached.regA(pc) + emitOffset,
                   cached.arg2[pc].int + emitOffset, pc,
-                  cast[pointer](jitBoxByteStr))
+                  cast[pointer](jitBoxByteStr),
+                  cast[pointer](jitBoxSlot))
         of opcRSetDyn:
           guardFloat(pc, cached.regA(pc))
           when defined(amd64):
@@ -1458,6 +1491,12 @@ defineEmitRanges:
                 cached.regDst(pc) + emitOffset,
                 aRegD + emitOffset, bRegD + emitOffset, pc, laneTag)
             else:
+              # Guarded int lane probe-fails on genuine float bits
+              # and the slow bridge would decode them under the
+              # baked tyAny tag as huge ints: bail to boxed retry
+              # when an unknown-kind operand may hold raw floats.
+              guardFloat(pc, aRegD)
+              if dynIsBin: guardFloat(pc, bRegD)
               flushCache()
               nregDynIntLaneGuarded(jit.a,
                 cast[pointer](jitDynOpSlow), DynOpId(dynOpId),

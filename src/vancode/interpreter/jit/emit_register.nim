@@ -2632,7 +2632,8 @@ proc nregSetF*(a: var Assembler, slowFn: pointer, kinds: int32,
       nregBridge2i2(a, slowFn, sObj, sVal, fieldId.int32, kinds)
 
 proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
-    dst, sRecv, sKey: int, pc: int, boxFn: pointer) =
+    dst, sRecv, sKey: int, pc: int, boxFn: pointer,
+    boxSlotFn: pointer) =
   ## dst = [sRecv][sKey]: slot-direct port of `ngetDyn` fast
   ## paths (raw/float keys, IntOnly arrays, ASCII rope strings
   ## boxed via `boxFn(byte)`); marshaled slow bridge otherwise.
@@ -2641,6 +2642,10 @@ proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
   let doneLbl = "rdD" & $pc
   let strLbl = "rdT" & $pc
   let fltLbl = "rdF" & $pc
+  let keyBitsLbl = "gdK" & $pc & "b"
+  let keyConvLbl = "gdK" & $pc & "c"
+  let keyRawLbl = "gdK" & $pc & "r"
+  let keyFailLbl = "gdK" & $pc & "x"
   let keyKind = ((kinds shr 8) and 0xFF).int32
   let boxAddr = cast[int64](boxFn)
   let ringBase = jitRingBase()
@@ -2654,6 +2659,55 @@ proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
       arch x64
       mov r12, [rbx + dKey]
       mov rsi, [rbx + dRecv]
+    if keyKind == tyAny.int32:
+      # Unknown static key kind: resolve float keys at runtime
+      # (tagged float or genuine bits, integral values only),
+      # store the converted int back to the key slot, and box
+      # the slot on failure so the slow bridge decodes it by tag.
+      dynasm a:
+        arch x64
+        mov rax, r12
+        `shr` rax, 32
+        test eax, eax
+        jz fwd(keyRawLbl)
+        mov ecx, r12d
+        `and` ecx, jitRingMask
+        `shl` rcx, 3
+        movabs r8, ringBase
+        add r8, rcx
+        mov r9, [r8]
+        `shr` rcx, 1
+        movabs r8, epochBase
+        add r8, rcx
+        cmp [r8], eax
+        jne fwd(keyBitsLbl)
+        test r9, r9
+        jz fwd(keyFailLbl)
+        mov rax, [r9]
+        cmp rax, tyFloat
+        jne fwd(keyFailLbl)
+        movsd xmm0, [r9 + offValObj]
+        jmp fwd(keyConvLbl)
+      a.localLabel(keyBitsLbl)
+      dynasm a:
+        arch x64
+        mov ecx, eax
+        `shr` ecx, 20
+        `and` ecx, 0x7ff
+        jz fwd(keyFailLbl)
+        cmp eax, -1
+        je fwd(keyFailLbl)
+        movq xmm0, r12
+      a.localLabel(keyConvLbl)
+      dynasm a:
+        arch x64
+        cvttsd2si r12, xmm0
+        cvtsi2sd xmm1, r12
+        ucomisd xmm0, xmm1
+        jp fwd(keyFailLbl)
+        jne fwd(keyFailLbl)
+        mov [rbx + dKey], r12
+      a.localLabel(keyRawLbl)
     if keyKind == tyFloat.int32:
       dynasm a:
         arch x64
@@ -2786,6 +2840,8 @@ proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
         pop rbx
         mov [rbx + dDst], rax
         jmp fwd(doneLbl)
+    a.localLabel(keyFailLbl)
+    nregCallSlotImm(a, boxSlotFn, sKey, tyFloat.int32)
     a.localLabel(slowLbl)
     nregBridge2(a, slowFn, sRecv, sKey, kinds)
     nregStore(a, dst)
