@@ -67,6 +67,7 @@ type
     srcVals*: seq[int]   ## reaching value ids read (-1 when outside frame)
     succs*: seq[int]     ## successor original pcs (fallthrough + targets)
     effect*: IrEffect
+    dead*: bool        ## marked by passes (e.g. DCE): lowering skips the body
     arg2*: int64         ## raw operand fields, copied for lowering parity
     arg3*: int64
 
@@ -303,6 +304,27 @@ proc recordIr*(cached: CachedOps, loPc, hiPc, frameSize: int): IrModule =
         ins.defVals.add(-1)
     irm.instrs.add(ins)
   result = irm
+
+proc markDeadPure*(m: var IrModule, liveOut: seq[seq[bool]],
+    labelPcs: seq[int]): int =
+  ## Marks pure instructions whose single defined slot is dead on
+  ## exit per the caller's liveness (`liveOut` indexed by absolute
+  ## pc). Label pcs are never marked: preheader/label emission
+  ## lives in the emit body. Returns the count marked.
+  var labels = initHashSet[int]()
+  for p in labelPcs:
+    labels.incl(p)
+  result = 0
+  for ins in m.instrs.mitems:
+    if ins.effect != iePure or ins.defSlots.len != 1:
+      continue
+    let d = ins.defSlots[0]
+    if d < 0 or ins.pc in labels:
+      continue
+    if ins.pc < liveOut.len and d < liveOut[ins.pc].len and
+       not liveOut[ins.pc][d]:
+      ins.dead = true
+      inc result
 
 proc verifyIr*(m: IrModule): seq[string] =
   ## Structural verification of a recorded module. Returns human

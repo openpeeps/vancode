@@ -150,3 +150,26 @@ else:
           check m.values[ins.srcVals[1]].defPc == 1
           check ins.defSlots == @[2]
       check addPc == 2
+
+    test "markDeadPure marks pure dead defs only":
+      let machine = newVirtualMachine(VMPreferences(
+        enableHotCodeDetection: true, hotProcThreshold: 2))
+      var ch = newChunk("irdce")
+      ch.emit(opcRLoadI); ch.emit(0'u16); ch.emit(40'i64)
+      ch.emit(opcRAddI); ch.emit(1'u16); ch.emit(0'u16); ch.emit(0'u16)
+      ch.emit(opcRLoadI); ch.emit(1'u16); ch.emit(5'i64)
+      ch.emit(opcRReturnVal); ch.emit(1'u16)
+      let cached = machine.getCachedOps(ch)
+      var m = recordIr(cached, 0, cached.opcodes.len, cached.frameSize)
+      # r1's add result (pc1) dies at the pc2 overwrite; r0 (pc0) is
+      # read by the add; r1 (pc2) is read by the return.
+      var liveOut = newSeq[seq[bool]](cached.opcodes.len)
+      for i in 0 ..< liveOut.len:
+        liveOut[i] = @[false, false, false]
+      liveOut[0][0] = true
+      liveOut[2][1] = true
+      let marked = markDeadPure(m, liveOut, @[])
+      check marked == 1
+      check m.instrs[1].dead
+      check not m.instrs[0].dead
+      check not m.instrs[2].dead
