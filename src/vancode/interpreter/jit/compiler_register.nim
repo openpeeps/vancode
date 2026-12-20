@@ -30,7 +30,7 @@ import pkg/voodoo/extensibles
 import dynasm
 
 import ../[chunk, value, vm]
-import ./compiler_bridge, ./emit_nim
+import ./compiler_bridge, ./emit_nim, ./emit_register
 
 type
   RegDataflowResult = tuple[inStates: seq[seq[int]],
@@ -1033,13 +1033,11 @@ defineEmitRanges:
       template boxDstFloat(r: int) =
         ## Box one slot's raw float bits to the tagged convention in
         ## place (boxed compiles only; tagged input passes through
-        ## jitBoxSlot unchanged, so this is idempotent). nboxSlot
-        ## transforms the native-stack top, so push/pop around it.
+        ## jitBoxSlot unchanged, so this is idempotent).
         if shouldBox(r):
           flushCache()
-          pushReg(r)
-          nboxSlot(jit.a, cast[pointer](jitBoxSlot), tyFloat.int32)
-          popReg(r)
+          nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
+            r + emitOffset, tyFloat.int32)
       template loadTos(r: int) =
         ntosLoadLocal(jit.a, r + emitOffset)
       if prevPc >= 0:
@@ -1059,9 +1057,8 @@ defineEmitRanges:
           # Preheader entry conversion: runs on the fallthrough
           # path only (back-edges jump straight to the label).
           for (slotC, tagC) in headConversions[pc]:
-            pushReg(slotC.int)
-            ntoFloatBits(jit.a, cast[pointer](jitDynToFloatBits), tagC)
-            popReg(slotC.int)
+            nregCallSlotImm(jit.a, cast[pointer](jitDynToFloatBits),
+              slotC.int, tagC)
         ndefLabel(jit.a, labelFor[pc])
         if pc in lapSites:
           nringLapMark(jit.a, cast[pointer](jitRingMarkLap), lapSites[pc])
@@ -1071,53 +1068,46 @@ defineEmitRanges:
           discard
         of opcRLoadTrue:
           flushCache()
-          ntosLoadTrue(jit.a)
-          setCached(cached.regDst(pc))
+          nregConst(jit.a, cached.regDst(pc) + emitOffset, 1'i64)
         of opcRLoadFalse:
           flushCache()
-          ntosLoadFalse(jit.a)
-          setCached(cached.regDst(pc))
+          nregConst(jit.a, cached.regDst(pc) + emitOffset, 0'i64)
         of opcRLoadNil:
           flushCache()
-          npushNil(jit.a, cast[pointer](jitNilTag))
-          refillCache(cached.regDst(pc))
+          nregCall0(jit.a, cast[pointer](jitNilTag))
+          nregStore(jit.a, cached.regDst(pc) + emitOffset)
         of opcRLoadJNil:
           flushCache()
-          npushG(jit.a, nil, cast[pointer](jitBridgeJNil))
-          refillCache(cached.regDst(pc))
+          nregCallPtr(jit.a, cast[pointer](jitBridgeJNil), 0'i64)
+          nregStore(jit.a, cached.regDst(pc) + emitOffset)
         of opcRLoadPointer:
           flushCache()
-          npushG(jit.a, nil, cast[pointer](jitBridgeNilPointer))
-          refillCache(cached.regDst(pc))
+          nregCallPtr(jit.a, cast[pointer](jitBridgeNilPointer), 0'i64)
+          nregStore(jit.a, cached.regDst(pc) + emitOffset)
         of opcRLoadProc:
           flushCache()
-          npushI(jit.a,
-            cast[int](jitImmortalStr(
-              chunk.strings[cached.arg2[pc].uint16])))
-          npushI(jit.a, cached.arg3[pc].int)
-          nbridge2(jit.a, cast[pointer](jitPushProcSlow))
-          refillCache(cached.regDst(pc))
+          nregCallPtrImm(jit.a, cast[pointer](jitPushProcSlow),
+            cast[int64](jitImmortalStr(
+              chunk.strings[cached.arg2[pc].uint16])),
+            cached.arg3[pc].int32)
+          nregStore(jit.a, cached.regDst(pc) + emitOffset)
         of opcRLoadI:
           flushCache()
-          let immI = cached.arg2[pc]
-          if immI >= int32.low.int64 and immI <= int32.high.int64:
-            ntosLoadImm(jit.a, immI.int)
-          else:
-            npushI(jit.a, immI.int)
-            ntosRefill(jit.a)
-          setCached(cached.regDst(pc))
+          nregConst(jit.a, cached.regDst(pc) + emitOffset,
+            cached.arg2[pc])
         of opcRLoadF:
           flushCache()
-          npushF(jit.a, cached.arg2[pc])
+          nregConst(jit.a, cached.regDst(pc) + emitOffset,
+            cached.arg2[pc])
           if shouldBox(cached.regDst(pc)):
-            nboxSlot(jit.a, cast[pointer](jitBoxSlot), tyFloat.int32)
-          refillCache(cached.regDst(pc))
+            nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
+              cached.regDst(pc) + emitOffset, tyFloat.int32)
         of opcRLoadS:
           flushCache()
-          npushS(jit.a,
-            jitImmortalStr(chunk.strings[cached.arg2[pc].uint16]),
-            cast[pointer](jitBridgePushStr))
-          refillCache(cached.regDst(pc))
+          nregCallPtr(jit.a, cast[pointer](jitBridgePushStr),
+            cast[int64](jitImmortalStr(
+              chunk.strings[cached.arg2[pc].uint16])))
+          nregStore(jit.a, cached.regDst(pc) + emitOffset)
         of opcRLoadG:
           if frag != nil and cached.arg2[pc].int in hoistedG:
             # Hoisted global: the scratch slot carries the loop
@@ -1158,12 +1148,9 @@ defineEmitRanges:
           let dstM = cached.regDst(pc)
           let srcM = cached.regA(pc)
           if dstM != srcM:
-            if cachedSlot == srcM:
-              setCached(dstM)
-            else:
-              flushCache()
-              loadTos(srcM)
-              setCached(dstM)
+            flushCache()
+            nregLoad(jit.a, srcM + emitOffset)
+            nregStore(jit.a, dstM + emitOffset)
         of opcRStoreG:
           if frag != nil and cached.arg2[pc].int in hoistedG:
             let scratchG = hoistedG[cached.arg2[pc].int]
@@ -1195,11 +1182,11 @@ defineEmitRanges:
         of opcRInc:
           flushCache()
           requireKinds(pc, cached.regDst(pc), {skInt})
-          nincL(jit.a, cached.regDst(pc) + emitOffset)
+          nregInc(jit.a, cached.regDst(pc) + emitOffset)
         of opcRDec:
           flushCache()
           requireKinds(pc, cached.regDst(pc), {skInt})
-          ndecL(jit.a, cached.regDst(pc) + emitOffset)
+          nregDec(jit.a, cached.regDst(pc) + emitOffset)
         of opcRAddI, opcRSubI, opcRMultI, opcRDivI, opcRModI,
            opcREqB, opcREqI, opcRLessI, opcRGreaterI:
           # Unknown-kind operands ride the raw lane like the stack
@@ -1210,34 +1197,18 @@ defineEmitRanges:
           requireKinds(pc, cached.regB(pc), {skInt, skBool, skUnknown})
           let aRegI = cached.regA(pc)
           let bRegI = cached.regB(pc)
-          # TOS holds b: push a, TOS op pops it. TOS holds a: push
-          # rax out, reload b into TOS (same single pop). Neither:
-          # flush, push a, load b. a == b with TOS live falls in the
-          # second arm (push rax copy, TOS already holds b == a).
-          template emitTosOp() =
-            case oc
-            of opcRAddI: ntosAdd(jit.a)
-            of opcRSubI: ntosSub(jit.a)
-            of opcRMultI: ntosMul(jit.a)
-            of opcRDivI: ntosDiv(jit.a)
-            of opcRModI: ntosMod(jit.a)
-            of opcREqB, opcREqI: ntosEq(jit.a)
-            of opcRLessI: ntosLess(jit.a)
-            else: ntosGreater(jit.a)
-          if cachedSlot == bRegI and aRegI != bRegI:
-            pushReg(aRegI)
-            emitTosOp()
-          elif cachedSlot == aRegI:
-            ntosFlush(jit.a)
-            if aRegI != bRegI:
-              loadTos(bRegI)
-            emitTosOp()
-          else:
-            flushCache()
-            pushReg(aRegI)
-            loadTos(bRegI)
-            emitTosOp()
-          setCached(cached.regDst(pc))
+          flushCache()
+          let opI = case oc
+            of opcRAddI: 0'i32
+            of opcRSubI: 1'i32
+            of opcRMultI: 2'i32
+            of opcRDivI: 3'i32
+            of opcRModI: 4'i32
+            of opcREqB, opcREqI: 5'i32
+            of opcRLessI: 6'i32
+            else: 7'i32
+          nregBinInt(jit.a, opI, cached.regDst(pc) + emitOffset,
+            aRegI + emitOffset, bRegI + emitOffset)
         of opcRAddF, opcRSubF, opcRMultF, opcRDivF,
            opcREqF, opcRLessF, opcRGreaterF:
           requireKinds(pc, cached.regA(pc),
@@ -1301,11 +1272,9 @@ defineEmitRanges:
           refillCache(cached.regDst(pc))
         of opcRNegI:
           requireKinds(pc, cached.regA(pc), {skInt, skBool, skUnknown})
-          if cachedSlot != cached.regA(pc):
-            flushCache()
-            loadTos(cached.regA(pc))
-          ntosNeg(jit.a)
-          setCached(cached.regDst(pc))
+          flushCache()
+          nregNegI(jit.a, cached.regDst(pc) + emitOffset,
+            cached.regA(pc) + emitOffset)
         of opcRNegF:
           guardFloat(pc, cached.regA(pc))
           requireKinds(pc, cached.regA(pc),
@@ -1321,11 +1290,9 @@ defineEmitRanges:
           refillCache(cached.regDst(pc))
         of opcRInvB:
           requireKinds(pc, cached.regA(pc), {skInt, skBool, skUnknown})
-          if cachedSlot != cached.regA(pc):
-            flushCache()
-            loadTos(cached.regA(pc))
-          ntosInv(jit.a)
-          setCached(cached.regDst(pc))
+          flushCache()
+          nregInvB(jit.a, cached.regDst(pc) + emitOffset,
+            cached.regA(pc) + emitOffset)
         of opcREqS:
           guardFloat(pc, cached.regA(pc))
           guardFloat(pc, cached.regB(pc))
