@@ -47,8 +47,14 @@ type
 
 when defined(features.vancode.jitLog):
   var fragEntries, fragGuardFails, fragRuns: int
-template bail() =
-  raise newException(RegBail, "register JIT bail")
+template bail(msg: string = "") =
+  raise newException(RegBail, if msg.len > 0: msg else: "register JIT bail")
+
+template logBail(msg: string) =
+  ## Standard bail diagnostic (jitLog builds only): one grep-able
+  ## warning line per abandoned compile attempt.
+  when defined(features.vancode.jitLog):
+    stderr.writeLine "[warning] opcode bailed: ", msg
 
 const
   kBottom = -1
@@ -1596,7 +1602,9 @@ defineEmitRanges:
             njumpFwd(jit.a, exitLblFor[tgtJ])
           else:
             let lbl = labelOf(tgtJ)
-            if lbl < 0: bail()
+            if lbl < 0:
+              bail("missing label pc=" & $pc & " op=" & $oc &
+                " target=" & $tgtJ)
             if tgtJ <= pc:
               if pc in lapBackEdges:
                 let lapIdx = lapSlotIndices(cached, inStates, callTps,
@@ -1615,7 +1623,9 @@ defineEmitRanges:
         of opcRJumpBack:
           flushCache()
           let lbl2 = labelOf(cached.jumpTargets[pc])
-          if lbl2 < 0: bail()
+          if lbl2 < 0:
+            bail("missing label pc=" & $pc & " op=" & $oc &
+              " target=" & $cached.jumpTargets[pc])
           if pc in lapBackEdges:
             let lapIdx2 = lapSlotIndices(cached, inStates, callTps,
               cached.jumpTargets[pc], pc, frameSize, hoistedG)
@@ -1630,7 +1640,9 @@ defineEmitRanges:
         of opcRJumpIfFalse, opcRJumpIfTrue:
           let tgtC = cached.jumpTargets[pc]
           let lbl3 = exitLblFor.getOrDefault(tgtC, labelOf(tgtC))
-          if lbl3 < 0 or tgtC <= pc: bail()
+          if lbl3 < 0 or tgtC <= pc:
+            bail("bad conditional jump pc=" & $pc & " op=" & $oc &
+              " target=" & $tgtC)
           let condReg = cached.regDst(pc)
           let ck = kindOf(pc, condReg)
           if ck in {skInt, skBool} and cachedSlot == condReg:
@@ -1691,7 +1703,8 @@ defineEmitRanges:
         of opcRCallD:
           flushCache()
           let tp = callTps[pc]
-          if tp == nil: bail()
+          if tp == nil:
+            bail("unresolved call pc=" & $pc & " op=" & $oc)
           let argBase = cached.regA(pc)
           let argc = (cached.arg3[pc] and 0xFF).int
           let procId = cached.arg2[pc].int
@@ -1951,7 +1964,7 @@ defineEmitRanges:
           # No lowering for this opcode: host branches admitted
           # via jitAllow extend this case and emit above;
           # anything else bails to the interpreter.
-          bail()
+          bail("no lowering pc=" & $pc & " op=" & $oc)
       prevPc = pc
     if cachedSlot >= 0:
       ntosStoreLocal(jit.a, cachedSlot + emitOffset)
@@ -2161,28 +2174,24 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
   for pc in 0 ..< n:
     let oc = cached.opcodes[pc]
     if oc in unsupportedRegOps:
-      when defined(features.vancode.jitLog):
-        stderr.writeLine "[jit-register] bail unsupported ", oc,
-          " in ", theProc.name
+      logBail("unsupported op " & $oc & " pc=" & $pc & " in " &
+        theProc.name)
       return nil
     if oc notin {opcRNoop} and not jitRegAdmitted(oc):
-      when defined(features.vancode.jitLog):
-        stderr.writeLine "[jit-register] bail opcode not admitted ",
-          oc, " in ", theProc.name
+      logBail("opcode not admitted " & $oc & " pc=" & $pc & " in " &
+        theProc.name)
       return nil
     if oc == opcRCallD:
       let tp = resolveCallDirect(vm, theProc, cached, pc)
       if tp == nil:
-        when defined(features.vancode.jitLog):
-          stderr.writeLine "[jit-register] bail unresolved call ",
-            cached.arg2[pc].int, " in ", theProc.name
+        logBail("unresolved call " & $cached.arg2[pc].int & " pc=" &
+          $pc & " op=" & $oc & " in " & theProc.name)
         return nil
       callTps[pc] = tp
     if oc in {opcRJump, opcRJumpBack, opcRJumpIfTrue, opcRJumpIfFalse} and
        (cached.jumpTargets[pc] < 0 or cached.jumpTargets[pc] >= n):
-      when defined(features.vancode.jitLog):
-        stderr.writeLine "[jit-register] bail bad jump target in ",
-          theProc.name
+      logBail("bad jump target " & $cached.jumpTargets[pc] & " pc=" &
+        $pc & " op=" & $oc & " in " & theProc.name)
       return nil
 
   # Kind dataflow: entry state seeded from declared param kinds,
@@ -2434,15 +2443,11 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
     jit.a.execBuf.destroy()
     raise
   except RegBail as e:
-    when defined(features.vancode.jitLog):
-      stderr.writeLine "[jit-register] bail ", e.msg, " in ",
-        theProc.name
+    logBail(e.msg & " in " & theProc.name)
     jit.a.execBuf.destroy()
     return nil
-  except DynasmError:
-    when defined(features.vancode.jitLog):
-      stderr.writeLine "[jit-register] proc compile failed: ",
-        theProc.name
+  except DynasmError as e:
+    logBail("dynasm error in " & theProc.name & ": " & e.msg)
     jit.a.execBuf.destroy()
     return nil
 
@@ -2453,6 +2458,7 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
       ncallSelfPatch(codeBuf.mem, h, codeBuf.mem)
     makeExecutable(codeBuf.mem, codeBuf.mappedSize, codeBuf.length)
   if codeBuf.length == 0:
+    logBail("empty code buffer in " & theProc.name)
     codeBuf.destroy()
     return nil
   when defined(features.vancode.jitLog):
@@ -2470,9 +2476,7 @@ proc compileProcRegister*(vm: Vm, theProc: Proc,
   try:
     result = compileProcRegisterAttempt(vm, theProc, isMain, false)
   except FloatRiskBail as e:
-    when defined(features.vancode.jitLog):
-      stderr.writeLine "[jit-register] retry boxed ", theProc.name,
-        " (", e.msg, ")"
+    logBail(e.msg & " in " & theProc.name & " (retrying boxed)")
     try:
       result = compileProcRegisterAttempt(vm, theProc, isMain, true)
     except RegBail:
@@ -2649,26 +2653,37 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
   var frag = cast[ptr LoopFragment](fragPtr)[]
   if frag.topPc < 0 or frag.backPc < frag.topPc or
      frag.exitPcs.len == 0:
+    logBail("fragment shape invalid top=" & $frag.topPc & " back=" &
+      $frag.backPc)
     return nil
   for ep in frag.exitPcs:
     if ep <= frag.backPc:
+      logBail("fragment exit inside range exit=" & $ep & " back=" &
+        $frag.backPc)
       return nil
   let cached = vm.getCachedOps(chunk)
-  if cached == nil: return nil
+  if cached == nil:
+    logBail("fragment without cached ops")
+    return nil
   let n = cached.opcodes.len
-  if frag.backPc >= n: return nil
+  if frag.backPc >= n:
+    logBail("fragment back pc out of range back=" & $frag.backPc)
+    return nil
   for ep in frag.exitPcs:
-    if ep >= n: return nil
+    if ep >= n:
+      logBail("fragment exit out of range exit=" & $ep)
+      return nil
   let frameSize = frag.frameSize
-  if frameSize <= 0: return nil
+  if frameSize <= 0:
+    logBail("fragment frame size invalid")
+    return nil
   var allocFrameSize = frameSize
     ## Fragment frame plus inline scratch region (sized in the
     ## prescan below; pack/unpack still cover only frameSize).
   var callTps = newSeq[Proc](n)
   template fragReject(msg: string) =
-    when defined(features.vancode.jitLog):
-      stderr.writeLine "[jit-register] fragment prescan reject: ", msg,
-        " pc=", pc, " op=", oc
+    logBail(msg & " pc=" & $pc & " op=" & $oc & " in fragment " &
+      $frag.topPc & ".." & $frag.backPc)
   for pc in frag.topPc .. frag.backPc:
     let oc = cached.opcodes[pc]
     if oc in unsupportedRegOps or
@@ -2705,7 +2720,9 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
         return nil
     if oc == opcRCallD:
       let tp = resolveFragmentCall(vm, script, chunk, cached, pc)
-      if tp == nil: return nil
+      if tp == nil:
+        fragReject("unresolved fragment call")
+        return nil
       callTps[pc] = tp
       let (okI, ccI, _) = inlineShapeEligible(vm, tp, nil)
       if okI:
@@ -2889,10 +2906,8 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
             not (boxedFloats and i < fragBox.len and fragBox[i]):
           bad = true
         if bad:
-          when defined(features.vancode.jitLog):
-            stderr.writeLine "[jit-register] fragment stability " &
-              "reject slot=", i, " sampled=", sampled, " ak=", ak,
-              " pc=", pc
+          logBail("fragment stability reject slot=" & $i &
+            " sampled=" & $sampled & " ak=" & $ak & " pc=" & $pc)
           return nil
 
   let (fragLapSites, fragLapBacks) = computeLapSites(vm, cached,
@@ -2934,18 +2949,19 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
     jit.a.execBuf.destroy()
     raise
   except RegBail as e:
-    when defined(features.vancode.jitLog):
-      stderr.writeLine "[jit-register] fragment bail ", e.msg
+    logBail(e.msg & " in fragment " & $frag.topPc & ".." & $frag.backPc)
     jit.a.execBuf.destroy()
     return nil
-  except DynasmError:
-    when defined(features.vancode.jitLog):
-      stderr.writeLine "[jit-register] fragment compile failed"
+  except DynasmError as e:
+    logBail("dynasm error in fragment " & $frag.topPc & ".." &
+      $frag.backPc & ": " & e.msg)
     jit.a.execBuf.destroy()
     return nil
 
   var codeBuf = nimJitFinish(jit)
   if codeBuf.length == 0:
+    logBail("empty code buffer in fragment " & $frag.topPc & ".." &
+      $frag.backPc)
     codeBuf.destroy()
     return nil
   jitTrackCodeBuf(codeBuf.mem, codeBuf.length)
@@ -3067,9 +3083,8 @@ proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
   try:
     result = compileFragmentRegisterAttempt(vm, script, chunk, fragPtr,
       false)
-  except FloatRiskBail:
-    when defined(features.vancode.jitLog):
-      stderr.writeLine "[jit-register] fragment retry boxed"
+  except FloatRiskBail as e:
+    logBail(e.msg & " in fragment (retrying boxed)")
     try:
       result = compileFragmentRegisterAttempt(vm, script, chunk, fragPtr,
         true)
