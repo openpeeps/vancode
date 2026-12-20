@@ -540,12 +540,16 @@ const inlineLeafRegOps* = {opcRNoop, opcRLoadTrue, opcRLoadFalse,
 proc analyzeLeaf(cc: CachedOps, seed: seq[SlotKind],
     callTps: seq[Proc] = @[]): seq[seq[int]]
 
-proc inlineEligible(vm: Vm, tp: Proc, theProc: Proc):
+proc inlineShapeEligible(vm: Vm, tp: Proc, theProc: Proc):
     tuple[ok: bool, cached: CachedOps, endPc: int] =
-  ## Whether `tp` can inline at a call site in `theProc`: a small
-  ## native leaf (<= 24 body ops) ending in a single return, with
-  ## no calls or control flow. `endPc` is the index just past the
-  ## final return (trailing noops excluded from the count).
+  ## Whether `tp`'s body shape can inline at a call site in
+  ## `theProc`: a small native leaf (<= 32 body ops) ending in a
+  ## single return, with no calls or control flow. `endPc` is the
+  ## index just past the final return (trailing noops excluded
+  ## from the count). Tagged-return (`skRef`) leaves additionally
+  ## need a seeded result-kind proof at the call site before the
+  ## inline arm may emit (see `inlineSeededResultKind`); shape
+  ## alone does not license the raw result.
   if tp == nil or tp == theProc or tp.kind != pkNative or
      tp.chunk == nil:
     return (false, nil, 0)
@@ -570,15 +574,6 @@ proc inlineEligible(vm: Vm, tp: Proc, theProc: Proc):
             (cc.arg3[pc] and 0xFF).int ==
               regIntrinsicArity(regIntrinsicFor(tp2.name).fn):
           continue
-      return (false, nil, 0)
-  if resultKindOf(tp) == skRef:
-    # Tagged-return convention (string/ref/any returns): the
-    # inline arm boxes numeric leaf kinds to tagged form, but an
-    # unknown leaf return kind could be raw float bits that
-    # tyAny boxing would misread as int -- keep those on the
-    # generic bridge.
-    let st0 = analyzeLeaf(cc, @[], @[])
-    if kindAt(st0[firstRet], cc.regDst(firstRet)) == skUnknown:
       return (false, nil, 0)
   (true, cc, firstRet + 1)
 
@@ -608,7 +603,7 @@ proc inlineResultKind(vm: Vm, tp: Proc, theProc: Proc): SlotKind =
   result = skUnknown
   if tp == nil or not tp.hasResult or resultKindOf(tp) != skRef:
     return
-  let (ok, cc, inlEnd) = inlineEligible(vm, tp, theProc)
+  let (ok, cc, inlEnd) = inlineShapeEligible(vm, tp, theProc)
   if not ok:
     return
   var leafCallTps = newSeq[Proc](cc.opcodes.len)
@@ -617,6 +612,47 @@ proc inlineResultKind(vm: Vm, tp: Proc, theProc: Proc): SlotKind =
       leafCallTps[lpc] = resolveCallDirect(vm, tp, cc, lpc)
   let st0 = analyzeLeaf(cc, @[], leafCallTps)
   let lk = kindAt(st0[inlEnd - 1], cc.regDst(inlEnd - 1))
+  if lk in {skInt, skBool}:
+    result = lk
+
+proc inlineProvenEligible(vm: Vm, tp: Proc, theProc: Proc): bool =
+  ## Conservative inline predicate for structural decisions that
+  ## must not depend on a per-call-site seed proof (fragment
+  ## global hoisting): shape eligible, and for tagged-return
+  ## leaves the seed-independent result kind is not unknown.
+  let (ok, cc, inlEnd) = inlineShapeEligible(vm, tp, theProc)
+  if not ok: return false
+  if resultKindOf(tp) == skRef:
+    let st0 = analyzeLeaf(cc, @[], @[])
+    if kindAt(st0[inlEnd - 1], cc.regDst(inlEnd - 1)) == skUnknown:
+      return false
+  true
+
+proc callArgKinds(st: seq[int], argBase: int, argc: int): seq[SlotKind] =
+  result = @[]
+  for i in 0 ..< argc:
+    result.add(kindAt(st, argBase + i))
+
+proc inlineSeededResultKind*(vm: Vm, tp: Proc, theProc: Proc,
+    seed: seq[SlotKind]): SlotKind =
+  ## Raw result kind proven for one call site from the caller's
+  ## argument kinds: analyze the leaf body seeded with `seed`.
+  ## Only tagged-return (`skRef`) leaves use this (other callees
+  ## already publish their declared raw convention). Float results
+  ## stay unknown here: the inline arm boxes them to tagged form
+  ## and the caller keeps the tagged convention.
+  result = skUnknown
+  if tp == nil or not tp.hasResult or resultKindOf(tp) != skRef:
+    return
+  let (ok, cc, inlEnd) = inlineShapeEligible(vm, tp, theProc)
+  if not ok:
+    return
+  var leafCallTps = newSeq[Proc](cc.opcodes.len)
+  for lpc in 0 ..< inlEnd:
+    if cc.opcodes[lpc] == opcRCallD:
+      leafCallTps[lpc] = resolveCallDirect(vm, tp, cc, lpc)
+  let st = analyzeLeaf(cc, seed, leafCallTps)
+  let lk = kindAt(st[inlEnd - 1], cc.regDst(inlEnd - 1))
   if lk in {skInt, skBool}:
     result = lk
 
@@ -716,7 +752,7 @@ proc regLapBodyMayRoot(vm: Vm, cached: CachedOps, lo, hi: int,
       var tp: Proc = nil
       if pc < callTps.len: tp = callTps[pc]
       if tp != nil:
-        let (okI, ccI, _) = inlineEligible(vm, tp, theProc)
+        let (okI, ccI, inlEndI) = inlineShapeEligible(vm, tp, theProc)
         if okI:
           var seeds: seq[SlotKind]
           let aBase = cached.regA(pc)
@@ -724,6 +760,12 @@ proc regLapBodyMayRoot(vm: Vm, cached: CachedOps, lo, hi: int,
           for ai in 0 ..< aCnt:
             seeds.add(kindAt(states[pc], aBase + ai))
           let sub = analyzeLeaf(ccI, seeds)
+          if resultKindOf(tp) == skRef and
+              kindAt(sub[inlEndI - 1],
+                ccI.regDst(inlEndI - 1)) == skUnknown:
+            # Seeded proof missing: emission keeps the generic
+            # bridge for this call, which may root temporaries.
+            return true
           if regLapBodyMayRoot(vm, ccI, 0, ccI.opcodes.len - 1, sub,
               @[], theProc, hoistedG):
             return true
@@ -1573,8 +1615,23 @@ defineEmitRanges:
           let isTailShape = pc + 1 < cached.opcodes.len and
             cached.opcodes[pc + 1] == opcRReturnVal and
             cached.regDst(pc + 1) == cached.regDst(pc)
-          let (inlOk, inlCached, inlEnd) =
-            inlineEligible(vm, tp, theProc)
+          let (shapeOk, inlCached, inlEnd) =
+            inlineShapeEligible(vm, tp, theProc)
+          var inlOk = shapeOk
+          if inlOk and resultKindOf(tp) == skRef:
+            # Tagged-return leaf: inline only with a seeded
+            # result-kind proof. Unknown stays on the generic
+            # bridge below (args are already pushed for it).
+            let seedKindsE = callArgKinds(inStates[pc], argBase, argc)
+            var leafCallTpsE = newSeq[Proc](inlCached.opcodes.len)
+            for lpc in 0 ..< inlEnd:
+              if inlCached.opcodes[lpc] == opcRCallD:
+                leafCallTpsE[lpc] = resolveCallDirect(vm, tp,
+                  inlCached, lpc)
+            let stE = analyzeLeaf(inlCached, seedKindsE, leafCallTpsE)
+            if kindAt(stE[inlEnd - 1],
+                inlCached.regDst(inlEnd - 1)) == skUnknown:
+              inlOk = false
           if inlOk:
             when defined(features.vancode.jitLog):
               stderr.writeLine "[jit-register] inlined ", tp.name,
@@ -1625,15 +1682,12 @@ defineEmitRanges:
               if resultKindOf(tp) == skRef:
                 # Tagged-return convention: downstream consumers
                 # expect the bridged (tagged) form, but the leaf
-                # result travels raw. Proven int/bool leaf kinds
-                # ride raw (the kind analysis says so, see
-                # inlineResultKind); only float results still box.
+                # result travels raw. A seeded int/bool proof rides
+                # raw (the dataflow used the same proof for the
+                # caller destination kind); only float results box.
                 let leafKind = kindAt(inlStates[inlEnd - 1],
                   inlCached.regDst(inlEnd - 1))
-                let provenRk = inlineResultKind(vm, tp, theProc)
-                if leafKind == skFloat or
-                    (leafKind in {skInt, skBool} and
-                      provenRk != leafKind):
+                if leafKind == skFloat:
                   ntosFlush(jit.a)
                   nboxSlot(jit.a, cast[pointer](jitBoxSlot),
                     leafKind.kindToTypeId)
@@ -2082,7 +2136,16 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
       var outSt = inStates[pc]
       let callTpPc = if cached.opcodes[pc] == opcRCallD: callTps[pc]
         else: nil
-      let inlineRkPc = inlineKinds.getOrDefault(pc, skUnknown)
+      var inlineRkPc = inlineKinds.getOrDefault(pc, skUnknown)
+      if callTpPc != nil and inlineRkPc == skUnknown:
+        # Seeded proof from the current argument kinds. On the
+        # first pass around a loop this still sees the precise
+        # entry kinds, so a loop-carried int accumulator keeps an
+        # int result kind at the back-edge instead of degrading
+        # through the tagged-return convention.
+        let argcPc = (cached.arg3[pc] and 0xFF).int
+        let seedPc = callArgKinds(inStates[pc], cached.regA(pc), argcPc)
+        inlineRkPc = inlineSeededResultKind(vm, callTpPc, theProc, seedPc)
       transferKinds(cached.opcodes[pc], cached, pc, outSt,
         callTpPc, inlineRkPc)
       var outEnc = encInStates[pc]
@@ -2126,7 +2189,7 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
   var allocFrameSize = frameSize
   for pc in 0 ..< n:
     if cached.opcodes[pc] == opcRCallD and callTps[pc] != nil:
-      let (okI, ccI, _) = inlineEligible(vm, callTps[pc], theProc)
+      let (okI, ccI, _) = inlineShapeEligible(vm, callTps[pc], theProc)
       if okI:
         allocFrameSize = max(allocFrameSize, origFrameSize + ccI.frameSize)
   var boxSlots = newSeq[bool](0)
@@ -2463,7 +2526,7 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
       let tp = resolveFragmentCall(vm, script, chunk, cached, pc)
       if tp == nil: return nil
       callTps[pc] = tp
-      let (okI, ccI, _) = inlineEligible(vm, tp, nil)
+      let (okI, ccI, _) = inlineShapeEligible(vm, tp, nil)
       if okI:
         allocFrameSize = max(allocFrameSize, frameSize + ccI.frameSize)
 
@@ -2482,8 +2545,7 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
     if cached.opcodes[pc] == opcRCallD:
       let tp2 = callTps[pc]
       if tp2 != nil:
-        let (okI2, _, _) = inlineEligible(vm, tp2, nil)
-        if not okI2: mayHoist = false
+        if not inlineProvenEligible(vm, tp2, nil): mayHoist = false
     elif cached.opcodes[pc] == opcRCallI:
       mayHoist = false
   if mayHoist:
@@ -2547,7 +2609,13 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
       var st = inStates[pc]
       let fragCallTp = if cached.opcodes[pc] == opcRCallD: callTps[pc]
         else: nil
-      let fragInlineRk = inlineKinds.getOrDefault(pc, skUnknown)
+      var fragInlineRk = inlineKinds.getOrDefault(pc, skUnknown)
+      if fragCallTp != nil and fragInlineRk == skUnknown:
+        let fragArgc = (cached.arg3[pc] and 0xFF).int
+        let fragSeed = callArgKinds(inStates[pc], cached.regA(pc),
+          fragArgc)
+        fragInlineRk = inlineSeededResultKind(vm, fragCallTp, nil,
+          fragSeed)
       transferKinds(cached.opcodes[pc], cached, pc, st,
         fragCallTp, fragInlineRk)
       var outEnc = encInStates[pc]

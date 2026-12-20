@@ -219,6 +219,19 @@ else:
       check efRawInt in encSt[3]
       check efTaggedRef in encSt[3]
 
+    test "seeded inline result kind follows argument kinds":
+      var leaf = newChunk("bump")
+      leaf.emit(opcRDynOp); leaf.emit(2'u16); leaf.emit(0'u16)
+      leaf.emit(1'u16); leaf.emit(dopAdd.uint8)
+      leaf.emit(opcRReturnVal); leaf.emit(2'u16)
+      let tp = Proc(name: "bump", kind: pkNative, chunk: leaf,
+        paramCount: 2, hasResult: true, jitReturnRef: true)
+      check inlineSeededResultKind(newVm(), tp, nil,
+        @[skInt, skInt]) == skInt
+      check inlineSeededResultKind(newVm(), tp, nil,
+        @[skUnknown, skInt]) == skUnknown
+      check inlineSeededResultKind(newVm(), tp, nil, @[]) == skUnknown
+
     test "move preserves a tagged float encoding":
       var pc = newChunk("encmove")
       pc.emit(opcRMove); pc.emit(1'u16); pc.emit(0'u16)
