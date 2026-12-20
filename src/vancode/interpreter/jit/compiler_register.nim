@@ -1937,17 +1937,35 @@ defineEmitRanges:
             skipReturnAt = -1
           else:
             let retReg = cached.regDst(pc)
-            guardFloat(pc, retReg)
-            flushCache()
             let rk = kindOf(pc, retReg)
+            let retMask = encOf(pc, retReg)
+            let useBoxRet = theProc != nil and rk == skUnknown and
+              not theProc.jitReturnFloat and not theProc.jitReturnBool and
+              efRawFloat in retMask
+            if not useBoxRet:
+              guardFloat(pc, retReg)
+            flushCache()
             if theProc != nil and
                (theProc.jitReturnString or theProc.jitReturnRef):
-              nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
-                retReg + emitOffset, rk.kindToTypeId)
+              if useBoxRet:
+                var maskBitsR = 0'i32
+                for f in retMask:
+                  maskBitsR = maskBitsR or (1'i32 shl f.ord)
+                nregCallSlotImm(jit.a, cast[pointer](jitBoxReturnSlotRef),
+                  retReg + emitOffset, maskBitsR)
+              else:
+                nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
+                  retReg + emitOffset, rk.kindToTypeId)
             elif theProc != nil and theProc.jitReturnFloat and
                  (rk != skFloat or boxedFloats):
               nregCallSlotImm(jit.a, cast[pointer](jitToFloatBits),
                 retReg + emitOffset, rk.kindToTypeId)
+            elif useBoxRet:
+              var maskBits = 0'i32
+              for f in retMask:
+                maskBits = maskBits or (1'i32 shl f.ord)
+              nregCallSlotImm(jit.a, cast[pointer](jitBoxReturnSlot),
+                retReg + emitOffset, maskBits)
             elif theProc != nil and
                  not (theProc.jitReturnBool or theProc.jitReturnFloat) and
                  rk in {skBool, skFloat}:

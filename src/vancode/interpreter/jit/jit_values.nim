@@ -509,6 +509,34 @@ proc jitDynToFloatBits*(slot: int64, kind: int32): int64 {.cdecl, exportc.} =
   let vv = if ok: v else: jitSlotToValue(slot, kind)
   cast[int64](dynToNumber(vv))
 
+proc jitBoxReturnSlot*(slot: int64, mask: int32): int64 {.cdecl, exportc.} =
+  ## Return-slot encoding for unknown-kind returns whose encoded
+  ## mask may include raw float bits: tagged slots pass through,
+  ## genuine float bits (nonzero, non-0xFFFFFFFF exponent) root as
+  ## floats, everything else (raw ints) passes through for the
+  ## publisher's raw-int return path. `mask` bits are EncodedForm
+  ## ordinals.
+  let (v, ok) = jitTryUnroot(slot)
+  if ok: return slot
+  if (mask and (1 shl efRawFloat.ord)) != 0:
+    let hi = (cast[uint64](slot) shr 32).uint32
+    if hi != 0 and hi != 0xFFFFFFFF'u32:
+      return jitRootValue(initValue(cast[float64](slot)))
+  slot
+
+proc jitBoxReturnSlotRef*(slot: int64, mask: int32): int64 {.cdecl, exportc.} =
+  ## Ref/string-declared return variant: the publisher trusted-
+  ## unroots the result, so every untagged encoding must become
+  ## tagged: genuine float bits root as floats, raw ints root as
+  ## ints, tagged slots pass through.
+  let (v, ok) = jitTryUnroot(slot)
+  if ok: return slot
+  if (mask and (1 shl efRawFloat.ord)) != 0:
+    let hi = (cast[uint64](slot) shr 32).uint32
+    if hi != 0 and hi != 0xFFFFFFFF'u32:
+      return jitRootValue(initValue(cast[float64](slot)))
+  jitRootValue(initValue(slot))
+
 proc jitJumpCond*(slot: int64, kind: int32): int64 {.cdecl, exportc.} =
   ## Interpreter-exact jump truthiness for a slot whose static kind is
   ## not a raw int/bool. Tagged bools from `any`-returning calls are
