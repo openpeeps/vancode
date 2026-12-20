@@ -4975,13 +4975,19 @@ proc nregRingCommit*(a: var Assembler, fn: pointer) =
     let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
     let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
     let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    # Result arrives in the scratch reg x9 (register-backend
+    # convention), the callee takes/returns it in x0: marshal both
+    # ways. The stack backend's twin gets away without this because
+    # its result register already is rax/x0.
     dynasm a:
       arch aarch64
+      mov x0, x9
       movz x16, f0
       movk x16, f1, lsl, 16
       movk x16, f2, lsl, 32
       movk x16, f3, lsl, 48
       blr x16
+      mov x9, x0
 
 
 proc nregRingLapMark*(a: var Assembler, fn: pointer, site: int32) =
