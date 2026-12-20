@@ -1497,9 +1497,20 @@ defineEmitRanges:
           elif dynIsBin and dynIntLaneOp(dynOpId) and
                dynIntLaneKindOk(ka.kindToTypeId) and
                dynIntLaneKindOk(kb.kindToTypeId):
-            stageStack()
-            emitDynOpIntLane(jit.a, dynOpId,
-              cast[pointer](jitDynOpSlow), kindsPacked, pc, laneTag)
+            let intDirD = encAD.len > 0 and encBD.len > 0 and
+              (encAD - {efRawInt, efRawBool}).len == 0 and
+              (encBD - {efRawInt, efRawBool}).len == 0
+            if intDirD:
+              flushCache()
+              nregDynIntBin(jit.a, cast[pointer](jitDynOpSlow),
+                DynOpId(dynOpId), kindsPacked,
+                cached.regDst(pc) + emitOffset,
+                aRegD + emitOffset, bRegD + emitOffset, pc, laneTag)
+              slotDone = true
+            else:
+              stageStack()
+              emitDynOpIntLane(jit.a, dynOpId,
+                cast[pointer](jitDynOpSlow), kindsPacked, pc, laneTag)
           elif dynOpId in {dopSub.int32, dopMul.int32, dopDiv.int32,
               dopLt.int32, dopGt.int32, dopMod.int32}:
             # Float lane with TOS-resident staging; untagged and

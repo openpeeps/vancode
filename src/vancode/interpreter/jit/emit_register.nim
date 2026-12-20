@@ -10,6 +10,10 @@ when not defined(amd64) and not defined(arm64):
   {.error: "vancode register JIT emitter needs amd64 or arm64".}
 
 import dynasm
+import ../value
+
+proc nregBridge2i2*(a: var Assembler, fn: pointer, sa, sb: int,
+  imm1, imm2: int32)
 
 proc nregLoad*(a: var Assembler, slot: int) =
   ## rax (x64) / x9 (ARM64) = frame slot value.
@@ -623,6 +627,218 @@ proc nregReturnVal*(a: var Assembler) =
       ldp x19, x20, [sp, 16]
       ldp x29, x30, [sp], 48
       ret()
+
+proc nregDynIntBin*(a: var Assembler, slowFn: pointer, op: DynOpId,
+    kinds: int32, dst, sa, sb: int, pc: int, tag: string) =
+  ## Slot-direct DynOp int lane for proven raw-int operands:
+  ## add/eq/ne on full int64, bitwise/shift/mod on JS int32
+  ## semantics. Overflow, out-of-int32-range mod operands, and
+  ## mod-by-zero fall back to the marshaled slow bridge with the
+  ## frame slots untouched, so behavior never diverges.
+  let dDst = dst * 8
+  let dA = sa * 8
+  let dB = sb * 8
+  let slowLbl = "riS" & $pc & tag
+  let doneLbl = "riD" & $pc & tag
+  when defined(amd64):
+    case op
+    of dopAdd:
+      dynasm a:
+        arch x64
+        mov rax, [rbx + dA]
+        mov rcx, [rbx + dB]
+        add rax, rcx
+        jo fwd(slowLbl)
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+    of dopEq, dopNe:
+      dynasm a:
+        arch x64
+        mov rax, [rbx + dA]
+        cmp rax, [rbx + dB]
+      if op == dopEq:
+        dynasm a:
+          arch x64
+          sete al
+      else:
+        dynasm a:
+          arch x64
+          setne al
+      dynasm a:
+        arch x64
+        movzx eax, al
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+    of dopBitAnd, dopBitOr, dopBitXor:
+      dynasm a:
+        arch x64
+        mov eax, [rbx + dA]
+        mov ecx, [rbx + dB]
+      case op
+      of dopBitAnd:
+        dynasm a:
+          arch x64
+          `and` eax, ecx
+      of dopBitOr:
+        dynasm a:
+          arch x64
+          `or` eax, ecx
+      else:
+        dynasm a:
+          arch x64
+          `xor` eax, ecx
+      dynasm a:
+        arch x64
+        `shl` rax, 32
+        `sar` rax, 32
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+    of dopShl, dopShr, dopUshr:
+      dynasm a:
+        arch x64
+        mov eax, [rbx + dA]
+        mov ecx, [rbx + dB]
+        `and` ecx, 31
+      case op
+      of dopShl:
+        dynasm a:
+          arch x64
+          `shl` eax, cl
+          `shl` rax, 32
+          `sar` rax, 32
+      of dopShr:
+        dynasm a:
+          arch x64
+          `sar` eax, cl
+          `shl` rax, 32
+          `sar` rax, 32
+      else:
+        dynasm a:
+          arch x64
+          `shr` eax, cl
+      dynasm a:
+        arch x64
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+    of dopMod:
+      dynasm a:
+        arch x64
+        mov rax, [rbx + dA]
+        mov r12, rax
+        `shl` rax, 32
+        `sar` rax, 32
+        cmp rax, r12
+        jne fwd(slowLbl)
+        mov rcx, [rbx + dB]
+        mov r11, rcx
+        `shl` rcx, 32
+        `sar` rcx, 32
+        cmp rcx, r11
+        jne fwd(slowLbl)
+        test rcx, rcx
+        jz fwd(slowLbl)
+        cqo
+        idiv rcx
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+    else:
+      discard
+  else:
+    case op
+    of dopAdd:
+      dynasm a:
+        arch aarch64
+        ldr x9, [x19, dA]
+        ldr x10, [x19, dB]
+        adds x9, x9, x10
+        b.vs fwd(slowLbl)
+        str x9, [x19, dDst]
+        b fwd(doneLbl)
+    of dopEq, dopNe:
+      dynasm a:
+        arch aarch64
+        ldr x9, [x19, dA]
+        ldr x10, [x19, dB]
+        cmp x9, x10
+      if op == dopEq:
+        dynasm a:
+          arch aarch64
+          cset x9, eq
+      else:
+        dynasm a:
+          arch aarch64
+          cset x9, ne
+      dynasm a:
+        arch aarch64
+        str x9, [x19, dDst]
+        b fwd(doneLbl)
+    of dopBitAnd, dopBitOr, dopBitXor:
+      dynasm a:
+        arch aarch64
+        ldrsw x9, [x19, dA]
+        ldrsw x10, [x19, dB]
+      case op
+      of dopBitAnd:
+        dynasm a:
+          arch aarch64
+          `and` x9, x9, x10
+      of dopBitOr:
+        dynasm a:
+          arch aarch64
+          `orr` x9, x9, x10
+      else:
+        dynasm a:
+          arch aarch64
+          eor x9, x9, x10
+      dynasm a:
+        arch aarch64
+        str x9, [x19, dDst]
+        b fwd(doneLbl)
+    of dopShl, dopShr, dopUshr:
+      dynasm a:
+        arch aarch64
+        ldrsw x9, [x19, dA]
+        ldr x10, [x19, dB]
+        `and` x10, x10, 31
+      case op
+      of dopShl:
+        dynasm a:
+          arch aarch64
+          lsl x9, x9, x10
+      of dopShr:
+        dynasm a:
+          arch aarch64
+          asr x9, x9, x10
+      else:
+        dynasm a:
+          arch aarch64
+          ldr w9, [x19, dA]
+          lsr x9, x9, x10
+      dynasm a:
+        arch aarch64
+        str x9, [x19, dDst]
+        b fwd(doneLbl)
+    of dopMod:
+      dynasm a:
+        arch aarch64
+        ldr x9, [x19, dA]
+        ldrsw x11, [x19, dA]
+        cmp x9, x11
+        b.ne fwd(slowLbl)
+        ldr x10, [x19, dB]
+        ldrsw x12, [x19, dB]
+        cmp x10, x12
+        b.ne fwd(slowLbl)
+        cbz x10, fwd(slowLbl)
+        sdiv x9, x9, x10
+        str x9, [x19, dDst]
+        b fwd(doneLbl)
+    else:
+      discard
+  a.localLabel(slowLbl)
+  nregBridge2i2(a, slowFn, sa, sb, kinds, op.int32)
+  nregStore(a, dst)
+  a.localLabel(doneLbl)
 
 proc nregNegI*(a: var Assembler, dst, src: int) =
   let dSrc = src * 8
