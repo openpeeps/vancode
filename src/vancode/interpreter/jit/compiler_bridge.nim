@@ -3262,6 +3262,12 @@ proc jitDynOpLe*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
 proc jitDynOpGe*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
   jitDynOpSlow(a, b, kinds, dopGe.int32)
 
+proc jitDynOpEq*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
+  jitDynOpSlow(a, b, kinds, dopEq.int32)
+
+proc jitDynOpNe*(a, b: int64, kinds: int32): int64 {.cdecl, exportc.} =
+  jitDynOpSlow(a, b, kinds, dopNe.int32)
+
 proc jitPatOpSlow*(aSlot, bSlot: int64, kinds: int32,
     opId: int32): int64 {.cdecl, exportc.} =
   ## Slow path for JIT `PatOp`: mirrors the `opcPatOp` switch exactly

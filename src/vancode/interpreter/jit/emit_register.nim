@@ -209,6 +209,7 @@ proc nregFloatBin*(a: var Assembler, op: int32, dst, sa, sb: int,
   let dA = sa * 8
   let dB = sb * 8
   let zeroLbl = "rfZ" & $pc & tag
+  let oneLbl = "rfO" & $pc & tag
   let doneLbl = "rfD" & $pc & tag
   when defined(amd64):
     if aFloat:
@@ -261,7 +262,14 @@ proc nregFloatBin*(a: var Assembler, op: int32, dst, sa, sb: int,
       dynasm a:
         arch x64
         ucomisd xmm0, xmm1
-        jp fwd(zeroLbl)
+      if op == 7:
+        dynasm a:
+          arch x64
+          jp fwd(oneLbl)
+      else:
+        dynasm a:
+          arch x64
+          jp fwd(zeroLbl)
       if op == 3:
         dynasm a:
           arch x64
@@ -270,6 +278,10 @@ proc nregFloatBin*(a: var Assembler, op: int32, dst, sa, sb: int,
         dynasm a:
           arch x64
           sete al
+      elif op == 7:
+        dynasm a:
+          arch x64
+          setne al
       elif op == 9:
         dynasm a:
           arch x64
@@ -292,6 +304,12 @@ proc nregFloatBin*(a: var Assembler, op: int32, dst, sa, sb: int,
         arch x64
         `xor` eax, eax
         mov [rbx + dDst], rax
+      if op == 7:
+        a.localLabel(oneLbl)
+        dynasm a:
+          arch x64
+          mov eax, 1
+          mov [rbx + dDst], rax
       a.localLabel(doneLbl)
   else:
     dynasm a:
@@ -354,7 +372,14 @@ proc nregFloatBin*(a: var Assembler, op: int32, dst, sa, sb: int,
       dynasm a:
         arch aarch64
         fcmp d0, d1
-        b.vs fwd(zeroLbl)
+      if op == 7:
+        dynasm a:
+          arch aarch64
+          b.vs fwd(oneLbl)
+      else:
+        dynasm a:
+          arch aarch64
+          b.vs fwd(zeroLbl)
       if op == 3:
         dynasm a:
           arch aarch64
@@ -363,6 +388,10 @@ proc nregFloatBin*(a: var Assembler, op: int32, dst, sa, sb: int,
         dynasm a:
           arch aarch64
           cset x9, eq
+      elif op == 7:
+        dynasm a:
+          arch aarch64
+          cset x9, ne
       elif op == 9:
         dynasm a:
           arch aarch64
@@ -384,6 +413,12 @@ proc nregFloatBin*(a: var Assembler, op: int32, dst, sa, sb: int,
         arch aarch64
         movz x9, 0
         str x9, [x19, dDst]
+      if op == 7:
+        a.localLabel(oneLbl)
+        dynasm a:
+          arch aarch64
+          movz x9, 1
+          str x9, [x19, dDst]
       a.localLabel(doneLbl)
 
 proc nregCallPtrSlotImm*(a: var Assembler, fn: pointer,

@@ -333,7 +333,12 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
     # comparisons always yield a bool (raw 0/1), bitwise/shift ops
     # always yield an int (raw), and add yields int (raw), float
     # (tagged), or string (tagged) by runtime operand types.
-    const addMask = {efRawInt, efTaggedFloat, efTaggedRef}
+    var addMask = {efRawInt, efTaggedFloat, efTaggedRef}
+    if dynIsBin and efTaggedRef notin srcEnc(cached.regA(pc)) and
+        efTaggedRef notin srcEnc(cached.regB(pc)):
+      # Neither operand can be a string, so the concat result form
+      # is unreachable; int (raw) and float (tagged) remain.
+      addMask = {efRawInt, efTaggedFloat}
     if dynIsBin and dop == dopAdd and
         ((ka == skRef and kb == skInt) or
          (kb == skRef and ka == skInt)):
@@ -462,18 +467,17 @@ proc encodedFromSampleKind*(t: int32,
     if boxedFloats: {efRawFloat, efTaggedFloat} else: {efRawFloat}
   else: {efTaggedRef}
 
-proc encodedFromHoistedKind*(k: SlotKind,
+proc encodedFromHoistedKind*(t: int32,
     boxedFloats: bool = true): EncodedMask =
-  ## Entry encodings for a hoisted fragment global slot, following the
-  ## fragment closure packing for the sampled global kind. Boxed
-  ## attempts always pack hoisted floats tagged.
-  case k
-  of skInt: {efRawInt}
-  of skBool: {efRawBool}
-  of skFloat:
+  ## Entry encodings for a hoisted fragment global slot by sampled
+  ## global type id, following the fragment closure packing.
+  ## Boxed attempts always pack hoisted floats tagged.
+  case t
+  of tyInt.int32: {efRawInt}
+  of tyBool.int32: {efRawBool}
+  of tyFloat.int32:
     if boxedFloats: {efTaggedFloat} else: {efRawFloat}
-  of skRef: {efTaggedRef}
-  else: encAll
+  else: {efTaggedRef}
 
 proc resolveCallDirect(vm: Vm, theProc: Proc,
     cached: CachedOps, pc: int): Proc =
@@ -1471,6 +1475,60 @@ defineEmitRanges:
                 encADV == 1, encBDV == 1, pc, laneTag)
             else:
               flushCache()
+              nregFloatLaneGuarded(jit.a,
+                cast[pointer](jitDynOpAddBridge), 5'i32, kindsPacked,
+                cached.regDst(pc) + emitOffset,
+                aRegD + emitOffset, bRegD + emitOffset, pc, laneTag,
+                untagD)
+            nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
+              cached.regDst(pc) + emitOffset, tyFloat.int32)
+          elif dynIsBin and dynOpId in {dopEq.int32, dopNe.int32,
+               dopMod.int32} and
+               (efRawFloat in encAD or efRawFloat in encBD):
+            # Float-risky equality/remainder: JS bridges int/float
+            # numerically for ===/!== and dopMod is defined on
+            # doubles, so the float lane is exact here where the
+            # int lane would probe-fail on float bits and misdecode
+            # under tyAny in its slow bridge.
+            flushCache()
+            let eqOp = case DynOpId(dynOpId)
+              of dopEq: 6'i32
+              of dopNe: 7'i32
+              else: 8'i32
+            let eqFn = case DynOpId(dynOpId)
+              of dopEq: cast[pointer](jitDynOpEq)
+              of dopNe: cast[pointer](jitDynOpNe)
+              else: cast[pointer](jitDynOpMod)
+            if directD:
+              nregFloatBin(jit.a, eqOp, cached.regDst(pc) + emitOffset,
+                aRegD + emitOffset, bRegD + emitOffset,
+                encADV == 1, encBDV == 1, pc, laneTag)
+            else:
+              nregFloatLaneGuarded(jit.a, eqFn, eqOp, kindsPacked,
+                cached.regDst(pc) + emitOffset,
+                aRegD + emitOffset, bRegD + emitOffset, pc, laneTag,
+                untagD)
+          elif dynIsBin and dynOpId == dopAdd.int32 and
+               ((ka == skFloat or
+                 (encAD.len > 0 and
+                  (encAD - {efRawFloat, efTaggedFloat}).len == 0)) or
+                (kb == skFloat or
+                 (encBD.len > 0 and
+                  (encBD - {efRawFloat, efTaggedFloat}).len == 0))) and
+               (encAD - {efRawInt, efRawBool, efRawFloat, efTaggedInt,
+                 efTaggedFloat, efTaggedBool}).len == 0 and
+               (encBD - {efRawInt, efRawBool, efRawFloat, efTaggedInt,
+                 efTaggedFloat, efTaggedBool}).len == 0:
+            # Numeric add with one provably-float side: the guarded
+            # float-add lane computes in doubles and boxes tagged,
+            # exact JS semantics for numeric operands (the lane
+            # slow fallback covers any runtime surprise).
+            flushCache()
+            if directD:
+              nregFloatBin(jit.a, 5'i32, cached.regDst(pc) + emitOffset,
+                aRegD + emitOffset, bRegD + emitOffset,
+                encADV == 1, encBDV == 1, pc, laneTag)
+            else:
               nregFloatLaneGuarded(jit.a,
                 cast[pointer](jitDynOpAddBridge), 5'i32, kindsPacked,
                 cached.regDst(pc) + emitOffset,
@@ -2690,6 +2748,7 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
   # observe or mutate the live global table behind the slots).
   var hoistedG = initTable[int, int]()
   var hoistedKindOf = initTable[int, SlotKind]()
+  var hoistedTypeOf = initTable[int, int32]()
   var hoistedNames: seq[string] = @[]
   var hoistedKinds: seq[int32] = @[]
   var hoistedSlots: seq[int] = @[]
@@ -2716,6 +2775,8 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
               else: gv.typeId.int32)
             hoistedKindOf[gid] = kindFromTypeId(
               if gv == nil: tyNil.int32 else: gv.typeId.int32)
+            hoistedTypeOf[gid] = if gv == nil: tyNil.int32
+              else: gv.typeId.int32
             hoistedSlots.add(allocFrameSize)
             inc allocFrameSize
 
@@ -2781,7 +2842,7 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
         if gid2 in hoistedKindOf:
           st.setKind(cached.regDst(pc), hoistedKindOf[gid2])
           outEnc.setEncoded(cached.regDst(pc),
-            encodedFromHoistedKind(hoistedKindOf[gid2], boxedFloats))
+            encodedFromHoistedKind(hoistedTypeOf[gid2], boxedFloats))
       for succ in fragSuccessors(pc):
         if inStates[succ].len == 0:
           inStates[succ] = st

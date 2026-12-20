@@ -200,7 +200,8 @@ else:
       check encodedFromSampleKind(tyInt.int32) == {efRawInt}
       check encodedFromSampleKind(tyFloat.int32) ==
         {efRawFloat, efTaggedFloat}
-      check encodedFromHoistedKind(skRef) == {efTaggedRef}
+      check encodedFromHoistedKind(tyString.int32) == {efTaggedRef}
+      check encodedFromHoistedKind(tyInt.int32, false) == {efRawInt}
 
     test "dynop arithmetic producer includes boxed and slow forms":
       var pc = newChunk("enc")
