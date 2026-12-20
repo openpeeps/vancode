@@ -370,7 +370,7 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
         case inlineRk
         of skInt: mask = {efRawInt}
         of skBool: mask = {efRawBool}
-        of skFloat: mask = {efRawFloat}
+        of skFloat: mask = floatArithMask()
         else: mask = encAll
       else:
         var rk = resultKindOf(callTarget)
@@ -656,9 +656,10 @@ proc inlineSeededResultKind*(vm: Vm, tp: Proc, theProc: Proc,
   ## Raw result kind proven for one call site from the caller's
   ## argument kinds: analyze the leaf body seeded with `seed`.
   ## Only tagged-return (`skRef`) leaves use this (other callees
-  ## already publish their declared raw convention). Float results
-  ## stay unknown here: the inline arm boxes them to tagged form
-  ## and the caller keeps the tagged convention.
+  ## already publish their declared raw convention). A proven
+  ## float result rides raw bits and the caller destination takes
+  ## the float kind; return and bridge consumers box or decode by
+  ## that kind, exactly as for a float-declared callee.
   result = skUnknown
   if tp == nil or not tp.hasResult or resultKindOf(tp) != skRef:
     return
@@ -671,7 +672,7 @@ proc inlineSeededResultKind*(vm: Vm, tp: Proc, theProc: Proc,
       leafCallTps[lpc] = resolveCallDirect(vm, tp, cc, lpc)
   let st = analyzeLeaf(cc, seed, leafCallTps)
   let lk = kindAt(st[inlEnd - 1], cc.regDst(inlEnd - 1))
-  if lk in {skInt, skBool}:
+  if lk in {skInt, skBool, skFloat}:
     result = lk
 
 proc computeFloatRisky(cached: CachedOps, lo, hi: int,
@@ -1781,19 +1782,12 @@ defineEmitRanges:
             if tp.hasResult:
               ntosLoadLocal(jit.a,
                 inlineBase + inlCached.regDst(inlEnd - 1))
-              if resultKindOf(tp) == skRef:
-                # Tagged-return convention: downstream consumers
-                # expect the bridged (tagged) form, but the leaf
-                # result travels raw. A seeded int/bool proof rides
-                # raw (the dataflow used the same proof for the
-                # caller destination kind); only float results box.
-                let leafKind = kindAt(inlStates[inlEnd - 1],
-                  inlCached.regDst(inlEnd - 1))
-                if leafKind == skFloat:
-                  ntosFlush(jit.a)
-                  nboxSlot(jit.a, cast[pointer](jitBoxSlot),
-                    leafKind.kindToTypeId)
-                  ntosRefill(jit.a)
+              # Tagged-return convention overridden by the seeded
+              # proof: int/bool/float results ride raw and the
+              # caller destination carries the proven kind (the
+              # dataflow used the same proof), so consumers decode
+              # or box by that kind. A seeded ref result already
+              # travels tagged.
               setCached(cached.regDst(pc))
               if boxedFloats and resultKindOf(tp) == skFloat:
                 boxDstFloat(cached.regDst(pc))

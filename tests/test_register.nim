@@ -231,6 +231,15 @@ else:
       check inlineSeededResultKind(newVm(), tp, nil,
         @[skUnknown, skInt]) == skUnknown
       check inlineSeededResultKind(newVm(), tp, nil, @[]) == skUnknown
+      var leafF = newChunk("scale")
+      leafF.emit(opcRDynOp); leafF.emit(2'u16); leafF.emit(0'u16)
+      leafF.emit(1'u16); leafF.emit(dopMul.uint8)
+      leafF.emit(opcRReturnVal); leafF.emit(2'u16)
+      let tpF = Proc(name: "scale", kind: pkNative, chunk: leafF,
+        paramCount: 2, hasResult: true, jitReturnRef: true)
+      check inlineSeededResultKind(newVm(), tpF, nil,
+        @[skFloat, skFloat]) == skFloat
+      check inlineSeededResultKind(newVm(), tpF, nil, @[]) == skFloat
 
     test "move preserves a tagged float encoding":
       var pc = newChunk("encmove")
