@@ -2887,6 +2887,14 @@ proc regFibShape*(vm: Vm, theProc: Proc, cached: CachedOps): bool =
   ## in either call order. Anything looser fails open. Sound
   ## together with the runtime int+range guard at the call site
   ## (see `jit.nim`'s detectRecursiveAndCompile).
+  ## Shape-only by design: no proc-name or call-site check, so any
+  ## proc with this exact recurrence gets the iterative transform
+  ## and every runtime surprise (non-int arg, n >= 93 where int64
+  ## would overflow) falls back to the generic compiled proc.
+  ## Removal cost measured: fib(34) 12ms with vs ~1700ms generic
+  ## self-call path, so it stays. Generalizing to arbitrary linear
+  ## recurrences is deferred until overflow/coefficient analysis
+  ## exists; the exactness guard is what makes this instance sound.
   if theProc == nil or cached == nil: return false
   if theProc.paramCount != 1: return false
   let oc = cached.opcodes
