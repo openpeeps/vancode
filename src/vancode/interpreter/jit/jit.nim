@@ -23,13 +23,41 @@ var globalVm {.global.}: Vm = nil
 proc detectRecursiveAndCompile*(vm: Vm; enableJit: bool = true) =
   if not enableJit: return
   when defined(features.vancode.registerVm):
-    # Register backend: no iterative-fib fast path yet; every native
-    # proc simply goes through the whole-proc register compiler.
+    # Register backend: fib-shaped procs get the guarded iterative
+    # fast path (same guard + generic fallback as the stack
+    # frontend's dynamic-fib detector); everything else goes
+    # through the whole-proc register compiler.
     for scriptPath in keys(vm.importedModules):
       let s = vm.importedModules[scriptPath]
       for p in s.procs:
         if p.kind == pkNative and p.chunk != nil and
            p.jitForeign == nil:
+          let cached = vm.getCachedOps(p.chunk)
+          if cached != nil and regFibShape(vm, p, cached):
+            let genericFn = compileProc(vm, p)
+            let code = compileFibIterative()
+            if code == nil:
+              if genericFn != nil:
+                p.jitForeign = genericFn
+              continue
+            let ownerScript = s
+            let pChunk = p.chunk
+            type JitFn = proc (locals: ptr int64, count: cint): int64 {.cdecl.}
+            p.jitForeign = proc (args: StackView, argc: int): Value {.closure.} =
+              if argc == 1 and args[0] != nil and
+                  args[0].typeId == tyInt and args[0].intVal < 93:
+                var flatLocals = newSeq[int64](1)
+                flatLocals[0] = args[0].intVal
+                let fn = cast[JitFn](code)
+                let resultI = fn(addr flatLocals[0], argc.cint)
+                result = initValue(resultI)
+              elif genericFn != nil:
+                result = genericFn(args, argc)
+              else:
+                var fargs = newSeq[Value](argc)
+                for i in 0 ..< argc: fargs[i] = args[i]
+                result = interpret(globalVm, ownerScript, pChunk, fargs)
+            continue
           let fn = compileProc(vm, p)
           if fn != nil:
             p.jitForeign = fn

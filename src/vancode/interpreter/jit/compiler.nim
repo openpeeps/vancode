@@ -24,6 +24,12 @@ when defined(features.vancode.registerVm):
       fragPtr: pointer): ForeignProc =
     compiler_register.compileFragmentRegister(vm, script, main, fragPtr)
 
+  proc regFibShape*(vm: Vm, theProc: Proc, cached: CachedOps): bool =
+    compiler_register.regFibShape(vm, theProc, cached)
+
+  proc compileFibIterative*(): pointer =
+    compiler_register.compileFibIterativeRegister()
+
   proc compileMainHookImpl*(vm: Vm, script: Script,
       main: Chunk): ForeignProc =
     ## Eagerly JIT-compile a main chunk so hosts can run it natively

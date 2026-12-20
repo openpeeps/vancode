@@ -81,6 +81,51 @@ proc resultKindOf(tp: Proc): SlotKind =
   elif tp.jitReturnFloat: skFloat
   else: skInt
 
+proc regIntrinsicFor*(name: string):
+    tuple[fn: pointer, resKind: SlotKind] =
+  ## Register-frontend mirror of the stack compiler's
+  ## `intrinsicBridgeFor`: allocation-free native bridge for an
+  ## intrinsic-eligible host name (core operator spellings owned
+  ## here; frontends extend the same "jitIntrinsicName" anchor
+  ## with their own spellings, exactly as for the stack frontend;
+  ## only one frontend compiles per binary).
+  extendableCase "jitIntrinsicName":
+    case name
+    of "-": result = (cast[pointer](jitArithSub), skFloat)
+    of "*": result = (cast[pointer](jitArithMul), skFloat)
+    of "/": result = (cast[pointer](jitArithDiv), skFloat)
+    of "%": result = (cast[pointer](jitArithMod), skFloat)
+    of "+": result = (cast[pointer](jitFloatAdd), skFloat)
+    of "<": result = (cast[pointer](jitCmpLt), skBool)
+    of "<=": result = (cast[pointer](jitCmpLe), skBool)
+    of ">": result = (cast[pointer](jitCmpGt), skBool)
+    of ">=": result = (cast[pointer](jitCmpGe), skBool)
+    of "==": result = (cast[pointer](jitCmpEq), skBool)
+    of "!=": result = (cast[pointer](jitCmpNe), skBool)
+    of "neg": result = (cast[pointer](jitNegNum), skFloat)
+    of "charCodeAt", "charcodeat":
+      result = (cast[pointer](jitStrCharCodeAt), skInt)
+    else: result = (nil, skUnknown)
+
+proc regIntrinsicArity*(fn: pointer): int =
+  ## Arity for slot-bridge intrinsic emission in this frontend, by
+  ## bridge identity (mirrors the stack frontend's intrinsicClass
+  ## classification). 0 = keep the generic bridge (string-index
+  ## reads and anything unlisted).
+  if fn == nil: return 0
+  if fn in [cast[pointer](jitArithSub), cast[pointer](jitArithMul),
+      cast[pointer](jitArithDiv), cast[pointer](jitArithMod),
+      cast[pointer](jitFloatAdd), cast[pointer](jitCmpLt),
+      cast[pointer](jitCmpLe), cast[pointer](jitCmpGt),
+      cast[pointer](jitCmpGe), cast[pointer](jitCmpEq),
+      cast[pointer](jitCmpNe)]:
+    return 2
+  if fn in [cast[pointer](jitMathFloor), cast[pointer](jitMathCeil),
+      cast[pointer](jitMathTrunc), cast[pointer](jitMathAbs),
+      cast[pointer](jitMathSqrt), cast[pointer](jitNegNum)]:
+    return 1
+  0
+
 proc jitRegAdmitted(oc: Opcode): bool =
   ## Allowlist for the register JIT frontend: core register opcodes
   ## plus host-defined ones admitted via
@@ -155,7 +200,12 @@ proc transferKinds(oc: Opcode, cached: CachedOps, pc: int,
     st.setKind(dst(), skUnknown)
   of opcRCallD:
     if callTarget != nil and callTarget.hasResult:
-      st.setKind(dst(), resultKindOf(callTarget))
+      var rk = resultKindOf(callTarget)
+      if callTarget.kind == pkForeign:
+        let intrRk = regIntrinsicFor(callTarget.name)
+        if intrRk.fn != nil and regIntrinsicArity(intrRk.fn) > 0:
+          rk = intrRk.resKind
+      st.setKind(dst(), rk)
   # Core ops with no register write (StoreG/Set* only read their
   # dst slot): degrading it to Unknown here would poison
   # loop-carried slots at back-edge merges.
@@ -285,6 +335,9 @@ const inlineLeafRegOps* = {opcRNoop, opcRLoadTrue, opcRLoadFalse,
   ## stack frontend's inline set): pure value computation, no calls,
   ## jumps, constructors, or JSON access.
 
+proc analyzeLeaf(cc: CachedOps, seed: seq[SlotKind],
+    callTps: seq[Proc] = @[]): seq[seq[int]]
+
 proc inlineEligible(vm: Vm, tp: Proc, theProc: Proc):
     tuple[ok: bool, cached: CachedOps, endPc: int] =
   ## Whether `tp` can inline at a call site in `theProc`: a small
@@ -306,10 +359,29 @@ proc inlineEligible(vm: Vm, tp: Proc, theProc: Proc):
   if firstRet < 0 or firstRet > 24: return (false, nil, 0)
   for pc in 0 ..< firstRet:
     if cc.opcodes[pc] notin inlineLeafRegOps:
+      if cc.opcodes[pc] == opcRCallD:
+        # Intrinsic host calls (e.g. Math.floor inside a predicate
+        # leaf) inline through the intrinsic emission arm.
+        let tp2 = resolveCallDirect(vm, tp, cc, pc)
+        if tp2 != nil and tp2.kind == pkForeign and tp2.hasResult and
+            regIntrinsicArity(regIntrinsicFor(tp2.name).fn) > 0 and
+            (cc.arg3[pc] and 0xFF).int ==
+              regIntrinsicArity(regIntrinsicFor(tp2.name).fn):
+          continue
+      return (false, nil, 0)
+  if resultKindOf(tp) == skRef:
+    # Tagged-return convention (string/ref/any returns): the
+    # inline arm boxes numeric leaf kinds to tagged form, but an
+    # unknown leaf return kind could be raw float bits that
+    # tyAny boxing would misread as int -- keep those on the
+    # generic bridge.
+    let st0 = analyzeLeaf(cc, @[], @[])
+    if kindAt(st0[firstRet], cc.regDst(firstRet)) == skUnknown:
       return (false, nil, 0)
   (true, cc, firstRet + 1)
 
-proc analyzeLeaf(cc: CachedOps, seed: seq[SlotKind]): seq[seq[int]] =
+proc analyzeLeaf(cc: CachedOps, seed: seq[SlotKind],
+    callTps: seq[Proc]): seq[seq[int]] =
   ## Linear kind states for an inlined leaf body, seeded from the
   ## call-site argument kinds (leaf bodies are straight-line).
   result = newSeq[seq[int]](cc.opcodes.len)
@@ -321,7 +393,8 @@ proc analyzeLeaf(cc: CachedOps, seed: seq[SlotKind]): seq[seq[int]] =
     var snap = newSeq[int](st.len)
     for i in 0 ..< st.len: snap[i] = st[i]
     result[pc] = snap
-    transferKinds(cc.opcodes[pc], cc, pc, st, nil)
+    transferKinds(cc.opcodes[pc], cc, pc, st,
+      if pc < callTps.len: callTps[pc] else: nil)
 
 proc computeFloatRisky(cached: CachedOps, lo, hi: int,
     callTps: seq[Proc], frameSize: int, seedRisky: seq[bool]): seq[bool] =
@@ -1161,13 +1234,18 @@ defineEmitRanges:
               let aSlot = argBase + ai
               inlSeeds.add(kindOf(pc, aSlot) == skUnknown and
                 aSlot < floatRisky.len and floatRisky[aSlot])
-            let inlStates = analyzeLeaf(inlCached, seedKinds)
+            var leafCallTps = newSeq[Proc](inlCached.opcodes.len)
+            for lpc in 0 ..< inlEnd:
+              if inlCached.opcodes[lpc] == opcRCallD:
+                leafCallTps[lpc] = resolveCallDirect(vm, tp,
+                  inlCached, lpc)
+            let inlStates = analyzeLeaf(inlCached, seedKinds,
+              leafCallTps)
             var leafBox = newSeq[bool](0)
             if boxedFloats:
               leafBox = computeBoxSlots(inlCached, 0, inlEnd - 1,
                 inlStates, computeFloatRisky(inlCached, 0, inlEnd - 1,
-                  newSeq[Proc](inlCached.opcodes.len),
-                  inlCached.frameSize, inlSeeds))
+                  leafCallTps, inlCached.frameSize, inlSeeds))
               for ai in 0 ..< argc:
                 if ai < leafBox.len and leafBox[ai]:
                   npushL(jit.a, inlineBase + ai)
@@ -1176,7 +1254,7 @@ defineEmitRanges:
                   npopL(jit.a, inlineBase + ai)
             emitRange(vm, jit, theProc, false, inlCached, tp.chunk,
               ownerScript, frag, exitLblFor, inlStates,
-              newSeq[Proc](inlCached.opcodes.len),
+              leafCallTps,
               labelFor, frameSize, inlineBase, inlineBase, "i" & $pc,
               selfHoles,
               skipReturnAt, 0, inlEnd - 1, inlSeeds,
@@ -1185,6 +1263,17 @@ defineEmitRanges:
             if tp.hasResult:
               ntosLoadLocal(jit.a,
                 inlineBase + inlCached.regDst(inlEnd - 1))
+              if resultKindOf(tp) == skRef:
+                # Tagged-return convention: downstream consumers
+                # expect the bridged (tagged) form, but the leaf
+                # result travels raw -- box numeric leaf kinds.
+                let leafKind = kindAt(inlStates[inlEnd - 1],
+                  inlCached.regDst(inlEnd - 1))
+                if leafKind in {skInt, skBool, skFloat}:
+                  ntosFlush(jit.a)
+                  nboxSlot(jit.a, cast[pointer](jitBoxSlot),
+                    leafKind.kindToTypeId)
+                  ntosRefill(jit.a)
               setCached(cached.regDst(pc))
               if boxedFloats and resultKindOf(tp) == skFloat:
                 boxDstFloat(cached.regDst(pc))
@@ -1253,22 +1342,44 @@ defineEmitRanges:
                 if argc > 0: jitCallFrameDropBytes(frameSize, argc)
                 else: 0)
           else:
-            for gi in 0 ..< argc:
-              guardFloat(pc, argBase + gi)
-            if argc > 0:
-              emitCallArgsNim(jit.a, argc)
-            else:
-              ncallAlloc(jit.a, 0)
-            ncallInvokeTyped(jit.a, argc, procId,
-              cast[pointer](jitCallProcBridgeFlatProc), typesPtr,
-              cast[pointer](tp))
-            if tp.hasResult:
-              ncallFinish(jit.a, jitCallDropBytes(argc))
+            let intr = if tp.kind == pkForeign and tp.hasResult:
+              regIntrinsicFor(tp.name) else: (nil, skUnknown)
+            let intrArity = regIntrinsicArity(intr.fn)
+            if intr.fn != nil and intrArity > 0 and
+                argc == intrArity and tp.paramCount == intrArity:
+              # Intrinsic host call: slot bridges coerce by baked
+              # kinds exactly like the generic bridge's tyAny
+              # packing, so the float-risk guard applies as-is.
+              for gi in 0 ..< argc:
+                guardFloat(pc, argBase + gi)
+              if intrArity == 2:
+                nfloatBinop(jit.a, intr.fn,
+                  argKinds[0] or (argKinds[1] shl 8))
+              elif intr.fn == cast[pointer](jitMathFloor):
+                emitDynFloorLane(jit.a, intr.fn, argKinds[0], pc,
+                  laneTag)
+              else:
+                nfloatNeg(jit.a, intr.fn, argKinds[0])
               refillCache(cached.regDst(pc))
-              if boxedFloats and resultKindOf(tp) == skFloat:
+              if boxedFloats and intr.resKind == skFloat:
                 boxDstFloat(cached.regDst(pc))
             else:
-              ncallFinishVoid(jit.a, jitCallDropBytes(argc))
+              for gi in 0 ..< argc:
+                guardFloat(pc, argBase + gi)
+              if argc > 0:
+                emitCallArgsNim(jit.a, argc)
+              else:
+                ncallAlloc(jit.a, 0)
+              ncallInvokeTyped(jit.a, argc, procId,
+                cast[pointer](jitCallProcBridgeFlatProc), typesPtr,
+                cast[pointer](tp))
+              if tp.hasResult:
+                ncallFinish(jit.a, jitCallDropBytes(argc))
+                refillCache(cached.regDst(pc))
+                if boxedFloats and resultKindOf(tp) == skFloat:
+                  boxDstFloat(cached.regDst(pc))
+              else:
+                ncallFinishVoid(jit.a, jitCallDropBytes(argc))
         of opcRReturnVal:
           if pc == skipReturnAt:
             flushCache()
@@ -1330,6 +1441,183 @@ defineEmitRanges:
     if cachedSlot >= 0:
       ntosStoreLocal(jit.a, cachedSlot + emitOffset)
 
+proc regFibShape*(vm: Vm, theProc: Proc, cached: CachedOps): bool =
+  ## Register-backend fib detector (mirror of the stack frontend's
+  ## `isDynamicFibShape` / `hasBinaryRecursiveArith`): strict
+  ## def-use match of `return n < 2 ? n : fib(n-1) + fib(n-2)` over
+  ## register CachedOps, accepting static-int and dynop spellings
+  ## in either call order. Anything looser fails open. Sound
+  ## together with the runtime int+range guard at the call site
+  ## (see `jit.nim`'s detectRecursiveAndCompile).
+  if theProc == nil or cached == nil: return false
+  if theProc.paramCount != 1: return false
+  let oc = cached.opcodes
+  if oc.len < 15: return false
+  proc defOf(reg, before: int): int =
+    result = -1
+    if reg < 0 or reg == 0xFFFF: return
+    for pc in countdown(min(before, oc.len) - 1, 0):
+      if oc[pc] != opcRNoop and cached.regDst(pc) == reg:
+        return pc
+  proc constOf(reg, before: int): int =
+    result = -1
+    var r = reg
+    var b = before
+    for _ in 0 ..< 4:
+      let d = defOf(r, b)
+      if d < 0: return -1
+      if oc[d] == opcRLoadI:
+        return cached.arg2[d].int
+      if oc[d] == opcRMove:
+        r = cached.regA(d); b = d; continue
+      return -1
+  proc resolveDef(reg, before: int): int =
+    var r = reg
+    var b = before
+    for _ in 0 ..< 4:
+      let d = defOf(r, b)
+      if d < 0 or oc[d] != opcRMove: return d
+      r = cached.regA(d); b = d
+    return -1
+  var firstRet = -1
+  for pc in 0 ..< oc.len:
+    if oc[pc] == opcRReturnVal:
+      firstRet = pc; break
+  if firstRet < 0: return false
+  const allowed = {opcRNoop, opcRLoadS, opcRLoadI, opcRLoadF, opcRMove,
+    opcRDynOp, opcRSubI, opcRAddI, opcRLessI, opcRJumpIfFalse,
+    opcRJumpIfTrue, opcRJump, opcRCallD, opcRReturnVal}
+  for pc in 0 .. firstRet:
+    if oc[pc] notin allowed: return false
+  # Self-calls: exactly two, argc 1, arg = sub(param, 1|2).
+  var selfCalls: seq[int] = @[]
+  var callConsts: seq[int] = @[]
+  var subPcs: seq[int] = @[]
+  for pc in 0 .. firstRet:
+    if oc[pc] != opcRCallD: continue
+    if resolveCallDirect(vm, theProc, cached, pc) != theProc:
+      return false
+    if (cached.arg3[pc] and 0xFF).int != 1: return false
+    let subPc = resolveDef(cached.regA(pc), pc)
+    if subPc < 0: return false
+    var k = -1
+    if oc[subPc] == opcRSubI and cached.regA(subPc) == 0:
+      k = constOf(cached.regB(subPc), subPc)
+    elif oc[subPc] == opcRDynOp and
+        cached.arg2[subPc].int == dopSub.int and
+        cached.regA(subPc) == 0:
+      k = constOf(cached.regB(subPc), subPc)
+    if k != 1 and k != 2: return false
+    selfCalls.add(pc)
+    callConsts.add(k)
+    subPcs.add(subPc)
+  if selfCalls.len != 2: return false
+  if not ((callConsts[0] == 1 and callConsts[1] == 2) or
+      (callConsts[0] == 2 and callConsts[1] == 1)): return false
+  # Add combining both call results (either order).
+  var addPc = -1
+  for pc in 0 .. firstRet:
+    let isAdd = oc[pc] == opcRAddI or
+      (oc[pc] == opcRDynOp and cached.arg2[pc].int == dopAdd.int)
+    if isAdd:
+      if addPc >= 0: return false
+      addPc = pc
+  if addPc < 0 or addPc < selfCalls[1]: return false
+  let d1 = resolveDef(cached.regA(addPc), addPc)
+  let d2 = resolveDef(cached.regB(addPc), addPc)
+  if not ((d1 == selfCalls[0] and d2 == selfCalls[1]) or
+      (d1 == selfCalls[1] and d2 == selfCalls[0])): return false
+  # Post-add: the returned register must resolve back to the add.
+  let resultReg = cached.regDst(firstRet)
+  if resolveDef(resultReg, firstRet) != addPc: return false
+  # Base compare on param slot 0, before the first self-call arm.
+  var cmpPc = -1
+  for pc in 0 ..< selfCalls[0]:
+    if oc[pc] == opcRDynOp and cached.regA(pc) == 0 and
+        cached.arg2[pc].int == dopLt.int:
+      if constOf(cached.regB(pc), pc) == 2:
+        if cmpPc >= 0: return false
+        cmpPc = pc
+    elif oc[pc] == opcRDynOp and cached.regA(pc) == 0 and
+        cached.arg2[pc].int == dopLe.int:
+      if constOf(cached.regB(pc), pc) == 1:
+        if cmpPc >= 0: return false
+        cmpPc = pc
+    elif oc[pc] == opcRLessI and cached.regA(pc) == 0:
+      if constOf(cached.regB(pc), pc) == 2:
+        if cmpPc >= 0: return false
+        cmpPc = pc
+  if cmpPc < 0: return false
+  let condReg = cached.regDst(cmpPc)
+  proc skipNoop(fromPc: int): int =
+    result = fromPc
+    while result <= firstRet and oc[result] == opcRNoop: inc result
+  proc tgtOk(tgt, expect: int): bool =
+    tgt == expect or (tgt == expect - 1 and tgt >= 0 and
+      oc[tgt] == opcRNoop)
+  # Else-arm start: const load feeding the earlier sub.
+  proc subConstDefPc(subPc: int): int =
+    result = defOf(cached.regB(subPc), subPc)
+    if result >= 0 and oc[result] == opcRMove:
+      result = defOf(cached.regA(result), result)
+  let elseStart = min(subConstDefPc(subPcs[0]),
+    subConstDefPc(subPcs[1]))
+  if elseStart < 0: return false
+  # Conditional jump on the compare, immediately after it.
+  var jumpPc = skipNoop(cmpPc + 1)
+  if jumpPc > firstRet or oc[jumpPc] notin {opcRJumpIfFalse,
+      opcRJumpIfTrue}: return false
+  if cached.regDst(jumpPc) != condReg: return false
+  if resolveDef(condReg, jumpPc) != cmpPc: return false
+  let jTgt = cached.jumpTargets[jumpPc]
+  # True arm: `resultReg = param0` then jump to the return.
+  proc matchTrueArm(fromPc: int): bool =
+    let movePc = skipNoop(fromPc)
+    if movePc > firstRet or oc[movePc] != opcRMove or
+        cached.regDst(movePc) != resultReg or
+        cached.regA(movePc) != 0: return false
+    let jmpPc = skipNoop(movePc + 1)
+    if jmpPc > firstRet or oc[jmpPc] != opcRJump: return false
+    result = tgtOk(cached.jumpTargets[jmpPc], firstRet)
+  if oc[jumpPc] == opcRJumpIfFalse:
+    # False lands in the else arm; fall-through is the true arm.
+    if not tgtOk(jTgt, elseStart): return false
+    if not matchTrueArm(jumpPc + 1): return false
+  else:
+    # True jumps over the else arm; fall-through is the else arm.
+    if skipNoop(jumpPc + 1) != elseStart: return false
+    var trueMove = -1
+    for pc in jumpPc + 1 .. firstRet:
+      if oc[pc] == opcRMove and cached.regDst(pc) == resultReg and
+          cached.regA(pc) == 0:
+        if trueMove >= 0: return false
+        trueMove = pc
+    if trueMove < 0: return false
+    if not matchTrueArm(trueMove): return false
+    if not tgtOk(jTgt, trueMove): return false
+  when defined(features.vancode.jitLog):
+    stderr.writeLine "[jit-register] fibshape MATCH ", theProc.name
+  result = true
+
+proc compileFibIterativeRegister*(): pointer =
+  ## Emit the shared iterative-fib loop (`nfib`, same machine code
+  ## the stack frontend installs behind its detector guard).
+  var jit = initNimJit()
+  try:
+    nfib(jit.a)
+    var codeBuf = nimJitFinish(jit)
+    if codeBuf.length == 0:
+      codeBuf.destroy()
+      return nil
+    jitTrackCodeBuf(codeBuf.mem, codeBuf.length)
+    jitTrackNimBuf(codeBuf)
+    result = codeBuf.mem
+  except DynasmError as e:
+    when defined(features.vancode.jitLog):
+      stderr.writeLine "[jit-register] fib compile failed: ", e.msg
+    jit.a.execBuf.destroy()
+    return nil
+
 proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
     isMain: bool, boxedFloats: bool): ForeignProc =
   ## Compile one register-bytecode proc to native code, or nil to
@@ -1341,6 +1629,13 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
   let cached = vm.getCachedOps(theProc.chunk)
   if cached == nil or cached.opcodes.len == 0: return nil
   let n = cached.opcodes.len
+  when defined(features.vancode.jitLog):
+    for pc in 0 ..< n:
+      stderr.writeLine "[jit-register] procop ", theProc.name, " pc=", pc,
+        " op=", cached.opcodes[pc], " dst=", cached.regDst(pc), " a=",
+        cached.regA(pc), " b=", cached.regB(pc), " arg2=",
+        cached.arg2[pc], " arg3=", cached.arg3[pc], " tgt=",
+        cached.jumpTargets[pc]
   let frameSize = max(cached.frameSize, theProc.paramCount)
   if frameSize <= 0: return nil
   let chunk = theProc.chunk
