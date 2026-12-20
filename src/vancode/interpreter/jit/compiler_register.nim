@@ -1373,26 +1373,26 @@ defineEmitRanges:
           guardFloat(pc, cached.regA(pc))
           guardFloat(pc, cached.arg2[pc].int)
           flushCache()
-          pushReg(cached.regA(pc))
-          pushReg(cached.arg2[pc].int)
-          ngetDyn(jit.a, jitGetDynSlow,
+          nregGetDyn(jit.a, cast[pointer](jitGetDynSlow),
                   kindOf(pc, cached.regA(pc)).kindToTypeId or
-                  (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8), pc,
+                  (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8),
+                  cached.regDst(pc) + emitOffset,
+                  cached.regA(pc) + emitOffset,
+                  cached.arg2[pc].int + emitOffset, pc,
                   cast[pointer](jitBoxByteStr))
-          refillCache(cached.regDst(pc))
         of opcRSetDyn:
           guardFloat(pc, cached.regA(pc))
           guardFloat(pc, cached.regB(pc))
           guardFloat(pc, cached.arg2[pc].int)
           flushCache()
-          pushReg(cached.regA(pc))
-          pushReg(cached.regB(pc))
-          pushReg(cached.arg2[pc].int)
-          nsetDyn(jit.a, jitSetDynSlow,
+          nregSetDyn(jit.a, cast[pointer](jitSetDynSlow),
                   kindOf(pc, cached.regA(pc)).kindToTypeId or
                   (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8) or
-                  (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 16), pc)
-          refillCache(cached.regDst(pc))
+                  (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 16),
+                  cached.regDst(pc) + emitOffset,
+                  cached.regA(pc) + emitOffset,
+                  cached.regB(pc) + emitOffset,
+                  cached.arg2[pc].int + emitOffset, pc)
         of opcRDynOp:
           let dynOpId = cached.arg2[pc].int32
           let dynIsBin = dynOpId < dopNeg.int32

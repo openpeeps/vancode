@@ -2580,3 +2580,326 @@ proc nregSetF*(a: var Assembler, slowFn: pointer, kinds: int32,
       a.localLabel(doneLbl)
     else:
       nregBridge2i2(a, slowFn, sObj, sVal, fieldId.int32, kinds)
+
+proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
+    dst, sRecv, sKey: int, pc: int, boxFn: pointer) =
+  ## dst = [sRecv][sKey]: slot-direct port of `ngetDyn` fast
+  ## paths (raw/float keys, IntOnly arrays, ASCII rope strings
+  ## boxed via `boxFn(byte)`); marshaled slow bridge otherwise.
+  ## ARM64 currently marshals straight to the bridge.
+  let slowLbl = "rdS" & $pc
+  let doneLbl = "rdD" & $pc
+  let strLbl = "rdT" & $pc
+  let fltLbl = "rdF" & $pc
+  let keyKind = ((kinds shr 8) and 0xFF).int32
+  let boxAddr = cast[int64](boxFn)
+  let ringBase = jitRingBase()
+  let epochBase = jitRingEpochBase()
+  let intOnlyK = arrIntOnly.int
+  let dDst = dst * 8
+  let dRecv = sRecv * 8
+  let dKey = sKey * 8
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov r12, [rbx + dKey]
+      mov rsi, [rbx + dRecv]
+    if keyKind == tyFloat.int32:
+      dynasm a:
+        arch x64
+        mov rax, r12
+        `shr` rax, 32
+        test eax, eax
+        jz fwd(fltLbl)
+        mov ecx, r12d
+        `and` ecx, jitRingMask
+        `shl` rcx, 3
+        movabs r8, ringBase
+        add r8, rcx
+        mov r9, [r8]
+        `shr` rcx, 1
+        movabs r8, epochBase
+        add r8, rcx
+        cmp [r8], eax
+        je fwd(slowLbl)
+      a.localLabel(fltLbl)
+      dynasm a:
+        arch x64
+        movq xmm0, r12
+        cvttsd2si r12, xmm0
+        cvtsi2sd xmm1, r12
+        ucomisd xmm0, xmm1
+        jp fwd(slowLbl)
+        jne fwd(slowLbl)
+    dynasm a:
+      arch x64
+      mov rax, r12
+      `shr` rax, 32
+      test eax, eax
+      jnz fwd(slowLbl)
+      mov rax, rsi
+      `shr` rax, 32
+      test eax, eax
+      jz fwd(slowLbl)
+      mov ecx, esi
+      `and` ecx, jitRingMask
+      `shl` rcx, 3
+      movabs r8, ringBase
+      add r8, rcx
+      mov r9, [r8]
+      `shr` rcx, 1
+      movabs r8, epochBase
+      add r8, rcx
+      cmp [r8], eax
+      jne fwd(slowLbl)
+      mov rax, [r9]
+      cmp rax, tyString
+      je fwd(strLbl)
+      cmp rax, tyArrayObject
+      jne fwd(slowLbl)
+      mov r8, [r9 + offValObj]
+      test r8, r8
+      jz fwd(slowLbl)
+      cmp byte [r8], 0
+      jne fwd(slowLbl)
+      mov r10, [r8 + offObjFields]
+      cmp r12, 0
+      jl fwd(slowLbl)
+      cmp r12, r10
+      jge fwd(slowLbl)
+      movzx eax, byte [r8 + offObjArrKind]
+      cmp al, intOnlyK
+      jne fwd(slowLbl)
+      mov r8, [r8 + offObjFieldsPtr]
+      test r8, r8
+      jz fwd(slowLbl)
+      mov r10, r12
+      `shl` r10, 4
+      add r10, r8
+      add r10, blockDataOff
+      mov rax, [r10 + offVsInt]
+      mov [rbx + dDst], rax
+      jmp fwd(doneLbl)
+    a.localLabel(strLbl)
+    when defined(windows):
+      dynasm a:
+        arch x64
+        mov r8, [r9 + offValObj]
+        test r8, r8
+        jz fwd(slowLbl)
+        cmp byte [r8 + offRopeAscii], 0
+        je fwd(slowLbl)
+        cmp byte [r8 + offRopeCacheReady], 0
+        je fwd(slowLbl)
+        mov r10, [r8 + offRopeCache]
+        cmp r12, 0
+        jl fwd(slowLbl)
+        cmp r12, r10
+        jge fwd(slowLbl)
+        mov r10, [r8 + offRopeCachePtr]
+        add r10, r12
+        movzx ecx, byte [r10 + blockDataOff]
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, boxAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+    else:
+      dynasm a:
+        arch x64
+        mov r8, [r9 + offValObj]
+        test r8, r8
+        jz fwd(slowLbl)
+        cmp byte [r8 + offRopeAscii], 0
+        je fwd(slowLbl)
+        cmp byte [r8 + offRopeCacheReady], 0
+        je fwd(slowLbl)
+        mov r10, [r8 + offRopeCache]
+        cmp r12, 0
+        jl fwd(slowLbl)
+        cmp r12, r10
+        jge fwd(slowLbl)
+        mov r10, [r8 + offRopeCachePtr]
+        add r10, r12
+        movzx edi, byte [r10 + blockDataOff]
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, boxAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+    a.localLabel(slowLbl)
+    nregBridge2(a, slowFn, sRecv, sKey, kinds)
+    nregStore(a, dst)
+    a.localLabel(doneLbl)
+  else:
+    nregBridge2(a, slowFn, sRecv, sKey, kinds)
+    nregStore(a, dst)
+
+proc nregSetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
+    dst, sRecv, sKey, sVal: int, pc: int) =
+  ## [sRecv][sKey] = sVal, dst = stored value slot: slot-direct
+  ## port of `nsetDyn` fast paths (compiler-proven int values and
+  ## runtime-resolved int values into in-bounds plain arrays);
+  ## marshaled slow bridge otherwise. ARM64 marshals straight to
+  ## the bridge for now.
+  let slowLbl = "rdS" & $pc & "s"
+  let doneLbl = "rdD" & $pc & "s"
+  let valRawLbl = "rdV" & $pc & "r"
+  let valOkLbl = "rdV" & $pc & "o"
+  let valKind = ((kinds shr 16) and 0xFF).int32
+  let ringBase = jitRingBase()
+  let epochBase = jitRingEpochBase()
+  let dDst = dst * 8
+  let dRecv = sRecv * 8
+  let dKey = sKey * 8
+  let dVal = sVal * 8
+  when defined(amd64):
+    if valKind == tyInt.int32:
+      dynasm a:
+        arch x64
+        mov r11, [rbx + dVal]
+        mov r12, [rbx + dKey]
+        mov rsi, [rbx + dRecv]
+        mov rax, r12
+        `shr` rax, 32
+        test eax, eax
+        jnz fwd(slowLbl)
+        mov rax, rsi
+        `shr` rax, 32
+        test eax, eax
+        jz fwd(slowLbl)
+        mov ecx, esi
+        `and` ecx, jitRingMask
+        `shl` rcx, 3
+        movabs r8, ringBase
+        add r8, rcx
+        mov r9, [r8]
+        `shr` rcx, 1
+        movabs r8, epochBase
+        add r8, rcx
+        cmp [r8], eax
+        jne fwd(slowLbl)
+        mov rax, [r9]
+        cmp rax, tyArrayObject
+        jne fwd(slowLbl)
+        mov r8, [r9 + offValObj]
+        test r8, r8
+        jz fwd(slowLbl)
+        cmp byte [r8], 0
+        jne fwd(slowLbl)
+        mov r10, [r8 + offObjFields]
+        cmp r12, 0
+        jl fwd(slowLbl)
+        cmp r12, r10
+        jge fwd(slowLbl)
+        mov r8, [r8 + offObjFieldsPtr]
+        test r8, r8
+        jz fwd(slowLbl)
+        mov r10, r12
+        `shl` r10, 4
+        add r10, r8
+        add r10, blockDataOff
+        mov rax, valKind
+        mov [r10], rax
+        mov [r10 + offVsInt], r11
+        mov [rbx + dDst], r11
+        jmp fwd(doneLbl)
+      a.localLabel(slowLbl)
+      nregBridge3s(a, slowFn, sRecv, sKey, sVal, kinds)
+      nregStore(a, dst)
+      a.localLabel(doneLbl)
+    else:
+      dynasm a:
+        arch x64
+        mov r11, [rbx + dVal]
+        mov r12, [rbx + dKey]
+        mov rsi, [rbx + dRecv]
+        mov rax, r11
+        `shr` rax, 32
+        test eax, eax
+        jz fwd(valRawLbl)
+        mov ecx, r11d
+        `and` ecx, jitRingMask
+        `shl` rcx, 3
+        movabs r8, ringBase
+        add r8, rcx
+        mov r9, [r8]
+        `shr` rcx, 1
+        movabs r8, epochBase
+        add r8, rcx
+        cmp [r8], eax
+        jne fwd(slowLbl)
+        test r9, r9
+        jz fwd(slowLbl)
+        mov rax, [r9]
+        cmp rax, tyInt
+        jne fwd(slowLbl)
+        mov rdx, [r9 + offValObj]
+        jmp fwd(valOkLbl)
+      a.localLabel(valRawLbl)
+      dynasm a:
+        arch x64
+        mov rdx, r11
+      a.localLabel(valOkLbl)
+      dynasm a:
+        arch x64
+        mov rax, r12
+        `shr` rax, 32
+        test eax, eax
+        jnz fwd(slowLbl)
+        mov rax, rsi
+        `shr` rax, 32
+        test eax, eax
+        jz fwd(slowLbl)
+        mov ecx, esi
+        `and` ecx, jitRingMask
+        `shl` rcx, 3
+        movabs r8, ringBase
+        add r8, rcx
+        mov r9, [r8]
+        `shr` rcx, 1
+        movabs r8, epochBase
+        add r8, rcx
+        cmp [r8], eax
+        jne fwd(slowLbl)
+        mov rax, [r9]
+        cmp rax, tyArrayObject
+        jne fwd(slowLbl)
+        mov r8, [r9 + offValObj]
+        test r8, r8
+        jz fwd(slowLbl)
+        cmp byte [r8], 0
+        jne fwd(slowLbl)
+        mov r10, [r8 + offObjFields]
+        cmp r12, 0
+        jl fwd(slowLbl)
+        cmp r12, r10
+        jge fwd(slowLbl)
+        mov r8, [r8 + offObjFieldsPtr]
+        test r8, r8
+        jz fwd(slowLbl)
+        mov r10, r12
+        `shl` r10, 4
+        add r10, r8
+        add r10, blockDataOff
+        mov rax, tyInt
+        mov [r10], rax
+        mov [r10 + offVsInt], rdx
+        mov [rbx + dDst], r11
+        jmp fwd(doneLbl)
+      a.localLabel(slowLbl)
+      nregBridge3s(a, slowFn, sRecv, sKey, sVal, kinds)
+      nregStore(a, dst)
+      a.localLabel(doneLbl)
+  else:
+    nregBridge3s(a, slowFn, sRecv, sKey, sVal, kinds)
+    nregStore(a, dst)
