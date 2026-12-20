@@ -8,13 +8,15 @@
 #          https://github.com/openpeeps/vancode
 
 ## Whole-proc JIT compiler for the register backend. Consumes
-## register `CachedOps` directly and emits native code through the
-## shared `emit_nim` stack-machine emitter: each instruction pushes
-## its source register slots, emits the same primitive the stack
-## frontend emits for the corresponding opcode, and pops the result
-## into the destination slot. Register indexes are the JIT frame
-## slots directly (slot i = register i), which the published
-## closure sizes from `frameSize`.
+## register `CachedOps` directly and emits slot-direct native
+## code through the register-only `emit_register` emitter:
+## operands are read from frame slots, results store back to
+## slots, and bridge calls marshal slot values into argument
+## registers. There is no operand stack. Register indexes are
+## the JIT frame slots directly (slot i = register i), which the
+## published closure sizes from `frameSize`. Shared `emit_nim`
+## helpers remain only for frame setup, labels, jumps, and ring
+## lap marking/compaction calls.
 ##
 ## Soundness discipline mirrors the stack frontend: a per-register
 ## kind dataflow (meet at joins, bottom = unassigned) decides
@@ -949,12 +951,13 @@ defineEmitRanges:
         tag: int32]]]()) =
     ## Emit native code for pcs pcLo..<pcHi of `cached`. Slot indexes
     ## are remapped by `emitOffset` (0 for the compiled proc body,
-    ## the inline scratch base for inlined leaf bodies). The operand
-    ## cache is TOS-in-register (mirrors the stack frontend's B1/B2
-    ## discipline): when cachedSlot >= 0 that register's value sits
-    ## in rax/x9 with the native stack at depth 0, so straight-line
-    ## lane chains avoid stack push/pop traffic. flushCache stores
-    ## it home; every bridge/call/label/jump boundary flushes.
+    ## the inline scratch base for inlined leaf bodies). Emission
+    ## is slot-direct via `emit_register`: operands live in frame
+    ## slots, results store back to slots, and bridge calls
+    ## marshal slot values into argument registers. There is no
+    ## operand stack and no register cache to flush; the
+    ## `flushCache` template below is a no-op kept so branch code
+    ## reads uniformly.
     template kindOf(pc: int, slot: int): SlotKind =
       kindAt(inStates[pc], slot)
     proc encOf(pc: int, slot: int): EncodedMask =
@@ -975,7 +978,6 @@ defineEmitRanges:
           " op " & $cached.opcodes[pc])
     proc labelOf(t: int): int =
       labelFor.getOrDefault(t, -1)
-    var cachedSlot = -1
     # LoadG/StoreG forwarding cache: gid -> slot currently holding
     # the global's value encoding. Cleared at labels and calls,
     # invalidated when the holding slot is overwritten; a hit
@@ -1010,36 +1012,15 @@ defineEmitRanges:
           "float-risk bridge slot " & $slot & " pc " & $pc)
     for pc in pcLo ..< pcHi:
       let oc = cached.opcodes[pc]
-      template pushReg(r: int) =
-        npushL(jit.a, r + emitOffset)
-      template popReg(r: int) =
-        npopL(jit.a, r + emitOffset)
       template flushCache() =
-        if cachedSlot >= 0:
-          ntosStoreLocal(jit.a, cachedSlot + emitOffset)
-          cachedSlot = -1
-      template setCached(dst: int) =
-        # Point the cache at a new slot whose value is in rax, storing
-        # the previous dirty slot first: aliased moves (rMove dst=src
-        # with the value already in rax) otherwise lose the source
-        # slot's value when the cache later moves on, and a subsequent
-        # memory read of that slot returns stale frame contents.
-        if cachedSlot >= 0 and cachedSlot != dst:
-          ntosStoreLocal(jit.a, cachedSlot + emitOffset)
-        cachedSlot = dst
-      template refillCache(dst: int) =
-        ntosRefill(jit.a)
-        setCached(dst)
+        discard
       template boxDstFloat(r: int) =
         ## Box one slot's raw float bits to the tagged convention in
         ## place (boxed compiles only; tagged input passes through
         ## jitBoxSlot unchanged, so this is idempotent).
         if shouldBox(r):
-          flushCache()
           nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
             r + emitOffset, tyFloat.int32)
-      template loadTos(r: int) =
-        ntosLoadLocal(jit.a, r + emitOffset)
       if prevPc >= 0:
         let poc = cached.opcodes[prevPc]
         if poc == opcRCallD:
@@ -1410,40 +1391,19 @@ defineEmitRanges:
           let untagD = encodedRawOnly(encAD) and
             (not dynIsBin or encodedRawOnly(encBD))
           let directD = dirAD and (not dynIsBin or dirBD)
-          template stageStack() =
-            flushCache()
-            pushReg(aRegD)
-            if dynIsBin: pushReg(bRegD)
-          template stageTosFloat() =
-            # TOS-resident staging for float lanes: a on the stack,
-            # b in rax (topInReg). A cached operand's frame slot is
-            # stored home first so later reads stay exact.
-            if cachedSlot == bRegD and aRegD != bRegD:
-              ntosStoreLocal(jit.a, bRegD + emitOffset)
-              cachedSlot = -1
-              pushReg(aRegD)
-            elif cachedSlot == aRegD:
-              ntosStoreLocal(jit.a, aRegD + emitOffset)
-              ntosFlush(jit.a)
-              cachedSlot = -1
-              if aRegD != bRegD: loadTos(bRegD)
-            else:
-              flushCache()
-              pushReg(aRegD)
-              loadTos(bRegD)
-          var slotDone = false
           if dynIsBin and dynOpId == dopAdd.int32 and
              ((ka == skRef and kb == skInt) or
               (kb == skRef and ka == skInt)):
-            # Int-lane-first add: the ref side is tagged, so the
-            # lane's runtime resolve (tagged tyInt computes, other
-            # tagged values fall back with tyAny packing) is exact.
+            # Int-lane-first add via the guarded slot int lane: the
+            # ref side resolves tagged tyInt or falls back exactly.
             # Loop-carried accumulators through inlined calls stay
             # skRef in the kind analysis; without this they pay the
             # string-add bridge per iteration.
-            stageStack()
-            emitDynOpIntLane(jit.a, dynOpId,
-              cast[pointer](jitDynOpSlow), kindsPacked, pc, laneTag)
+            flushCache()
+            nregDynIntLaneGuarded(jit.a, cast[pointer](jitDynOpSlow),
+              DynOpId(dynOpId), kindsPacked,
+              cached.regDst(pc) + emitOffset,
+              aRegD + emitOffset, bRegD + emitOffset, pc, laneTag)
           elif dynIsBin and dynOpId == dopAdd.int32 and
              (ka == skRef or kb == skRef):
             # String-add lane: pure bridge call, marshaled from slots.
@@ -1451,15 +1411,13 @@ defineEmitRanges:
             nregBridge2(jit.a, cast[pointer](jitDynStrAdd),
               aRegD + emitOffset, bRegD + emitOffset, kindsPacked)
             nregStore(jit.a, cached.regDst(pc) + emitOffset)
-            slotDone = true
           elif dynIsBin and dynOpId == dopAdd.int32 and
                ka == skFloat and kb == skFloat:
             # Float-add lane: both operands proven float, but the
             # dopAdd result kind is Unknown and the slow bridge packs
-            # floats tagged (jitPackSlotValue), so box the lane's raw
-            # bits back to tagged before the common refill. Anything
-            # non-numeric at runtime falls back to jitDynOpSlow via
-            # the 3-arg wrapper — bit-identical.
+            # floats tagged (jitPackSlotValue), so box the result
+            # back to tagged form. Anything non-numeric at runtime
+            # falls back to jitDynOpSlow via the 3-arg wrapper.
             when defined(features.vancode.jitLog):
               stderr.writeLine "[jit-register] dynop float-add lane pc=", pc
             if directD:
@@ -1467,9 +1425,6 @@ defineEmitRanges:
               nregFloatBin(jit.a, 5'i32, cached.regDst(pc) + emitOffset,
                 aRegD + emitOffset, bRegD + emitOffset,
                 encADV == 1, encBDV == 1, pc, laneTag)
-              nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
-                cached.regDst(pc) + emitOffset, tyFloat.int32)
-              slotDone = true
             else:
               flushCache()
               nregFloatLaneGuarded(jit.a,
@@ -1477,9 +1432,8 @@ defineEmitRanges:
                 cached.regDst(pc) + emitOffset,
                 aRegD + emitOffset, bRegD + emitOffset, pc, laneTag,
                 untagD)
-              nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
-                cached.regDst(pc) + emitOffset, tyFloat.int32)
-              slotDone = true
+            nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
+              cached.regDst(pc) + emitOffset, tyFloat.int32)
           elif dynIsBin and dynIntLaneOp(dynOpId) and
                dynIntLaneKindOk(ka.kindToTypeId) and
                dynIntLaneKindOk(kb.kindToTypeId):
@@ -1492,18 +1446,15 @@ defineEmitRanges:
                 DynOpId(dynOpId), kindsPacked,
                 cached.regDst(pc) + emitOffset,
                 aRegD + emitOffset, bRegD + emitOffset, pc, laneTag)
-              slotDone = true
             else:
               flushCache()
               nregDynIntLaneGuarded(jit.a,
                 cast[pointer](jitDynOpSlow), DynOpId(dynOpId),
                 kindsPacked, cached.regDst(pc) + emitOffset,
                 aRegD + emitOffset, bRegD + emitOffset, pc, laneTag)
-              slotDone = true
           elif dynOpId in {dopSub.int32, dopMul.int32, dopDiv.int32,
               dopLt.int32, dopGt.int32, dopMod.int32}:
-            # Float lane with TOS-resident staging; untagged and
-            # floatDirect forms come from the encoded masks above.
+            # Float lane: slot-direct forms from the encoded masks.
             let laneOp = case DynOpId(dynOpId)
               of dopSub: 0'i32
               of dopMul: 1'i32
@@ -1523,14 +1474,12 @@ defineEmitRanges:
               nregFloatBin(jit.a, laneOp, cached.regDst(pc) + emitOffset,
                 aRegD + emitOffset, bRegD + emitOffset,
                 encADV == 1, encBDV == 1, pc, laneTag)
-              slotDone = true
             else:
               flushCache()
               nregFloatLaneGuarded(jit.a, laneFn, laneOp, kindsPacked,
                 cached.regDst(pc) + emitOffset,
                 aRegD + emitOffset, bRegD + emitOffset, pc, laneTag,
                 untagD)
-              slotDone = true
           else:
             guardFloat(pc, aRegD)
             if dynIsBin: guardFloat(pc, bRegD)
@@ -1540,21 +1489,12 @@ defineEmitRanges:
               (if dynIsBin: bRegD else: aRegD) + emitOffset,
               kindsPacked, dynOpId)
             nregStore(jit.a, cached.regDst(pc) + emitOffset)
-            slotDone = true
-          if slotDone:
-            if shouldBox(cached.regDst(pc)) and dynOpId in
-                {dopSub.int32, dopMul.int32,
-                dopDiv.int32, dopMod.int32, dopPow.int32, dopNeg.int32,
-                dopPos.int32}:
-              nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
-                cached.regDst(pc) + emitOffset, tyFloat.int32)
-          else:
-            if shouldBox(cached.regDst(pc)) and dynOpId in
-                {dopSub.int32, dopMul.int32,
-                dopDiv.int32, dopMod.int32, dopPow.int32, dopNeg.int32,
-                dopPos.int32}:
-              nboxSlot(jit.a, cast[pointer](jitBoxSlot), tyFloat.int32)
-            refillCache(cached.regDst(pc))
+          if shouldBox(cached.regDst(pc)) and dynOpId in
+              {dopSub.int32, dopMul.int32,
+              dopDiv.int32, dopMod.int32, dopPow.int32, dopNeg.int32,
+              dopPos.int32}:
+            nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
+              cached.regDst(pc) + emitOffset, tyFloat.int32)
         of opcRPatOp:
           flushCache()
           var kb2 = skInt
@@ -1780,7 +1720,7 @@ defineEmitRanges:
               # dataflow used the same proof), so consumers decode
               # or box by that kind. A seeded ref result already
               # travels tagged.
-              setCached(cached.regDst(pc))
+              nregStore(jit.a, cached.regDst(pc) + emitOffset)
               if boxedFloats and resultKindOf(tp) == skFloat:
                 boxDstFloat(cached.regDst(pc))
           elif tp == theProc and not isMain and isTailShape and
@@ -1812,7 +1752,7 @@ defineEmitRanges:
           elif tp == theProc and not isMain:
             # Direct self-call (mirrors the stack frontend): ring
             # checkpoint scopes callee roots, args convert to the
-            # declared param convention, emitCallArgs reserves the
+            # declared param convention, the flat helper reserves the
             # full frame, and the call goes straight to this buffer
             # (address patched after finish). Tail-shaped self calls
             # stay on the bridge below.
@@ -1929,8 +1869,6 @@ defineEmitRanges:
           # anything else bails to the interpreter.
           bail("no lowering pc=" & $pc & " op=" & $oc)
       prevPc = pc
-    if cachedSlot >= 0:
-      ntosStoreLocal(jit.a, cachedSlot + emitOffset)
 
 proc regFibShape*(vm: Vm, theProc: Proc, cached: CachedOps): bool =
   ## Register-backend fib detector (mirror of the stack frontend's
@@ -2393,9 +2331,8 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
       for i in 0 ..< min(theProc.paramCount, origFrameSize):
         if i < pkinds0.len and pkinds0[i] == tyFloat.int32 and
             i < boxSlots.len and boxSlots[i]:
-          npushL(jit.a, i)
-          nboxSlot(jit.a, cast[pointer](jitBoxSlot), tyFloat.int32)
-          npopL(jit.a, i)
+          nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
+            i, tyFloat.int32)
     emitRange(vm, jit, theProc, isMain, cached, chunk, ownerScript,
       nil, initTable[int, int](), inStates,
       callTps, labelFor, allocFrameSize, origFrameSize, 0, "", selfHoles,
@@ -2418,7 +2355,7 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
   if selfHoles.len > 0 and codeBuf.length > 0:
     makeWritable(codeBuf.mem, codeBuf.mappedSize)
     for h in selfHoles:
-      ncallSelfPatch(codeBuf.mem, h, codeBuf.mem)
+      nregCallSelfPatch(codeBuf.mem, h, codeBuf.mem)
     makeExecutable(codeBuf.mem, codeBuf.mappedSize, codeBuf.length)
   if codeBuf.length == 0:
     logBail("empty code buffer in " & theProc.name)
@@ -2906,8 +2843,7 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
     # condition consumed; report that exit pc and return.
     for ep in frag.exitPcs:
       ndefLabel(jit.a, exitLblFor[ep])
-      npushI(jit.a, ep)
-      nreturnVal(jit.a)
+      nregReturnImm(jit.a, ep.int64)
   except FloatRiskBail:
     jit.a.execBuf.destroy()
     raise

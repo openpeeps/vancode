@@ -3657,3 +3657,46 @@ proc nregCallSelfFlat*(a: var Assembler, convFn: pointer,
       dynasm a:
         arch aarch64
         ldr xzr, [sp], 16
+
+proc nregReturnImm*(a: var Assembler, imm: int64) =
+  ## Return an immediate in rax/x0 with the standard frame
+  ## teardown (fragment side-exit stubs).
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      movabs rax, imm
+  else:
+    let u = cast[uint64](imm)
+    let lo = int(u and 0xFFFF'u64)
+    let p1 = int((u shr 16) and 0xFFFF'u64)
+    let p2 = int((u shr 32) and 0xFFFF'u64)
+    let p3 = int((u shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      movz x0, lo
+      movk x0, p1, lsl, 16
+      movk x0, p2, lsl, 32
+      movk x0, p3, lsl, 48
+  nregReturnVal(a)
+
+when defined(amd64):
+  proc nregCallSelfPatch*(base: pointer, hole: int, selfAddr: pointer) =
+    ## Write the self address into a hole recorded by
+    ## `nregCallSelfFlat` (x64 movabs imm64 field).
+    let u = cast[uint64](selfAddr)
+    let dst = cast[ptr UncheckedArray[byte]](cast[int](base) + hole)
+    for i in 0 ..< 8:
+      dst[i] = cast[byte]((u shr (i * 8)) and 0xFF'u64)
+else:
+  proc nregCallSelfPatch*(base: pointer, hole: int, selfAddr: pointer) =
+    ## ARM64 halfword patch for the movz/movk hole sequence (same
+    ## encoding dance as the shared `ncallSelfPatch`).
+    let u = cast[uint64](selfAddr)
+    let dst = cast[ptr UncheckedArray[byte]](cast[int](base) + hole)
+    for k in 0 ..< 4:
+      let chunk = (u shr (k * 16)) and 0xFFFF'u64
+      dst[k * 4] = (dst[k * 4] and 0x1F) or
+        cast[byte]((chunk and 0x7) shl 5)
+      dst[k * 4 + 1] = cast[byte]((chunk shr 3) and 0xFF)
+      dst[k * 4 + 2] = (dst[k * 4 + 2] and 0xE0) or
+        cast[byte]((chunk shr 11) and 0x1F)
