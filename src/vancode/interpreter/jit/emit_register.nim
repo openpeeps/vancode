@@ -3258,3 +3258,280 @@ proc nregDynIntLaneGuarded*(a: var Assembler, slowFn: pointer,
     nregBridge2i2(a, slowFn, sa, sb, kinds, op.int32)
     nregStore(a, dst)
     a.localLabel(doneLbl)
+
+proc nregFloorGuarded*(a: var Assembler, slowFn: pointer, kind: int32,
+    dst, src: int, pc: int, tag: string, untagged: bool) =
+  ## dst = floor(src) with the guarded lane's resolve-first rules for
+  ## one operand; anything unresolvable falls back to the
+  ## marshaled slow bridge `slowFn(slotValue, kind)`.
+  let dDst = dst * 8
+  let dSrc = src * 8
+  let slowLbl = "rfS" & $pc & tag
+  let doneLbl = "rfD" & $pc & tag
+  let rawL = "rfR" & $pc & tag
+  let convL = "rfC" & $pc & tag
+  let flL = "rfF" & $pc & tag
+  let okL = "rfO" & $pc & tag
+  let expL = "rfE" & $pc & tag
+  let signMask = cast[int64](0x8000_0000_0000_0000'u64)
+  when defined(amd64):
+    let ringBase = jitRingBase()
+    let epochBase = jitRingEpochBase()
+    dynasm a:
+      arch x64
+      mov r12, [rbx + dSrc]
+      mov rax, r12
+      `shr` rax, 32
+      test eax, eax
+      jz fwd(rawL)
+    if untagged:
+      dynasm a:
+        arch x64
+        jmp fwd(expL)
+    else:
+      dynasm a:
+        arch x64
+        mov ecx, r12d
+        `and` ecx, jitRingMask
+        `shl` rcx, 3
+        movabs r8, ringBase
+        add r8, rcx
+        mov r9, [r8]
+        `shr` rcx, 1
+        movabs r8, epochBase
+        add r8, rcx
+        cmp [r8], eax
+        jne fwd(expL)
+        test r9, r9
+        jz fwd(slowLbl)
+        mov rax, [r9]
+        cmp rax, tyInt
+        jne fwd(flL)
+        mov r12, [r9 + offValObj]
+        jmp fwd(convL)
+      a.localLabel(flL)
+      dynasm a:
+        arch x64
+        cmp rax, tyFloat
+        jne fwd(slowLbl)
+        movsd xmm0, [r9 + offValObj]
+        jmp fwd(okL)
+    a.localLabel(expL)
+    dynasm a:
+      arch x64
+      mov ecx, eax
+      `shr` ecx, 20
+      `and` ecx, 0x7ff
+      jz fwd(slowLbl)
+      cmp eax, -1
+      je fwd(slowLbl)
+      movq xmm0, r12
+      jmp fwd(okL)
+    a.localLabel(rawL)
+    a.localLabel(convL)
+    dynasm a:
+      arch x64
+      cvtsi2sd xmm0, r12
+    a.localLabel(okL)
+    dynasm a:
+      arch x64
+      roundsd xmm0, xmm0, 1
+      movq rax, xmm0
+      mov [rbx + dDst], rax
+      jmp fwd(doneLbl)
+    a.localLabel(slowLbl)
+    nregCallSlotImmVal(a, slowFn, src, kind)
+    nregStore(a, dst)
+    a.localLabel(doneLbl)
+  else:
+    let ringBase = jitRingBase()
+    let epochBase = jitRingEpochBase()
+    let rb0 = int(cast[uint64](ringBase) and 0xFFFF'u64)
+    let rb1 = int((cast[uint64](ringBase) shr 16) and 0xFFFF'u64)
+    let rb2 = int((cast[uint64](ringBase) shr 32) and 0xFFFF'u64)
+    let rb3 = int((cast[uint64](ringBase) shr 48) and 0xFFFF'u64)
+    let eb0 = int(cast[uint64](epochBase) and 0xFFFF'u64)
+    let eb1 = int((cast[uint64](epochBase) shr 16) and 0xFFFF'u64)
+    let eb2 = int((cast[uint64](epochBase) shr 32) and 0xFFFF'u64)
+    let eb3 = int((cast[uint64](epochBase) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      ldr x9, [x19, dSrc]
+      lsr x11, x9, 32
+      cbz x11, fwd(rawL)
+    if untagged:
+      dynasm a:
+        arch aarch64
+        b fwd(expL)
+    else:
+      dynasm a:
+        arch aarch64
+        `and` x12, x9, jitRingMask
+        lsl x12, x12, 3
+        movz x13, rb0
+        movk x13, rb1, lsl, 16
+        movk x13, rb2, lsl, 32
+        movk x13, rb3, lsl, 48
+        add x13, x13, x12
+        ldr x14, [x13]
+        lsr x12, x12, 1
+        movz x13, eb0
+        movk x13, eb1, lsl, 16
+        movk x13, eb2, lsl, 32
+        movk x13, eb3, lsl, 48
+        add x13, x13, x12
+        ldr w15, [x13]
+        cmp w15, w11
+        b.ne fwd(expL)
+        cbz x14, fwd(slowLbl)
+        ldr x13, [x14]
+        cmp x13, tyInt
+        b.ne fwd(flL)
+        ldr x9, [x14, offValObj]
+        scvtf d0, x9
+        b fwd(okL)
+      a.localLabel(flL)
+      dynasm a:
+        arch aarch64
+        cmp x13, tyFloat
+        b.ne fwd(slowLbl)
+        ldr d0, [x14, offValObj]
+        b fwd(okL)
+    a.localLabel(expL)
+    dynasm a:
+      arch aarch64
+      mvn w12, w11
+      cbz w12, fwd(slowLbl)
+      lsr w12, w11, 20
+      `and` w12, w12, 0x7ff
+      cbz w12, fwd(slowLbl)
+      fmov d0, x9
+      b fwd(okL)
+    a.localLabel(rawL)
+    dynasm a:
+      arch aarch64
+      scvtf d0, x9
+    a.localLabel(okL)
+    dynasm a:
+      arch aarch64
+      frintm d0, d0
+      fmov x9, d0
+      str x9, [x19, dDst]
+      b fwd(doneLbl)
+    a.localLabel(slowLbl)
+    nregCallSlotImmVal(a, slowFn, src, kind)
+    nregStore(a, dst)
+    a.localLabel(doneLbl)
+
+
+proc nregCallFlat*(a: var Assembler, fn: pointer, procArg: int64,
+    typesPtr: pointer, slots: seq[int]) =
+  ## rax/x0 = fn(procArg, flatArgs, argc, typesPtr) with the flat
+  ## argument array built directly from frame slots on the native
+  ## stack (the slot-direct counterpart of push staging plus
+  ## `ncallInvokeTyped`). The outgoing area is released before
+  ## returning; the result stays in rax/x9.
+  let nArgs = slots.len
+  let fnAddr = cast[int64](fn)
+  let typesAddr = cast[int64](typesPtr)
+  when defined(amd64):
+    if nArgs > 0:
+      let bytes = nArgs * 8
+      dynasm a:
+        arch x64
+        sub rsp, bytes
+      for i, s in slots:
+        let dSlot = s * 8
+        let dOff = i * 8
+        dynasm a:
+          arch x64
+          mov rax, [rbx + dSlot]
+          mov [rsp + dOff], rax
+    when defined(windows):
+      dynasm a:
+        arch x64
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        lea rdx, [rbx + 8]
+        mov r8d, nArgs
+        movabs r9, typesAddr
+        movabs rcx, procArg
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+    else:
+      dynasm a:
+        arch x64
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        lea rsi, [rbx + 8]
+        mov edx, nArgs
+        movabs rcx, typesAddr
+        movabs rdi, procArg
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+    if nArgs > 0:
+      let bytes = nArgs * 8
+      dynasm a:
+        arch x64
+        add rsp, bytes
+  else:
+    let bytes16 = nArgs * 16
+    let b0 = int(cast[uint64](bytes16) and 0xFFFF'u64)
+    let b1 = int((cast[uint64](bytes16) shr 16) and 0xFFFF'u64)
+    let t0 = int(cast[uint64](typesAddr) and 0xFFFF'u64)
+    let t1 = int((cast[uint64](typesAddr) shr 16) and 0xFFFF'u64)
+    let t2 = int((cast[uint64](typesAddr) shr 32) and 0xFFFF'u64)
+    let t3 = int((cast[uint64](typesAddr) shr 48) and 0xFFFF'u64)
+    let p0 = int(cast[uint64](procArg) and 0xFFFF'u64)
+    let p1 = int((cast[uint64](procArg) shr 16) and 0xFFFF'u64)
+    let p2 = int((cast[uint64](procArg) shr 32) and 0xFFFF'u64)
+    let p3 = int((cast[uint64](procArg) shr 48) and 0xFFFF'u64)
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    if nArgs > 0:
+      dynasm a:
+        arch aarch64
+        movz x16, b0
+        movk x16, b1, lsl, 16
+        sub sp, sp, x16
+      for i, s in slots:
+        let dSlot = s * 8
+        let dOff = i * 16
+        dynasm a:
+          arch aarch64
+          ldr x9, [x19, dSlot]
+          str x9, [sp, dOff]
+    dynasm a:
+      arch aarch64
+      mov x20, sp
+      mov x2, nArgs
+      movz x3, t0
+      movk x3, t1, lsl, 16
+      movk x3, t2, lsl, 32
+      movk x3, t3, lsl, 48
+      movz x0, p0
+      movk x0, p1, lsl, 16
+      movk x0, p2, lsl, 32
+      movk x0, p3, lsl, 48
+      mov x1, x20
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+      mov x9, x0
+    if nArgs > 0:
+      dynasm a:
+        arch aarch64
+        movz x16, b0
+        movk x16, b1, lsl, 16
+        add sp, sp, x16

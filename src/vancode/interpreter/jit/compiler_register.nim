@@ -1700,7 +1700,6 @@ defineEmitRanges:
           let procId = cached.arg2[pc].int
           var argKinds = newSeq[int32](argc)
           for i in 0 ..< argc:
-            pushReg(argBase + i)
             argKinds[i] = kindOf(pc, argBase + i).kindToTypeId
           let typesPtr = jitImmortalTypes(argKinds)
           let isTailShape = pc + 1 < cached.opcodes.len and
@@ -1727,12 +1726,13 @@ defineEmitRanges:
             when defined(features.vancode.jitLog):
               stderr.writeLine "[jit-register] inlined ", tp.name,
                 " at pc=", pc
-            # Leaf inlining: pop args into callee param slots in the
+            # Leaf inlining: load args into callee param slots in the
             # scratch region above the caller frame, emit the callee
             # body straight-line with remapped slots, then leave the
             # result as the caller dst's cached value.
-            for ai in countdown(argc - 1, 0):
-              npopL(jit.a, inlineBase + ai)
+            for ai in 0 ..< argc:
+              nregLoad(jit.a, argBase + ai + emitOffset)
+              nregStore(jit.a, inlineBase + ai)
             var seedKinds: seq[SlotKind]
             for i in 0 ..< argc:
               seedKinds.add(kindAt(inStates[pc], argBase + i))
@@ -1770,10 +1770,8 @@ defineEmitRanges:
                   leafCallTps, inlCached.frameSize, inlSeeds))
               for ai in 0 ..< argc:
                 if ai < leafBox.len and leafBox[ai]:
-                  npushL(jit.a, inlineBase + ai)
-                  nboxSlot(jit.a, cast[pointer](jitBoxSlot),
-                    tyFloat.int32)
-                  npopL(jit.a, inlineBase + ai)
+                  nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
+                    inlineBase + ai, tyFloat.int32)
             emitRange(vm, jit, theProc, false, inlCached, tp.chunk,
               ownerScript, frag, exitLblFor, inlStates,
               leafCallTps,
@@ -1783,7 +1781,7 @@ defineEmitRanges:
               initTable[int, int32](), initTable[int, int32](),
               boxedFloats, leafBox, hoistedG, inlEncStates)
             if tp.hasResult:
-              ntosLoadLocal(jit.a,
+              nregLoad(jit.a,
                 inlineBase + inlCached.regDst(inlEnd - 1))
               # Tagged-return convention overridden by the seeded
               # proof: int/bool/float results ride raw and the
@@ -1800,6 +1798,8 @@ defineEmitRanges:
             # to the declared param convention, pop them into the
             # param slots, and jump to the proc top (label 0); the
             # trailing ReturnVal is dead after the jump.
+            for i in 0 ..< argc:
+              pushReg(argBase + i)
             nringCheckpoint(jit.a, cast[pointer](jitRingCheckpoint))
             let tailPkinds = getProcParamKinds(theProc)
             for ai in 0 ..< argc:
@@ -1829,6 +1829,8 @@ defineEmitRanges:
             # full frame, and the call goes straight to this buffer
             # (address patched after finish). Tail-shaped self calls
             # stay on the bridge below.
+            for i in 0 ..< argc:
+              pushReg(argBase + i)
             nringCheckpoint(jit.a, cast[pointer](jitRingCheckpoint))
             let selfPkinds = getProcParamKinds(theProc)
             for ai in 0 ..< argc:
@@ -1870,33 +1872,34 @@ defineEmitRanges:
               for gi in 0 ..< argc:
                 guardFloat(pc, argBase + gi)
               if intrArity == 2:
-                nfloatBinop(jit.a, intr.fn,
+                nregBridge2(jit.a, intr.fn,
+                  argBase + emitOffset, argBase + 1 + emitOffset,
                   argKinds[0] or (argKinds[1] shl 8))
+                nregStore(jit.a, cached.regDst(pc) + emitOffset)
               elif intr.fn == cast[pointer](jitMathFloor):
-                emitDynFloorLane(jit.a, intr.fn, argKinds[0], pc,
-                  laneTag)
+                nregFloorGuarded(jit.a, intr.fn, argKinds[0],
+                  cached.regDst(pc) + emitOffset,
+                  argBase + emitOffset, pc, laneTag,
+                  encodedRawOnly(encOf(pc, argBase)))
               else:
-                nfloatNeg(jit.a, intr.fn, argKinds[0])
-              refillCache(cached.regDst(pc))
+                nregCallSlotImmVal(jit.a, intr.fn,
+                  argBase + emitOffset, argKinds[0])
+                nregStore(jit.a, cached.regDst(pc) + emitOffset)
               if boxedFloats and intr.resKind == skFloat:
                 boxDstFloat(cached.regDst(pc))
             else:
               for gi in 0 ..< argc:
                 guardFloat(pc, argBase + gi)
-              if argc > 0:
-                emitCallArgsNim(jit.a, argc)
-              else:
-                ncallAlloc(jit.a, 0)
-              ncallInvokeTyped(jit.a, argc, procId,
-                cast[pointer](jitCallProcBridgeFlatProc), typesPtr,
-                cast[pointer](tp))
+              var argSlots = newSeq[int](argc)
+              for i in 0 ..< argc:
+                argSlots[i] = argBase + i + emitOffset
+              nregCallFlat(jit.a,
+                cast[pointer](jitCallProcBridgeFlatProc),
+                cast[int64](cast[pointer](tp)), typesPtr, argSlots)
               if tp.hasResult:
-                ncallFinish(jit.a, jitCallDropBytes(argc))
-                refillCache(cached.regDst(pc))
+                nregStore(jit.a, cached.regDst(pc) + emitOffset)
                 if boxedFloats and resultKindOf(tp) == skFloat:
                   boxDstFloat(cached.regDst(pc))
-              else:
-                ncallFinishVoid(jit.a, jitCallDropBytes(argc))
         of opcRReturnVal:
           if pc == skipReturnAt:
             flushCache()
