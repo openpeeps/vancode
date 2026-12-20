@@ -974,6 +974,67 @@ proc nringLapCompact*(a: var Assembler, fn: pointer, site: int32,
       movk x16, f3, lsl, 48
       blr x16
 
+proc nringLapCompactIndexed*(a: var Assembler, fn: pointer, site: int32,
+    idxPtr: pointer, nIdx: int) =
+  ## Indexed-collect variant of `nringLapCompact`
+  ## (`jitRingCompactLapIndexed`): passes the frame-slot base, the
+  ## immortal slot-index array, its length, and the site id.
+  let fnAddr = cast[int64](fn)
+  let idxAddr = cast[int64](idxPtr)
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        mov rcx, rbx
+        movabs rdx, idxAddr
+        mov r8d, nIdx
+        mov r9d, site
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+    else:
+      dynasm a:
+        arch x64
+        mov rdi, rbx
+        movabs rsi, idxAddr
+        mov edx, nIdx
+        mov ecx, site
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    let i0 = int(cast[uint64](idxAddr) and 0xFFFF'u64)
+    let i1 = int((cast[uint64](idxAddr) shr 16) and 0xFFFF'u64)
+    let i2 = int((cast[uint64](idxAddr) shr 32) and 0xFFFF'u64)
+    let i3 = int((cast[uint64](idxAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      mov x0, x19
+      movz x1, i0
+      movk x1, i1, lsl, 16
+      movk x1, i2, lsl, 32
+      movk x1, i3, lsl, 48
+      mov x2, nIdx
+      mov x3, site
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+
 proc ntoFloatBits*(a: var Assembler, fn: pointer, kind: int32) =
   ## Resolve the top operand to raw float bits (`jitToFloatBits`, used
   ## for float-declared proc returns whose static kind is imprecise).

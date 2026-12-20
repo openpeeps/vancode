@@ -154,10 +154,6 @@ var jitLapMarkValid: seq[bool]
 var jitLapLiveStart: seq[uint32]
 var jitLapLiveEnd: seq[uint32]
 var jitLapLiveValid: seq[bool]
-var jitLapAnchor: seq[uint32]
-var jitLapAnchorValid: seq[bool]
-var jitLapChainPos: seq[uint32]
-var jitLapChainValid: seq[bool]
 var jitLapScratchVals: seq[Value]
 var jitLapScratchSlots: seq[int]
 var jitLapSiteCounter = 0
@@ -174,10 +170,6 @@ proc jitAllocLapSite*(): int32 =
     jitLapLiveStart.setLen(jitLapSiteCounter)
     jitLapLiveEnd.setLen(jitLapSiteCounter)
     jitLapLiveValid.setLen(jitLapSiteCounter)
-    jitLapAnchor.setLen(jitLapSiteCounter)
-    jitLapAnchorValid.setLen(jitLapSiteCounter)
-    jitLapChainPos.setLen(jitLapSiteCounter)
-    jitLapChainValid.setLen(jitLapSiteCounter)
 
 proc jitRingMarkLap*(site: int32) {.cdecl, exportc.} =
   ## Record the current ring position as a loop-lap start.
@@ -185,15 +177,20 @@ proc jitRingMarkLap*(site: int32) {.cdecl, exportc.} =
     jitLapMarks[site.int] = jitValueRingPos.uint32
     jitLapMarkValid[site.int] = true
 
-proc jitRingCompactLap*(slotsPtr: pointer, count: int32,
-    site: int32) {.cdecl, exportc.} =
-  ## Release ring temporaries rooted since the previous lap's live
-  ## region, keeping the values live in frame slots [0, count):
-  ## collect them first (refs keep payloads alive across the clear),
-  ## clear the segment, reset the ring position to the segment
-  ## start, and re-root the live values into slots. No-op re-mark
-  ## when the site never marked or the segment spans nearly a full
-  ## ring turn.
+proc lapCompactCore(slotsPtr: pointer, idxPtr: pointer, n: int32,
+    site: int32, indexed: bool) =
+  ## Shared body for `jitRingCompactLap` (collect slots [0, n)) and
+  ## `jitRingCompactLapIndexed` (collect the slot indices listed at
+  ## `idxPtr`): release ring temporaries rooted since the previous
+  ## lap's live region, keeping the collected values live: collect
+  ## them first (refs keep payloads alive across the clear), clear
+  ## the segment, reset the ring position to the segment start, and
+  ## re-root the live values into slots. No-op re-mark when the site
+  ## never marked or the segment spans nearly a full ring turn.
+  ## The indexed form exists because scanning the whole frame every
+  ## lap dominates tight loops in large frames; callers list only
+  ## slots that may hold tagged roots, which is exactly the set the
+  ## full scan could ever re-root.
   if site < 0 or site.int >= jitLapMarks.len:
     return
   if not jitLapMarkValid[site.int]:
@@ -212,11 +209,13 @@ proc jitRingCompactLap*(slotsPtr: pointer, count: int32,
     jitLapLiveValid[site.int] = false
     return
   let slots = cast[ptr UncheckedArray[int64]](slotsPtr)
+  let idxs = cast[ptr UncheckedArray[int32]](idxPtr)
   # Reused scratch (the bridge never callbacks, so nesting cannot
   # interleave): avoids two heap allocations per compacted lap.
   jitLapScratchVals.setLen(0)
   jitLapScratchSlots.setLen(0)
-  for i in 0 ..< count.int:
+  for j in 0 ..< n.int:
+    let i = if indexed: idxs[j].int else: j
     let (v, ok) = jitTryUnroot(slots[i])
     if ok:
       jitLapScratchVals.add(v)
@@ -236,69 +235,16 @@ proc jitRingCompactLap*(slotsPtr: pointer, count: int32,
   jitLapLiveValid[site.int] = true
   jitLapMarks[site.int] = jitValueRingPos.uint32
 
-proc jitRingCompactLapAmortized*(slotsPtr: pointer, count: int32,
+proc jitRingCompactLap*(slotsPtr: pointer, count: int32,
     site: int32) {.cdecl, exportc.} =
-  ## Amortized variant for the register frontend: per-lap compaction
-  ## scans every frame slot plus the lap's ring segment, which
-  ## dominates tight loops routing tagged temporaries every lap.
-  ## While the segment since the live anchor stays below a quarter
-  ## ring turn, laps just extend the chain (the header mark must
-  ## continue exactly where the previous back-edge stopped, which
-  ## keeps recursive/fresh invocations on the immediate path); once
-  ## the segment grows past the threshold, compact from the anchor
-  ## exactly like `jitRingCompactLap`. Dead roots retained between
-  ## compactions are bounded by the threshold.
-  if site < 0 or site.int >= jitLapMarks.len:
-    return
-  if not jitLapMarkValid[site.int]:
-    jitRingMarkLap(site)
-    return
-  let lapStart = jitLapMarks[site.int].int
-  let continuous = jitLapChainValid[site.int] and
-    lapStart == jitLapChainPos[site.int].int
-  let startPos =
-    if continuous and jitLapAnchorValid[site.int]:
-      jitLapAnchor[site.int].int
-    else:
-      lapStart
-  let segLen = (jitValueRingPos - startPos) mod jitValueRingSize
-  if segLen > jitValueRingSize - min(4096, jitValueRingSize div 4):
-    jitLapMarks[site.int] = jitValueRingPos.uint32
-    jitLapLiveValid[site.int] = false
-    jitLapAnchorValid[site.int] = false
-    jitLapChainPos[site.int] = jitValueRingPos.uint32
-    jitLapChainValid[site.int] = true
-    return
-  if continuous and jitLapAnchorValid[site.int] and segLen < 4096:
-    jitLapChainPos[site.int] = jitValueRingPos.uint32
-    jitLapChainValid[site.int] = true
-    return
-  let slots = cast[ptr UncheckedArray[int64]](slotsPtr)
-  jitLapScratchVals.setLen(0)
-  jitLapScratchSlots.setLen(0)
-  for i in 0 ..< count.int:
-    let (v, ok) = jitTryUnroot(slots[i])
-    if ok:
-      jitLapScratchVals.add(v)
-      jitLapScratchSlots.add(i)
-  var p = startPos
-  for k in 0 ..< segLen:
-    jitValueRing[p] = nil
-    jitRingEpoch[p] = 0
-    p = (p + 1) mod jitValueRingSize
-  jitValueRingPos = startPos
-  for j, v in jitLapScratchVals:
-    slots[jitLapScratchSlots[j]] = jitRootValue(v)
-  jitLapScratchVals.setLen(0)
-  jitLapScratchSlots.setLen(0)
-  jitLapLiveStart[site.int] = startPos.uint32
-  jitLapLiveEnd[site.int] = jitValueRingPos.uint32
-  jitLapLiveValid[site.int] = true
-  jitLapAnchor[site.int] = startPos.uint32
-  jitLapAnchorValid[site.int] = true
-  jitLapChainPos[site.int] = jitValueRingPos.uint32
-  jitLapChainValid[site.int] = true
-  jitLapMarks[site.int] = jitValueRingPos.uint32
+  lapCompactCore(slotsPtr, nil, count, site, false)
+
+proc jitRingCompactLapIndexed*(slotsPtr: pointer, idxPtr: pointer,
+    nIdx: int32, site: int32) {.cdecl, exportc.} =
+  ## As `jitRingCompactLap`, but the collect scan visits only the
+  ## tagged-capable frame slots listed (immortal int32 array) at
+  ## `idxPtr`. Segment clearing and re-marking are identical.
+  lapCompactCore(slotsPtr, idxPtr, nIdx, site, true)
 
 proc jitClearRingSaves*() =
   jitRingSaveStack.setLen(0)
