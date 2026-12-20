@@ -3630,6 +3630,12 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
         elif dop in {dopBitAnd, dopBitOr, dopBitXor, dopShl, dopShr,
             dopUshr, dopBitNot}:
           skInt
+        elif dop in {dopSub, dopMul, dopDiv, dopMod, dopPow, dopNeg,
+            dopPos}:
+          # DynOp arith results are always float-kind values (the
+          # `dynOpResultKind` audit): a float-sampled global stored
+          # from `sign = -sign` stays float across laps and hoists.
+          skFloat
         else:
           skUnknown
       else:
