@@ -1526,6 +1526,67 @@ defineEmitRanges:
               slotC.int, tagC)
             if emitOffset == 0 and slotC.int in pinOf:
               nregPinLoadSlot(jit.a, slotC.int, pinOf[slotC.int])
+        if irmE.instrs.len > 0 and pc in irmE.licmAt:
+          # LICM preheader: hoisted loads execute once on the
+          # fallthrough edge (back-edges jump straight to the label).
+          for li in irmE.licmAt[pc]:
+            let lins = irmE.instrs[li]
+            let lpc = lins.pc
+            if lins.recvPc >= 0:
+              flushCache()
+              let gnameR = chunk.strings[cached.arg2[lins.recvPc].uint16]
+              if gnameR in hoistedG:
+                loadSlot(jit.a, hoistedG[gnameR])
+              else:
+                nregCallPtr(jit.a, cast[pointer](jitBridgePushG),
+                  cast[int64](jitImmortalStr(gnameR)))
+              storeSlot(jit.a, cached.regA(lpc) + emitOffset)
+            case lins.op
+            of opcRLoadG:
+              flushCache()
+              if chunk.strings[cached.arg2[lpc].uint16] in hoistedG:
+                loadSlot(jit.a,
+                  hoistedG[chunk.strings[cached.arg2[lpc].uint16]])
+              else:
+                nregCallPtr(jit.a, cast[pointer](jitBridgePushG),
+                  cast[int64](jitImmortalStr(
+                    chunk.strings[cached.arg2[lpc].uint16])))
+              storeSlot(jit.a, lins.licmFrom + emitOffset)
+            of opcRGetF:
+              nregCallSlot2Imm(jit.a, cast[pointer](jitGetFieldSlow),
+                cached.regA(lpc) + emitOffset, lins.arg2.int32,
+                kindOf(lpc, cached.regA(lpc)).kindToTypeId)
+              storeSlot(jit.a, lins.licmFrom + emitOffset)
+            of opcRGetI:
+              if lins.keyPc >= 0:
+                flushCache()
+                let gnameK = chunk.strings[cached.arg2[lins.keyPc].uint16]
+                if gnameK in hoistedG:
+                  loadSlot(jit.a, hoistedG[gnameK])
+                else:
+                  nregCallPtr(jit.a, cast[pointer](jitBridgePushG),
+                    cast[int64](jitImmortalStr(gnameK)))
+                storeSlot(jit.a, cached.arg2[lpc].int + emitOffset)
+              nregBridge2(jit.a, cast[pointer](jitGetItemSlow),
+                cached.regA(lpc) + emitOffset,
+                cached.arg2[lpc].int + emitOffset,
+                kindOf(lpc, cached.regA(lpc)).kindToTypeId or
+                (kindOf(lpc, cached.arg2[lpc].int).kindToTypeId shl 8))
+              storeSlot(jit.a, lins.licmFrom + emitOffset)
+            of opcRGetDyn:
+              flushCache()
+              nregCallPtr(jit.a, cast[pointer](jitBridgePushStr),
+                cast[int64](jitImmortalStr(
+                  chunk.strings[cached.arg2[lins.keyPc].uint16])))
+              storeSlot(jit.a, lins.keySlot + emitOffset)
+              nregBridge2(jit.a, cast[pointer](jitGetDynSlow),
+                cached.regA(lpc) + emitOffset,
+                cached.arg2[lpc].int + emitOffset,
+                kindOf(lpc, cached.regA(lpc)).kindToTypeId or
+                (kindOf(lpc, cached.arg2[lpc].int).kindToTypeId shl 8))
+              storeSlot(jit.a, lins.licmFrom + emitOffset)
+            else:
+              discard
         nregLabel(jit.a, labelFor[pc])
         if pc in lapSites:
           nregRingLapMark(jit.a, cast[pointer](jitRingMarkLap), lapSites[pc])
@@ -1582,7 +1643,13 @@ defineEmitRanges:
             storeSlot(jit.a, cached.regDst(pc) + emitOffset)
         of opcRLoadG:
           let hgNameL = chunk.strings[cached.arg2[pc].int.uint16]
-          if frag != nil and hgNameL in hoistedG:
+          if irmE.instrs.len > 0 and
+             irmE.instrs[pcIter - pcLo].licmFrom >= 0:
+            flushCache()
+            loadSlot(jit.a,
+              irmE.instrs[pcIter - pcLo].licmFrom + emitOffset)
+            storeSlot(jit.a, cached.regDst(pc) + emitOffset)
+          elif frag != nil and hgNameL in hoistedG:
             # Hoisted global: the scratch slot carries the loop
             # value (entry pack / exit writeback in the closure).
             # Keyed by name: inlined leaf bodies resolve gids in
@@ -1806,6 +1873,12 @@ defineEmitRanges:
           storeSlot(jit.a, cached.regDst(pc) + emitOffset)
         of opcRGetJ:
           if irmE.instrs.len > 0 and
+             irmE.instrs[pcIter - pcLo].licmFrom >= 0:
+            flushCache()
+            loadSlot(jit.a,
+              irmE.instrs[pcIter - pcLo].licmFrom + emitOffset)
+            storeSlot(jit.a, cached.regDst(pc) + emitOffset)
+          elif irmE.instrs.len > 0 and
              irmE.instrs[pcIter - pcLo].fwdFromSlot >= 0:
             flushCache()
             loadSlot(jit.a,
@@ -1835,6 +1908,12 @@ defineEmitRanges:
             (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 16))
         of opcRGetF:
           if irmE.instrs.len > 0 and
+             irmE.instrs[pcIter - pcLo].licmFrom >= 0:
+            flushCache()
+            loadSlot(jit.a,
+              irmE.instrs[pcIter - pcLo].licmFrom + emitOffset)
+            storeSlot(jit.a, cached.regDst(pc) + emitOffset)
+          elif irmE.instrs.len > 0 and
              irmE.instrs[pcIter - pcLo].sinkField >= 0:
             flushCache()
             loadSlot(jit.a,
@@ -1901,37 +1980,44 @@ defineEmitRanges:
                 cached.regA(pc) + emitOffset,
                 cached.arg2[pc].int + emitOffset, pc)
         of opcRGetDyn:
-          # Receiver may hold raw float bits (a previous GetDyn
-          # float-element lane): convert it in place so the slow
-          # bridge can never misdecode it under tyAny, instead
-          # of bailing the whole compile (direct-lane singleton
-          # receivers keep the bail via convertRisky's guard).
-          convertRisky(pc, cached.regA(pc), true)
-          when defined(amd64):
-            # nregGetDyn resolves unknown-kind float keys inline
-            # and boxes the key slot on failure (see nregSetDyn).
-            discard
+          if irmE.instrs.len > 0 and
+             irmE.instrs[pcIter - pcLo].licmFrom >= 0:
+            flushCache()
+            loadSlot(jit.a,
+              irmE.instrs[pcIter - pcLo].licmFrom + emitOffset)
+            storeSlot(jit.a, cached.regDst(pc) + emitOffset)
           else:
-            guardFloat(pc, cached.arg2[pc].int)
-          flushCache()
-          let (dItemsC, dLenC) = if emitOffset == 0 and
-              pc in fragDirect:
-            (fragDirect[pc].items, fragDirect[pc].len)
-          else:
-            (-1, -1)
-          let dLblC = if emitOffset == 0 and pc in fragDeopt:
-            fragDeopt[pc]
-          else:
-            -1
-          nregGetDyn(jit.a, cast[pointer](jitGetDynSlow),
-                  kindOf(pc, cached.regA(pc)).kindToTypeId or
-                  (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8),
-                  cached.regDst(pc) + emitOffset,
-                  cached.regA(pc) + emitOffset,
-                  cached.arg2[pc].int + emitOffset, pc,
-                  cast[pointer](jitBoxByteStr),
-                  cast[pointer](jitBoxSlot), not boxedFloats,
-                  dItemsC, dLenC, dLblC)
+            # Receiver may hold raw float bits (a previous GetDyn
+            # float-element lane): convert it in place so the slow
+            # bridge can never misdecode it under tyAny, instead
+            # of bailing the whole compile (direct-lane singleton
+            # receivers keep the bail via convertRisky's guard).
+            convertRisky(pc, cached.regA(pc), true)
+            when defined(amd64):
+              # nregGetDyn resolves unknown-kind float keys inline
+              # and boxes the key slot on failure (see nregSetDyn).
+              discard
+            else:
+              guardFloat(pc, cached.arg2[pc].int)
+            flushCache()
+            let (dItemsC, dLenC) = if emitOffset == 0 and
+                pc in fragDirect:
+              (fragDirect[pc].items, fragDirect[pc].len)
+            else:
+              (-1, -1)
+            let dLblC = if emitOffset == 0 and pc in fragDeopt:
+              fragDeopt[pc]
+            else:
+              -1
+            nregGetDyn(jit.a, cast[pointer](jitGetDynSlow),
+                    kindOf(pc, cached.regA(pc)).kindToTypeId or
+                    (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8),
+                    cached.regDst(pc) + emitOffset,
+                    cached.regA(pc) + emitOffset,
+                    cached.arg2[pc].int + emitOffset, pc,
+                    cast[pointer](jitBoxByteStr),
+                    cast[pointer](jitBoxSlot), not boxedFloats,
+                    dItemsC, dLenC, dLblC)
         of opcRSetDyn:
           convertRisky(pc, cached.regA(pc), true)
           when defined(amd64):
@@ -3270,6 +3356,8 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
       else:
         let sinkUsed = sinkObjects(irmPlan, cached, allocFrameSize)
         allocFrameSize += sinkUsed
+        allocFrameSize += licmHoist(irmPlan, cached, chunk, allocFrameSize,
+          inStates, encInStates)
         when defined(features.vancode.jitLog):
           stderr.writeLine "[ir] sink ", theProc.name, " used=", sinkUsed
     emitRange(vm, jit, theProc, isMain, cached, chunk, ownerScript,
@@ -4048,6 +4136,8 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
         when defined(features.vancode.jitLog):
           stderr.writeLine "[ir] fragment sink top=", frag.topPc,
             " used=", usedF, " fields=", fieldsF.len
+        allocFrameSize += licmHoist(irmPlanF, cached, chunk, allocFrameSize,
+          inStates, encInStates)
     var fragHoles: seq[int] = @[]
     var fragSkip = -1
     emitRangeTrace(vm, jit, nil, false, cached, chunk, script,

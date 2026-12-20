@@ -41,7 +41,7 @@
 ## kind is unknown stay on guarded lanes; entry-guard resampling
 ## engages only for concrete-kind live-in slots.
 
-import std/[tables, sets, sequtils]
+import std/[tables, sets, sequtils, algorithm]
 import ../[chunk, value, vm]
 import ./jit_values
 
@@ -75,6 +75,10 @@ type
     sunkInit*: bool    ## sinkObjects: ConstrObj replaced by field-slot copies
     sinkFields*: seq[int] ## scratch slots per field position (ConstrObj only)
     sinkField*: int    ## sinkObjects: scratch slot for GetF/SetF, -1 none
+    licmFrom*: int     ## licmHoist: scratch slot holding the hoisted load, -1 none
+    keyPc*: int        ## licmHoist: pc of key def to materialize (LoadS/LoadG)
+    keySlot*: int      ## licmHoist: key slot materialized preheader
+    recvPc*: int       ## licmHoist: pc of LoadG receiver def inside loop, -1 none
     arg2*: int64         ## raw operand fields, copied for lowering parity
     arg3*: int64
 
@@ -85,6 +89,7 @@ type
     frameSize*: int
     loPc*: int
     hiPc*: int
+    licmAt*: Table[int, seq[int]] ## loop top pc -> hoisted instr indices
 
 proc fragUsesDefs*(oc: Opcode, cached: CachedOps, pc: int):
     tuple[uses: seq[int], defs: seq[int]] =
@@ -291,7 +296,7 @@ proc recordIr*(cached: CachedOps, loPc, hiPc, frameSize: int): IrModule =
     let (uses, defs) = fragUsesDefs(oc, cached, pc)
     var ins = IrInstr(pc: pc, op: oc, effect: irEffectOf(oc),
       arg2: cached.arg2[pc], arg3: cached.arg3[pc], succs: succsTab[i],
-      fwdFromSlot: -1, sinkField: -1)
+      fwdFromSlot: -1, sinkField: -1, licmFrom: -1, recvPc: -1)
     for u in uses:
       ins.srcSlots.add(u)
       if u < 0 or u >= frameSize:
@@ -674,6 +679,208 @@ proc sinkFragmentObjects*(m: var IrModule, scratchBase: int,
        ins.srcVals[0] >= 0 and canonOf(ins.srcVals[0]) == cv and
        ins.arg2.int in scratchOf:
       ins.sinkField = scratchOf[ins.arg2.int]
+
+proc licmHoist*(m: var IrModule, cached: CachedOps, chunk: Chunk,
+    scratchBase: int, kindIn: seq[seq[int]],
+    encIn: seq[seq[EncodedMask]]): int =
+  ## Loop-invariant load hoisting (v1, conservative).
+  ##
+  ## Candidates: GetF/GetI loads and GetDyn "length" loads inside a
+  ## JumpBack loop whose receiver (and key, except a LoadS const
+  ## key) is defined outside the loop. Disqualifiers: any ieCall
+  ## in the loop; any ieUnknown instruction reading the receiver;
+  ## any container write in the loop on another receiver (aliasing
+  ## unproven) or on the same receiver (except other-field SetF
+  ## for a GetF candidate); raw-float receiver/key encodings
+  ## without a concrete float kind (bridge misdecode class).
+  ## Hoisted loads execute once at the loop preheader (driver
+  ## emits bridge calls there); inner loads become slot copies.
+  ## GetJ is excluded (json results are rooted tags that stale).
+  ## Returns scratch slots consumed.
+  var canon = initTable[int, int]()
+  proc canonOf(v: int): int =
+    var x = v
+    while x in canon:
+      x = canon[x]
+    x
+  for ins in m.instrs:
+    if ins.op == opcRMove and ins.srcVals.len >= 1 and
+       ins.defVals.len == 1 and ins.defVals[0] >= 0 and
+       ins.srcVals[0] >= 0:
+      canon[ins.defVals[0]] = canonOf(ins.srcVals[0])
+  var definer = initTable[int, int]()
+  for i, ins in m.instrs:
+    for v in ins.defVals:
+      if v >= 0:
+        definer[v] = i
+  proc licmDefPc(m: IrModule, definer: Table[int, int], v: int): int =
+    ## -1 entry, -2 merge/unknown, else defining pc.
+    if v < 0:
+      -2
+    elif v in definer:
+      m.instrs[definer[v]].pc
+    elif m.values[v].defPc < 0:
+      -1
+    else:
+      -2
+  proc kindAt(pc, slot: int): int =
+    if pc < kindIn.len and slot >= 0 and slot < kindIn[pc].len:
+      kindIn[pc][slot]
+    else:
+      -1
+  proc maskAt(pc, slot: int): EncodedMask =
+    if pc < encIn.len and slot >= 0 and slot < encIn[pc].len:
+      encIn[pc][slot]
+    else:
+      {}
+  proc rawFloatOk(pc, slot: int): bool =
+    efRawFloat notin maskAt(pc, slot) or kindAt(pc, slot) == skFloat.ord
+  var loops: seq[tuple[top, back: int]] = @[]
+  for ins in m.instrs:
+    if ins.op == opcRJumpBack and ins.succs.len > 0:
+      let t = ins.succs[0]
+      if t >= m.loPc and t < ins.pc:
+        loops.add((t, ins.pc))
+  loops.sort(proc (a, b: tuple[top, back: int]): int =
+    cmp(a.back - a.top, b.back - b.top))
+  var handled = initHashSet[int]()
+  result = 0
+  for (top, back) in loops:
+    # Entry edges: only fallthrough from top-1 (or range entry).
+    var entryOk = top == m.loPc
+    for ins in m.instrs:
+      if top in ins.succs and ins.pc < top and ins.pc != top - 1:
+        entryOk = false
+    if not entryOk and top > m.loPc:
+      var hasFall = false
+      for ins in m.instrs:
+        if ins.pc == top - 1 and top in ins.succs:
+          hasFall = true
+      entryOk = hasFall
+    if not entryOk:
+      continue
+    var hasCall = false
+    for ins in m.instrs:
+      if ins.pc >= top and ins.pc <= back and ins.effect == ieCall:
+        hasCall = true
+        break
+    if hasCall:
+      continue
+    for idx, ins in m.instrs:
+      if ins.pc < top or ins.pc > back or idx in handled:
+        continue
+      if ins.sinkField >= 0:
+        continue
+      var isLen = false
+      var keyDefIdx = -1
+      if ins.op == opcRGetDyn:
+        if ins.srcVals.len < 2:
+          continue
+        let kv = canonOf(ins.srcVals[1])
+        if kv notin definer:
+          continue
+        keyDefIdx = definer[kv]
+        let kd = m.instrs[keyDefIdx]
+        if kd.op != opcRLoadS:
+          continue
+        if chunk.strings[kd.arg2.uint16] != "length":
+          continue
+        isLen = true
+      elif ins.op notin {opcRGetF, opcRGetI, opcRLoadG}:
+        continue
+      var recvLoadPc = -1
+      var recvGid: int64 = -1
+      var keyLoadPc = -1
+      var keyGid: int64 = -1
+      var recvVal = -1
+      if ins.op == opcRLoadG:
+        recvGid = ins.arg2
+      else:
+        if ins.srcVals.len == 0 or ins.srcVals[0] < 0:
+          continue
+        recvVal = canonOf(ins.srcVals[0])
+        let rdp = licmDefPc(m, definer, recvVal)
+        if rdp == -2:
+          continue
+        if rdp >= top:
+          if recvVal notin definer or
+             m.instrs[definer[recvVal]].op != opcRLoadG:
+            continue
+          recvLoadPc = rdp
+          recvGid = m.instrs[definer[recvVal]].arg2
+        if ins.op == opcRGetI:
+          if ins.srcVals.len < 2:
+            continue
+          let kv2 = canonOf(ins.srcVals[1])
+          let kdp = licmDefPc(m, definer, kv2)
+          if kdp == -2:
+            continue
+          if kdp >= top:
+            if kv2 notin definer or
+               m.instrs[definer[kv2]].op != opcRLoadG:
+              continue
+            keyLoadPc = kdp
+            keyGid = m.instrs[definer[kv2]].arg2
+      if ins.op != opcRLoadG:
+        # Bridge-packed hoisted results are tagged/raw by bridge
+        # packing, not lane packing: only guarded (unknown/ref)
+        # consumers may receive them.
+        if ins.defSlots.len != 1:
+          continue
+        let dk = kindAt(ins.pc, ins.defSlots[0])
+        if dk != skUnknown.ord and dk != skRef.ord:
+          continue
+      if ins.op != opcRLoadG and not rawFloatOk(ins.pc, ins.srcSlots[0]):
+        continue
+      if ins.op == opcRGetI and not rawFloatOk(ins.pc, ins.srcSlots[1]):
+        continue
+      var bad = false
+      for oins in m.instrs:
+        if oins.pc < top or oins.pc > back:
+          continue
+        if oins.op == opcRStoreG:
+          if recvGid >= 0 and oins.arg2 == recvGid:
+            bad = true
+            break
+          if keyGid >= 0 and oins.arg2 == keyGid:
+            bad = true
+            break
+        if oins.op in {opcRSetF, opcRSetI, opcRSetJ, opcRSetDyn}:
+          let wRecv = if oins.srcVals.len > 0 and oins.srcVals[0] >= 0:
+            canonOf(oins.srcVals[0]) else: -1
+          if wRecv != recvVal:
+            bad = true
+            break
+          if ins.op == opcRGetF and oins.op == opcRSetF and
+             oins.arg2 == ins.arg2:
+            bad = true
+            break
+          if ins.op != opcRGetF or oins.op != opcRSetF:
+            bad = true
+            break
+        if oins.effect == ieUnknown:
+          for sv in oins.srcVals:
+            if sv >= 0 and canonOf(sv) == recvVal:
+              bad = true
+              break
+        if bad:
+          break
+      if bad:
+        continue
+      let scratch = scratchBase + result
+      inc result
+      m.instrs[idx].licmFrom = scratch
+      m.instrs[idx].recvPc = recvLoadPc
+      if ins.op == opcRGetI and keyLoadPc >= 0:
+        m.instrs[idx].keyPc = keyLoadPc
+        m.instrs[idx].keySlot = ins.srcSlots[1]
+      if isLen:
+        m.instrs[idx].keyPc = m.instrs[keyDefIdx].pc
+        m.instrs[idx].keySlot = m.instrs[keyDefIdx].defSlots[0]
+      if top notin m.licmAt:
+        m.licmAt[top] = @[]
+      m.licmAt[top].add(idx)
+      handled.incl(idx)
 
 proc verifyIr*(m: IrModule): seq[string] =
   ## Structural verification of a recorded module. Returns human

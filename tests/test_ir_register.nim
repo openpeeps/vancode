@@ -326,3 +326,45 @@ else:
           check ins.sinkField >= cached.frameSize
       check sawInit
       check verifyIr(m).len == 0
+
+    test "licmHoist hoists an invariant field load":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+      let obj = newTree(nkObjectStorage,
+        newTree(nkColon, newIdent("x"), newIntLit(7)))
+      let prog: seq[Node] = @[
+        mkVar("o", "", obj),
+        mkVar("s", "int", newIntLit(0)),
+        mkVar("i", "int", newIntLit(0)),
+        newTree(nkWhile,
+          newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(100)),
+          newTree(nkBlock,
+            newTree(nkInfix, newIdent("="), newIdent("s"),
+              newTree(nkInfix, newIdent("+"), newIdent("s"),
+                newTree(nkDot, newIdent("o"), newIdent("x")))),
+            newTree(nkInfix, newIdent("="), newIdent("i"),
+              newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))),
+        capCall("cap", newIdent("s"))]
+      let (_, mainChunk) = e.genAll(prog)
+      let machine = newVirtualMachine(VMPreferences(
+        enableHotCodeDetection: true, hotProcThreshold: 2))
+      let cached = machine.getCachedOps(mainChunk)
+      var m = recordIr(cached, 0, cached.opcodes.len, cached.frameSize)
+      var kindRows = newSeq[seq[int]](cached.opcodes.len)
+      for i in 0 ..< kindRows.len:
+        kindRows[i] = newSeq[int](cached.frameSize)
+      for ins in m.instrs:
+        if ins.op == opcRGetF:
+          kindRows[ins.pc][ins.defSlots[0]] = skUnknown.ord
+      let used = licmHoist(m, cached, mainChunk, cached.frameSize,
+        kindRows, @[])
+      check used >= 1
+      var sawHoist = false
+      for ins in m.instrs:
+        if ins.op == opcRGetF and ins.licmFrom >= cached.frameSize:
+          sawHoist = true
+      check sawHoist
+      check m.licmAt.len >= 1
+      check verifyIr(m).len == 0
