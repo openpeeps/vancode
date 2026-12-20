@@ -360,7 +360,7 @@ proc inlineEligible(vm: Vm, tp: Proc, theProc: Proc):
     if cc.opcodes[pc] in {opcRReturnVal, opcRReturnVoid}:
       firstRet = pc
       break
-  if firstRet < 0 or firstRet > 24: return (false, nil, 0)
+  if firstRet < 0 or firstRet > 32: return (false, nil, 0)
   for pc in 0 ..< firstRet:
     if cc.opcodes[pc] notin inlineLeafRegOps:
       if cc.opcodes[pc] == opcRCallD:
@@ -714,6 +714,12 @@ defineEmitRanges:
     proc labelOf(t: int): int =
       labelFor.getOrDefault(t, -1)
     var cachedSlot = -1
+    # LoadG/StoreG forwarding cache: gid -> slot currently holding
+    # the global's value encoding. Cleared at labels and calls,
+    # invalidated when the holding slot is overwritten; a hit
+    # turns a LoadG bridge round-trip into a plain slot move.
+    var gFwd = initTable[int, int]()
+    var prevPc = -1
     # Slots that may hold raw float bits (float-lane/dynop-arith
     # producers): bridges bake operand kinds and reinterpret raw
     # slots by kind (`tyAny` raws read as ints), so an unknown-kind
@@ -774,8 +780,19 @@ defineEmitRanges:
           popReg(r)
       template loadTos(r: int) =
         ntosLoadLocal(jit.a, r + emitOffset)
+      if prevPc >= 0:
+        let poc = cached.opcodes[prevPc]
+        if poc == opcRCallD:
+          gFwd.clear
+        elif poc notin {opcRLoadG, opcRStoreG}:
+          let pd = cached.regDst(prevPc)
+          var stale: seq[int] = @[]
+          for k, v in gFwd.pairs:
+            if v == pd: stale.add(k)
+          for k in stale: gFwd.del(k)
       if emitOffset == 0 and pc in labelFor:
         flushCache()
+        gFwd.clear
         ndefLabel(jit.a, labelFor[pc])
         if pc in lapSites:
           nringLapMark(jit.a, cast[pointer](jitRingMarkLap), lapSites[pc])
@@ -839,12 +856,35 @@ defineEmitRanges:
             flushCache()
             ntosLoadLocal(jit.a, hoistedG[cached.arg2[pc].int])
             setCached(cached.regDst(pc))
+            var staleH: seq[int] = @[]
+            for k, v in gFwd.pairs:
+              if v == cached.regDst(pc): staleH.add(k)
+            for k in staleH: gFwd.del(k)
           else:
-            flushCache()
-            npushG(jit.a,
-              jitImmortalStr(chunk.strings[cached.arg2[pc].uint16]),
-              cast[pointer](jitBridgePushG))
-            refillCache(cached.regDst(pc))
+            let gidL = cached.arg2[pc].int
+            let dstL = cached.regDst(pc)
+            if gidL in gFwd:
+              # Forwarded: the holding slot's encoding already
+              # resolves to the global's current value.
+              let fwdSlot = gFwd[gidL]
+              if fwdSlot != dstL:
+                if cachedSlot == fwdSlot:
+                  setCached(dstL)
+                else:
+                  flushCache()
+                  loadTos(fwdSlot)
+                  setCached(dstL)
+            else:
+              flushCache()
+              npushG(jit.a,
+                jitImmortalStr(chunk.strings[gidL.uint16]),
+                cast[pointer](jitBridgePushG))
+              refillCache(dstL)
+            var staleL: seq[int] = @[]
+            for k, v in gFwd.pairs:
+              if v == dstL: staleL.add(k)
+            for k in staleL: gFwd.del(k)
+            gFwd[gidL] = dstL
         of opcRMove:
           let dstM = cached.regDst(pc)
           let srcM = cached.regA(pc)
@@ -871,6 +911,13 @@ defineEmitRanges:
               jitImmortalStr(chunk.strings[cached.arg2[pc].uint16]),
               cast[pointer](jitBridgePopG),
               kindOf(pc, cached.regDst(pc)).kindToTypeId)
+            let gidS = cached.arg2[pc].int
+            let dstS = cached.regDst(pc)
+            var staleS: seq[int] = @[]
+            for k, v in gFwd.pairs:
+              if v == dstS: staleS.add(k)
+            for k in staleS: gFwd.del(k)
+            gFwd[gidS] = dstS
         of opcRInc:
           flushCache()
           requireKinds(pc, cached.regDst(pc), {skInt})
@@ -1559,6 +1606,7 @@ defineEmitRanges:
           # via jitAllow extend this case and emit above;
           # anything else bails to the interpreter.
           bail()
+      prevPc = pc
     if cachedSlot >= 0:
       ntosStoreLocal(jit.a, cachedSlot + emitOffset)
 
