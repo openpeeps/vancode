@@ -3482,9 +3482,7 @@ proc nregCallFlat*(a: var Assembler, fn: pointer, procArg: int64,
         arch x64
         add rsp, bytes
   else:
-    let bytes16 = nArgs * 16
-    let b0 = int(cast[uint64](bytes16) and 0xFFFF'u64)
-    let b1 = int((cast[uint64](bytes16) shr 16) and 0xFFFF'u64)
+    let allocBytes = ((nArgs * 8 + 15) div 16) * 16
     let t0 = int(cast[uint64](typesAddr) and 0xFFFF'u64)
     let t1 = int((cast[uint64](typesAddr) shr 16) and 0xFFFF'u64)
     let t2 = int((cast[uint64](typesAddr) shr 32) and 0xFFFF'u64)
@@ -3498,14 +3496,13 @@ proc nregCallFlat*(a: var Assembler, fn: pointer, procArg: int64,
     let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
     let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
     if nArgs > 0:
-      dynasm a:
-        arch aarch64
-        movz x16, b0
-        movk x16, b1, lsl, 16
-        sub sp, sp, x16
+      for _ in 0 ..< allocBytes div 16:
+        dynasm a:
+          arch aarch64
+          str xzr, [sp, -16], pre
       for i, s in slots:
         let dSlot = s * 8
-        let dOff = i * 16
+        let dOff = i * 8
         dynasm a:
           arch aarch64
           ldr x9, [x19, dSlot]
@@ -3530,8 +3527,133 @@ proc nregCallFlat*(a: var Assembler, fn: pointer, procArg: int64,
       blr x16
       mov x9, x0
     if nArgs > 0:
+      for _ in 0 ..< allocBytes div 16:
+        dynasm a:
+          arch aarch64
+          ldr xzr, [sp], 16
+
+proc nregCallSelfFlat*(a: var Assembler, convFn: pointer,
+    slots: seq[int], wants, haves: seq[int32], frameSlots: int): int =
+  ## Direct self-call with the outgoing frame built directly from
+  ## frame slots: reserves the callee frame on the native stack,
+  ## converts each argument in flight (jitConvertSlot when the
+  ## declared want differs from the baked have), stores args
+  ## packed at the frame base, calls the patched self hole, and
+  ## releases the area. Result stays in rax/x9. Returns the hole
+  ## offset for `ncallSelfPatch`.
+  let nArgs = slots.len
+  let slotsTotal = max(frameSlots, nArgs)
+  let convAddr = cast[int64](convFn)
+  when defined(amd64):
+    let bytes = slotsTotal * 8
+    dynasm a:
+      arch x64
+      sub rsp, bytes
+    for i, s in slots:
+      let dSlot = s * 8
+      let dOff = i * 8
+      if i < wants.len and wants[i] != haves[i]:
+        when defined(windows):
+          dynasm a:
+            arch x64
+            mov rcx, [rbx + dSlot]
+            mov edx, wants[i]
+            mov r8d, haves[i]
+            push rbx
+            mov rbx, rsp
+            `and` rsp, -16
+            sub rsp, 32
+            movabs rax, convAddr
+            call rax
+            mov rsp, rbx
+            pop rbx
+            mov [rsp + dOff], rax
+        else:
+          dynasm a:
+            arch x64
+            mov rdi, [rbx + dSlot]
+            mov esi, wants[i]
+            mov edx, haves[i]
+            push rbx
+            mov rbx, rsp
+            `and` rsp, -16
+            movabs rax, convAddr
+            call rax
+            mov rsp, rbx
+            pop rbx
+            mov [rsp + dOff], rax
+      else:
+        dynasm a:
+          arch x64
+          mov rax, [rbx + dSlot]
+          mov [rsp + dOff], rax
+    when defined(windows):
+      dynasm a:
+        arch x64
+        mov rcx, rsp
+        mov edx, nArgs
+        movabs rax, 0
+        call rax
+    else:
+      dynasm a:
+        arch x64
+        mov rdi, rsp
+        mov esi, nArgs
+        movabs rax, 0
+        call rax
+    result = int(a.offset()) - 10
+    assert a.staging[result - 2] == 0x48'u8
+    assert a.staging[result - 1] == 0xB8'u8
+    dynasm a:
+      arch x64
+      add rsp, bytes
+  else:
+    let allocBytes = ((slotsTotal * 8 + 15) div 16) * 16
+    for _ in 0 ..< allocBytes div 16:
       dynasm a:
         arch aarch64
-        movz x16, b0
-        movk x16, b1, lsl, 16
-        add sp, sp, x16
+        str xzr, [sp, -16], pre
+    for i, s in slots:
+      let dSlot = s * 8
+      let dOff = i * 8
+      if i < wants.len and wants[i] != haves[i]:
+        let c0 = int(cast[uint64](convAddr) and 0xFFFF'u64)
+        let c1 = int((cast[uint64](convAddr) shr 16) and 0xFFFF'u64)
+        let c2 = int((cast[uint64](convAddr) shr 32) and 0xFFFF'u64)
+        let c3 = int((cast[uint64](convAddr) shr 48) and 0xFFFF'u64)
+        dynasm a:
+          arch aarch64
+          ldr x0, [x19, dSlot]
+          mov x1, wants[i]
+          mov x2, haves[i]
+          movz x16, c0
+          movk x16, c1, lsl, 16
+          movk x16, c2, lsl, 32
+          movk x16, c3, lsl, 48
+          blr x16
+          str x0, [sp, dOff]
+      else:
+        dynasm a:
+          arch aarch64
+          ldr x9, [x19, dSlot]
+          str x9, [sp, dOff]
+    dynasm a:
+      arch aarch64
+      mov x0, sp
+      mov x1, nArgs
+      movz x16, 0
+      movk x16, 0, lsl, 16
+      movk x16, 0, lsl, 32
+      movk x16, 0, lsl, 48
+      blr x16
+      mov x9, x0
+    result = int(a.offset()) - 20
+    assert a.staging[result + 2] == 0x80'u8
+    assert a.staging[result + 3] == 0xD2'u8
+    for k in 1 ..< 4:
+      assert a.staging[result + k * 4 + 2] == (0x80 or (k shl 5)).uint8
+      assert a.staging[result + k * 4 + 3] == (0xF2'u8)
+    for _ in 0 ..< allocBytes div 16:
+      dynasm a:
+        arch aarch64
+        ldr xzr, [sp], 16

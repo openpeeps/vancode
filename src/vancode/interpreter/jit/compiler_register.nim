@@ -1816,37 +1816,28 @@ defineEmitRanges:
             # full frame, and the call goes straight to this buffer
             # (address patched after finish). Tail-shaped self calls
             # stay on the bridge below.
-            for i in 0 ..< argc:
-              pushReg(argBase + i)
             nringCheckpoint(jit.a, cast[pointer](jitRingCheckpoint))
             let selfPkinds = getProcParamKinds(theProc)
+            var selfSlots = newSeq[int](argc)
+            var selfWants = newSeq[int32](argc)
+            var selfHaves = newSeq[int32](argc)
             for ai in 0 ..< argc:
               let want =
                 if ai < selfPkinds.len: selfPkinds[ai] else: tyAny.int32
               let have = argKinds[ai]
               if want != have:
                 guardFloat(pc, argBase + ai)
-                when jitArm64:
-                  nconvertArgAt(jit.a, (argc - 1 - ai) * 16,
-                    cast[pointer](jitConvertSlot), want, have)
-                else:
-                  nconvertArgAt(jit.a, (argc - 1 - ai) * 8,
-                    cast[pointer](jitConvertSlot), want, have)
-            if argc > 0:
-              emitCallArgsNim(jit.a, argc, frameSize)
-            selfHoles.add(ncallSelfHole(jit.a, argc))
+              selfSlots[ai] = argBase + ai + emitOffset
+              selfWants[ai] = want
+              selfHaves[ai] = have
+            selfHoles.add(nregCallSelfFlat(jit.a,
+              cast[pointer](jitConvertSlot), selfSlots, selfWants,
+              selfHaves, frameSize))
             nringCommit(jit.a, cast[pointer](jitRingCommit))
             if tp.hasResult:
-              ncallFinish(jit.a,
-                if argc > 0: jitCallFrameDropBytes(frameSize, argc)
-                else: 0)
-              refillCache(cached.regDst(pc))
+              nregStore(jit.a, cached.regDst(pc) + emitOffset)
               if boxedFloats and resultKindOf(tp) == skFloat:
                 boxDstFloat(cached.regDst(pc))
-            else:
-              ncallFinishVoid(jit.a,
-                if argc > 0: jitCallFrameDropBytes(frameSize, argc)
-                else: 0)
           else:
             let intr = if tp.kind == pkForeign and tp.hasResult:
               regIntrinsicFor(tp.name) else: (nil, skUnknown)
