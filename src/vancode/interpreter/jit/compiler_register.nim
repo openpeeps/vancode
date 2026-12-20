@@ -1458,40 +1458,8 @@ defineEmitRanges:
             defIdxByVal[vvE] = iiE
     template flushCache() =
       discard
-    template loopBottom() =
-      if emitOffset == 0 and pc in intConversions:
-        # Back-edge int-canonical conversion: runs right after the
-        # defining Move, before any consumer reads the slot.
-        for (slotC, maskC) in intConversions[pc]:
-          flushCache()
-          if slotC.int in gFwd:
-            gFwd.del(slotC.int)
-          nregCallSlotImm(jit.a, cast[pointer](jitSlotFloatToInt),
-            slotC.int, maskC)
-      if emitOffset == 0 and pinOf.len > 0:
-        # Universal dual-write coherence: reload a pinned slot's
-        # register from memory after any defining pc. Covers
-        # lane-internal stores and in-place conversions above;
-        # memory stays authoritative for every non-pin reader.
-        let dP = cached.regDst(pc)
-        var defP = false
-        case oc
-        of opcRStoreG, opcRSetF, opcRSetI, opcRSetJ, opcRJump,
-           opcRJumpBack, opcRJumpIfTrue, opcRJumpIfFalse,
-           opcRReturnVal, opcRReturnVoid, opcRHalt, opcRNoop,
-           opcRTryBegin, opcRTryEnd, opcRThrow:
-          discard
-        of opcRCallD:
-          defP = callTps[pc] != nil and callTps[pc].hasResult
-        else:
-          defP = dP >= 0 and dP < frameSize
-        if defP and dP in pinOf:
-          nregPinLoadSlot(jit.a, dP, pinOf[dP])
-      prevPc = pc
-      inc pcIter
-    var pcIter = pcLo
-    while pcIter < pcHi:
-      let pc = if irmE.instrs.len > 0: irmE.instrs[pcIter - pcLo].pc else: pcIter
+    template emitBody() =
+      pc = if irmE.instrs.len > 0: irmE.instrs[pcIter - pcLo].pc else: pcIter
       let oc = cached.opcodes[pc]
       template boxDstFloat(r: int) =
         ## Box one slot's raw float bits to the tagged convention in
@@ -1505,11 +1473,69 @@ defineEmitRanges:
       if irmE.instrs.len > 0:
         let insE = irmE.instrs[pcIter - pcLo]
         if insE.dead:
-          loopBottom()
+          if emitOffset == 0 and pc in intConversions:
+            # Back-edge int-canonical conversion: runs right after the
+            # defining Move, before any consumer reads the slot.
+            for (slotC, maskC) in intConversions[pc]:
+              flushCache()
+              if slotC.int in gFwd:
+                gFwd.del(slotC.int)
+              nregCallSlotImm(jit.a, cast[pointer](jitSlotFloatToInt),
+                slotC.int, maskC)
+          if emitOffset == 0 and pinOf.len > 0:
+            # Universal dual-write coherence: reload a pinned slot's
+            # register from memory after any defining pc. Covers
+            # lane-internal stores and in-place conversions above;
+            # memory stays authoritative for every non-pin reader.
+            let dP = cached.regDst(pc)
+            var defP = false
+            case oc
+            of opcRStoreG, opcRSetF, opcRSetI, opcRSetJ, opcRJump,
+               opcRJumpBack, opcRJumpIfTrue, opcRJumpIfFalse,
+               opcRReturnVal, opcRReturnVoid, opcRHalt, opcRNoop,
+               opcRTryBegin, opcRTryEnd, opcRThrow:
+              discard
+            of opcRCallD:
+              defP = callTps[pc] != nil and callTps[pc].hasResult
+            else:
+              defP = dP >= 0 and dP < frameSize
+            if defP and dP in pinOf:
+              nregPinLoadSlot(jit.a, dP, pinOf[dP])
+          prevPc = pc
+          inc pcIter
           continue
         if insE.hasFold and pc notin labelFor:
           nregConst(jit.a, insE.defSlots[0] + emitOffset, insE.foldVal)
-          loopBottom()
+          if emitOffset == 0 and pc in intConversions:
+            # Back-edge int-canonical conversion: runs right after the
+            # defining Move, before any consumer reads the slot.
+            for (slotC, maskC) in intConversions[pc]:
+              flushCache()
+              if slotC.int in gFwd:
+                gFwd.del(slotC.int)
+              nregCallSlotImm(jit.a, cast[pointer](jitSlotFloatToInt),
+                slotC.int, maskC)
+          if emitOffset == 0 and pinOf.len > 0:
+            # Universal dual-write coherence: reload a pinned slot's
+            # register from memory after any defining pc. Covers
+            # lane-internal stores and in-place conversions above;
+            # memory stays authoritative for every non-pin reader.
+            let dP = cached.regDst(pc)
+            var defP = false
+            case oc
+            of opcRStoreG, opcRSetF, opcRSetI, opcRSetJ, opcRJump,
+               opcRJumpBack, opcRJumpIfTrue, opcRJumpIfFalse,
+               opcRReturnVal, opcRReturnVoid, opcRHalt, opcRNoop,
+               opcRTryBegin, opcRTryEnd, opcRThrow:
+              discard
+            of opcRCallD:
+              defP = callTps[pc] != nil and callTps[pc].hasResult
+            else:
+              defP = dP >= 0 and dP < frameSize
+            if defP and dP in pinOf:
+              nregPinLoadSlot(jit.a, dP, pinOf[dP])
+          prevPc = pc
+          inc pcIter
           continue
       if prevPc >= 0:
         let poc = cached.opcodes[prevPc]
@@ -1593,7 +1619,8 @@ defineEmitRanges:
               storeSlot(jit.a, lins.licmFrom + emitOffset)
             else:
               discard
-        nregLabel(jit.a, labelFor[pc])
+        if rep == 0 or pc != pcLo:
+          nregLabel(jit.a, labelFor[pc])
         if pc in lapSites:
           nregRingLapMark(jit.a, cast[pointer](jitRingMarkLap), lapSites[pc])
       extendableCase "jitEmit":
@@ -2379,7 +2406,8 @@ defineEmitRanges:
               nregRingLapCompactIndexed(jit.a,
                 cast[pointer](jitRingCompactLapIndexed),
                 lapBackEdges[pc], jitImmortalTypes(lapIdx2), lapIdx2.len)
-          nregJumpBack(jit.a, lbl2)
+          if rep >= unrollF - 1:
+            nregJumpBack(jit.a, lbl2)
         of opcRJumpIfFalse, opcRJumpIfTrue:
           let tgtC = cached.jumpTargets[pc]
           let lbl3 = exitLblFor.getOrDefault(tgtC, labelOf(tgtC))
@@ -2792,7 +2820,64 @@ defineEmitRanges:
           # via jitAllow extend this case and emit above;
           # anything else bails to the interpreter.
           bail("no lowering pc=" & $pc & " op=" & $oc)
-      loopBottom()
+      if emitOffset == 0 and pc in intConversions:
+        # Back-edge int-canonical conversion: runs right after the
+        # defining Move, before any consumer reads the slot.
+        for (slotC, maskC) in intConversions[pc]:
+          flushCache()
+          if slotC.int in gFwd:
+            gFwd.del(slotC.int)
+          nregCallSlotImm(jit.a, cast[pointer](jitSlotFloatToInt),
+            slotC.int, maskC)
+      if emitOffset == 0 and pinOf.len > 0:
+        # Universal dual-write coherence: reload a pinned slot's
+        # register from memory after any defining pc. Covers
+        # lane-internal stores and in-place conversions above;
+        # memory stays authoritative for every non-pin reader.
+        let dP = cached.regDst(pc)
+        var defP = false
+        case oc
+        of opcRStoreG, opcRSetF, opcRSetI, opcRSetJ, opcRJump,
+           opcRJumpBack, opcRJumpIfTrue, opcRJumpIfFalse,
+           opcRReturnVal, opcRReturnVoid, opcRHalt, opcRNoop,
+           opcRTryBegin, opcRTryEnd, opcRThrow:
+          discard
+        of opcRCallD:
+          defP = callTps[pc] != nil and callTps[pc].hasResult
+        else:
+          defP = dP >= 0 and dP < frameSize
+        if defP and dP in pinOf:
+          nregPinLoadSlot(jit.a, dP, pinOf[dP])
+      prevPc = pc
+      inc pcIter
+    let unrollF = block:
+      if irmE.instrs.len == 0 or pcHi - pcLo > 512 or pcHi <= pcLo or
+         frag != nil or
+         cached.opcodes[pcHi - 1] != opcRJumpBack or
+         cached.jumpTargets[pcHi - 1] != pcLo:
+        1
+      else:
+        var internalLbl = false
+        for lp in (pcLo + 1) ..< pcHi:
+          if lp in labelFor:
+            internalLbl = true
+            break
+        if internalLbl: 1 else: 2
+    when defined(features.vancode.jitLog):
+      if unrollF > 1:
+        stderr.writeLine "[ir] unroll factor=", unrollF,
+          " range=", pcLo, "..", pcHi
+    var rep = 0
+    var pc = pcLo
+    var pcIter = pcLo
+    while true:
+      emitBody()
+      if pcIter >= pcHi:
+        if unrollF > 1 and rep < unrollF - 1:
+          inc rep
+          pcIter = pcLo
+        else:
+          break
 
 proc regFibShape*(vm: Vm, theProc: Proc, cached: CachedOps): bool =
   ## Register-backend fib detector (mirror of the stack frontend's
