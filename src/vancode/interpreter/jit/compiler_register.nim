@@ -1444,7 +1444,9 @@ defineEmitRanges:
         labelPcs.add(k)
       discard markDeadPure(irmE, liveOutL, labelPcs)
       discard foldConsts(irmE)
-      discard forwardLoads(irmE, labelPcs)
+      let fwdHits = forwardLoads(irmE, labelPcs, encInStates)
+      when defined(features.vancode.jitLog):
+        stderr.writeLine "[ir] replay fwdHits=", fwdHits
     template flushCache() =
       discard
     template loopBottom() =

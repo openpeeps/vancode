@@ -12,6 +12,7 @@ import ../src/vancode/interpreter/stdlib/utils
 import ../src/vancode/interpreter/jit/jit
 import ../src/vancode/interpreter/jit/compiler
 import ../src/vancode/interpreter/jit/ir_register
+import ../src/vancode/interpreter/jit/jit_values
 
 when not defined(features.vancode.registerVm):
   suite "ir register":
@@ -226,6 +227,64 @@ else:
       var sawFwd = false
       for ins in m.instrs:
         if ins.op == opcRGetF and ins.fwdFromSlot >= 0:
+          sawFwd = true
+      check sawFwd
+      check verifyIr(m).len == 0
+
+    test "forwardLoads seeds set-to-load only with raw encodings":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+      let obj = newTree(nkObjectStorage,
+        newTree(nkColon, newIdent("x"), newIntLit(0)))
+      let body = newTree(nkBlock,
+        mkVar("o", "", obj),
+        newTree(nkInfix, newIdent("="),
+          newTree(nkDot, newIdent("o"), newIdent("x")), newIntLit(41)),
+        newTree(nkReturn, newTree(nkDot, newIdent("o"), newIdent("x"))))
+      let prog: seq[Node] = @[
+        mkProcNode("setget", "int", mkFormal("int", []), body),
+        capCall("cap", newTree(nkCall, newIdent("setget")))]
+      discard e.genAll(prog)
+      let machine = newVirtualMachine(VMPreferences(
+        enableHotCodeDetection: true, hotProcThreshold: 2))
+      var procChunk: Chunk = nil
+      for p in e.script.procs:
+        if p.name == "setget":
+          procChunk = p.chunk
+      check procChunk != nil
+      let cached = machine.getCachedOps(procChunk)
+      var labels: seq[int] = @[]
+      for t in cached.jumpTargets:
+        if t >= 0 and t notin labels:
+          labels.add(t)
+      proc getFwd(ins: IrInstr): bool = ins.fwdFromSlot >= 0
+      # Without encoding proofs: no set-to-load forwarding.
+      var m0 = recordIr(cached, 0, cached.opcodes.len, cached.frameSize)
+      discard forwardLoads(m0, labels)
+      var anyFwd0 = false
+      for ins in m0.instrs:
+        if ins.op == opcRGetF and ins.getFwd:
+          anyFwd0 = true
+      check not anyFwd0
+      # With the stored value proven raw-int at the SetF pc: the
+      # following GetF replicates from the stored slot.
+      var m = recordIr(cached, 0, cached.opcodes.len, cached.frameSize)
+      var encRows = newSeq[seq[EncodedMask]](cached.opcodes.len)
+      for i in 0 ..< encRows.len:
+        encRows[i] = newSeq[EncodedMask](cached.frameSize)
+      for ins in m.instrs:
+        if ins.op == opcRSetF:
+          # SetF operand order: srcSlots = [receiver, value].
+          encRows[ins.pc][ins.srcSlots[1]] = {efRawInt}
+        if ins.op == opcRGetF:
+          encRows[ins.pc][ins.defSlots[0]] = {efRawInt, efTaggedInt}
+      let hits = forwardLoads(m, labels, encRows)
+      check hits >= 1
+      var sawFwd = false
+      for ins in m.instrs:
+        if ins.op == opcRGetF and ins.getFwd:
           sawFwd = true
       check sawFwd
       check verifyIr(m).len == 0

@@ -43,6 +43,7 @@
 
 import std/[tables, sets, sequtils]
 import ../[chunk, value, vm]
+import ./jit_values
 
 type
   IrEffect* = enum
@@ -378,18 +379,23 @@ proc foldConsts*(m: var IrModule): int =
     else:
       discard
 
-proc forwardLoads*(m: var IrModule, labelPcs: seq[int]): int =
+proc forwardLoads*(m: var IrModule, labelPcs: seq[int],
+    encIn: seq[seq[EncodedMask]] = @[]): int =
   ## Conservative available-loads forwarding for GetF/GetI/GetJ.
   ##
   ## Entries key (receiver value id, key) -> holder value id, valid
   ## only within a straight-line segment: cleared at label pcs, on
   ## any ieCall/ieWrite/ieUnknown instruction (aliasing through
   ## other slots or callees is unproven, so writes clear everything).
-  ## Only load-to-load replication forwards: a stored slot's bits
-  ## are not necessarily the encoding a later load returns (json
-  ## loads construct json Values from raw stored values), so writes
-  ## never seed entries. A hit also requires the holder value to
-  ## still be current in its home slot.
+  ## Only load-to-load replication forwards by default: a stored
+  ## slot's bits are not necessarily the encoding a later load
+  ## returns (json loads construct json Values from raw stored
+  ## values). SetF/SetI may seed an entry carrying the stored
+  ## value's encoded mask; a hit then requires that mask to be a
+  ## subset of the load result's encoded mask at the load pc
+  ## (checked against the caller's encIn table). SetJ never seeds.
+  ## A hit also requires the holder value to still be current in
+  ## its home slot.
   ## GetF/SetF keys are constant string-table indices (negative
   ## namespace); GetI/SetI/GetJ/SetJ keys are index/key value ids.
   ## DynOp/container-dynamic accesses never participate.
@@ -397,31 +403,74 @@ proc forwardLoads*(m: var IrModule, labelPcs: seq[int]): int =
   var labels = initHashSet[int]()
   for p in labelPcs:
     labels.incl(p)
-  var entries = initTable[tuple[recv, key: int], int]()
+  var entries = initTable[tuple[recv, key: int],
+    tuple[holder: int, mask: EncodedMask]]()
+  proc maskAt(pc, slot: int): EncodedMask =
+    if pc < encIn.len and slot >= 0 and slot < encIn[pc].len:
+      encIn[pc][slot]
+    else:
+      {}
+  proc maskSubset(a, b: EncodedMask): bool =
+    for f in a:
+      if f notin b:
+        return false
+    true
   var slotCur = newSeqWith(m.frameSize, -1)
+  var canon = initTable[int, int]()
+  proc canonOf(v: int): int =
+    var x = v
+    while x in canon:
+      x = canon[x]
+    x
   result = 0
   for ins in m.instrs.mitems:
     if ins.pc in labels:
       entries.clear()
+    if ins.op == opcRMove and ins.srcVals.len >= 1 and
+       ins.defVals.len == 1 and ins.defVals[0] >= 0 and
+       ins.srcVals[0] >= 0:
+      canon[ins.defVals[0]] = canonOf(ins.srcVals[0])
     case ins.op
     of opcRGetF, opcRGetI, opcRGetJ:
-      let recvVal = ins.srcVals[0]
+      let recvVal = canonOf(ins.srcVals[0])
       let keyVal = if ins.op == opcRGetF: -1 - ins.arg2.int
-        else: ins.srcVals[1]
+        else: canonOf(ins.srcVals[1])
       let keyOk = recvVal >= 0 and
         (ins.op == opcRGetF or keyVal >= 0)
       var hit = -1
       if keyOk and (recvVal, keyVal) in entries:
-        let hv = entries[(recvVal, keyVal)]
+        let (hv, hmask) = entries[(recvVal, keyVal)]
         let hs = m.values[hv].slot
-        if hs >= 0 and hs < slotCur.len and slotCur[hs] == hv:
+        if hs >= 0 and hs < slotCur.len and slotCur[hs] == hv and
+           (encIn.len == 0 or ins.defSlots.len == 0 or
+            maskSubset(hmask, maskAt(ins.pc, ins.defSlots[0]))):
           hit = hs
       if hit >= 0:
         ins.fwdFromSlot = hit
         inc result
       elif keyOk and ins.defVals.len == 1 and ins.defVals[0] >= 0:
-        entries[(recvVal, keyVal)] = ins.defVals[0]
-    of opcRSetF, opcRSetI, opcRSetJ:
+        entries[(recvVal, keyVal)] = (ins.defVals[0],
+          maskAt(ins.pc, ins.defSlots[0]))
+    of opcRSetF, opcRSetI:
+      entries.clear()
+      var recvVal, keyVal, valVal, valSlot: int
+      if ins.op == opcRSetF:
+        # fragUsesDefs order: regDst is the receiver, regA the value.
+        valSlot = ins.srcSlots[1]
+        valVal = ins.srcVals[1]
+        recvVal = canonOf(ins.srcVals[0])
+        keyVal = -1 - ins.arg2.int
+      else:
+        recvVal = canonOf(ins.srcVals[0])
+        keyVal = canonOf(ins.srcVals[1])
+        valSlot = ins.srcSlots[2]
+        valVal = ins.srcVals[2]
+      if recvVal >= 0 and valVal >= 0 and
+         (ins.op == opcRSetF or keyVal >= 0):
+        let vm1 = maskAt(ins.pc, valSlot)
+        if vm1.len > 0:
+          entries[(recvVal, keyVal)] = (valVal, vm1)
+    of opcRSetJ:
       entries.clear()
     else:
       if ins.effect in {ieCall, ieWrite, ieUnknown}:
