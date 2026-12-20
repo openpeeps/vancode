@@ -1324,9 +1324,9 @@ defineEmitRanges:
       if not boxedFloats and kindOf(pc, slot) == skFloat and
           efRawInt in encOf(pc, slot):
         when defined(features.vancode.jitLog):
-          if theProc != nil and theProc.name == "rand":
-            stderr.writeLine "[jit-register] normfloat pc=", pc,
-              " slot=", slot
+          stderr.writeLine "[jit-register] normfloat pc=", pc,
+            " slot=", slot, " proc=",
+            (if theProc != nil: theProc.name else: "<fragment>")
         var mbN = 0'i32
         for f in encOf(pc, slot):
           mbN = mbN or (1'i32 shl f.ord)
@@ -2227,10 +2227,10 @@ defineEmitRanges:
               (encAD - {efRawInt, efRawBool}).len == 0 and
               (encBD - {efRawInt, efRawBool}).len == 0
             when defined(features.vancode.jitLog):
-              if theProc != nil and (theProc.name == "ack" or theProc.name == "rand"):
-                stderr.writeLine "[jit-register] acklane pc=", pc,
-                  " intDir=", intDirD, " ka=", ka, " kb=", kb,
-                  " directD=", directD
+              stderr.writeLine "[jit-register] dynlane pc=", pc,
+                " lane=int intDir=", intDirD, " ka=", ka, " kb=", kb,
+                " directD=", directD, " proc=",
+                (if theProc != nil: theProc.name else: "<fragment>")
             if intDirD:
               flushCache()
               nregDynIntBin(jit.a, cast[pointer](jitDynOpSlow),
@@ -2261,9 +2261,9 @@ defineEmitRanges:
               dopLt.int32, dopGt.int32, dopMod.int32, dopLe.int32,
               dopGe.int32}:
             when defined(features.vancode.jitLog):
-              if theProc != nil and (theProc.name == "ack" or theProc.name == "rand"):
-                stderr.writeLine "[jit-register] acklane pc=", pc,
-                  " FLOATLANE ka=", ka, " kb=", kb, " directD=", directD
+              stderr.writeLine "[jit-register] dynlane pc=", pc,
+                " lane=float ka=", ka, " kb=", kb, " directD=", directD,
+                " proc=", (if theProc != nil: theProc.name else: "<fragment>")
             # Float lane: slot-direct forms from the encoded masks.
             let laneOp = case DynOpId(dynOpId)
               of dopSub: 0'i32
@@ -2639,13 +2639,13 @@ defineEmitRanges:
                   (encOf(pc, argBase + ai) -
                     {efRawInt, efRawFloat, efTaggedFloat}).len == 0))
               when defined(features.vancode.jitLog):
-                if theProc != nil and (theProc.name == "ack" or theProc.name == "rand"):
-                  stderr.writeLine "[jit-register] ackself pc=", pc,
-                    " ai=", ai, " want=", want, " have=", have,
-                    " argKind=", kindOf(pc, argBase + ai),
-                    " enc=", encOf(pc, argBase + ai),
-                    " probe=", selfProbe[ai],
-                    " wantBaked=", selfWants[ai]
+                stderr.writeLine "[jit-register] selfarg pc=", pc,
+                  " ai=", ai, " want=", want, " have=", have,
+                  " argKind=", kindOf(pc, argBase + ai),
+                  " enc=", encOf(pc, argBase + ai),
+                  " probe=", selfProbe[ai],
+                  " wantBaked=", selfWants[ai],
+                  " proc=", (if theProc != nil: theProc.name else: "<fragment>")
             selfHoles.add(nregCallSelfFlat(jit.a,
               selfConvFn, selfSlots, selfWants,
               selfHaves, frameSize, selfProbe, $pc))
