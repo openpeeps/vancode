@@ -68,6 +68,8 @@ type
     succs*: seq[int]     ## successor original pcs (fallthrough + targets)
     effect*: IrEffect
     dead*: bool        ## marked by passes (e.g. DCE): lowering skips the body
+    hasFold*: bool     ## foldConsts proved a constant result
+    foldVal*: int64    ## constant result when hasFold
     arg2*: int64         ## raw operand fields, copied for lowering parity
     arg3*: int64
 
@@ -325,6 +327,54 @@ proc markDeadPure*(m: var IrModule, liveOut: seq[seq[bool]],
        not liveOut[ins.pc][d]:
       ins.dead = true
       inc result
+
+proc foldConsts*(m: var IrModule): int =
+  ## Constant-folds pure int ops whose operand values are known
+  ## constants (LoadI immediates propagated through Moves and
+  ## AddI/SubI/MultI/NegI/Inc/Dec). Entry and merge values are
+  ## never const. Marks hasFold/foldVal; operand edges unchanged.
+  ## Overflow wraps, matching the typed lanes. Returns fold count.
+  var constOf = initTable[int, int64]()
+  result = 0
+  for ins in m.instrs.mitems:
+    case ins.op
+    of opcRLoadI:
+      if ins.defVals.len == 1 and ins.defVals[0] >= 0:
+        constOf[ins.defVals[0]] = ins.arg2
+    of opcRMove:
+      if ins.srcVals.len == 1 and ins.srcVals[0] in constOf and
+         ins.defVals.len == 1 and ins.defVals[0] >= 0:
+        constOf[ins.defVals[0]] = constOf[ins.srcVals[0]]
+    of opcRAddI, opcRSubI, opcRMultI:
+      if ins.srcVals.len == 2 and ins.defVals.len == 1 and
+         ins.defVals[0] >= 0 and ins.srcVals[0] in constOf and
+         ins.srcVals[1] in constOf:
+        let a = constOf[ins.srcVals[0]]
+        let b = constOf[ins.srcVals[1]]
+        ins.foldVal = (case ins.op
+          of opcRAddI: a + b
+          of opcRSubI: a - b
+          else: a * b)
+        ins.hasFold = true
+        constOf[ins.defVals[0]] = ins.foldVal
+        inc result
+    of opcRNegI:
+      if ins.srcVals.len == 1 and ins.defVals.len == 1 and
+         ins.defVals[0] >= 0 and ins.srcVals[0] in constOf:
+        ins.foldVal = -constOf[ins.srcVals[0]]
+        ins.hasFold = true
+        constOf[ins.defVals[0]] = ins.foldVal
+        inc result
+    of opcRInc, opcRDec:
+      if ins.srcVals.len == 1 and ins.defVals.len == 1 and
+         ins.defVals[0] >= 0 and ins.srcVals[0] in constOf:
+        ins.foldVal = constOf[ins.srcVals[0]] +
+          (if ins.op == opcRInc: 1'i64 else: -1'i64)
+        ins.hasFold = true
+        constOf[ins.defVals[0]] = ins.foldVal
+        inc result
+    else:
+      discard
 
 proc verifyIr*(m: IrModule): seq[string] =
   ## Structural verification of a recorded module. Returns human

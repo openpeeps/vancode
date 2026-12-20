@@ -1443,6 +1443,7 @@ defineEmitRanges:
       for k in labelFor.keys:
         labelPcs.add(k)
       discard markDeadPure(irmE, liveOutL, labelPcs)
+      discard foldConsts(irmE)
     template flushCache() =
       discard
     template loopBottom() =
@@ -1489,9 +1490,15 @@ defineEmitRanges:
             r + emitOffset, tyFloat.int32)
           if emitOffset == 0 and r in pinOf:
             nregPinLoadSlot(jit.a, r, pinOf[r])
-      if irmE.instrs.len > 0 and irmE.instrs[pcIter - pcLo].dead:
-        loopBottom()
-        continue
+      if irmE.instrs.len > 0:
+        let insE = irmE.instrs[pcIter - pcLo]
+        if insE.dead:
+          loopBottom()
+          continue
+        if insE.hasFold and pc notin labelFor:
+          nregConst(jit.a, insE.defSlots[0] + emitOffset, insE.foldVal)
+          loopBottom()
+          continue
       if prevPc >= 0:
         let poc = cached.opcodes[prevPc]
         if poc == opcRCallD:

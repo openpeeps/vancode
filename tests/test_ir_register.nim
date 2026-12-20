@@ -173,3 +173,20 @@ else:
       check m.instrs[1].dead
       check not m.instrs[0].dead
       check not m.instrs[2].dead
+
+    test "foldConsts folds int const chains":
+      let machine = newVirtualMachine(VMPreferences(
+        enableHotCodeDetection: true, hotProcThreshold: 2))
+      var ch = newChunk("irfold")
+      ch.emit(opcRLoadI); ch.emit(0'u16); ch.emit(40'i64)
+      ch.emit(opcRLoadI); ch.emit(1'u16); ch.emit(2'i64)
+      ch.emit(opcRAddI); ch.emit(2'u16); ch.emit(0'u16); ch.emit(1'u16)
+      ch.emit(opcRInc); ch.emit(2'u16)
+      ch.emit(opcRReturnVal); ch.emit(2'u16)
+      let cached = machine.getCachedOps(ch)
+      var m = recordIr(cached, 0, cached.opcodes.len, cached.frameSize)
+      let folded = foldConsts(m)
+      check folded == 2
+      check m.instrs[2].hasFold and m.instrs[2].foldVal == 42
+      check m.instrs[3].hasFold and m.instrs[3].foldVal == 43
+      check not m.instrs[0].hasFold
