@@ -1351,24 +1351,24 @@ defineEmitRanges:
           guardFloat(pc, cached.regA(pc))
           guardFloat(pc, cached.arg2[pc].int)
           flushCache()
-          pushReg(cached.regA(pc))
-          pushReg(cached.arg2[pc].int)
-          ngetI(jit.a, jitGetItemSlow,
+          nregGetI(jit.a, cast[pointer](jitGetItemSlow),
                 kindOf(pc, cached.regA(pc)).kindToTypeId or
-                (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8), pc)
-          refillCache(cached.regDst(pc))
+                (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8),
+                cached.regDst(pc) + emitOffset,
+                cached.regA(pc) + emitOffset,
+                cached.arg2[pc].int + emitOffset, pc)
         of opcRSetI:
           guardFloat(pc, cached.regDst(pc))
           guardFloat(pc, cached.regA(pc))
           guardFloat(pc, cached.arg2[pc].int)
           flushCache()
-          pushReg(cached.regDst(pc))
-          pushReg(cached.regA(pc))
-          pushReg(cached.arg2[pc].int)
-          nsetI(jit.a, jitSetItemSlow,
+          nregSetI(jit.a, cast[pointer](jitSetItemSlow),
                 kindOf(pc, cached.regDst(pc)).kindToTypeId or
                 (kindOf(pc, cached.regA(pc)).kindToTypeId shl 8) or
-                (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 16), pc)
+                (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 16),
+                cached.regDst(pc) + emitOffset,
+                cached.regA(pc) + emitOffset,
+                cached.arg2[pc].int + emitOffset, pc)
         of opcRGetDyn:
           guardFloat(pc, cached.regA(pc))
           guardFloat(pc, cached.arg2[pc].int)
