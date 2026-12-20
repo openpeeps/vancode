@@ -549,6 +549,132 @@ proc sinkObjects*(m: var IrModule, cached: CachedOps,
          other.srcVals[0] >= 0 and canonOf(other.srcVals[0]) == cv:
         other.sinkField = slots[other.arg2.int]
 
+type SunkField* = tuple[recvSlot, pos, scratch, decodeKind: int]
+  ## One sunk fragment field. decodeKind is the SlotKind ord of the
+  ## last stored value, or -1 when the field is never written
+  ## (read-only: materialize-in only, no writeback).
+
+proc sinkFragmentObjects*(m: var IrModule, scratchBase: int,
+    kindIn: seq[seq[int]], encIn: seq[seq[EncodedMask]],
+    liveInTop: seq[bool]): tuple[used: int, fields: seq[SunkField]] =
+  ## Fragment allocation sinking for pre-existing objects.
+  ##
+  ## Candidates are range-entry values (live-in slots) used in the
+  ## range only as GetF/SetF receivers (through Move canonical
+  ## values). Exactly one canonical receiver value may exist among
+  ## all field accesses, so no alias can mutate the object behind
+  ## the scratch slots. Per field, eligibility requires: every
+  ## GetF destination analyzes unknown/ref (guarded consumers, so
+  ## tagged scratch bits are safe), and the last SetF either stores
+  ## a concrete-kind value (decodable at exit) or a tagged-only
+  ## encoded mask. Fields failing eligibility stay on real lanes.
+  ## Scratch slots hold tagged encodings (entry packs via
+  ## jitRootValue in the closure); materialization is closure-side.
+  var canon = initTable[int, int]()
+  proc canonOf(v: int): int =
+    var x = v
+    while x in canon:
+      x = canon[x]
+    x
+  for ins in m.instrs:
+    if ins.op == opcRMove and ins.srcVals.len >= 1 and
+       ins.defVals.len == 1 and ins.defVals[0] >= 0 and
+       ins.srcVals[0] >= 0:
+      canon[ins.defVals[0]] = canonOf(ins.srcVals[0])
+  result.used = 0
+  result.fields = @[]
+  # The single canonical receiver among all field accesses.
+  var recvCanons = initHashSet[int]()
+  for ins in m.instrs:
+    if ins.op in {opcRGetF, opcRSetF} and ins.srcVals.len > 0 and
+       ins.srcVals[0] >= 0:
+      recvCanons.incl(canonOf(ins.srcVals[0]))
+  if recvCanons.len != 1:
+    return
+  let cv = recvCanons.toSeq[0]
+  # Locate the entry slot carrying cv.
+  var entrySlot = -1
+  for s in 0 ..< m.frameSize:
+    if s < liveInTop.len and liveInTop[s] and m.entryVals[s] >= 0 and
+       canonOf(m.entryVals[s]) == cv:
+      entrySlot = s
+      break
+  if entrySlot < 0:
+    return
+  proc kindAt(pc, slot: int): int =
+    if pc < kindIn.len and slot >= 0 and slot < kindIn[pc].len:
+      kindIn[pc][slot]
+    else:
+      -1
+  proc maskAt(pc, slot: int): EncodedMask =
+    if pc < encIn.len and slot >= 0 and slot < encIn[pc].len:
+      encIn[pc][slot]
+    else:
+      {}
+  # Escape check over the whole range.
+  for ins in m.instrs:
+    for j, sv in ins.srcVals:
+      if sv < 0 or canonOf(sv) != cv:
+        continue
+      let allowed = ins.op == opcRMove or
+        (ins.op == opcRGetF and j == 0) or
+        (ins.op == opcRSetF and j == 0)
+      if not allowed:
+        return
+    for j, d in ins.defSlots:
+      if d == entrySlot and ins.defVals[j] >= 0 and
+         canonOf(ins.defVals[j]) != cv:
+        return
+  # Per-field eligibility and scratch assignment.
+  var posOrder: seq[int] = @[]
+  var eligible = initTable[int, bool]()
+  var decodeKindOf = initTable[int, int]()
+  for ins in m.instrs:
+    if ins.op notin {opcRGetF, opcRSetF} or ins.srcVals.len == 0 or
+       ins.srcVals[0] < 0 or canonOf(ins.srcVals[0]) != cv:
+      continue
+    let pos = ins.arg2.int
+    if pos < 0:
+      continue
+    if pos notin eligible:
+      eligible[pos] = true
+      decodeKindOf[pos] = -1
+      posOrder.add(pos)
+    if ins.op == opcRGetF:
+      if ins.defSlots.len == 1:
+        let k = kindAt(ins.pc, ins.defSlots[0])
+        if k != skUnknown.ord and k != skRef.ord:
+          eligible[pos] = false
+      else:
+        eligible[pos] = false
+    else:
+      # SetF: srcSlots = [receiver, value]; record last decode kind.
+      if ins.srcSlots.len >= 2:
+        let valSlot = ins.srcSlots[1]
+        decodeKindOf[pos] = kindAt(ins.pc, valSlot)
+        let mk = maskAt(ins.pc, valSlot)
+        let taggedOnly = efRawInt notin mk and efRawBool notin mk and
+          efRawFloat notin mk
+        let dk = decodeKindOf[pos]
+        if dk != skInt.ord and dk != skFloat.ord and dk != skBool.ord and
+           not taggedOnly:
+          eligible[pos] = false
+  var scratchOf = initTable[int, int]()
+  for pos in posOrder:
+    if not eligible[pos]:
+      continue
+    let scratch = scratchBase + result.used
+    inc result.used
+    scratchOf[pos] = scratch
+    result.fields.add((entrySlot, pos, scratch, decodeKindOf[pos]))
+  if result.fields.len == 0:
+    return
+  for ins in m.instrs.mitems:
+    if ins.op in {opcRGetF, opcRSetF} and ins.srcVals.len > 0 and
+       ins.srcVals[0] >= 0 and canonOf(ins.srcVals[0]) == cv and
+       ins.arg2.int in scratchOf:
+      ins.sinkField = scratchOf[ins.arg2.int]
+
 proc verifyIr*(m: IrModule): seq[string] =
   ## Structural verification of a recorded module. Returns human
   ## readable errors (empty = valid). Checks: contiguous pc coverage,

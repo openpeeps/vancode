@@ -752,6 +752,43 @@ else:
           sawNative = true
       check sawNative
 
+    test "fragment sinks fields of a pre-existing object":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+      let obj = newTree(nkObjectStorage,
+        newTree(nkColon, newIdent("x"), newIntLit(0)),
+        newTree(nkColon, newIdent("y"), newIntLit(0)))
+      let incX = newTree(nkInfix, newIdent("="),
+        newTree(nkDot, newIdent("o"), newIdent("x")),
+        newTree(nkInfix, newIdent("+"),
+          newTree(nkDot, newIdent("o"), newIdent("x")), newIntLit(1)))
+      let addY = newTree(nkInfix, newIdent("="),
+        newTree(nkDot, newIdent("o"), newIdent("y")),
+        newTree(nkInfix, newIdent("+"),
+          newTree(nkDot, newIdent("o"), newIdent("y")),
+          newTree(nkDot, newIdent("o"), newIdent("x"))))
+      let prog: seq[Node] = @[
+        mkVar("o", "", obj),
+        mkVar("i", "int", newIntLit(0)),
+        newTree(nkWhile,
+          newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(1000)),
+          newTree(nkBlock, incX, addY,
+            newTree(nkInfix, newIdent("="), newIdent("i"),
+              newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))),
+        capCall("cap", newTree(nkDot, newIdent("o"), newIdent("x"))),
+        capCall("cap", newTree(nkDot, newIdent("o"), newIdent("y")))]
+      let (_, machine) = e.runJitLoop(prog)
+      # Post-loop reads go through the real object: materialize-out
+      # must have written the sunk fields back.
+      check caps == @[1000'i64, 500500'i64]
+      var sawNative = false
+      for frag in cast[RegisterVm](machine).loopFragments.values:
+        if frag.fn != nil and not frag.failed:
+          sawNative = true
+      check sawNative
+
     test "tiny leaf callee inlines into compiled caller":
       let e = newEnv()
       var caps: seq[int64] = @[]

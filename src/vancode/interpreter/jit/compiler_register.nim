@@ -4008,6 +4008,7 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
   let (fragLapSites, fragLapBacks) = computeLapSites(vm, cached,
     frag.topPc, frag.backPc, inStates, callTps, nil, chunk, hoistedG)
   var jit = initRegJit()
+  var sinkFieldsF: seq[SunkField] = @[]
   try:
     var labelFor = initTable[int, int]()
     labelFor[frag.topPc] = 0
@@ -4034,6 +4035,19 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
     nregPrologue(jit.a, fragPinOf.len)
     for (sP, rP) in fragPinOf.pairs:
       nregPinLoadSlot(jit.a, sP, rP)
+    var irmPlanF = IrModule()
+    if frag.backPc - frag.topPc + 1 <= 2048 and allocFrameSize <= 512:
+      irmPlanF = recordIr(cached, frag.topPc, frag.backPc + 1, allocFrameSize)
+      if verifyIr(irmPlanF).len > 0:
+        irmPlanF = IrModule()
+      else:
+        let (usedF, fieldsF) = sinkFragmentObjects(irmPlanF, allocFrameSize,
+          inStates, encInStates, liveIn[frag.topPc])
+        allocFrameSize += usedF
+        sinkFieldsF = fieldsF
+        when defined(features.vancode.jitLog):
+          stderr.writeLine "[ir] fragment sink top=", frag.topPc,
+            " used=", usedF, " fields=", fieldsF.len
     var fragHoles: seq[int] = @[]
     var fragSkip = -1
     emitRangeTrace(vm, jit, nil, false, cached, chunk, script,
@@ -4042,7 +4056,7 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
       frag.topPc, frag.backPc + 1, fragSeeds, fragLapSites, fragLapBacks,
       boxedFloats, fragBox, hoistedG, encInStates,
       fragDirect = fragDirect, fragDeopt = deoptLblFor,
-      pinOf = fragPinOf)
+      pinOf = fragPinOf, irmIn = irmPlanF)
     # Side-exit stubs: each exit edge jumps to its stub with any
     # condition consumed; report that exit pc and return.
     for ep in frag.exitPcs:
@@ -4095,6 +4109,7 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
   let hoistedSlotsF = hoistedSlots
   let fragSpecSlotsF = fragSpecSlots
   let fragSpecGlobalsF = fragSpecGlobals
+  let sinkFieldsF2 = sinkFieldsF
   let vmPtrF = cast[pointer](vm)
   let frameSizeF = frameSize
   let allocFrameSizeF = allocFrameSize
@@ -4177,6 +4192,19 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
         return initValue(-2'i64)
       flat[itemsS] = cast[int64](addr arrObj.fields[0])
       flat[lenS] = arrObj.fields.len.int64
+    # Sunk-object entry materialization: pack fields as tagged
+    # roots into scratch slots (guarded consumers only, per the
+    # sink eligibility checks). Any shape mismatch guard-fails
+    # the lap to the interpreter, object untouched.
+    for (recvS, posS, scratchS, decK) in sinkFieldsF2:
+      discard decK
+      let rvS = args[recvS]
+      if rvS == nil or rvS.typeId != tyArrayObject:
+        return initValue(-2'i64)
+      let objS = rvS.objectVal
+      if objS == nil or objS.isForeign or posS >= objS.fields.len:
+        return initValue(-2'i64)
+      flat[scratchS] = jitRootValue(objS.fields[posS].toValue)
     type JitFn = proc (flatArgs: ptr int64, argc: int): int64 {.cdecl.}
     let r = cast[JitFn](codePtr)(addr flat[0], frameSizeF.cint)
     if r <= -jitDeoptBase:
@@ -4215,6 +4243,37 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
               initValue(cast[float64](slotH))
             elif hoistedKindsF[h] == tyNil.int32: Value(typeId: tyNil)
             else: initValue(slotH)
+      for (recvS, posS, scratchS, decK) in sinkFieldsF2:
+        if decK == -1:
+          continue
+        let rvS = args[recvS]
+        if rvS == nil or rvS.typeId != tyArrayObject:
+          continue
+        let objS = rvS.objectVal
+        if objS == nil or posS >= objS.fields.len:
+          continue
+        let bitsS = flat[scratchS]
+        let (uvS, uokS) = jitTryUnroot(bitsS)
+        if uokS:
+          objS.fields[posS] = uvS.toStorage
+        elif decK == skInt.ord:
+          objS.fields[posS] = initValue(bitsS).toStorage
+        elif decK == skFloat.ord:
+          objS.fields[posS] =
+            initValue(cast[float64](bitsS)).toStorage
+        elif decK == skBool.ord:
+          objS.fields[posS] =
+            Value(typeId: tyBool, boolVal: bitsS != 0).toStorage
+        else:
+          let ftS = objS.fields[posS].typeId
+          if ftS == tyFloat:
+            objS.fields[posS] =
+              initValue(cast[float64](bitsS)).toStorage
+          elif ftS == tyBool:
+            objS.fields[posS] =
+              Value(typeId: tyBool, boolVal: bitsS != 0).toStorage
+          else:
+            objS.fields[posS] = initValue(bitsS).toStorage
       return initValue(r)
     if r.int notin exitPcsF:
       return initValue(-2'i64)
@@ -4247,6 +4306,37 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
           initValue(cast[float64](slotH))
         elif hoistedKindsF[h] == tyNil.int32: Value(typeId: tyNil)
         else: initValue(slotH)
+    for (recvS, posS, scratchS, decK) in sinkFieldsF2:
+      if decK == -1:
+        continue
+      let rvS = args[recvS]
+      if rvS == nil or rvS.typeId != tyArrayObject:
+        continue
+      let objS = rvS.objectVal
+      if objS == nil or posS >= objS.fields.len:
+        continue
+      let bitsS = flat[scratchS]
+      let (uvS, uokS) = jitTryUnroot(bitsS)
+      if uokS:
+        objS.fields[posS] = uvS.toStorage
+      elif decK == skInt.ord:
+        objS.fields[posS] = initValue(bitsS).toStorage
+      elif decK == skFloat.ord:
+        objS.fields[posS] =
+          initValue(cast[float64](bitsS)).toStorage
+      elif decK == skBool.ord:
+        objS.fields[posS] =
+          Value(typeId: tyBool, boolVal: bitsS != 0).toStorage
+      else:
+        let ftS = objS.fields[posS].typeId
+        if ftS == tyFloat:
+          objS.fields[posS] =
+            initValue(cast[float64](bitsS)).toStorage
+        elif ftS == tyBool:
+          objS.fields[posS] =
+            Value(typeId: tyBool, boolVal: bitsS != 0).toStorage
+        else:
+          objS.fields[posS] = initValue(bitsS).toStorage
     initValue(r)
 
 proc compileFragmentRegister*(vm: Vm, script: Script, chunk: Chunk,
