@@ -593,9 +593,7 @@ proc lapSlotIndices(cached: CachedOps, inStates: seq[seq[int]],
     callTps: seq[Proc], loPc, hiPc, frameSize: int,
     hoistedG: Table[int, int] = initTable[int, int]()): seq[int32] =
   ## Frame slots the indexed lap compaction must collect for the
-  ## loop [loPc, hiPc]: slots that may hold tagged roots (ref or
-  ## unknown kind anywhere in the range, or a ref/unknown dst
-  ## produced inside it) AND whose value can be observed outside
+  ## loop [loPc, hiPc]: slots whose value can be observed outside
   ## the lap's own straight-line flow: live at the loop boundary
   ## (liveIn at the header or at any exit successor), or read
   ## anywhere in the range. Dead temps packed into the window may
@@ -603,30 +601,14 @@ proc lapSlotIndices(cached: CachedOps, inStates: seq[seq[int]],
   ## waste, and their entries die with the segment harmlessly
   ## because nothing reads the slot again. Hoisted-global slots
   ## sit above the kind-analysis frame and are always collected.
-  ## (Inlined-leaf CallD dsts count as ref here: without the
-  ## inline-kind refinement this over-approximates, which is the
-  ## safe direction.)
-  var risky = newSeq[bool](frameSize)
-  for slot in hoistedG.values:
-    if slot >= 0 and slot < frameSize:
-      risky[slot] = true
+  ## Kinds play no part: a slot proven `skInt` by the kind
+  ## analysis can still hold a tagged float at runtime (dynop
+  ## slow paths root tagged results), so liveness alone decides.
   var readInLoop = newSeq[bool](frameSize)
   for pc in loPc .. hiPc:
     if pc < 0 or pc >= cached.opcodes.len: continue
     for u in fragUsesDefs(cached.opcodes[pc], cached, pc).uses:
       if u >= 0 and u < frameSize: readInLoop[u] = true
-    if pc < inStates.len and inStates[pc].len > 0:
-      for slot in 0 ..< min(frameSize, inStates[pc].len):
-        if kindAt(inStates[pc], slot) in {skRef, skUnknown}:
-          risky[slot] = true
-      var st = inStates[pc]
-      let ct = if pc < callTps.len and
-          cached.opcodes[pc] == opcRCallD: callTps[pc] else: nil
-      transferKinds(cached.opcodes[pc], cached, pc, st, ct)
-      let d = cached.regDst(pc)
-      if d >= 0 and d < frameSize and
-          kindAt(st, d) in {skRef, skUnknown}:
-        risky[d] = true
   # Boundary liveness: liveIn at the header plus liveIn at every
   # exit successor of the range.
   let liveIn = fragLiveIn(cached, frameSize)
@@ -656,7 +638,7 @@ proc lapSlotIndices(cached: CachedOps, inStates: seq[seq[int]],
     if slot >= 0 and slot < frameSize:
       boundary[slot] = true
   for slot in 0 ..< frameSize:
-    if risky[slot] and (boundary[slot] or readInLoop[slot]):
+    if boundary[slot] or readInLoop[slot]:
       result.add(slot.int32)
 
 macro defineEmitRanges(def: untyped): untyped =
