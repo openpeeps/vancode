@@ -40,6 +40,48 @@ proc nregStore*(a: var Assembler, slot: int) =
       arch aarch64
       str x9, [x19, disp]
 
+proc nregLoadPin*(a: var Assembler, slot: int, reg: int) =
+  ## rax = pinned register `reg` (13/14, x64 only; ARM64 falls
+  ## back to the slot load since pinning is x64-only).
+  when defined(amd64):
+    if reg == 13:
+      dynasm a:
+        arch x64
+        mov rax, r13
+    elif reg == 14:
+      dynasm a:
+        arch x64
+        mov rax, r14
+    else:
+      nregLoad(a, slot)
+  else:
+    nregLoad(a, slot)
+
+proc nregPinFromRax*(a: var Assembler, reg: int) =
+  ## Pinned register = rax (dual-write after nregStore).
+  when defined(amd64):
+    if reg == 13:
+      dynasm a:
+        arch x64
+        mov r13, rax
+    elif reg == 14:
+      dynasm a:
+        arch x64
+        mov r14, rax
+
+proc nregPinLoadSlot*(a: var Assembler, slot: int, reg: int) =
+  ## Pinned register = frame slot value (pin entry load).
+  let disp = slot * 8
+  when defined(amd64):
+    if reg == 13:
+      dynasm a:
+        arch x64
+        mov r13, [rbx + disp]
+    elif reg == 14:
+      dynasm a:
+        arch x64
+        mov r14, [rbx + disp]
+
 proc nregConst*(a: var Assembler, slot: int, imm: int64) =
   ## Frame slot = imm64 immediate, no register pressure beyond rax.
   let disp = slot * 8
@@ -198,7 +240,8 @@ proc nregBinInt*(a: var Assembler, op: int32, dst, sa, sb: int) =
       str x9, [x19, dDst]
 
 proc nregFloatBin*(a: var Assembler, op: int32, dst, sa, sb: int,
-    aFloat, bFloat: bool, pc: int, tag: string) =
+    aFloat, bFloat: bool, pc: int, tag: string,
+    pinA: int = 0, pinB: int = 0, pinDst: int = 0) =
   ## dst = sa `op` sb on proven-raw numeric slots (floatDirect
   ## forms only; callers gate on encoded masks). Op numbering
   ## matches `emitDynFloatLane`: 0 sub, 1 mul, 2 div, 3 lt, 4 gt,
@@ -213,42 +256,110 @@ proc nregFloatBin*(a: var Assembler, op: int32, dst, sa, sb: int,
   let doneLbl = "rfD" & $pc & tag
   when defined(amd64):
     if aFloat:
-      dynasm a:
-        arch x64
-        movsd xmm0, [rbx + dA]
+      if pinA == 13:
+        dynasm a:
+          arch x64
+          movq xmm0, r13
+      elif pinA == 14:
+        dynasm a:
+          arch x64
+          movq xmm0, r14
+      else:
+        dynasm a:
+          arch x64
+          movsd xmm0, [rbx + dA]
     else:
-      dynasm a:
-        arch x64
-        cvtsi2sd xmm0, qword [rbx + dA]
+      if pinA == 13:
+        dynasm a:
+          arch x64
+          cvtsi2sd xmm0, r13
+      elif pinA == 14:
+        dynasm a:
+          arch x64
+          cvtsi2sd xmm0, r14
+      else:
+        dynasm a:
+          arch x64
+          cvtsi2sd xmm0, qword [rbx + dA]
     if bFloat:
-      dynasm a:
-        arch x64
-        movsd xmm1, [rbx + dB]
+      if pinB == 13:
+        dynasm a:
+          arch x64
+          movq xmm1, r13
+      elif pinB == 14:
+        dynasm a:
+          arch x64
+          movq xmm1, r14
+      else:
+        dynasm a:
+          arch x64
+          movsd xmm1, [rbx + dB]
     else:
-      dynasm a:
-        arch x64
-        cvtsi2sd xmm1, qword [rbx + dB]
+      if pinB == 13:
+        dynasm a:
+          arch x64
+          cvtsi2sd xmm1, r13
+      elif pinB == 14:
+        dynasm a:
+          arch x64
+          cvtsi2sd xmm1, r14
+      else:
+        dynasm a:
+          arch x64
+          cvtsi2sd xmm1, qword [rbx + dB]
     case op
     of 0:
       dynasm a:
         arch x64
         subsd xmm0, xmm1
         movsd [rbx + dDst], xmm0
+      if pinDst == 13:
+        dynasm a:
+          arch x64
+          movq r13, xmm0
+      elif pinDst == 14:
+        dynasm a:
+          arch x64
+          movq r14, xmm0
     of 1:
       dynasm a:
         arch x64
         mulsd xmm0, xmm1
         movsd [rbx + dDst], xmm0
+      if pinDst == 13:
+        dynasm a:
+          arch x64
+          movq r13, xmm0
+      elif pinDst == 14:
+        dynasm a:
+          arch x64
+          movq r14, xmm0
     of 2:
       dynasm a:
         arch x64
         divsd xmm0, xmm1
         movsd [rbx + dDst], xmm0
+      if pinDst == 13:
+        dynasm a:
+          arch x64
+          movq r13, xmm0
+      elif pinDst == 14:
+        dynasm a:
+          arch x64
+          movq r14, xmm0
     of 5:
       dynasm a:
         arch x64
         addsd xmm0, xmm1
         movsd [rbx + dDst], xmm0
+      if pinDst == 13:
+        dynasm a:
+          arch x64
+          movq r13, xmm0
+      elif pinDst == 14:
+        dynasm a:
+          arch x64
+          movq r14, xmm0
     of 8:
       dynasm a:
         arch x64
@@ -258,6 +369,14 @@ proc nregFloatBin*(a: var Assembler, op: int32, dst, sa, sb: int,
         mulsd xmm2, xmm1
         subsd xmm0, xmm2
         movsd [rbx + dDst], xmm0
+      if pinDst == 13:
+        dynasm a:
+          arch x64
+          movq r13, xmm0
+      elif pinDst == 14:
+        dynasm a:
+          arch x64
+          movq r14, xmm0
     else:
       dynasm a:
         arch x64
@@ -298,18 +417,44 @@ proc nregFloatBin*(a: var Assembler, op: int32, dst, sa, sb: int,
         arch x64
         movzx eax, al
         mov [rbx + dDst], rax
+      if pinDst == 13:
+        dynasm a:
+          arch x64
+          mov r13, rax
+      elif pinDst == 14:
+        dynasm a:
+          arch x64
+          mov r14, rax
+      dynasm a:
+        arch x64
         jmp fwd(doneLbl)
       a.localLabel(zeroLbl)
       dynasm a:
         arch x64
         `xor` eax, eax
         mov [rbx + dDst], rax
+      if pinDst == 13:
+        dynasm a:
+          arch x64
+          mov r13, rax
+      elif pinDst == 14:
+        dynasm a:
+          arch x64
+          mov r14, rax
       if op == 7:
         a.localLabel(oneLbl)
         dynasm a:
           arch x64
           mov eax, 1
           mov [rbx + dDst], rax
+      if pinDst == 13:
+        dynasm a:
+          arch x64
+          mov r13, rax
+      elif pinDst == 14:
+        dynasm a:
+          arch x64
+          mov r14, rax
       a.localLabel(doneLbl)
   else:
     dynasm a:
@@ -732,27 +877,52 @@ proc nregJumpCondFwd*(a: var Assembler, slot: int, target: int,
         arch aarch64
         b.ne fwd(lbl)
 
-proc nregReturnVal*(a: var Assembler) =
+proc nregReturnVal*(a: var Assembler, pins: int = 0) =
   ## Return with the result already in rax/x0: frame teardown
   ## only (the slot-direct counterpart of `nreturnVal`, which
-  ## pops its operand into rax first).
+  ## pops its operand into rax first). `pins` mirrors
+  ## nregPrologue: 2 pushes r13/r14 last, so they pop first
+  ## (Windows order interleaves rsi/rdi pushes after r13/r14...
+  ## see nregPrologue; pops reverse the push order exactly).
   when defined(amd64):
     when defined(windows):
-      dynasm a:
-        arch x64
-        pop rdi
-        pop rsi
-        pop r12
-        pop rbx
-        pop rbp
-        ret()
+      if pins > 0:
+        dynasm a:
+          arch x64
+          pop r14
+          pop r13
+          pop rdi
+          pop rsi
+          pop r12
+          pop rbx
+          pop rbp
+          ret()
+      else:
+        dynasm a:
+          arch x64
+          pop rdi
+          pop rsi
+          pop r12
+          pop rbx
+          pop rbp
+          ret()
     else:
-      dynasm a:
-        arch x64
-        pop r12
-        pop rbx
-        pop rbp
-        ret()
+      if pins > 0:
+        dynasm a:
+          arch x64
+          pop r14
+          pop r13
+          pop r12
+          pop rbx
+          pop rbp
+          ret()
+      else:
+        dynasm a:
+          arch x64
+          pop r12
+          pop rbx
+          pop rbp
+          ret()
   else:
     dynasm a:
       arch aarch64
@@ -3985,7 +4155,9 @@ proc initRegJit*(): RegJit =
 proc regJitFinish*(s: var RegJit): ExecutableBuffer =
   s.a.finalize()
 
-proc nregPrologue*(a: var Assembler) =
+proc nregPrologue*(a: var Assembler, pins: int = 0) =
+  ## `pins` = 2 also pushes r13/r14 (callee-saved pin registers);
+  ## two extra pushes preserve 16-byte call alignment on both ABIs.
   when defined(amd64):
     when defined(windows):
       dynasm a:
@@ -4002,6 +4174,11 @@ proc nregPrologue*(a: var Assembler) =
         push rsi
         push rdi
         mov rbx, rcx
+      if pins > 0:
+        dynasm a:
+          arch x64
+          push r13
+          push r14
     else:
       dynasm a:
         arch x64
@@ -4012,6 +4189,11 @@ proc nregPrologue*(a: var Assembler) =
         push rbx
         push r12
         mov rbx, rdi
+      if pins > 0:
+        dynasm a:
+          arch x64
+          push r13
+          push r14
   else:
     # ARM64 entry is x0=flatArgs, x1=argc on BOTH SysV and Windows
     # (Windows ARM64 uses X0-X7 like AAPCS64, no shadow space), so no
@@ -4375,7 +4557,7 @@ proc nregFib*(a: var Assembler) =
       ret()
 
 
-proc nregReturnVoid*(a: var Assembler) =
+proc nregReturnVoid*(a: var Assembler, pins: int = 0) =
   ## Void return: zero the result register, then the standard
   ## frame teardown.
   when defined(amd64):
@@ -4386,4 +4568,4 @@ proc nregReturnVoid*(a: var Assembler) =
     dynasm a:
       arch aarch64
       mov x0, 0
-  nregReturnVal(a)
+  nregReturnVal(a, pins)

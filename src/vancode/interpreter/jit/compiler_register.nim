@@ -1107,7 +1107,8 @@ defineEmitRanges:
         tag: int32]]](),
       intConversions: Table[int, seq[tuple[slot: int32,
         mask: int32]]] = initTable[int, seq[tuple[slot: int32,
-        mask: int32]]]()) =
+        mask: int32]]](),
+      pinOf: Table[int, int] = initTable[int, int]()) =
     ## Emit native code for pcs pcLo..<pcHi of `cached`. Slot indexes
     ## are remapped by `emitOffset` (0 for the compiled proc body,
     ## the inline scratch base for inlined leaf bodies). Emission
@@ -1205,6 +1206,19 @@ defineEmitRanges:
         convDone = true
       if bail and not convDone:
         guardFloat(pc, slot)
+    # Pinned slots (whole-proc x64 only): dual-write keeps memory
+    # authoritative for every non-pin reader (bridges, compaction,
+    # exits); pin-aware loads/stores keep the register current.
+    let pinCountE = if pinOf.len > 0: 2 else: 0
+    proc loadSlot(a: var Assembler, slot: int) =
+      if emitOffset == 0 and slot in pinOf:
+        nregLoadPin(a, slot, pinOf[slot])
+      else:
+        nregLoad(a, slot)
+    proc storeSlot(a: var Assembler, slot: int) =
+      nregStore(a, slot)
+      if emitOffset == 0 and slot in pinOf:
+        nregPinFromRax(a, pinOf[slot])
     # Dead constant-load elimination: bridge-emitting loads
     # (LoadS/LoadNil/...) whose destination is overwritten before
     # any read on every path (the Math.floor name string in an
@@ -1317,6 +1331,8 @@ defineEmitRanges:
           for (slotC, tagC) in headConversions[pc]:
             nregCallSlotImm(jit.a, cast[pointer](jitDynToFloatBits),
               slotC.int, tagC)
+            if emitOffset == 0 and slotC.int in pinOf:
+              nregPinLoadSlot(jit.a, slotC.int, pinOf[slotC.int])
         nregLabel(jit.a, labelFor[pc])
         if pc in lapSites:
           nregRingLapMark(jit.a, cast[pointer](jitRingMarkLap), lapSites[pc])
@@ -1334,17 +1350,17 @@ defineEmitRanges:
           if not deadLoad[pc]:
             flushCache()
             nregCall0(jit.a, cast[pointer](jitNilTag))
-            nregStore(jit.a, cached.regDst(pc) + emitOffset)
+            storeSlot(jit.a, cached.regDst(pc) + emitOffset)
         of opcRLoadJNil:
           if not deadLoad[pc]:
             flushCache()
             nregCallPtr(jit.a, cast[pointer](jitBridgeJNil), 0'i64)
-            nregStore(jit.a, cached.regDst(pc) + emitOffset)
+            storeSlot(jit.a, cached.regDst(pc) + emitOffset)
         of opcRLoadPointer:
           if not deadLoad[pc]:
             flushCache()
             nregCallPtr(jit.a, cast[pointer](jitBridgeNilPointer), 0'i64)
-            nregStore(jit.a, cached.regDst(pc) + emitOffset)
+            storeSlot(jit.a, cached.regDst(pc) + emitOffset)
         of opcRLoadProc:
           if not deadLoad[pc]:
             flushCache()
@@ -1352,7 +1368,7 @@ defineEmitRanges:
               cast[int64](jitImmortalStr(
                 chunk.strings[cached.arg2[pc].uint16])),
               cached.arg3[pc].int32)
-            nregStore(jit.a, cached.regDst(pc) + emitOffset)
+            storeSlot(jit.a, cached.regDst(pc) + emitOffset)
         of opcRLoadI:
           flushCache()
           nregConst(jit.a, cached.regDst(pc) + emitOffset,
@@ -1370,7 +1386,7 @@ defineEmitRanges:
             nregCallPtr(jit.a, cast[pointer](jitBridgePushStr),
               cast[int64](jitImmortalStr(
                 chunk.strings[cached.arg2[pc].uint16])))
-            nregStore(jit.a, cached.regDst(pc) + emitOffset)
+            storeSlot(jit.a, cached.regDst(pc) + emitOffset)
         of opcRLoadG:
           let hgNameL = chunk.strings[cached.arg2[pc].int.uint16]
           if frag != nil and hgNameL in hoistedG:
@@ -1379,8 +1395,8 @@ defineEmitRanges:
             # Keyed by name: inlined leaf bodies resolve gids in
             # their own chunk's string table.
             flushCache()
-            nregLoad(jit.a, hoistedG[hgNameL])
-            nregStore(jit.a, cached.regDst(pc) + emitOffset)
+            loadSlot(jit.a, hoistedG[hgNameL])
+            storeSlot(jit.a, cached.regDst(pc) + emitOffset)
             var staleH: seq[int] = @[]
             for k, v in gFwd.pairs:
               if v == cached.regDst(pc): staleH.add(k)
@@ -1394,14 +1410,14 @@ defineEmitRanges:
               let fwdSlot = gFwd[gidL]
               if fwdSlot != dstL:
                 flushCache()
-                nregLoad(jit.a, fwdSlot + emitOffset)
-                nregStore(jit.a, dstL + emitOffset)
+                loadSlot(jit.a, fwdSlot + emitOffset)
+                storeSlot(jit.a, dstL + emitOffset)
             else:
               flushCache()
               nregCallPtr(jit.a, cast[pointer](jitBridgePushG),
                 cast[int64](jitImmortalStr(
                   chunk.strings[gidL.uint16])))
-              nregStore(jit.a, dstL + emitOffset)
+              storeSlot(jit.a, dstL + emitOffset)
             var staleL: seq[int] = @[]
             for k, v in gFwd.pairs:
               if v == dstL: staleL.add(k)
@@ -1412,15 +1428,15 @@ defineEmitRanges:
           let srcM = cached.regA(pc)
           if dstM != srcM and not deadLoad[pc]:
             flushCache()
-            nregLoad(jit.a, srcM + emitOffset)
-            nregStore(jit.a, dstM + emitOffset)
+            loadSlot(jit.a, srcM + emitOffset)
+            storeSlot(jit.a, dstM + emitOffset)
         of opcRStoreG:
           let hgNameS = chunk.strings[cached.arg2[pc].int.uint16]
           if frag != nil and hgNameS in hoistedG:
             let scratchG = hoistedG[hgNameS]
             flushCache()
-            nregLoad(jit.a, cached.regDst(pc) + emitOffset)
-            nregStore(jit.a, scratchG)
+            loadSlot(jit.a, cached.regDst(pc) + emitOffset)
+            storeSlot(jit.a, scratchG)
           else:
             flushCache()
             nregCallPtrSlotImm(jit.a, cast[pointer](jitBridgePopG),
@@ -1512,7 +1528,10 @@ defineEmitRanges:
             flushCache()
             nregFloatBin(jit.a, laneOpF, cached.regDst(pc) + emitOffset,
               aRegF + emitOffset, bRegF + emitOffset,
-              encAV == 1, encBV == 1, pc, laneTag)
+              encAV == 1, encBV == 1, pc, laneTag,
+              pinOf.getOrDefault(aRegF, 0),
+              pinOf.getOrDefault(bRegF, 0),
+              pinOf.getOrDefault(cached.regDst(pc), 0))
           else:
             flushCache()
             nregFloatLaneGuarded(jit.a, laneFnF, laneOpF, kindsF,
@@ -1564,7 +1583,7 @@ defineEmitRanges:
             cached.regA(pc) + emitOffset, cached.regB(pc) + emitOffset,
             kindOf(pc, cached.regA(pc)).kindToTypeId or
             (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8))
-          nregStore(jit.a, cached.regDst(pc) + emitOffset)
+          storeSlot(jit.a, cached.regDst(pc) + emitOffset)
         of opcRConcatStr:
           guardFloat(pc, cached.regA(pc))
           guardFloat(pc, cached.regB(pc))
@@ -1573,7 +1592,7 @@ defineEmitRanges:
             cached.regA(pc) + emitOffset, cached.regB(pc) + emitOffset,
             kindOf(pc, cached.regA(pc)).kindToTypeId or
             (kindOf(pc, cached.regB(pc)).kindToTypeId shl 8))
-          nregStore(jit.a, cached.regDst(pc) + emitOffset)
+          storeSlot(jit.a, cached.regDst(pc) + emitOffset)
         of opcRGetJ:
           guardFloat(pc, cached.regA(pc))
           guardFloat(pc, cached.arg2[pc].int)
@@ -1583,7 +1602,7 @@ defineEmitRanges:
             cached.arg2[pc].int + emitOffset,
             kindOf(pc, cached.regA(pc)).kindToTypeId or
             (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8))
-          nregStore(jit.a, cached.regDst(pc) + emitOffset)
+          storeSlot(jit.a, cached.regDst(pc) + emitOffset)
         of opcRSetJ:
           guardFloat(pc, cached.regDst(pc))
           guardFloat(pc, cached.regA(pc))
@@ -1714,7 +1733,7 @@ defineEmitRanges:
             flushCache()
             nregBridge2(jit.a, cast[pointer](jitDynStrAdd),
               aRegD + emitOffset, bRegD + emitOffset, kindsPacked)
-            nregStore(jit.a, cached.regDst(pc) + emitOffset)
+            storeSlot(jit.a, cached.regDst(pc) + emitOffset)
           elif dynIsBin and dynOpId == dopAdd.int32 and
                ka == skFloat and kb == skFloat:
             # Float-add lane: both operands proven float, but the
@@ -1728,7 +1747,10 @@ defineEmitRanges:
               flushCache()
               nregFloatBin(jit.a, 5'i32, cached.regDst(pc) + emitOffset,
                 aRegD + emitOffset, bRegD + emitOffset,
-                encADV == 1, encBDV == 1, pc, laneTag)
+                encADV == 1, encBDV == 1, pc, laneTag,
+                pinOf.getOrDefault(aRegD, 0),
+                pinOf.getOrDefault(bRegD, 0),
+                pinOf.getOrDefault(cached.regDst(pc), 0))
             else:
               flushCache()
               nregFloatLaneGuarded(jit.a,
@@ -1758,7 +1780,10 @@ defineEmitRanges:
             if directD:
               nregFloatBin(jit.a, eqOp, cached.regDst(pc) + emitOffset,
                 aRegD + emitOffset, bRegD + emitOffset,
-                encADV == 1, encBDV == 1, pc, laneTag)
+                encADV == 1, encBDV == 1, pc, laneTag,
+                pinOf.getOrDefault(aRegD, 0),
+                pinOf.getOrDefault(bRegD, 0),
+                pinOf.getOrDefault(cached.regDst(pc), 0))
             else:
               nregFloatLaneGuarded(jit.a, eqFn, eqOp, kindsPacked,
                 cached.regDst(pc) + emitOffset,
@@ -1783,7 +1808,10 @@ defineEmitRanges:
             if directD:
               nregFloatBin(jit.a, 5'i32, cached.regDst(pc) + emitOffset,
                 aRegD + emitOffset, bRegD + emitOffset,
-                encADV == 1, encBDV == 1, pc, laneTag)
+                encADV == 1, encBDV == 1, pc, laneTag,
+                pinOf.getOrDefault(aRegD, 0),
+                pinOf.getOrDefault(bRegD, 0),
+                pinOf.getOrDefault(cached.regDst(pc), 0))
             else:
               nregFloatLaneGuarded(jit.a,
                 cast[pointer](jitDynOpAddBridge), 5'i32, kindsPacked,
@@ -1848,7 +1876,10 @@ defineEmitRanges:
               flushCache()
               nregFloatBin(jit.a, laneOp, cached.regDst(pc) + emitOffset,
                 aRegD + emitOffset, bRegD + emitOffset,
-                encADV == 1, encBDV == 1, pc, laneTag)
+                encADV == 1, encBDV == 1, pc, laneTag,
+                pinOf.getOrDefault(aRegD, 0),
+                pinOf.getOrDefault(bRegD, 0),
+                pinOf.getOrDefault(cached.regDst(pc), 0))
             else:
               flushCache()
               nregFloatLaneGuarded(jit.a, laneFn, laneOp, kindsPacked,
@@ -1868,7 +1899,7 @@ defineEmitRanges:
               aRegD + emitOffset,
               (if dynIsBin: bRegD else: aRegD) + emitOffset,
               kindsPacked, dynOpId)
-            nregStore(jit.a, cached.regDst(pc) + emitOffset)
+            storeSlot(jit.a, cached.regDst(pc) + emitOffset)
           if shouldBox(cached.regDst(pc)) and dynOpId in
               {dopSub.int32, dopMul.int32,
               dopDiv.int32, dopMod.int32, dopPow.int32, dopNeg.int32,
@@ -1889,7 +1920,7 @@ defineEmitRanges:
             cached.regA(pc) + emitOffset, sbPat + emitOffset,
             kindOf(pc, cached.regA(pc)).kindToTypeId or
             (kb2.kindToTypeId shl 8), cached.arg2[pc].int32)
-          nregStore(jit.a, cached.regDst(pc) + emitOffset)
+          storeSlot(jit.a, cached.regDst(pc) + emitOffset)
         of opcRConstrArray:
           flushCache()
           let cntA = cached.arg2[pc].int
@@ -1901,7 +1932,7 @@ defineEmitRanges:
             slotsA[i] = firstA + i + emitOffset
           nregCallFlat(jit.a, cast[pointer](jitConstrArrayFlat),
             cntA.int64, jitImmortalTypes(ck), slotsA)
-          nregStore(jit.a, cached.regDst(pc) + emitOffset)
+          storeSlot(jit.a, cached.regDst(pc) + emitOffset)
         of opcRConstrObj:
           flushCache()
           let cntO = cached.arg2[pc].int
@@ -1917,7 +1948,7 @@ defineEmitRanges:
           nregCallFlat(jit.a, cast[pointer](jitConstrObjFlat),
             cntO.int64,
             cast[pointer](jitImmortalConstrMeta(ck2, keys)), slotsO)
-          nregStore(jit.a, cached.regDst(pc) + emitOffset)
+          storeSlot(jit.a, cached.regDst(pc) + emitOffset)
         of opcRJump:
           flushCache()
           let tgtJ = cached.jumpTargets[pc]
@@ -2000,7 +2031,7 @@ defineEmitRanges:
           nregCallFlat(jit.a, cast[pointer](jitCallIndirectFlat),
             cast[int64](cast[pointer](ownerScript)),
             jitImmortalTypes(argKindsI), slotsI)
-          nregStore(jit.a, cached.regDst(pc) + emitOffset)
+          storeSlot(jit.a, cached.regDst(pc) + emitOffset)
         of opcRCallD:
           flushCache()
           let tp = callTps[pc]
@@ -2042,8 +2073,8 @@ defineEmitRanges:
             # body straight-line with remapped slots, then leave the
             # result as the caller dst's cached value.
             for ai in 0 ..< argc:
-              nregLoad(jit.a, argBase + ai + emitOffset)
-              nregStore(jit.a, inlineBase + ai)
+              loadSlot(jit.a, argBase + ai + emitOffset)
+              storeSlot(jit.a, inlineBase + ai)
             var seedKinds: seq[SlotKind]
             for i in 0 ..< argc:
               seedKinds.add(kindAt(inStates[pc], argBase + i))
@@ -2092,7 +2123,7 @@ defineEmitRanges:
               initTable[int, int32](), initTable[int, int32](),
               boxedFloats, leafBox, hoistedG, inlEncStates)
             if tp.hasResult:
-              nregLoad(jit.a,
+              loadSlot(jit.a,
                 inlineBase + inlCached.regDst(inlEnd - 1))
               # Tagged-return convention overridden by the seeded
               # proof: int/bool/float results ride raw and the
@@ -2100,7 +2131,7 @@ defineEmitRanges:
               # dataflow used the same proof), so consumers decode
               # or box by that kind. A seeded ref result already
               # travels tagged.
-              nregStore(jit.a, cached.regDst(pc) + emitOffset)
+              storeSlot(jit.a, cached.regDst(pc) + emitOffset)
               if boxedFloats and resultKindOf(tp) == skFloat:
                 boxDstFloat(cached.regDst(pc))
           elif tp == theProc and not isMain and isTailShape and
@@ -2120,9 +2151,9 @@ defineEmitRanges:
                 guardFloat(pc, argBase + ai)
                 nregCallSlot2Imm(jit.a, cast[pointer](jitConvertSlot),
                   argBase + ai + emitOffset, wantT, haveT)
-                nregStore(jit.a, argBase + ai + emitOffset)
-              nregLoad(jit.a, argBase + ai + emitOffset)
-              nregStore(jit.a, ai + emitOffset)
+                storeSlot(jit.a, argBase + ai + emitOffset)
+              loadSlot(jit.a, argBase + ai + emitOffset)
+              storeSlot(jit.a, ai + emitOffset)
             if boxedFloats:
               for ai in 0 ..< argc:
                 boxDstFloat(ai)
@@ -2155,7 +2186,7 @@ defineEmitRanges:
               selfHaves, frameSize))
             nregRingCommit(jit.a, cast[pointer](jitRingCommit))
             if tp.hasResult:
-              nregStore(jit.a, cached.regDst(pc) + emitOffset)
+              storeSlot(jit.a, cached.regDst(pc) + emitOffset)
               if boxedFloats and resultKindOf(tp) == skFloat:
                 boxDstFloat(cached.regDst(pc))
           else:
@@ -2173,7 +2204,7 @@ defineEmitRanges:
                 nregBridge2(jit.a, intr.fn,
                   argBase + emitOffset, argBase + 1 + emitOffset,
                   argKinds[0] or (argKinds[1] shl 8))
-                nregStore(jit.a, cached.regDst(pc) + emitOffset)
+                storeSlot(jit.a, cached.regDst(pc) + emitOffset)
               elif intr.fn == cast[pointer](jitMathFloor):
                 nregFloorGuarded(jit.a, intr.fn, argKinds[0],
                   cached.regDst(pc) + emitOffset,
@@ -2182,7 +2213,7 @@ defineEmitRanges:
               else:
                 nregCallSlotImmVal(jit.a, intr.fn,
                   argBase + emitOffset, argKinds[0])
-                nregStore(jit.a, cached.regDst(pc) + emitOffset)
+                storeSlot(jit.a, cached.regDst(pc) + emitOffset)
               if boxedFloats and intr.resKind == skFloat:
                 boxDstFloat(cached.regDst(pc))
             else:
@@ -2195,7 +2226,7 @@ defineEmitRanges:
                 cast[pointer](jitCallProcBridgeFlatProc),
                 cast[int64](cast[pointer](tp)), typesPtr, argSlots)
               if tp.hasResult:
-                nregStore(jit.a, cached.regDst(pc) + emitOffset)
+                storeSlot(jit.a, cached.regDst(pc) + emitOffset)
                 if boxedFloats and resultKindOf(tp) == skFloat:
                   boxDstFloat(cached.regDst(pc))
         of opcRReturnVal:
@@ -2238,11 +2269,11 @@ defineEmitRanges:
                  rk in {skBool, skFloat}:
               nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
                 retReg + emitOffset, rk.kindToTypeId)
-            nregLoad(jit.a, retReg + emitOffset)
-            nregReturnVal(jit.a)
+            loadSlot(jit.a, retReg + emitOffset)
+            nregReturnVal(jit.a, pinCountE)
         of opcRReturnVoid:
           flushCache()
-          nregReturnVoid(jit.a)
+          nregReturnVoid(jit.a, pinCountE)
         of opcRHalt:
           let haltSrc = cached.regDst(pc)
           flushCache()
@@ -2256,10 +2287,10 @@ defineEmitRanges:
                  (hk != skFloat or boxedFloats):
               nregCallSlotImm(jit.a, cast[pointer](jitToFloatBits),
                 haltSrc + emitOffset, hk.kindToTypeId)
-            nregLoad(jit.a, haltSrc + emitOffset)
-            nregReturnVal(jit.a)
+            loadSlot(jit.a, haltSrc + emitOffset)
+            nregReturnVal(jit.a, pinCountE)
           else:
-            nregReturnVoid(jit.a)
+            nregReturnVoid(jit.a, pinCountE)
         else:
           flushCache()
           # No lowering for this opcode: host branches admitted
@@ -2772,6 +2803,73 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
       stderr.writeLine "[jit-register] intconv ", theProc.name,
         " pc=", pcI, " convs=", convsI
 
+  # Pinned loop-carried slots (whole-proc x64, plain attempts):
+  # headconv slots (raw float at the header every lap) whose
+  # in-loop writers are Moves, result-bearing calls, or direct
+  # float-lane DynOps — all dual-written to the pin register, so
+  # memory stays authoritative for every non-pin reader.
+  var pinOf = initTable[int, int]()
+  when defined(amd64):
+    if not boxedFloats:
+      proc isFloatBinDirectP(pc2: int): bool =
+        let dop2 = DynOpId(cached.arg2[pc2].int32)
+        if dop2.int32 notin {dopSub.int32, dopMul.int32, dopDiv.int32,
+            dopLt.int32, dopGt.int32, dopMod.int32, dopLe.int32,
+            dopGe.int32}: return false
+        let aM2 = encodedAt(encInStates[pc2], cached.regA(pc2))
+        if aM2.len == 0: return false
+        if not (aM2 == {efRawFloat} or
+            (aM2 - {efRawInt, efRawBool}).len == 0): return false
+        if cached.arg2[pc2].int32 < dopNeg.int32:
+          let bM2 = encodedAt(encInStates[pc2], cached.regB(pc2))
+          if bM2.len == 0: return false
+          if not (bM2 == {efRawFloat} or
+              (bM2 - {efRawInt, efRawBool}).len == 0): return false
+        true
+      var candSlots: seq[int] = @[]
+      var candHead = initTable[int, int]()
+      for h, convs in headConversions.pairs:
+        for (slotC, _) in convs:
+          if slotC.int notin candSlots:
+            candSlots.add(slotC.int)
+            candHead[slotC.int] = h
+          elif h < candHead[slotC.int]:
+            candHead[slotC.int] = h
+      for s in candSlots:
+        if pinOf.len >= 2: break
+        let headPc = candHead[s]
+        if kindAt(inStates[headPc], s) != skFloat: continue
+        var okP = true
+        for pc2 in 0 ..< n:
+          if not reached[pc2] or pc2 < headPc: continue
+          let oc2 = cached.opcodes[pc2]
+          var isDefP = false
+          case oc2
+          of opcRStoreG, opcRSetF, opcRSetI, opcRSetJ, opcRJump,
+             opcRJumpBack, opcRJumpIfTrue, opcRJumpIfFalse,
+             opcRReturnVal, opcRReturnVoid, opcRHalt, opcRNoop,
+             opcRTryBegin, opcRTryEnd, opcRThrow:
+            discard
+          of opcRCallD:
+            isDefP = callTps[pc2] != nil and callTps[pc2].hasResult
+          else:
+            let d2 = cached.regDst(pc2)
+            isDefP = d2 >= 0 and d2 < frameSize
+          if not isDefP or cached.regDst(pc2) != s: continue
+          case oc2
+          of opcRMove, opcRCallD:
+            discard
+          of opcRDynOp:
+            if not isFloatBinDirectP(pc2): okP = false
+          else:
+            okP = false
+          if not okP: break
+        if okP:
+          pinOf[s] = if pinOf.len == 0: 13 else: 14
+  when defined(features.vancode.jitLog):
+    if pinOf.len > 0:
+      stderr.writeLine "[jit-register] pinned ", theProc.name,
+        " slots=", pinOf
   let (lapSites, lapBackEdges) = computeLapSites(vm, cached, 0, n - 1,
     inStates, callTps, theProc, chunk, initTable[string, int]())
   let origFrameSize = frameSize
@@ -2819,7 +2917,7 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
           break
       if ownerScript != nil:
         break
-    nregPrologue(jit.a)
+    nregPrologue(jit.a, if pinOf.len > 0: 2 else: 0)
     if boxedFloats:
       # Entry convention: bridge/interpreter packing delivers raw
       # float bits for float-declared params; box them in place so
@@ -2836,7 +2934,7 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
       callTps, labelFor, allocFrameSize, origFrameSize, 0, "", selfHoles,
       skipReturnAt, 0, n, @[], lapSites, lapBackEdges, boxedFloats,
       boxSlots, initTable[string, int](), encInStates, headConversions,
-      intConversions)
+      intConversions, pinOf)
 
   except FloatRiskBail:
     jit.a.execBuf.destroy()
