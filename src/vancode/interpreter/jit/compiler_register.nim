@@ -14,9 +14,7 @@
 ## slots, and bridge calls marshal slot values into argument
 ## registers. There is no operand stack. Register indexes are
 ## the JIT frame slots directly (slot i = register i), which the
-## published closure sizes from `frameSize`. Shared `emit_nim`
-## helpers remain only for frame setup, labels, jumps, and ring
-## lap marking/compaction calls.
+## published closure sizes from `frameSize`.
 ##
 ## Soundness discipline mirrors the stack frontend: a per-register
 ## kind dataflow (meet at joins, bottom = unassigned) decides
@@ -32,7 +30,7 @@ import pkg/voodoo/extensibles
 import dynasm
 
 import ../[chunk, value, vm]
-import ./compiler_bridge, ./emit_nim, ./emit_register
+import ./compiler_bridge, ./emit_register
 
 type
   RegDataflowResult = tuple[inStates: seq[seq[int]],
@@ -1975,7 +1973,7 @@ defineEmitRanges:
             nregReturnVal(jit.a)
         of opcRReturnVoid:
           flushCache()
-          nreturnVoid(jit.a)
+          nregReturnVoid(jit.a)
         of opcRHalt:
           let haltSrc = cached.regDst(pc)
           flushCache()
@@ -1992,7 +1990,7 @@ defineEmitRanges:
             nregLoad(jit.a, haltSrc + emitOffset)
             nregReturnVal(jit.a)
           else:
-            nreturnVoid(jit.a)
+            nregReturnVoid(jit.a)
         else:
           flushCache()
           # No lowering for this opcode: host branches admitted
@@ -2160,11 +2158,12 @@ proc regFibShape*(vm: Vm, theProc: Proc, cached: CachedOps): bool =
   result = true
 
 proc compileFibIterativeRegister*(): pointer =
-  ## Emit the shared iterative-fib loop (`nfib`, same machine code
-  ## the stack frontend installs behind its detector guard).
+  ## Emit the register backend's iterative-fib loop (`nregFib`,
+  ## same machine code the stack frontend installs behind its
+  ## detector guard).
   var jit = initRegJit()
   try:
-    nfib(jit.a)
+    nregFib(jit.a)
     var codeBuf = regJitFinish(jit)
     if codeBuf.length == 0:
       codeBuf.destroy()

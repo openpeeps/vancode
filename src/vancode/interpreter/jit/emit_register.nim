@@ -4265,4 +4265,94 @@ proc nregRingLapCompact*(a: var Assembler, fn: pointer, site: int32,
       movk x16, f3, lsl, 48
       blr x16
 
+proc nregFib*(a: var Assembler) =
+  ## Iterative fib(n) with n = [flatLocals], result in rax/x0.
+  ## Needs a fresh session (standalone entry point).
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        # Fast path for n <= 1: fib(0) = 0, fib(1) = 1, return as-is
+        # Windows x64 entry: rcx=flatArgs
+        mov rax, [rcx]
+        test rax, rax
+        jz fwd("fib_done")
+        cmp rax, 1
+        jle fwd("fib_done")
+        # Iterative walk: r8 = prev, r9 = current, rcx = steps left
+        `xor` r8d, r8d
+        mov r9d, 1
+        mov rcx, rax
+        dec rcx
+        label fib_loop
+        mov r10, r9
+        add r9, r8
+        mov r8, r10
+        dec rcx
+        jnz bwd("fib_loop")
+        mov rax, r9
+        ret()
+        label fib_done
+        ret()
+    else:
+      dynasm a:
+        arch x64
+        # Fast path for n <= 1: fib(0) = 0, fib(1) = 1, return as-is
+        mov rax, [rdi]
+        test rax, rax
+        jz fwd("fib_done")
+        cmp rax, 1
+        jle fwd("fib_done")
+        # Iterative walk: r8 = prev, r9 = current, rcx = steps left
+        `xor` r8d, r8d
+        mov r9d, 1
+        mov rcx, rax
+        dec rcx
+        label fib_loop
+        mov r10, r9
+        add r9, r8
+        mov r8, r10
+        dec rcx
+        jnz bwd("fib_loop")
+        mov rax, r9
+        ret()
+        label fib_done
+        ret()
+  else:
+    dynasm a:
+      arch aarch64
+      # Same shape: x8 = prev, x9 = current, x10 = steps left.
+      # Early-out for n <= 1 (the loop needs >= 1 lap: n=1 would
+      # start steps at 0 and count down from -1 forever).
+      ldr x0, [x0]
+      cmp x0, 1
+      b.le fwd("fib_done")
+      mov x8, xzr
+      mov x9, 1
+      mov x10, x0
+      sub x10, x10, 1
+      label fib_loop
+      mov x11, x9
+      add x9, x9, x8
+      mov x8, x11
+      # SUBS sets flags (plain sub does not): b.ne counts steps to zero
+      subs x10, x10, 1
+      b.ne bwd("fib_loop")
+      mov x0, x9
+      ret()
+      label fib_done
+      ret()
 
+
+proc nregReturnVoid*(a: var Assembler) =
+  ## Void return: zero the result register, then the standard
+  ## frame teardown.
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      `xor` eax, eax
+  else:
+    dynasm a:
+      arch aarch64
+      mov x0, 0
+  nregReturnVal(a)
