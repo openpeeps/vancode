@@ -548,6 +548,21 @@ proc encodedFromParamKind*(t: int32): EncodedMask =
   of tyFloat.int32: {efRawFloat, efTaggedBool, efTaggedRef}
   else: {efRawInt, efTaggedFloat, efTaggedBool, efTaggedRef}
 
+proc convertElidable*(enc: EncodedMask, have: SlotKind,
+    want: int32): bool =
+  ## jitConvertSlot elision proof: every encoding the argument slot
+  ## may hold already matches the declared param packing
+  ## bit-for-bit (`nativeParamSlot` conventions), so conversion
+  ## would be an identity. Numeric raw forms only: tagged forms
+  ## would need unroot/re-root even when the value is unchanged.
+  if enc.len == 0: return false
+  case want
+  of tyInt.int32: have == skInt and (enc - {efRawInt}).len == 0
+  of tyBool.int32: have == skBool and (enc - {efRawBool}).len == 0
+  of tyFloat.int32: have == skFloat and (enc - {efRawFloat}).len == 0
+  of tyAny.int32: have == skInt and (enc - {efRawInt}).len == 0
+  else: false
+
 proc encodedFromSampleKind*(t: int32,
     boxedFloats: bool = true): EncodedMask =
   ## Entry encodings for one sampled fragment slot type, following the
@@ -2147,7 +2162,9 @@ defineEmitRanges:
               let wantT =
                 if ai < tailPkinds.len: tailPkinds[ai] else: tyAny.int32
               let haveT = argKinds[ai]
-              if wantT != haveT:
+              if wantT != haveT and
+                  not convertElidable(encOf(pc, argBase + ai),
+                    kindOf(pc, argBase + ai), wantT):
                 guardFloat(pc, argBase + ai)
                 nregCallSlot2Imm(jit.a, cast[pointer](jitConvertSlot),
                   argBase + ai + emitOffset, wantT, haveT)
@@ -2176,10 +2193,16 @@ defineEmitRanges:
               let want =
                 if ai < selfPkinds.len: selfPkinds[ai] else: tyAny.int32
               let have = argKinds[ai]
-              if want != have:
+              if want != have and
+                  not convertElidable(encOf(pc, argBase + ai),
+                    kindOf(pc, argBase + ai), want):
                 guardFloat(pc, argBase + ai)
+                selfWants[ai] = want
+              else:
+                # Identity conversion (or already matching): bake
+                # want == have so the flat helper skips the call.
+                selfWants[ai] = have
               selfSlots[ai] = argBase + ai + emitOffset
-              selfWants[ai] = want
               selfHaves[ai] = have
             selfHoles.add(nregCallSelfFlat(jit.a,
               cast[pointer](jitConvertSlot), selfSlots, selfWants,
