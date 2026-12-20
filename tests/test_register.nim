@@ -215,7 +215,10 @@ else:
         kindSt[i] = skUnknown.ord
         encSt[i] = encAll
       transferEncodedKinds(opcRDynOp, cc, 0, kindSt, encSt)
-      check encSt[3] == {efRawFloat}
+      # Plain attempts take the int lane for sub (kindOk operands):
+      # fast-path float bits or tagged overflow fallbacks, never
+      # raw ints into a non-skInt destination.
+      check encSt[3] == {efRawFloat, efTaggedFloat}
       transferEncodedKinds(opcRDynOp, cc, 0, kindSt, encSt,
         nil, skUnknown, true)
       check encSt[3] == {efRawFloat, efTaggedFloat}

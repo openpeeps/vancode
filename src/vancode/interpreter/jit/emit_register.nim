@@ -931,7 +931,8 @@ proc nregReturnVal*(a: var Assembler, pins: int = 0) =
       ret()
 
 proc nregDynIntBin*(a: var Assembler, slowFn: pointer, op: DynOpId,
-    kinds: int32, dst, sa, sb: int, pc: int, tag: string) =
+    kinds: int32, dst, sa, sb: int, pc: int, tag: string,
+    dstFloat: bool = false) =
   ## Slot-direct DynOp int lane for proven raw-int operands:
   ## add/eq/ne on full int64, bitwise/shift/mod on JS int32
   ## semantics. Overflow, out-of-int32-range mod operands, and
@@ -952,6 +953,44 @@ proc nregDynIntBin*(a: var Assembler, slowFn: pointer, op: DynOpId,
         add rax, rcx
         jo fwd(slowLbl)
         mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+    of dopSub:
+      dynasm a:
+        arch x64
+        mov rax, [rbx + dA]
+        mov rcx, [rbx + dB]
+        sub rax, rcx
+        jo fwd(slowLbl)
+      if dstFloat:
+        dynasm a:
+          arch x64
+          cvtsi2sd xmm0, rax
+          movq [rbx + dDst], xmm0
+      else:
+        dynasm a:
+          arch x64
+          mov [rbx + dDst], rax
+      dynasm a:
+        arch x64
+        jmp fwd(doneLbl)
+    of dopMul:
+      dynasm a:
+        arch x64
+        mov rax, [rbx + dA]
+        mov rcx, [rbx + dB]
+        imul rax, rcx
+        jo fwd(slowLbl)
+      if dstFloat:
+        dynasm a:
+          arch x64
+          cvtsi2sd xmm0, rax
+          movq [rbx + dDst], xmm0
+      else:
+        dynasm a:
+          arch x64
+          mov [rbx + dDst], rax
+      dynasm a:
+        arch x64
         jmp fwd(doneLbl)
     of dopEq, dopNe:
       dynasm a:
@@ -1055,6 +1094,49 @@ proc nregDynIntBin*(a: var Assembler, slowFn: pointer, op: DynOpId,
         adds x9, x9, x10
         b.vs fwd(slowLbl)
         str x9, [x19, dDst]
+        b fwd(doneLbl)
+    of dopSub:
+      dynasm a:
+        arch aarch64
+        ldr x9, [x19, dA]
+        ldr x10, [x19, dB]
+        subs x9, x9, x10
+        b.vs fwd(slowLbl)
+      if dstFloat:
+        dynasm a:
+          arch aarch64
+          scvtf d0, x9
+          fmov x10, d0
+          str x10, [x19, dDst]
+      else:
+        dynasm a:
+          arch aarch64
+          str x9, [x19, dDst]
+      dynasm a:
+        arch aarch64
+        b fwd(doneLbl)
+    of dopMul:
+      dynasm a:
+        arch aarch64
+        ldr x9, [x19, dA]
+        ldr x10, [x19, dB]
+        mul x11, x9, x10
+        smulh x12, x9, x10
+        asr x13, x11, 63
+        cmp x12, x13
+        b.ne fwd(slowLbl)
+      if dstFloat:
+        dynasm a:
+          arch aarch64
+          scvtf d0, x11
+          fmov x10, d0
+          str x10, [x19, dDst]
+      else:
+        dynasm a:
+          arch aarch64
+          str x11, [x19, dDst]
+      dynasm a:
+        arch aarch64
         b fwd(doneLbl)
     of dopEq, dopNe:
       dynasm a:
@@ -2450,6 +2532,76 @@ proc nregCallSlot2Imm*(a: var Assembler, fn: pointer, slot: int,
       blr x16
       mov x9, x0
 
+proc nregConvertPreferInline*(a: var Assembler, fn: pointer, slot: int,
+    imm1, imm2: int32, tag: string) =
+  ## rax/x9 = fn([slot], imm1, imm2) with an inline raw-int fast
+  ## path: untagged small values (high word zero) in proven-int
+  ## slots already match the target packing, so the conversion
+  ## call is skipped. Callers gate on have == skInt + tyAny want.
+  let disp = slot * 8
+  let fnAddr = cast[int64](fn)
+  let doneLbl = "cpD" & tag
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        mov rcx, [rbx + disp]
+        mov rax, rcx
+        mov r10, rax
+        `shr` r10, 32
+        test r10d, r10d
+        jz fwd(doneLbl)
+        mov edx, imm1
+        mov r8d, imm2
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        sub rsp, 32
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+      a.localLabel(doneLbl)
+    else:
+      dynasm a:
+        arch x64
+        mov rax, [rbx + disp]
+        mov rcx, rax
+        `shr` rcx, 32
+        test ecx, ecx
+        jz fwd(doneLbl)
+        mov rdi, rax
+        mov esi, imm1
+        mov edx, imm2
+        push rbx
+        mov rbx, rsp
+        `and` rsp, -16
+        movabs rax, fnAddr
+        call rax
+        mov rsp, rbx
+        pop rbx
+      a.localLabel(doneLbl)
+  else:
+    let f0 = int(cast[uint64](fnAddr) and 0xFFFF'u64)
+    let f1 = int((cast[uint64](fnAddr) shr 16) and 0xFFFF'u64)
+    let f2 = int((cast[uint64](fnAddr) shr 32) and 0xFFFF'u64)
+    let f3 = int((cast[uint64](fnAddr) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      ldr x9, [x19, disp]
+      mov x0, x9
+      lsr x1, x0, 32
+      cbz x1, fwd(doneLbl)
+      mov x1, imm1
+      mov x2, imm2
+      movz x16, f0
+      movk x16, f1, lsl, 16
+      movk x16, f2, lsl, 32
+      movk x16, f3, lsl, 48
+      blr x16
+      mov x9, x0
+    a.localLabel(doneLbl)
+
 proc nregGetF*(a: var Assembler, slowFn: pointer, objKind: int32,
     fieldId: int, dst, sObj: int, pc: int) =
   ## dst = [sObj].fieldId: slot-direct port of `ngetF`.
@@ -3336,7 +3488,7 @@ proc nregSetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
     nregStore(a, dst)
 
 proc nregDynIntLaneGuarded*(a: var Assembler, slowFn: pointer,
-    op: DynOpId, kinds: int32, dst, sa, sb: int, pc: int, tag: string) =
+    op: DynOpId, kinds: int32, dst, sa, sb: int, pc: int, tag: string, dstFloat: bool = false) =
   ## Slot-direct guarded DynOp int lane for arbitrary operands:
   ## both slots resolve to int64s exactly like `emitDynOpIntLane`
   ## (raw small ints trusted by the static-kind gate, tagged
@@ -3418,6 +3570,42 @@ proc nregDynIntLaneGuarded*(a: var Assembler, slowFn: pointer,
         add rax, r12
         jo fwd(slowLbl)
         mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+    of dopSub:
+      dynasm a:
+        arch x64
+        mov rax, r11
+        sub rax, r12
+        jo fwd(slowLbl)
+      if dstFloat:
+        dynasm a:
+          arch x64
+          cvtsi2sd xmm0, rax
+          movq [rbx + dDst], xmm0
+      else:
+        dynasm a:
+          arch x64
+          mov [rbx + dDst], rax
+      dynasm a:
+        arch x64
+        jmp fwd(doneLbl)
+    of dopMul:
+      dynasm a:
+        arch x64
+        mov rax, r11
+        imul rax, r12
+        jo fwd(slowLbl)
+      if dstFloat:
+        dynasm a:
+          arch x64
+          cvtsi2sd xmm0, rax
+          movq [rbx + dDst], xmm0
+      else:
+        dynasm a:
+          arch x64
+          mov [rbx + dDst], rax
+      dynasm a:
+        arch x64
         jmp fwd(doneLbl)
     of dopEq:
       dynasm a:
@@ -3601,6 +3789,45 @@ proc nregDynIntLaneGuarded*(a: var Assembler, slowFn: pointer,
         adds x9, x10, x9
         b.vs fwd(slowLbl)
         str x9, [x19, dDst]
+        b fwd(doneLbl)
+    of dopSub:
+      dynasm a:
+        arch aarch64
+        subs x10, x10, x9
+        b.vs fwd(slowLbl)
+      if dstFloat:
+        dynasm a:
+          arch aarch64
+          scvtf d0, x10
+          fmov x11, d0
+          str x11, [x19, dDst]
+      else:
+        dynasm a:
+          arch aarch64
+          str x10, [x19, dDst]
+      dynasm a:
+        arch aarch64
+        b fwd(doneLbl)
+    of dopMul:
+      dynasm a:
+        arch aarch64
+        mul x11, x10, x9
+        smulh x12, x10, x9
+        asr x13, x11, 63
+        cmp x12, x13
+        b.ne fwd(slowLbl)
+      if dstFloat:
+        dynasm a:
+          arch aarch64
+          scvtf d0, x11
+          fmov x10, d0
+          str x10, [x19, dDst]
+      else:
+        dynasm a:
+          arch aarch64
+          str x11, [x19, dDst]
+      dynasm a:
+        arch aarch64
         b fwd(doneLbl)
     of dopEq:
       dynasm a:
@@ -3964,7 +4191,8 @@ proc nregCallFlat*(a: var Assembler, fn: pointer, procArg: int64,
           ldr xzr, [sp], 16
 
 proc nregCallSelfFlat*(a: var Assembler, convFn: pointer,
-    slots: seq[int], wants, haves: seq[int32], frameSlots: int): int =
+    slots: seq[int], wants, haves: seq[int32], frameSlots: int,
+    probeInt: seq[bool] = @[], tag: string = ""): int =
   ## Direct self-call with the outgoing frame built directly from
   ## frame slots: reserves the callee frame on the native stack,
   ## converts each argument in flight (jitConvertSlot when the
@@ -3985,34 +4213,91 @@ proc nregCallSelfFlat*(a: var Assembler, convFn: pointer,
       let dOff = i * 8
       if i < wants.len and wants[i] != haves[i]:
         when defined(windows):
-          dynasm a:
-            arch x64
-            mov rcx, [rbx + dSlot]
-            mov edx, wants[i]
-            mov r8d, haves[i]
-            push rbx
-            mov rbx, rsp
-            `and` rsp, -16
-            sub rsp, 32
-            movabs rax, convAddr
-            call rax
-            mov rsp, rbx
-            pop rbx
-            mov [rsp + dOff], rax
+          if i < probeInt.len and probeInt[i]:
+            let rawLbl = "scP" & tag & "_" & $i & "r"
+            let doneLbl = "scP" & tag & "_" & $i & "d"
+            dynasm a:
+              arch x64
+              mov rcx, [rbx + dSlot]
+              mov rax, rcx
+              mov r10, rax
+              `shr` r10, 32
+              test r10d, r10d
+              jz fwd(rawLbl)
+              mov edx, wants[i]
+              mov r8d, haves[i]
+              push rbx
+              mov rbx, rsp
+              `and` rsp, -16
+              sub rsp, 32
+              movabs rax, convAddr
+              call rax
+              mov rsp, rbx
+              pop rbx
+              mov [rsp + dOff], rax
+              jmp fwd(doneLbl)
+            a.localLabel(rawLbl)
+            dynasm a:
+              arch x64
+              mov [rsp + dOff], rax
+            a.localLabel(doneLbl)
+          else:
+            dynasm a:
+              arch x64
+              mov rcx, [rbx + dSlot]
+              mov edx, wants[i]
+              mov r8d, haves[i]
+              push rbx
+              mov rbx, rsp
+              `and` rsp, -16
+              sub rsp, 32
+              movabs rax, convAddr
+              call rax
+              mov rsp, rbx
+              pop rbx
+              mov [rsp + dOff], rax
         else:
-          dynasm a:
-            arch x64
-            mov rdi, [rbx + dSlot]
-            mov esi, wants[i]
-            mov edx, haves[i]
-            push rbx
-            mov rbx, rsp
-            `and` rsp, -16
-            movabs rax, convAddr
-            call rax
-            mov rsp, rbx
-            pop rbx
-            mov [rsp + dOff], rax
+          if i < probeInt.len and probeInt[i]:
+            let rawLbl = "scP" & tag & "_" & $i & "r"
+            let doneLbl = "scP" & tag & "_" & $i & "d"
+            dynasm a:
+              arch x64
+              mov rax, [rbx + dSlot]
+              mov rcx, rax
+              `shr` rcx, 32
+              test ecx, ecx
+              jz fwd(rawLbl)
+              mov rdi, rax
+              mov esi, wants[i]
+              mov edx, haves[i]
+              push rbx
+              mov rbx, rsp
+              `and` rsp, -16
+              movabs rax, convAddr
+              call rax
+              mov rsp, rbx
+              pop rbx
+              mov [rsp + dOff], rax
+              jmp fwd(doneLbl)
+            a.localLabel(rawLbl)
+            dynasm a:
+              arch x64
+              mov [rsp + dOff], rax
+            a.localLabel(doneLbl)
+          else:
+            dynasm a:
+              arch x64
+              mov rdi, [rbx + dSlot]
+              mov esi, wants[i]
+              mov edx, haves[i]
+              push rbx
+              mov rbx, rsp
+              `and` rsp, -16
+              movabs rax, convAddr
+              call rax
+              mov rsp, rbx
+              pop rbx
+              mov [rsp + dOff], rax
       else:
         dynasm a:
           arch x64
@@ -4052,17 +4337,40 @@ proc nregCallSelfFlat*(a: var Assembler, convFn: pointer,
         let c1 = int((cast[uint64](convAddr) shr 16) and 0xFFFF'u64)
         let c2 = int((cast[uint64](convAddr) shr 32) and 0xFFFF'u64)
         let c3 = int((cast[uint64](convAddr) shr 48) and 0xFFFF'u64)
-        dynasm a:
-          arch aarch64
-          ldr x0, [x19, dSlot]
-          mov x1, wants[i]
-          mov x2, haves[i]
-          movz x16, c0
-          movk x16, c1, lsl, 16
-          movk x16, c2, lsl, 32
-          movk x16, c3, lsl, 48
-          blr x16
-          str x0, [sp, dOff]
+        if i < probeInt.len and probeInt[i]:
+          let rawLbl = "scP" & tag & "_" & $i & "r"
+          let doneLbl = "scP" & tag & "_" & $i & "d"
+          dynasm a:
+            arch aarch64
+            ldr x0, [x19, dSlot]
+            lsr x1, x0, 32
+            cbz x1, fwd(rawLbl)
+            mov x1, wants[i]
+            mov x2, haves[i]
+            movz x16, c0
+            movk x16, c1, lsl, 16
+            movk x16, c2, lsl, 32
+            movk x16, c3, lsl, 48
+            blr x16
+            str x0, [sp, dOff]
+            b fwd(doneLbl)
+          a.localLabel(rawLbl)
+          dynasm a:
+            arch aarch64
+            str x0, [sp, dOff]
+          a.localLabel(doneLbl)
+        else:
+          dynasm a:
+            arch aarch64
+            ldr x0, [x19, dSlot]
+            mov x1, wants[i]
+            mov x2, haves[i]
+            movz x16, c0
+            movk x16, c1, lsl, 16
+            movk x16, c2, lsl, 32
+            movk x16, c3, lsl, 48
+            blr x16
+            str x0, [sp, dOff]
       else:
         dynasm a:
           arch aarch64

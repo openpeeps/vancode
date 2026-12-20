@@ -541,6 +541,25 @@ proc jitDynToFloatBits*(slot: int64, kind: int32): int64 {.cdecl, exportc.} =
   let vv = if ok: v else: jitSlotToValue(slot, kind)
   cast[int64](dynToNumber(vv))
 
+proc jitSlotToFloatBitsNorm*(slot: int64, mask: int32): int64 {.cdecl, exportc.} =
+  ## Normalize a kind/mask-disagreeing float operand to raw float
+  ## bits: tagged values resolve by number semantics, untagged
+  ## zero-exponent slots (raw ints below 2^52 in magnitude,
+  ## negative int32-range) convert as ints, genuine float bits
+  ## pass through. Extends jitDecodeFloatBits' heuristic from
+  ## zero-high32 to zero-exponent for the int-lane-produced
+  ## operands this normalization targets (denormal bits in such
+  ## slots sacrifice identically to the existing hi==0 case).
+  discard mask
+  let (v, ok) = jitTryUnroot(slot)
+  if ok:
+    return cast[int64](dynToNumber(v))
+  let hu = (cast[uint64](slot) shr 32).uint32
+  if hu == 0 or hu == 0xFFFFFFFF'u32 or
+      ((hu shr 20) and 0x7FF'u32) == 0:
+    return cast[int64](float(slot))
+  slot
+
 proc jitBoxReturnSlot*(slot: int64, mask: int32): int64 {.cdecl, exportc.} =
   ## Return-slot encoding for unknown-kind returns whose encoded
   ## mask may include raw float bits: tagged slots pass through,

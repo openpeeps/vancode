@@ -182,9 +182,17 @@ proc jitRegAdmitted(oc: Opcode): bool =
     else:
       result = false
 
+proc regIntLaneOp*(op: int32): bool {.inline.} =
+  ## Register-backend int-lane ops: the shared dynIntLaneOp set
+  ## plus sub/mul (exact int64 ALU with overflow fallback to the
+  ## slow bridge; the stack backend's lane helper does not cover
+  ## them, so the predicate stays register-local).
+  dynIntLaneOp(op) or op in {dopSub.int32, dopMul.int32}
+
 proc transferKinds(oc: Opcode, cached: CachedOps, pc: int,
     st: var seq[int], callTarget: Proc = nil,
-    inlineRk: SlotKind = skUnknown) =
+    inlineRk: SlotKind = skUnknown,
+    encSt: seq[EncodedMask] = @[], boxedFloats: bool = false) =
   ## One instruction's effect on register kinds.
   template dst(): int = cached.regDst(pc)
   template srcK(r: int): SlotKind = kindAt(st, r)
@@ -213,17 +221,38 @@ proc transferKinds(oc: Opcode, cached: CachedOps, pc: int,
     st.setKind(dst(), skBool)
   of opcRDynOp:
     let dop = DynOpId(cached.arg2[pc].int)
-    if dop == dopAdd:
+    if dop in {dopAdd, dopSub, dopMul}:
       # Operand-refined result kind (the trace walk's inference):
       # provably numeric-int operands take the int lane, whose
       # result travels raw int (slow path packs tagged-or-int, so
       # resolve-first consumers stay exact on runtime surprises).
       # Without this, back-edge meets degrade loop-carried int
       # accumulators to unknown and every lap goes generic-bridge.
+      # Sub/mul additionally refine on numeric-only operand masks
+      # (plain attempts): their int-lane raw results must not sit
+      # in skFloat slots, where kind-trusting bridges would read
+      # raw int bits as denormal floats. Boxed attempts keep the
+      # float kind (sub/mul int lanes are disabled there).
       let ka = srcK(cached.regA(pc))
       let kb = srcK(cached.regB(pc))
-      st.setKind(dst(), if ka in {skInt, skBool} and
-          kb in {skInt, skBool}: skInt else: skUnknown)
+      var refined = ka in {skInt, skBool} and kb in {skInt, skBool}
+      if dop != dopAdd and boxedFloats:
+        refined = false
+      if not refined and dop != dopAdd and not boxedFloats and
+          encSt.len > 0:
+        let numForms = {efRawInt, efRawFloat, efTaggedInt, efTaggedFloat}
+        let aM = encodedAt(encSt, cached.regA(pc))
+        let bM = encodedAt(encSt, cached.regB(pc))
+        refined = dynIntLaneKindOk(ka.kindToTypeId) and
+          dynIntLaneKindOk(kb.kindToTypeId) and aM.len > 0 and
+          bM.len > 0 and (aM - numForms).len == 0 and
+          (bM - numForms).len == 0
+      if refined:
+        st.setKind(dst(), skInt)
+      elif dop == dopAdd:
+        st.setKind(dst(), skUnknown)
+      else:
+        st.setKind(dst(), dynOpResultKind(dop))
     else:
       st.setKind(dst(), dynOpResultKind(dop))
   of opcRPatOp:
@@ -339,7 +368,19 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
      opcRDivI, opcRModI:
     encSt.setEncoded(dst(), {efRawInt})
   of opcRAddF, opcRSubF, opcRMultF, opcRDivF, opcRNegF:
+    let aPreF = srcEnc(cached.regA(pc))
+    let bPreF: EncodedMask = if oc == opcRNegF: {}
+      else: srcEnc(cached.regB(pc))
     encSt.setEncoded(dst(), floatArithMask())
+    if not boxedFloats:
+      # Operand normalization mirror (emission normFloatOperand):
+      # skFloat operands admitting raw-int forms become raw
+      # float bits in place before the typed lane reads them.
+      for (opSlot, opPre) in [(cached.regA(pc), aPreF),
+          (cached.regB(pc), bPreF)]:
+        if opSlot != dst() and srcK(opSlot) == skFloat and
+            efRawInt in opPre:
+          encSt.setEncoded(opSlot, {efRawFloat})
   of opcRInvB, opcREqB, opcREqI, opcRLessI, opcRGreaterI, opcREqF,
      opcRLessF, opcRGreaterF:
     encSt.setEncoded(dst(), {efRawBool})
@@ -374,7 +415,9 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
     elif dynIsBin and dop == dopAdd and ka == skFloat and kb == skFloat:
       # Float-add lane boxes its raw result back to tagged float.
       mask = addMask
-    elif dynIsBin and dynIntLaneOp(dynOpId) and
+    elif dynIsBin and regIntLaneOp(dynOpId) and
+        (not boxedFloats or
+         dynOpId notin {dopSub.int32, dopMul.int32}) and
         dynIntLaneKindOk(ka.kindToTypeId) and
         dynIntLaneKindOk(kb.kindToTypeId):
       if dop in {dopEq, dopNe}:
@@ -384,6 +427,16 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
         if boxedFloats: mask.incl(efTaggedFloat)
       elif dop == dopAdd:
         mask = addMask
+      elif dop in {dopSub, dopMul}:
+        # Overflow/probe fallbacks return raw float bits
+        # (jitDynOpSlow packs sub/mul results as bits) or tagged
+        # floats on the generic path. When the destination kind
+        # is not skInt the lane stores float bits on the fast
+        # path too, so raw ints never appear.
+        if kindAt(kindSt, dst()) == skInt:
+          mask = {efRawInt, efRawFloat, efTaggedFloat}
+        else:
+          mask = {efRawFloat, efTaggedFloat}
       else:
         mask = {efRawInt}
     elif dop in {dopSub, dopMul, dopDiv, dopLt, dopGt, dopMod}:
@@ -434,7 +487,9 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
       let b5D = dynIsBin and dop == dopAdd and
         (provFloatA or provFloatB) and
         (aPreD - numericD).len == 0 and (bPreD - numericD).len == 0
-      let b6D = dynIsBin and dynIntLaneOp(dynOpId) and
+      let b6D = dynIsBin and regIntLaneOp(dynOpId) and
+        (not boxedFloats or
+         dynOpId notin {dopSub.int32, dopMul.int32}) and
         dynIntLaneKindOk(ka.kindToTypeId) and
         dynIntLaneKindOk(kb.kindToTypeId)
       let intDirDD = aPreD.len > 0 and bPreD.len > 0 and
@@ -497,6 +552,10 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
           om.incl(efTaggedFloat)
           encSt.setEncoded(opSlot, om)
   of opcRCallD:
+    let argcTC = (cached.arg3[pc] and 0xFF).int
+    var argPreC: seq[EncodedMask] = @[]
+    for ai in 0 ..< argcTC:
+      argPreC.add(srcEnc(cached.regA(pc) + ai))
     if callTarget != nil and callTarget.hasResult:
       var mask: EncodedMask
       if inlineRk != skUnknown:
@@ -530,6 +589,14 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
             mask = {efRawInt, efRawBool, efRawFloat, efTaggedRef}
           else: mask = encAll
       encSt.setEncoded(dst(), mask)
+    if not boxedFloats:
+      # Argument normalization mirror (emission normFloatOperand
+      # at intrinsic/generic call sites).
+      for ai in 0 ..< argcTC:
+        let aSlotC = cached.regA(pc) + ai
+        if aSlotC != dst() and srcK(aSlotC) == skFloat and
+            efRawInt in argPreC[ai]:
+          encSt.setEncoded(aSlotC, {efRawFloat})
   of opcRStoreG, opcRSetF, opcRSetI, opcRSetJ, opcRJump, opcRJumpBack,
      opcRJumpIfTrue, opcRJumpIfFalse, opcRReturnVal, opcRReturnVoid,
      opcRHalt, opcRNoop, opcRTryBegin, opcRTryEnd, opcRThrow:
@@ -1229,6 +1296,23 @@ defineEmitRanges:
         convDone = true
       if bail and not convDone:
         guardFloat(pc, slot)
+    template normFloatOperand(pc: int, slot: int) =
+      # Kind/mask disagreement normalization for kind-trusting
+      # float consumers: a skFloat slot whose mask admits raw-int
+      # forms (register int-lane sub/mul results) is converted in
+      # place to raw float bits (box first so genuine float bits
+      # root tagged before the number conversion re-reads them).
+      if not boxedFloats and kindOf(pc, slot) == skFloat and
+          efRawInt in encOf(pc, slot):
+        when defined(features.vancode.jitLog):
+          if theProc != nil and theProc.name == "rand":
+            stderr.writeLine "[jit-register] normfloat pc=", pc,
+              " slot=", slot
+        var mbN = 0'i32
+        for f in encOf(pc, slot):
+          mbN = mbN or (1'i32 shl f.ord)
+        nregCallSlotImm(jit.a, cast[pointer](jitSlotToFloatBitsNorm),
+          slot + emitOffset, mbN)
     # Pinned slots (whole-proc x64 only): dual-write keeps memory
     # authoritative for every non-pin reader (bridges, compaction,
     # exits); pin-aware loads/stores keep the register current.
@@ -1547,6 +1631,8 @@ defineEmitRanges:
           let (dirBF, encBV) = laneDirect(encBF)
           let untagF = encodedRawOnly(encAF) and encodedRawOnly(encBF)
           let directF = dirAF and dirBF
+          normFloatOperand(pc, aRegF)
+          normFloatOperand(pc, bRegF)
           if directF:
             flushCache()
             nregFloatBin(jit.a, laneOpF, cached.regDst(pc) + emitOffset,
@@ -1572,6 +1658,7 @@ defineEmitRanges:
             cached.regA(pc) + emitOffset)
         of opcRNegF:
           guardFloat(pc, cached.regA(pc))
+          normFloatOperand(pc, cached.regA(pc))
           requireKinds(pc, cached.regA(pc),
             {skInt, skBool, skFloat, skUnknown})
           let (dirNF, encNV) = laneDirect(
@@ -1749,7 +1836,8 @@ defineEmitRanges:
             nregDynIntLaneGuarded(jit.a, cast[pointer](jitDynOpSlow),
               DynOpId(dynOpId), kindsPacked,
               cached.regDst(pc) + emitOffset,
-              aRegD + emitOffset, bRegD + emitOffset, pc, laneTag)
+              aRegD + emitOffset, bRegD + emitOffset, pc, laneTag,
+              kindOf(pc, cached.regDst(pc)) != skInt)
           elif dynIsBin and dynOpId == dopAdd.int32 and
              (ka == skRef or kb == skRef):
             # String-add lane: pure bridge call, marshaled from slots.
@@ -1843,18 +1931,26 @@ defineEmitRanges:
                 untagD)
             nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
               cached.regDst(pc) + emitOffset, tyFloat.int32)
-          elif dynIsBin and dynIntLaneOp(dynOpId) and
+          elif dynIsBin and regIntLaneOp(dynOpId) and
+               (not boxedFloats or
+                dynOpId notin {dopSub.int32, dopMul.int32}) and
                dynIntLaneKindOk(ka.kindToTypeId) and
                dynIntLaneKindOk(kb.kindToTypeId):
             let intDirD = encAD.len > 0 and encBD.len > 0 and
               (encAD - {efRawInt, efRawBool}).len == 0 and
               (encBD - {efRawInt, efRawBool}).len == 0
+            when defined(features.vancode.jitLog):
+              if theProc != nil and theProc.name == "ack" or theProc.name == "rand":
+                stderr.writeLine "[jit-register] acklane pc=", pc,
+                  " intDir=", intDirD, " ka=", ka, " kb=", kb,
+                  " directD=", directD
             if intDirD:
               flushCache()
               nregDynIntBin(jit.a, cast[pointer](jitDynOpSlow),
                 DynOpId(dynOpId), kindsPacked,
                 cached.regDst(pc) + emitOffset,
-                aRegD + emitOffset, bRegD + emitOffset, pc, laneTag)
+                aRegD + emitOffset, bRegD + emitOffset, pc, laneTag,
+                kindOf(pc, cached.regDst(pc)) != skInt)
             else:
               # Guarded int lane probe-fails on genuine float bits
               # and the slow bridge would decode them under the
@@ -1872,10 +1968,15 @@ defineEmitRanges:
               nregDynIntLaneGuarded(jit.a,
                 cast[pointer](jitDynOpSlow), DynOpId(dynOpId),
                 kindsPacked, cached.regDst(pc) + emitOffset,
-                aRegD + emitOffset, bRegD + emitOffset, pc, laneTag)
+                aRegD + emitOffset, bRegD + emitOffset, pc, laneTag,
+                kindOf(pc, cached.regDst(pc)) != skInt)
           elif dynOpId in {dopSub.int32, dopMul.int32, dopDiv.int32,
               dopLt.int32, dopGt.int32, dopMod.int32, dopLe.int32,
               dopGe.int32}:
+            when defined(features.vancode.jitLog):
+              if theProc != nil and theProc.name == "ack" or theProc.name == "rand":
+                stderr.writeLine "[jit-register] acklane pc=", pc,
+                  " FLOATLANE ka=", ka, " kb=", kb, " directD=", directD
             # Float lane: slot-direct forms from the encoded masks.
             let laneOp = case DynOpId(dynOpId)
               of dopSub: 0'i32
@@ -2173,7 +2274,18 @@ defineEmitRanges:
               if wantT != haveT and
                   not convertElidable(encOf(pc, argBase + ai),
                     kindOf(pc, argBase + ai), wantT):
-                if intPreferable(encOf(pc, argBase + ai), wantT):
+                if wantT == tyAny.int32 and
+                    (kindOf(pc, argBase + ai) == skInt or
+                     (kindOf(pc, argBase + ai) == skFloat and
+                      encOf(pc, argBase + ai).len > 0 and
+                      (encOf(pc, argBase + ai) -
+                        {efRawInt, efRawFloat,
+                         efTaggedFloat}).len == 0)):
+                  nregConvertPreferInline(jit.a,
+                    cast[pointer](jitConvertSlotIntPrefer),
+                    argBase + ai + emitOffset, wantT, haveT,
+                    "t" & $pc & "_" & $ai)
+                elif intPreferable(encOf(pc, argBase + ai), wantT):
                   nregCallSlot2Imm(jit.a,
                     cast[pointer](jitConvertSlotIntPrefer),
                     argBase + ai + emitOffset, wantT, haveT)
@@ -2203,6 +2315,7 @@ defineEmitRanges:
             var selfWants = newSeq[int32](argc)
             var selfHaves = newSeq[int32](argc)
             var selfConvFn = cast[pointer](jitConvertSlot)
+            var selfProbe = newSeq[bool](argc)
             for ai in 0 ..< argc:
               let want =
                 if ai < selfPkinds.len: selfPkinds[ai] else: tyAny.int32
@@ -2221,9 +2334,27 @@ defineEmitRanges:
                 selfWants[ai] = want
               selfSlots[ai] = argBase + ai + emitOffset
               selfHaves[ai] = have
+              # Inline raw-int probe-skip applies to proven-int
+              # args under tyAny wants (runtime identity proof in
+              # nregCallSelfFlat); masked refinements keep the
+              # conversion call beneath it for every other form.
+              selfProbe[ai] = want == tyAny.int32 and
+                (kindOf(pc, argBase + ai) == skInt or
+                 (kindOf(pc, argBase + ai) == skFloat and
+                  encOf(pc, argBase + ai).len > 0 and
+                  (encOf(pc, argBase + ai) -
+                    {efRawInt, efRawFloat, efTaggedFloat}).len == 0))
+              when defined(features.vancode.jitLog):
+                if theProc != nil and theProc.name == "ack" or theProc.name == "rand":
+                  stderr.writeLine "[jit-register] ackself pc=", pc,
+                    " ai=", ai, " want=", want, " have=", have,
+                    " argKind=", kindOf(pc, argBase + ai),
+                    " enc=", encOf(pc, argBase + ai),
+                    " probe=", selfProbe[ai],
+                    " wantBaked=", selfWants[ai]
             selfHoles.add(nregCallSelfFlat(jit.a,
               selfConvFn, selfSlots, selfWants,
-              selfHaves, frameSize))
+              selfHaves, frameSize, selfProbe, $pc))
             nregRingCommit(jit.a, cast[pointer](jitRingCommit))
             if tp.hasResult:
               storeSlot(jit.a, cached.regDst(pc) + emitOffset)
@@ -2239,6 +2370,7 @@ defineEmitRanges:
               # kinds exactly like the generic bridge's tyAny
               # packing, so the float-risk guard applies as-is.
               for gi in 0 ..< argc:
+                normFloatOperand(pc, argBase + gi)
                 guardFloat(pc, argBase + gi)
               if intrArity == 2:
                 nregBridge2(jit.a, intr.fn,
@@ -2258,6 +2390,7 @@ defineEmitRanges:
                 boxDstFloat(cached.regDst(pc))
             else:
               for gi in 0 ..< argc:
+                normFloatOperand(pc, argBase + gi)
                 guardFloat(pc, argBase + gi)
               var argSlots = newSeq[int](argc)
               for i in 0 ..< argc:
@@ -2277,9 +2410,15 @@ defineEmitRanges:
             let retReg = cached.regDst(pc)
             let rk = kindOf(pc, retReg)
             let retMask = encOf(pc, retReg)
-            let useBoxRet = theProc != nil and rk == skUnknown and
+            let useBoxRet = theProc != nil and
+              (rk == skUnknown or rk == skInt) and
               not theProc.jitReturnFloat and not theProc.jitReturnBool and
               efRawFloat in retMask
+            # skInt returns take this path too when the mask admits
+            # float forms (int-lane overflow fallbacks pack tagged
+            # floats into int-kind slots): the publisher reads the
+            # result by declared kind, so raw float bits would be
+            # misread as a huge int without the conversion.
             if not useBoxRet:
               guardFloat(pc, retReg)
             flushCache()
@@ -2641,7 +2780,7 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
           let seedPc = callArgKinds(inStates[pc], cached.regA(pc), argcPc)
           inlineRkPc = inlineSeededResultKind(vm, callTpPc, theProc, seedPc)
         transferKinds(cached.opcodes[pc], cached, pc, outSt,
-          callTpPc, inlineRkPc)
+          callTpPc, inlineRkPc, encInStates[pc], boxedFloats)
         var outEnc = encInStates[pc]
         transferEncodedKinds(cached.opcodes[pc], cached, pc,
           inStates[pc], outEnc, callTpPc, inlineRkPc, boxedFloats)
@@ -3366,7 +3505,7 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
         fragInlineRk = inlineSeededResultKind(vm, fragCallTp, nil,
           fragSeed)
       transferKinds(cached.opcodes[pc], cached, pc, st,
-        fragCallTp, fragInlineRk)
+        fragCallTp, fragInlineRk, encInStates[pc], boxedFloats)
       var outEnc = encInStates[pc]
       transferEncodedKinds(cached.opcodes[pc], cached, pc,
         inStates[pc], outEnc, fragCallTp, fragInlineRk, boxedFloats)
