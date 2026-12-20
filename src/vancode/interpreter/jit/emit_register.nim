@@ -988,6 +988,15 @@ proc nregReturnVal*(a: var Assembler, pins: int = 0) =
       ldp x29, x30, [sp], 48
       ret()
 
+proc nregMoveRet*(a: var Assembler) =
+  ## ARM64: move the scratch result (x9, where `nregLoad` lands)
+  ## into the return register x0 expected by `nregReturnVal` and
+  ## the publisher closure. x64 results already land in rax.
+  when not defined(amd64):
+    dynasm a:
+      arch aarch64
+      mov x0, x9
+
 proc nregDynIntBin*(a: var Assembler, slowFn: pointer, op: DynOpId,
     kinds: int32, dst, sa, sb: int, pc: int, tag: string,
     dstFloat: bool = false) =
@@ -4716,7 +4725,7 @@ proc nregCallSelfFlat*(a: var Assembler, convFn: pointer,
       movk x16, 0, lsl, 48
       blr x16
       mov x9, x0
-    result = int(a.offset()) - 20
+    result = int(a.offset()) - 24
     assert a.staging[result + 2] == 0x80'u8
     assert a.staging[result + 3] == 0xD2'u8
     for k in 1 ..< 4:

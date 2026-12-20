@@ -2547,6 +2547,7 @@ defineEmitRanges:
               # refresh the pin before the pin-aware load.
               nregPinLoadSlot(jit.a, retReg, pinOf[retReg])
             loadSlot(jit.a, retReg + emitOffset)
+            nregMoveRet(jit.a)
             nregReturnVal(jit.a, pinCountE)
         of opcRReturnVoid:
           flushCache()
@@ -2567,6 +2568,7 @@ defineEmitRanges:
             if emitOffset == 0 and haltSrc in pinOf:
               nregPinLoadSlot(jit.a, haltSrc, pinOf[haltSrc])
             loadSlot(jit.a, haltSrc + emitOffset)
+            nregMoveRet(jit.a)
             nregReturnVal(jit.a, pinCountE)
           else:
             nregReturnVoid(jit.a, pinCountE)

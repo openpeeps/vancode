@@ -56,22 +56,20 @@ when defined(features.vancode.registerVm) and defined(features.vancode.jit):
   extendCaseStmt "jitEmit":
     case oc
     of opcSum3:
-      npushL(jit.a, cached.regA(pc))
-      npushL(jit.a, cached.regB(pc))
-      npushL(jit.a, cached.arg2[pc].int)
-      naddI(jit.a)
-      naddI(jit.a)
-      npopL(jit.a, cached.regDst(pc))
+      flushCache()
+      nregBinInt(jit.a, 0'i32, cached.regDst(pc) + emitOffset,
+        cached.regA(pc) + emitOffset, cached.regB(pc) + emitOffset)
+      nregBinInt(jit.a, 0'i32, cached.regDst(pc) + emitOffset,
+        cached.regDst(pc) + emitOffset, cached.arg2[pc].int + emitOffset)
 
   extendCaseStmt "jitTrace":
     case oc
     of opcSum3:
-      npushL(jit.a, cached.regA(pc))
-      npushL(jit.a, cached.regB(pc))
-      npushL(jit.a, cached.arg2[pc].int)
-      naddI(jit.a)
-      naddI(jit.a)
-      npopL(jit.a, cached.regDst(pc))
+      flushCache()
+      nregBinInt(jit.a, 0'i32, cached.regDst(pc) + emitOffset,
+        cached.regA(pc) + emitOffset, cached.regB(pc) + emitOffset)
+      nregBinInt(jit.a, 0'i32, cached.regDst(pc) + emitOffset,
+        cached.regDst(pc) + emitOffset, cached.arg2[pc].int + emitOffset)
 
 import ../src/vancode/interpreter/[chunk, value, vm, sym]
 import ../src/vancode/interpreter/stdlib/[syslib, utils]
