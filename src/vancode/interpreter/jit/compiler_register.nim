@@ -150,7 +150,8 @@ proc jitRegAdmitted(oc: Opcode): bool =
       result = false
 
 proc transferKinds(oc: Opcode, cached: CachedOps, pc: int,
-    st: var seq[int], callTarget: Proc = nil) =
+    st: var seq[int], callTarget: Proc = nil,
+    inlineRk: SlotKind = skUnknown) =
   ## One instruction's effect on register kinds.
   template dst(): int = cached.regDst(pc)
   template srcK(r: int): SlotKind = kindAt(st, r)
@@ -204,6 +205,10 @@ proc transferKinds(oc: Opcode, cached: CachedOps, pc: int,
         let intrRk = regIntrinsicFor(callTarget.name)
         if intrRk.fn != nil and regIntrinsicArity(intrRk.fn) > 0:
           rk = intrRk.resKind
+      if inlineRk != skUnknown:
+        # Inlined leaf with a proven raw numeric result: the slot
+        # carries raw bits, not the tagged convention.
+        rk = inlineRk
       st.setKind(dst(), rk)
   # Core ops with no register write (StoreG/Set* only read their
   # dst slot): degrading it to Unknown here would poison
@@ -394,6 +399,28 @@ proc analyzeLeaf(cc: CachedOps, seed: seq[SlotKind],
     result[pc] = snap
     transferKinds(cc.opcodes[pc], cc, pc, st,
       if pc < callTps.len: callTps[pc] else: nil)
+
+proc inlineResultKind(vm: Vm, tp: Proc, theProc: Proc): SlotKind =
+  ## Proven raw result kind for an inlinable leaf whose declared
+  ## convention is tagged (`skRef`): analyze the leaf body with
+  ## unknown seeds, so a numeric result kind found here holds for
+  ## every call site and downstream consumers may read the slot
+  ## raw. `skFloat` is excluded (boxed-float mode would still
+  ## expect the tagged form); `skUnknown` = keep the convention.
+  result = skUnknown
+  if tp == nil or not tp.hasResult or resultKindOf(tp) != skRef:
+    return
+  let (ok, cc, inlEnd) = inlineEligible(vm, tp, theProc)
+  if not ok:
+    return
+  var leafCallTps = newSeq[Proc](cc.opcodes.len)
+  for lpc in 0 ..< inlEnd:
+    if cc.opcodes[lpc] == opcRCallD:
+      leafCallTps[lpc] = resolveCallDirect(vm, tp, cc, lpc)
+  let st0 = analyzeLeaf(cc, @[], leafCallTps)
+  let lk = kindAt(st0[inlEnd - 1], cc.regDst(inlEnd - 1))
+  if lk in {skInt, skBool}:
+    result = lk
 
 proc computeFloatRisky(cached: CachedOps, lo, hi: int,
     callTps: seq[Proc], frameSize: int, seedRisky: seq[bool]): seq[bool] =
@@ -1265,10 +1292,15 @@ defineEmitRanges:
               if resultKindOf(tp) == skRef:
                 # Tagged-return convention: downstream consumers
                 # expect the bridged (tagged) form, but the leaf
-                # result travels raw -- box numeric leaf kinds.
+                # result travels raw. Proven int/bool leaf kinds
+                # ride raw (the kind analysis says so, see
+                # inlineResultKind); only float results still box.
                 let leafKind = kindAt(inlStates[inlEnd - 1],
                   inlCached.regDst(inlEnd - 1))
-                if leafKind in {skInt, skBool, skFloat}:
+                let provenRk = inlineResultKind(vm, tp, theProc)
+                if leafKind == skFloat or
+                    (leafKind in {skInt, skBool} and
+                      provenRk != leafKind):
                   ntosFlush(jit.a)
                   nboxSlot(jit.a, cast[pointer](jitBoxSlot),
                     leafKind.kindToTypeId)
@@ -1696,6 +1728,12 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
     else:
       if pc + 1 < n:
         result.add(pc + 1)
+  var inlineKinds = initTable[int, SlotKind]()
+  for pc in 0 ..< n:
+    if cached.opcodes[pc] == opcRCallD:
+      let ik = inlineResultKind(vm, callTps[pc], theProc)
+      if ik != skUnknown:
+        inlineKinds[pc] = ik
   var changed = true
   var passes = 0
   while changed and passes < 64:
@@ -1705,7 +1743,8 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
       if not reached[pc]: continue
       var outSt = inStates[pc]
       transferKinds(cached.opcodes[pc], cached, pc, outSt,
-        if cached.opcodes[pc] == opcRCallD: callTps[pc] else: nil)
+        if cached.opcodes[pc] == opcRCallD: callTps[pc] else: nil,
+        inlineKinds.getOrDefault(pc, skUnknown))
       for succ in successors(pc):
         if succ < 0 or succ >= n: continue
         if not reached[succ]:
@@ -2129,6 +2168,12 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
       if tgt >= frag.topPc and tgt <= frag.backPc: result.add(tgt)
     else:
       if pc + 1 <= frag.backPc: result.add(pc + 1)
+  var inlineKinds = initTable[int, SlotKind]()
+  for pc in frag.topPc .. frag.backPc:
+    if cached.opcodes[pc] == opcRCallD:
+      let ik = inlineResultKind(vm, callTps[pc], nil)
+      if ik != skUnknown:
+        inlineKinds[pc] = ik
   var changed = true
   var passes = 0
   while changed and passes < 64:
@@ -2138,7 +2183,8 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
       if inStates[pc].len == 0: continue
       var st = inStates[pc]
       transferKinds(cached.opcodes[pc], cached, pc, st,
-        if cached.opcodes[pc] == opcRCallD: callTps[pc] else: nil)
+        if cached.opcodes[pc] == opcRCallD: callTps[pc] else: nil,
+        inlineKinds.getOrDefault(pc, skUnknown))
       if cached.opcodes[pc] == opcRLoadG:
         # Hoisted globals carry their sampled kind into the body
         # so lane selection sees the steady-state types.
