@@ -523,6 +523,11 @@ proc sinkObjects*(m: var IrModule, cached: CachedOps,
        ins.defVals.len == 1 and ins.defVals[0] >= 0 and
        ins.srcVals[0] >= 0:
       canon[ins.defVals[0]] = canonOf(ins.srcVals[0])
+  var definerS = initTable[int, int]()
+  for i, ins in m.instrs:
+    for v in ins.defVals:
+      if v >= 0:
+        definerS[v] = i
   result = 0
   for ci in 0 ..< m.instrs.len:
     if m.instrs[ci].op != opcRConstrObj or
@@ -531,6 +536,42 @@ proc sinkObjects*(m: var IrModule, cached: CachedOps,
     let cv = canonOf(m.instrs[ci].defVals[0])
     let strKeys = cached.strKeys[m.instrs[ci].pc]
     if strKeys.len == 0:
+      continue
+    # Slots that may hold the candidate value through Moves
+    # (flow-insensitive). A merge-valued use of such a slot hides
+    # the candidate from the canonical escape check below (merge
+    # values are per-use phantoms with their own ids, not the
+    # candidate's), so any merge use disqualifies sinking. This
+    # is the linked-list shape: the receiver reaches field loads
+    # through a loop-head merge of entry and back-edge values.
+    var mayHold = initHashSet[int]()
+    mayHold.incl(m.instrs[ci].defSlots[0])
+    var grew = true
+    while grew:
+      grew = false
+      for ins in m.instrs:
+        if ins.op == opcRMove and ins.srcVals.len >= 1 and
+           ins.defSlots.len >= 1 and ins.srcVals[0] >= 0 and
+           (canonOf(ins.srcVals[0]) == cv or
+            (ins.srcSlots.len >= 1 and ins.srcSlots[0] in mayHold and
+             ins.srcVals[0] notin definerS and
+             ins.srcVals[0] < m.values.len and
+             m.values[ins.srcVals[0]].defPc >= m.loPc)):
+          if ins.defSlots[0] notin mayHold:
+            mayHold.incl(ins.defSlots[0])
+            grew = true
+    var mergeBad = false
+    for other in m.instrs:
+      for j, sv in other.srcVals:
+        if sv >= 0 and j < other.srcSlots.len and
+           other.srcSlots[j] in mayHold and
+           sv notin definerS and sv < m.values.len and
+           m.values[sv].defPc >= m.loPc:
+          mergeBad = true
+          break
+      if mergeBad:
+        break
+    if mergeBad:
       continue
     # GetF/SetF arg2 is a field ordinal into the constructor's
     # field list, so positions map directly; duplicate field
@@ -618,6 +659,38 @@ proc sinkFragmentObjects*(m: var IrModule, scratchBase: int,
       break
   if entrySlot < 0:
     return
+  # Merge guard (mirrors sinkObjects): the receiver value may
+  # reach field accesses through a merge-valued use of a slot
+  # that carried it through Moves; canonical checks cannot see
+  # those, so any merge use of a carrying slot disqualifies.
+  var definerF = initTable[int, int]()
+  for i, ins in m.instrs:
+    for v in ins.defVals:
+      if v >= 0:
+        definerF[v] = i
+  var mayHoldF = initHashSet[int]()
+  mayHoldF.incl(entrySlot)
+  var grewF = true
+  while grewF:
+    grewF = false
+    for ins in m.instrs:
+      if ins.op == opcRMove and ins.srcVals.len >= 1 and
+         ins.defSlots.len >= 1 and ins.srcVals[0] >= 0 and
+         (canonOf(ins.srcVals[0]) == cv or
+          (ins.srcSlots.len >= 1 and ins.srcSlots[0] in mayHoldF and
+           ins.srcVals[0] notin definerF and
+           ins.srcVals[0] < m.values.len and
+           m.values[ins.srcVals[0]].defPc >= m.loPc)):
+        if ins.defSlots[0] notin mayHoldF:
+          mayHoldF.incl(ins.defSlots[0])
+          grewF = true
+  for ins in m.instrs:
+    for j, sv in ins.srcVals:
+      if sv >= 0 and j < ins.srcSlots.len and
+         ins.srcSlots[j] in mayHoldF and
+         sv notin definerF and sv < m.values.len and
+         m.values[sv].defPc >= m.loPc:
+        return
   proc kindAt(pc, slot: int): int =
     if pc < kindIn.len and slot >= 0 and slot < kindIn[pc].len:
       kindIn[pc][slot]

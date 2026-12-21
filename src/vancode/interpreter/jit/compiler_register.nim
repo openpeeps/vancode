@@ -2488,6 +2488,12 @@ defineEmitRanges:
                     cast[pointer](jitRingCompactLapIndexed),
                     lapBackEdges[pc], jitImmortalTypes(lapIdx),
                     lapIdx.len)
+                if emitOffset == 0 and pinOf.len > 0:
+                  # Lap compaction re-roots tagged slots in memory
+                  # (new ring tags); pinned registers still hold the
+                  # pre-compaction tags. Reload them all.
+                  for (pSlot, pReg) in pinOf.pairs:
+                    nregPinLoadSlot(jit.a, pSlot, pReg)
               nregJumpBack(jit.a, lbl)
             else: nregJumpFwd(jit.a, lbl)
         of opcRJumpBack:
@@ -2506,6 +2512,12 @@ defineEmitRanges:
               nregRingLapCompactIndexed(jit.a,
                 cast[pointer](jitRingCompactLapIndexed),
                 lapBackEdges[pc], jitImmortalTypes(lapIdx2), lapIdx2.len)
+            if emitOffset == 0 and pinOf.len > 0:
+              # Lap compaction re-roots tagged slots in memory
+              # (new ring tags); pinned registers still hold the
+              # pre-compaction tags. Reload them all.
+              for (pSlot, pReg) in pinOf.pairs:
+                nregPinLoadSlot(jit.a, pSlot, pReg)
           if rep >= unrollF - 1:
             nregJumpBack(jit.a, lbl2)
         of opcRJumpIfFalse, opcRJumpIfTrue:
