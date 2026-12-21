@@ -215,6 +215,42 @@ else:
       check caps == @[6'i64, 6'i64]
       check findJitForeign(e.script, "suma")
 
+    test "nested loops stay exact under ranked fragment arming":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+      let arr = newTree(nkArray,
+        newIntLit(3), newIntLit(1), newIntLit(4), newIntLit(1))
+      let inner = newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("j"), newIntLit(4)),
+        newTree(nkBlock,
+          newTree(nkInfix, newIdent("="), newIdent("t"),
+            newTree(nkInfix, newIdent("+"), newIdent("t"),
+              newTree(nkBracket, newIdent("a"), newIdent("j")))),
+          newTree(nkInfix, newIdent("="), newIdent("j"),
+            newTree(nkInfix, newIdent("+"), newIdent("j"),
+              newIntLit(1)))))
+      let body = newTree(nkBlock,
+        mkVar("a", "", arr),
+        mkVar("t", "int", newIntLit(0)),
+        mkVar("i", "int", newIntLit(0)),
+        newTree(nkWhile,
+          newTree(nkInfix, newIdent("<"), newIdent("i"),
+            newIntLit(200)),
+          newTree(nkBlock,
+            mkVar("j", "int", newIntLit(0)),
+            inner,
+            newTree(nkInfix, newIdent("="), newIdent("i"),
+              newTree(nkInfix, newIdent("+"), newIdent("i"),
+                newIntLit(1))))),
+        newTree(nkReturn, newIdent("t")))
+      let prog: seq[Node] = @[
+        mkProcNode("nested", "int", mkFormal("int", []), body),
+        capCall("cap", newTree(nkCall, newIdent("nested")))]
+      discard e.runJitLoop(prog)
+      check caps == @[1800'i64]
+
     test "object field mutation proc compiles (GetF/SetF lanes)":
       let e = newEnv()
       var caps: seq[int64] = @[]

@@ -68,6 +68,16 @@ type
       ## Consecutive entry-guard (-2) laps; drives kind re-sampling.
     resamples*: int
       ## Times slot kinds were re-sampled for recompilation.
+    exitCounts*: seq[int]
+      ## Completed native laps per exit pc (parallel to exitPcs);
+      ## adaptive-selection telemetry, logged under jitLog.
+    exitTotal*: int
+      ## Total completed native lap exits.
+    seenKinds*: seq[seq[int32]]
+      ## Kind samples this fragment has compiled under, including
+      ## the initial recording sample. A resample repeating an
+      ## earlier sample means the kinds oscillate; recompiling
+      ## would thrash, so the fragment disables instead.
   RegisterVm* {.acyclic.} = ref object of Vm
     loopHotCounts*: Table[(int, int), int]
       ## Back-edge executions per (chunk identity, loop-top pc):
@@ -1060,6 +1070,17 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
             cast[StackView](addr regs[frameBase]), fragPtr.frameSize)
           if fres != nil:
             if fres.intVal >= 0:
+              for ei, ep in fragPtr.exitPcs:
+                if ep.int == fres.intVal and
+                   ei < fragPtr.exitCounts.len:
+                  inc fragPtr.exitCounts[ei]
+                  break
+              inc fragPtr.exitTotal
+              when defined(features.vancode.jitLog):
+                if fragPtr.exitTotal mod 1024 == 0:
+                  stderr.writeLine "[jit-register] fragment exits top=" &
+                    $fragPtr.topPc & " total=" & $fragPtr.exitTotal &
+                    " counts=" & $fragPtr.exitCounts
               pcIdx = fres.intVal
               fragPtr.deoptStreak = 0
               fragPtr.guardStreak = 0
@@ -1072,7 +1093,8 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                 fragPtr.failed = true
                 when defined(features.vancode.jitLog):
                   stderr.writeLine "[jit-register] fragment " &
-                    "deopt-disabled top=", fragPtr.topPc
+                    "deopt-disabled top=", fragPtr.topPc,
+                    " exits=", fragPtr.exitCounts
             elif fres.intVal == -2:
               inc fragPtr.guardStreak
               if fragPtr.guardStreak >= 8:
@@ -1087,10 +1109,21 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                     let rv = regsData[frameBase + ri]
                     newKinds[ri] = if rv == nil: tyNil.int32
                       else: rv.typeId.int32
-                  if newKinds != fragPtr.kinds:
+                  if newKinds != fragPtr.kinds and
+                     newKinds in fragPtr.seenKinds:
+                    # Kinds oscillate between phases (A/B/A...):
+                    # recompiling for a previously seen sample
+                    # would thrash, so disable instead.
+                    fragPtr.failed = true
+                    when defined(features.vancode.jitLog):
+                      stderr.writeLine "[jit-register] fragment " &
+                        "oscillation-disabled top=", fragPtr.topPc,
+                        " exits=", fragPtr.exitCounts
+                  elif newKinds != fragPtr.kinds:
                     fragPtr.kinds = newKinds
                     fragPtr.fn = nil
                     fragPtr.failed = false
+                    fragPtr.seenKinds.add(newKinds)
                     inc fragPtr.resamples
                     when defined(features.vancode.jitLog):
                       stderr.writeLine "[jit-register] fragment " &
@@ -1100,7 +1133,8 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                     fragPtr.failed = true
                     when defined(features.vancode.jitLog):
                       stderr.writeLine "[jit-register] fragment " &
-                        "guard-disabled top=", fragPtr.topPc
+                        "guard-disabled top=", fragPtr.topPc,
+                        " exits=", fragPtr.exitCounts
                 else:
                   fragPtr.failed = true
 
@@ -1165,7 +1199,8 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
           kinds[ri] = if rv == nil: tyNil.int32 else: rv.typeId.int32
         rvm.loopFragments[recKey] =
           LoopFragment(topPc: recTop, backPc: recBack, exitPcs: exitPcs,
-            frameSize: co.frameSize, kinds: kinds)
+            frameSize: co.frameSize, kinds: kinds,
+            exitCounts: newSeq[int](exitPcs.len), seenKinds: @[kinds])
         if recTop notin co.fragTops:
           co.fragTops.add(recTop)
       else:
@@ -1484,15 +1519,79 @@ proc interpret*(vm: Vm, script: Script, startChunk: Chunk,
                     cast[pointer](currentChunk))
                   if mainFn != nil and script.mainProc != nil:
                     script.mainProc.jitForeign = mainFn
-                # Arm fragment recording for the next lap at this top
-                # (validated straight-line laps only; see LoopFragment).
-                let fragKey = (cast[int](currentChunk), tgt)
-                if not rvm.loopFragments.hasKey(fragKey) and
-                   not rvm.loopFragmentBad.getOrDefault(fragKey):
-                  recPendingTop = tgt
-                recPendingBack = backPcInstr
-                recPendingChunk = cast[int](currentChunk)
-                recPendingDepth = callStack.len
+                # Arm fragment recording for the best candidate:
+                # among loop tops in this chunk at or past the
+                # threshold, prefer the deepest nested (innermost
+                # loops usually dominate execution), then the
+                # highest back-edge count. Validation happens on
+                # the next lap at the chosen top.
+                var bestTop = -1
+                var bestBack = -1
+                var bestDepth = -1
+                var bestCount = -1
+                for (kCand, cCand) in rvm.loopHotCounts.pairs:
+                  if kCand[0] != cast[int](currentChunk) or
+                     cCand < vm.preferences.hotLoopThreshold:
+                    continue
+                  if rvm.loopFragments.hasKey(kCand) or
+                     rvm.loopFragmentBad.getOrDefault(kCand):
+                    continue
+                  var candBack = -1
+                  var candDepth = 0
+                  for q in 0 ..< co.opcodes.len:
+                    if co.opcodes[q] == opcRJumpBack and
+                       co.jumpTargets[q] == kCand[1]:
+                      candBack = q
+                      for q2 in 0 ..< co.opcodes.len:
+                        if co.opcodes[q2] == opcRJumpBack and
+                           co.jumpTargets[q2] < kCand[1] and q2 > q:
+                          inc candDepth
+                      break
+                  if candBack < 0:
+                    continue
+                  if candDepth > bestDepth or
+                     (candDepth == bestDepth and cCand > bestCount):
+                    bestTop = kCand[1]
+                    bestBack = candBack
+                    bestDepth = candDepth
+                    bestCount = cCand
+                if bestTop >= 0:
+                  recPendingTop = bestTop
+                  recPendingBack = bestBack
+                  recPendingChunk = cast[int](currentChunk)
+                  recPendingDepth = callStack.len
+              elif vm.preferences.hotLoopThreshold > 0 and
+                   rvm.loopHotCounts[key] >
+                     vm.preferences.hotLoopThreshold and
+                   rvm.loopHotCounts[key] mod
+                     (vm.preferences.hotLoopThreshold * 4) == 0:
+                # Phase re-arm: a fragment whose compilation
+                # returned nil under an earlier kind regime may
+                # compile after a kind phase change. Retry at
+                # sparse multiples; identical or previously seen
+                # kinds stay failed (oscillation guard shared
+                # with the guard-resample path).
+                let fk = (cast[int](currentChunk), tgt)
+                if rvm.loopFragments.hasKey(fk):
+                  let fp = addr rvm.loopFragments[fk]
+                  if fp.failed and fp.fn == nil and
+                     fp.resamples < 4 and
+                     regs.len >= frameBase + co.frameSize:
+                    var sampleKinds = newSeq[int32](co.frameSize)
+                    for ri in 0 ..< co.frameSize:
+                      let rv = regsData[frameBase + ri]
+                      sampleKinds[ri] = if rv == nil: tyNil.int32
+                        else: rv.typeId.int32
+                    if sampleKinds != fp.kinds and
+                       sampleKinds notin fp.seenKinds:
+                      fp.kinds = sampleKinds
+                      fp.seenKinds.add(sampleKinds)
+                      fp.failed = false
+                      inc fp.resamples
+                      when defined(features.vancode.jitLog):
+                        stderr.writeLine "[jit-register] fragment " &
+                          "re-armed top=", fp.topPc,
+                          " n=", fp.resamples
       of opcRTryBegin:
         # Push a handler: resolve the u16 catch distance to an op index
         # (binary search over ascending byte offsets).
