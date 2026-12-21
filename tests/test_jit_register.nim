@@ -187,6 +187,34 @@ else:
       check caps == @[99'i64, 99'i64]
       check findJitForeign(e.script, "bump")
 
+    test "induction pointer loop compiles and sums exactly":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+      let arr = newTree(nkArray, newIntLit(3), newIntLit(1), newIntLit(2))
+      let body = newTree(nkBlock,
+        mkVar("a", "", arr),
+        mkVar("s", "int", newIntLit(0)),
+        mkVar("i", "int", newIntLit(0)),
+        newTree(nkWhile,
+          newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(3)),
+          newTree(nkBlock,
+            newTree(nkInfix, newIdent("="), newIdent("s"),
+              newTree(nkInfix, newIdent("+"), newIdent("s"),
+                newTree(nkBracket, newIdent("a"), newIdent("i")))),
+            newTree(nkInfix, newIdent("="), newIdent("i"),
+              newTree(nkInfix, newIdent("+"), newIdent("i"),
+                newIntLit(1))))),
+        newTree(nkReturn, newIdent("s")))
+      let prog: seq[Node] = @[
+        mkProcNode("suma", "int", mkFormal("int", []), body),
+        capCall("cap", newTree(nkCall, newIdent("suma"))),
+        capCall("cap", newTree(nkCall, newIdent("suma")))]
+      discard e.runJit(prog)
+      check caps == @[6'i64, 6'i64]
+      check findJitForeign(e.script, "suma")
+
     test "object field mutation proc compiles (GetF/SetF lanes)":
       let e = newEnv()
       var caps: seq[int64] = @[]

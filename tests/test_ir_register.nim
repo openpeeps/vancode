@@ -68,6 +68,49 @@ else:
     @[mkProcNode("sumTo", "int", formal, body),
       capCall("cap", newTree(nkCall, newIdent("sumTo"), newIntLit(10)))]
 
+  proc indBody(extra: seq[Node], step: Node): Node =
+    var bodyStmts: seq[Node] = @[
+      newTree(nkInfix, newIdent("="), newIdent("s"),
+        newTree(nkInfix, newIdent("+"), newIdent("s"),
+          newTree(nkBracket, newIdent("a"), newIdent("i"))))]
+    bodyStmts.add(extra)
+    bodyStmts.add(newTree(nkInfix, newIdent("="), newIdent("i"), step))
+    newTree(nkBlock,
+      mkVar("a", "", newTree(nkArray,
+        newIntLit(3), newIntLit(1), newIntLit(2))),
+      mkVar("n", "int", newIntLit(1)),
+      mkVar("s", "int", newIntLit(0)),
+      mkVar("i", "int", newIntLit(0)),
+      newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(3)),
+        newTree(nkBlock, bodyStmts)),
+      newTree(nkReturn, newIdent("s")))
+
+  proc inductionRun(body: Node): tuple[used: int, m: IrModule] =
+    let e = newEnv()
+    var caps: seq[int64] = @[]
+    e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+      proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+    let prog: seq[Node] = @[
+      mkProcNode("p", "int", mkFormal("int", []), body),
+      capCall("cap", newTree(nkCall, newIdent("p")))]
+    discard e.genAll(prog)
+    let machine = newVirtualMachine(VMPreferences(
+      enableHotCodeDetection: true, hotProcThreshold: 2))
+    var procChunk: Chunk = nil
+    for pr in e.script.procs:
+      if pr.name == "p":
+        procChunk = pr.chunk
+    check procChunk != nil
+    let cached = machine.getCachedOps(procChunk)
+    var m = recordIr(cached, 0, cached.opcodes.len, cached.frameSize)
+    var kindRows = newSeq[seq[int]](cached.opcodes.len)
+    for i in 0 ..< kindRows.len:
+      kindRows[i] = newSeqWith(cached.frameSize, skInt.ord)
+    let used = inductionPtr(m, cached, procChunk, cached.frameSize,
+      kindRows, @[])
+    (used, m)
+
   suite "ir recording":
     test "effect classes are conservative":
       check irEffectOf(opcRAddI) == iePure
@@ -467,3 +510,51 @@ else:
           sawElem = true
       check sawElem
       check verifyIr(m).len == 0
+
+    test "inductionPtr marks induction-keyed loads":
+      let step1 = newTree(nkInfix, newIdent("+"), newIdent("i"),
+        newIntLit(1))
+      let (used, m) = inductionRun(indBody(@[], step1))
+      check used == 3
+      var sawLoad = false
+      var sawStep = false
+      for ins in m.instrs:
+        if ins.op in {opcRGetI, opcRGetDyn} and ins.ptrSlot >= 0 and
+           ins.ptrBaseSlot >= 0 and ins.ptrEndSlot >= 0:
+          sawLoad = true
+        if ins.ptrStep == 16:
+          sawStep = true
+      check sawLoad
+      check sawStep
+      check m.ptrAt.len >= 1
+      check verifyIr(m).len == 0
+
+    test "inductionPtr rejects unproven same-receiver writes":
+      let step1 = newTree(nkInfix, newIdent("+"), newIdent("i"),
+        newIntLit(1))
+      let wri = newTree(nkInfix, newIdent("="),
+        newTree(nkBracket, newIdent("a"), newIntLit(0)), newIntLit(99))
+      let (used, m) = inductionRun(indBody(@[wri], step1))
+      check used == 0
+      for ins in m.instrs:
+        check ins.ptrSlot < 0
+
+    test "inductionPtr rejects calls in loop":
+      let step1 = newTree(nkInfix, newIdent("+"), newIdent("i"),
+        newIntLit(1))
+      let call = capCall("cap", newIdent("s"))
+      let (used, m) = inductionRun(indBody(@[call], step1))
+      check used == 0
+      for ins in m.instrs:
+        check ins.ptrSlot < 0
+
+    test "inductionPtr rejects variable steps":
+      # Step operand s changes every lap (s = s + a[i] above), so
+      # no constant-step proof exists. (An immutable local such
+      # as n here would legitimately fold to its LoadI init.)
+      let stepN = newTree(nkInfix, newIdent("+"), newIdent("i"),
+        newIdent("s"))
+      let (used, m) = inductionRun(indBody(@[], stepN))
+      check used == 0
+      for ins in m.instrs:
+        check ins.ptrSlot < 0

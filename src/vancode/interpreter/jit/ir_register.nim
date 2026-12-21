@@ -80,6 +80,11 @@ type
     keySlot*: int      ## licmHoist: key slot materialized preheader
     recvPc*: int       ## licmHoist: pc of LoadG receiver def inside loop, -1 none
     elemInt*: bool     ## elemIntSpec: element proven raw int by entry validation
+    ptrSlot*: int = -1 ## inductionPtr: scratch element pointer for this load
+    ptrBaseSlot*: int = -1 ## inductionPtr: scratch array base (first element)
+    ptrEndSlot*: int = -1 ## inductionPtr: scratch one-past-end pointer
+    ptrOff*: int64 = 0 ## inductionPtr: byte offset from the induction element
+    ptrStep*: int64 = 0 ## inductionPtr: byte bump emitted at this update
     arg2*: int64         ## raw operand fields, copied for lowering parity
     arg3*: int64
 
@@ -91,6 +96,12 @@ type
     loPc*: int
     hiPc*: int
     licmAt*: Table[int, seq[int]] ## loop top pc -> hoisted instr indices
+    ptrAt*: Table[int, seq[tuple[recv, idx, elem, base, last, recvPc,
+        idxPc: int]]]
+      ## inductionPtr: loop top pc -> (receiver slot, index slot, pointer
+      ## scratch, base scratch, end scratch, LoadG pc materializing the
+      ## receiver pre-init or -1, LoadG pc materializing a global index
+      ## pre-init or -1) entries run on the loop entry edge
 
 proc fragUsesDefs*(oc: Opcode, cached: CachedOps, pc: int):
     tuple[uses: seq[int], defs: seq[int]] =
@@ -1365,6 +1376,530 @@ proc elemIntSpec*(m: var IrModule, cached: CachedOps, chunk: Chunk,
     else:
       result = @[(recvSlot, "")]
     break
+
+proc inductionPtr*(m: var IrModule, cached: CachedOps, chunk: Chunk,
+    scratchBase: int, kindIn: seq[seq[int]],
+    encIn: seq[seq[EncodedMask]]): int =
+  ## Strength reduction for induction-indexed loads (v1).
+  ##
+  ## Finds a loop-local index slot advanced by a constant step
+  ## (Inc/Dec, AddI/SubI by a LoadI constant of 1 or 2, possibly
+  ## computed into a temp and completed by a Move, or the global
+  ## LoadG/StoreG equivalents) whose
+  ## only in-loop definition is that update, plus GetI/GetDyn loads
+  ## keyed by it (or by it plus/minus a small constant) on one
+  ## canonical receiver. Accepted loads are marked with a pointer
+  ## scratch (plus base/end scratches); the driver initializes the
+  ## pointer on the loop entry edge, bumps it at the update
+  ## instruction, and loads through it with a range check against
+  ## the base/end scratches, falling back to the ordinary slow
+  ## bridge outside the range. The index slot itself is maintained
+  ## exactly as before, so slow bridges and deopt materialization
+  ## never see the pointer.
+  ##
+  ## Soundness restrictions (no alias analysis exists): the loop
+  ## contains no ieCall instruction; StoreG may appear only as
+  ## the matched global-index update (global mode) or to globals
+  ## other than the receiver global; unknown-effect instructions
+  ## (DynOp class) may appear only when they do not read the
+  ## receiver (mirrors licmHoist); the receiver slot is either
+  ## never defined in the loop or
+  ## only reloaded from one global (LoadG materialized again at
+  ## pointer init); same-receiver SetI/SetDyn writes are allowed
+  ## only at indices proven non-resizing by the symbolic
+  ## LessI(q, len-1) pattern (see licmHoist); every other container
+  ## write rejects the candidate. Element values may still change
+  ## under the pointer (proven stores are fine: the load reads
+  ## current memory), but the elements buffer cannot move.
+  ## Returns scratch slots consumed (3 per accepted loop).
+  var canon = initTable[int, int]()
+  for ins in m.instrs:
+    if ins.op == opcRMove and ins.srcVals.len >= 1 and
+       ins.defVals.len == 1 and ins.defVals[0] >= 0 and
+       ins.srcVals[0] >= 0:
+      canon[ins.defVals[0]] = canonChase(canon, ins.srcVals[0])
+  var definer = initTable[int, int]()
+  for i, ins in m.instrs:
+    for v in ins.defVals:
+      if v >= 0:
+        definer[v] = i
+  proc kindAt(pc, slot: int): int =
+    if pc < kindIn.len and slot >= 0 and slot < kindIn[pc].len:
+      kindIn[pc][slot]
+    else:
+      -1
+  proc maskAt(pc, slot: int): EncodedMask =
+    if pc < encIn.len and slot >= 0 and slot < encIn[pc].len:
+      encIn[pc][slot]
+    else:
+      {}
+  proc rawFloatOk(pc, slot: int): bool =
+    efRawFloat notin maskAt(pc, slot) or kindAt(pc, slot) == skFloat.ord
+  proc constOf(m: IrModule, v: int): tuple[ok: bool, val: int64] =
+    let cv = canonChase(canon, v)
+    if cv in definer:
+      let d = m.instrs[definer[cv]]
+      if d.op == opcRLoadI:
+        return (true, d.arg2)
+    (false, 0'i64)
+  proc tempOk(m: IrModule, top, back: int, gid: int64, s: int): bool =
+    ## Slot defined in [top, back] only by LoadG reloads of one
+    ## global (the gradual-frontend index temp pattern).
+    if s < 0:
+      return false
+    var anyDef = false
+    for oins in m.instrs:
+      if oins.pc < top or oins.pc > back:
+        continue
+      if s in oins.defSlots:
+        anyDef = true
+        if oins.op != opcRLoadG or oins.arg2 != gid:
+          return false
+    anyDef
+  proc classifyRecv(m: IrModule, ins: IrInstr, top, back: int):
+      tuple[ok: bool, key: tuple[kind: int, id: int], slot: int,
+        gid: int64, recvPc: int] =
+    ## Classify by reaching value, not slot (expression temps
+    ## rotate slots within a loop). Group key (1, gid) when the
+    ## receiver value is a LoadG reload inside the range before
+    ## this instruction; (0, value id) when it is the entry value
+    ## or defined outside the range. recvPc is that LoadG pc, or
+    ## -1 when the driver needs no receiver materialization.
+    ## slot is the init slot: the value's home slot for kind 0
+    ## (holds the receiver at the entry edge), this instruction's
+    ## receiver slot for kind 1 (driver materializes LoadG there).
+    result = (false, (0, -1), -1, -1'i64, -1)
+    if ins.srcVals.len == 0 or ins.srcSlots.len == 0:
+      return
+    let slot = ins.srcSlots[0]
+    if slot < 0 or ins.srcVals[0] < 0:
+      return
+    let rv = canonChase(canon, ins.srcVals[0])
+    result.slot = slot
+    if rv in definer:
+      let rd = m.instrs[definer[rv]]
+      if rd.op == opcRLoadG and rd.pc >= top and rd.pc <= back and
+         rd.pc < ins.pc:
+        result.key = (1, rd.arg2.int)
+        result.gid = rd.arg2
+        result.recvPc = rd.pc
+        result.ok = true
+      elif rd.pc < top:
+        result.key = (0, rv)
+        result.slot = m.values[rv].slot
+        result.ok = true
+      return
+    if rv < m.values.len and m.values[rv].defPc < 0:
+      result.key = (0, rv)
+      result.slot = m.values[rv].slot
+      result.ok = true
+  var loops: seq[tuple[top, back: int]] = @[]
+  for ins in m.instrs:
+    if ins.op == opcRJumpBack and ins.succs.len > 0:
+      let t = ins.succs[0]
+      if t >= m.loPc and t < ins.pc:
+        loops.add((t, ins.pc))
+  loops.sort(proc (a, b: tuple[top, back: int]): int =
+    cmp(a.back - a.top, b.back - b.top))
+  var handled = initHashSet[int]()
+  result = 0
+  for (top, back) in loops:
+    var entryOk = top == m.loPc
+    for ins in m.instrs:
+      if top in ins.succs and ins.pc < top and ins.pc != top - 1:
+        entryOk = false
+    if not entryOk and top > m.loPc:
+      var hasFall = false
+      for ins in m.instrs:
+        if ins.pc == top - 1 and top in ins.succs:
+          hasFall = true
+      entryOk = hasFall
+    if not entryOk:
+      continue
+    var badLoop = false
+    for ins in m.instrs:
+      if ins.pc < top or ins.pc > back:
+        continue
+      if ins.effect == ieCall:
+        badLoop = true
+        break
+    if badLoop:
+      continue
+    var defCount = initTable[int, int]()
+    for ins in m.instrs:
+      if ins.pc < top or ins.pc > back:
+        continue
+      for d in ins.defSlots:
+        if d >= 0:
+          defCount[d] = defCount.getOrDefault(d) + 1
+    for updIdx, upd in m.instrs:
+      if upd.pc < top or upd.pc > back or upd.ptrStep != 0:
+        continue
+      if upd.defSlots.len != 1:
+        continue
+      let dstSlot = upd.defSlots[0]
+      if dstSlot < 0:
+        continue
+      var stepBytes: int64 = 0
+      var idxGid = -1'i64
+      var matchedStorePc = -1
+      var updI = updIdx
+      # Slot-resident mode: the update writes the index slot
+      # itself and is its only in-loop definition.
+      if defCount.getOrDefault(dstSlot) == 1:
+        if upd.op == opcRMove and upd.srcSlots.len == 1 and
+           upd.srcVals.len == 1:
+          # Two-instruction update: AddI/SubI into a temp slot,
+          # Move into the index slot (gradual codegen temp
+          # pattern). The bump rides the arithmetic instruction.
+          let tv = canonChase(canon, upd.srcVals[0])
+          if tv in definer:
+            let aIdx = definer[tv]
+            let aIns = m.instrs[aIdx]
+            if aIns.pc >= top and aIns.pc <= back:
+              proc idxBaseOk(m: IrModule, v: int): bool =
+                v >= 0 and v < m.values.len and
+                  m.values[v].slot == dstSlot and v notin definer
+              if aIns.op == opcRAddI and aIns.srcVals.len >= 2:
+                let (ok1, c1) = constOf(m, aIns.srcVals[1])
+                let (ok2, c2) = constOf(m, aIns.srcVals[0])
+                if idxBaseOk(m, aIns.srcVals[0]) and ok1 and
+                   c1 >= 1 and c1 <= 2:
+                  stepBytes = c1 * 16
+                  updI = aIdx
+                elif idxBaseOk(m, aIns.srcVals[1]) and ok2 and
+                   c2 >= 1 and c2 <= 2:
+                  stepBytes = c2 * 16
+                  updI = aIdx
+              elif aIns.op == opcRSubI and aIns.srcVals.len >= 2:
+                let (ok1, c1) = constOf(m, aIns.srcVals[1])
+                if idxBaseOk(m, aIns.srcVals[0]) and ok1 and
+                   c1 >= 1 and c1 <= 2:
+                  stepBytes = -c1 * 16
+                  updI = aIdx
+        case upd.op
+        of opcRInc:
+          if upd.srcSlots.len > 0 and upd.srcSlots[0] == dstSlot:
+            stepBytes = 16
+        of opcRDec:
+          if upd.srcSlots.len > 0 and upd.srcSlots[0] == dstSlot:
+            stepBytes = -16
+        of opcRAddI:
+          if upd.srcSlots.len >= 2:
+            if upd.srcSlots[0] == dstSlot:
+              let (ok1, c1) = constOf(m, upd.srcVals[1])
+              if ok1 and c1 >= 1 and c1 <= 2:
+                stepBytes = c1 * 16
+            elif upd.srcSlots[1] == dstSlot:
+              let (ok1, c1) = constOf(m, upd.srcVals[0])
+              if ok1 and c1 >= 1 and c1 <= 2:
+                stepBytes = c1 * 16
+        of opcRSubI:
+          if upd.srcSlots.len >= 2 and upd.srcSlots[0] == dstSlot:
+            let (ok1, c1) = constOf(m, upd.srcVals[1])
+            if ok1 and c1 >= 1 and c1 <= 2:
+              stepBytes = -c1 * 16
+        else:
+          discard
+      if stepBytes == 0:
+        # Global mode: gradual-frontend loop variables live in
+        # globals. The update computes LoadG(gid) +/- const into
+        # a temp and StoreG(gid) writes it back; the pointer
+        # bump mirrors the temp result at the update.
+        proc gidOf(m: IrModule, v: int): int64 =
+          let cv = canonChase(canon, v)
+          if cv in definer:
+            let d = m.instrs[definer[cv]]
+            if d.op == opcRLoadG:
+              return d.arg2
+          -1'i64
+        var gid = -1'i64
+        case upd.op
+        of opcRInc, opcRDec:
+          if upd.srcSlots.len > 0 and upd.srcSlots[0] == dstSlot:
+            var g = -1'i64
+            var okAll = true
+            var anyOther = false
+            for oins in m.instrs:
+              if oins.pc < top or oins.pc > back or oins.pc == upd.pc:
+                continue
+              if dstSlot in oins.defSlots:
+                anyOther = true
+                if oins.op != opcRLoadG:
+                  okAll = false
+                  break
+                if g < 0:
+                  g = oins.arg2
+                elif oins.arg2 != g:
+                  okAll = false
+                  break
+            if okAll and anyOther:
+              gid = g
+              stepBytes = if upd.op == opcRInc: 16'i64 else: -16'i64
+        of opcRAddI:
+          if upd.srcSlots.len >= 2 and
+             defCount.getOrDefault(dstSlot) == 1:
+            let g0 = gidOf(m, upd.srcVals[0])
+            let g1 = gidOf(m, upd.srcVals[1])
+            let (oka, ca) = constOf(m, upd.srcVals[1])
+            let (okb, cb) = constOf(m, upd.srcVals[0])
+            if g0 >= 0 and oka and ca >= 1 and ca <= 2:
+              gid = g0
+              stepBytes = ca * 16
+            elif g1 >= 0 and okb and cb >= 1 and cb <= 2:
+              gid = g1
+              stepBytes = cb * 16
+        of opcRSubI:
+          if upd.srcSlots.len >= 2 and
+             defCount.getOrDefault(dstSlot) == 1:
+            let g0 = gidOf(m, upd.srcVals[0])
+            let (oka, ca) = constOf(m, upd.srcVals[1])
+            if g0 >= 0 and oka and ca >= 1 and ca <= 2:
+              gid = g0
+              stepBytes = -ca * 16
+        else:
+          discard
+        if gid >= 0 and stepBytes != 0:
+          for oins in m.instrs:
+            if oins.pc < top or oins.pc > back:
+              continue
+            if oins.op == opcRStoreG and oins.arg2 == gid and
+               oins.srcSlots.len >= 1 and
+               oins.srcSlots[0] == dstSlot and
+               oins.srcVals.len >= 1 and
+               oins.srcVals[0] in definer and
+               definer[oins.srcVals[0]] == updIdx:
+              matchedStorePc = oins.pc
+              break
+          if matchedStorePc >= 0:
+            idxGid = gid
+      if stepBytes == 0:
+        continue
+      let slotResident = idxGid < 0
+      let idxSlot = dstSlot
+      if slotResident and kindAt(top, idxSlot) != skInt.ord:
+        continue
+      proc baseOff(m: IrModule, top, back: int, idxGid: int64,
+          updIdx: int, idxSlot: int,
+          v: int, depth: int): tuple[ok: bool, off: int64] =
+        ## Byte offset of a key value relative to the induction
+        ## index: entry/merge values for the index slot and the
+        ## update's own def are offset 0 (the single in-loop def
+        ## keeps every loop-carried reaching set within
+        ## {entry-side, update}); in global mode a LoadG reload
+        ## of the index global into a temp slot is offset 0;
+        ## derived AddI/SubI by small LoadI constants shift the
+        ## offset. Anything else rejects.
+        if v < 0 or depth > 2:
+          return (false, 0'i64)
+        if v in definer:
+          let di = definer[v]
+          let dins = m.instrs[di]
+          if di == updIdx:
+            return (true, 0'i64)
+          if idxGid >= 0 and dins.op == opcRLoadG and
+             dins.arg2 == idxGid and dins.defSlots.len == 1 and
+             tempOk(m, top, back, idxGid, dins.defSlots[0]):
+            return (true, 0'i64)
+          if dins.op == opcRMove and dins.srcVals.len >= 1:
+            return baseOff(m, top, back, idxGid, updIdx, idxSlot,
+              dins.srcVals[0], depth + 1)
+          if dins.op == opcRAddI and dins.srcVals.len >= 2:
+            let (ok1, c1) = constOf(m, dins.srcVals[1])
+            if ok1 and c1 >= -8 and c1 <= 8:
+              let (bok, boff) = baseOff(m, top, back, idxGid, updIdx,
+                idxSlot, dins.srcVals[0], depth + 1)
+              if bok:
+                return (true, boff + c1 * 16)
+            let (ok2, c2) = constOf(m, dins.srcVals[0])
+            if ok2 and c2 >= -8 and c2 <= 8:
+              let (bok, boff) = baseOff(m, top, back, idxGid, updIdx,
+                idxSlot, dins.srcVals[1], depth + 1)
+              if bok:
+                return (true, boff + c2 * 16)
+            return (false, 0'i64)
+          if dins.op == opcRSubI and dins.srcVals.len >= 2:
+            let (ok1, c1) = constOf(m, dins.srcVals[1])
+            if ok1 and c1 >= -8 and c1 <= 8:
+              let (bok, boff) = baseOff(m, top, back, idxGid, updIdx,
+                idxSlot, dins.srcVals[0], depth + 1)
+              if bok:
+                return (true, boff - c1 * 16)
+            return (false, 0'i64)
+          return (false, 0'i64)
+        if idxGid < 0 and v < m.values.len and
+           m.values[v].slot == idxSlot:
+          return (true, 0'i64)
+        (false, 0'i64)
+      var candLoads: seq[tuple[idx, off: int64,
+          key: tuple[kind: int, id: int], slot: int, gid: int64,
+          recvPc: int]] = @[]
+      for li, lins in m.instrs:
+        if lins.pc < top or lins.pc > back or li in handled:
+          continue
+        if lins.op notin {opcRGetI, opcRGetDyn}:
+          continue
+        if lins.srcVals.len < 2 or lins.srcSlots.len < 2:
+          continue
+        if kindAt(lins.pc, lins.srcSlots[1]) != skInt.ord:
+          continue
+        let (bok, boff) = baseOff(m, top, back, idxGid, updI, idxSlot,
+          lins.srcVals[1], 0)
+        if not bok:
+          continue
+        let (cok, ckey, cslot, cgid, crcvPc) =
+          classifyRecv(m, lins, top, back)
+        if not cok:
+          continue
+        if ckey.kind == 1:
+          let rv = canonChase(canon, lins.srcVals[0])
+          if rv notin definer:
+            continue
+          let rd = m.instrs[definer[rv]]
+          if rd.op != opcRLoadG or rd.arg2 != cgid or rd.pc >= lins.pc:
+            continue
+        else:
+          discard
+        if crcvPc < 0 and not rawFloatOk(top, cslot):
+          continue
+        if not rawFloatOk(lins.pc, cslot):
+          continue
+        candLoads.add((li.int64, boff, ckey, cslot, cgid, crcvPc))
+      if candLoads.len == 0:
+        continue
+      let gKey = candLoads[0].key
+      let gSlot = candLoads[0].slot
+      let gRecvPc = candLoads[0].recvPc
+      var group: typeof(candLoads) = @[]
+      for c in candLoads:
+        if c.key == gKey:
+          group.add(c)
+      var provenQ = -1
+      var provenCondPc = -1
+      var lenVal = -1
+      for lins in m.instrs:
+        if lins.op == opcRGetDyn and lins.pc >= top and
+           lins.pc <= back and lins.defVals.len == 1 and
+           lins.srcVals.len >= 2:
+          let (lok, lkey, lslot, lgid, lrecvPc) =
+            classifyRecv(m, lins, top, back)
+          discard lrecvPc
+          if lok and lkey == gKey and
+             (gKey.kind == 1 or lslot == gSlot):
+            let kv = lins.srcVals[1]
+            if kv in definer:
+              let kd = m.instrs[definer[kv]]
+              if kd.op == opcRLoadS and
+                 chunk.strings[kd.arg2.uint16] == "length":
+                lenVal = lins.defVals[0]
+                break
+      if lenVal >= 0:
+        let lenC = canonChase(canon, lenVal)
+        for oins in m.instrs:
+          if oins.pc < top or oins.pc > back or
+             oins.op != opcRLessI or oins.srcVals.len < 2:
+            continue
+          let bv = canonChase(canon, oins.srcVals[1])
+          if bv notin definer:
+            continue
+          let bd = m.instrs[definer[bv]]
+          if bd.op != opcRSubI or bd.srcVals.len < 2 or
+             canonChase(canon, bd.srcVals[0]) != lenC:
+            continue
+          let kv1 = canonChase(canon, bd.srcVals[1])
+          if kv1 notin definer:
+            continue
+          let kd = m.instrs[definer[kv1]]
+          if kd.op != opcRLoadI or kd.arg2 != 1:
+            continue
+          provenQ = canonChase(canon, oins.srcVals[0])
+          provenCondPc = oins.pc
+          break
+      var bad = false
+      for oins in m.instrs:
+        if oins.pc < top or oins.pc > back:
+          continue
+        if oins.effect == ieUnknown:
+          # Unknown-effect ops (DynOp class) are allowed unless
+          # they read the receiver value: scalar arithmetic cannot
+          # resize or move the elements buffer, but consuming
+          # the receiver value itself is outside what the effect
+          # model can reason about. Value-based (temp slots
+          # rotate, so slot numbers say nothing).
+          for sv in oins.srcVals:
+            if sv < 0:
+              continue
+            let cv = canonChase(canon, sv)
+            if gKey.kind == 1:
+              if cv in definer:
+                let rd = m.instrs[definer[cv]]
+                if rd.op == opcRLoadG and rd.arg2.int == gKey.id:
+                  bad = true
+                  break
+            elif cv == gKey.id or
+                 (cv notin definer and cv < m.values.len and
+                  m.values[cv].slot == gSlot):
+              bad = true
+              break
+          if bad:
+            break
+        if oins.op == opcRStoreG:
+          if idxGid >= 0 and oins.arg2 == idxGid:
+            if oins.pc != matchedStorePc:
+              bad = true
+              break
+          elif gKey.kind == 1 and oins.arg2.int == gKey.id:
+            bad = true
+            break
+        if oins.op in {opcRSetF, opcRSetJ}:
+          bad = true
+          break
+        if oins.op in {opcRSetI, opcRSetDyn}:
+          let (wok, wkey, wslot, wgid, wrecvPc) =
+            classifyRecv(m, oins, top, back)
+          discard wgid
+          discard wrecvPc
+          if not wok or wkey != gKey or
+             (gKey.kind == 0 and wslot != gSlot):
+            bad = true
+            break
+          if provenQ < 0 or oins.pc <= provenCondPc:
+            bad = true
+            break
+          if oins.srcVals.len < 2 or
+             not elemProvenIndex(m, canon, definer, provenQ,
+               oins.srcVals[1]):
+            bad = true
+            break
+      if bad:
+        continue
+      var initIdxSlot = idxSlot
+      var idxPc = -1
+      if idxGid >= 0:
+        initIdxSlot = m.instrs[group[0].idx.int].srcSlots[1]
+        for oins in m.instrs:
+          if oins.pc >= top and oins.pc <= back and
+             oins.op == opcRLoadG and oins.arg2 == idxGid:
+            idxPc = oins.pc
+            break
+      let baseS = scratchBase + result
+      let endS = scratchBase + result + 1
+      let ptrS = scratchBase + result + 2
+      result += 3
+      for c in group:
+        let li = c.idx.int
+        m.instrs[li].ptrSlot = ptrS
+        m.instrs[li].ptrBaseSlot = baseS
+        m.instrs[li].ptrEndSlot = endS
+        m.instrs[li].ptrOff = c.off
+        handled.incl(li)
+      m.instrs[updI].ptrStep = stepBytes
+      m.instrs[updI].ptrSlot = ptrS
+      if top notin m.ptrAt:
+        m.ptrAt[top] = @[]
+      m.ptrAt[top].add((gSlot, initIdxSlot, ptrS, baseS, endS, gRecvPc,
+        idxPc))
+      break
 
 proc verifyIr*(m: IrModule): seq[string] =
   ## Structural verification of a recorded module. Returns human

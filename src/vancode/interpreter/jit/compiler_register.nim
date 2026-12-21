@@ -1632,6 +1632,34 @@ defineEmitRanges:
               storeSlot(jit.a, lins.licmFrom + emitOffset)
             else:
               discard
+        if (rep == 0 or pc != pcLo) and irmE.instrs.len > 0 and
+           pc in irmE.ptrAt:
+          # Pointer-bump init: runs once on the loop entry edge
+          # (back-edges jump straight to the label below, and
+          # unrolled fallthrough past rep 0 must not re-init).
+          for (recvS, idxS, ptrS, baseS, endS, recvP, idxP) in
+             irmE.ptrAt[pc]:
+            if recvP >= 0:
+              flushCache()
+              let gnameP = chunk.strings[cached.arg2[recvP].uint16]
+              if gnameP in hoistedG:
+                loadSlot(jit.a, hoistedG[gnameP])
+              else:
+                nregCallPtr(jit.a, cast[pointer](jitBridgePushG),
+                  cast[int64](jitImmortalStr(gnameP)))
+              storeSlot(jit.a, recvS + emitOffset)
+            if idxP >= 0:
+              flushCache()
+              let gnameI = chunk.strings[cached.arg2[idxP].uint16]
+              if gnameI in hoistedG:
+                loadSlot(jit.a, hoistedG[gnameI])
+              else:
+                nregCallPtr(jit.a, cast[pointer](jitBridgePushG),
+                  cast[int64](jitImmortalStr(gnameI)))
+              storeSlot(jit.a, idxS + emitOffset)
+            nregPtrInit(jit.a, recvS + emitOffset, idxS + emitOffset,
+              ptrS + emitOffset, baseS + emitOffset,
+              endS + emitOffset)
         if rep == 0 or pc != pcLo:
           nregLabel(jit.a, labelFor[pc])
         if pc in lapSites:
@@ -1777,10 +1805,20 @@ defineEmitRanges:
           flushCache()
           requireKinds(pc, cached.regDst(pc), {skInt})
           nregInc(jit.a, cached.regDst(pc) + emitOffset)
+          if irmE.instrs.len > 0 and
+             irmE.instrs[pcIter - pcLo].ptrStep != 0:
+            nregPtrBump(jit.a,
+              irmE.instrs[pcIter - pcLo].ptrSlot + emitOffset,
+              irmE.instrs[pcIter - pcLo].ptrStep)
         of opcRDec:
           flushCache()
           requireKinds(pc, cached.regDst(pc), {skInt})
           nregDec(jit.a, cached.regDst(pc) + emitOffset)
+          if irmE.instrs.len > 0 and
+             irmE.instrs[pcIter - pcLo].ptrStep != 0:
+            nregPtrBump(jit.a,
+              irmE.instrs[pcIter - pcLo].ptrSlot + emitOffset,
+              irmE.instrs[pcIter - pcLo].ptrStep)
         of opcRAddI, opcRSubI, opcRMultI, opcRDivI, opcRModI,
            opcREqB, opcREqI, opcRLessI, opcRGreaterI:
           # Unknown-kind operands ride the raw lane like the stack
@@ -1807,6 +1845,11 @@ defineEmitRanges:
             pinOf.getOrDefault(bRegI, 0) else: 0
           nregBinInt(jit.a, opI, cached.regDst(pc) + emitOffset,
             aRegI + emitOffset, bRegI + emitOffset, pinAI, pinBI)
+          if irmE.instrs.len > 0 and
+             irmE.instrs[pcIter - pcLo].ptrStep != 0:
+            nregPtrBump(jit.a,
+              irmE.instrs[pcIter - pcLo].ptrSlot + emitOffset,
+              irmE.instrs[pcIter - pcLo].ptrStep)
         of opcRAddF, opcRSubF, opcRMultF, opcRDivF,
            opcREqF, opcRLessF, opcRGreaterF:
           requireKinds(pc, cached.regA(pc),
@@ -2003,6 +2046,21 @@ defineEmitRanges:
             loadSlot(jit.a,
               irmE.instrs[pcIter - pcLo].fwdFromSlot + emitOffset)
             storeSlot(jit.a, cached.regDst(pc) + emitOffset)
+          elif irmE.instrs.len > 0 and
+             irmE.instrs[pcIter - pcLo].ptrSlot >= 0:
+            guardFloat(pc, cached.regA(pc))
+            guardFloat(pc, cached.arg2[pc].int)
+            flushCache()
+            nregGetPtr(jit.a, cast[pointer](jitGetItemSlow),
+                  kindOf(pc, cached.regA(pc)).kindToTypeId or
+                  (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8),
+                  cached.regDst(pc) + emitOffset,
+                  cached.regA(pc) + emitOffset,
+                  cached.arg2[pc].int + emitOffset,
+                  irmE.instrs[pcIter - pcLo].ptrSlot + emitOffset,
+                  irmE.instrs[pcIter - pcLo].ptrBaseSlot + emitOffset,
+                  irmE.instrs[pcIter - pcLo].ptrEndSlot + emitOffset,
+                  irmE.instrs[pcIter - pcLo].ptrOff, pc, laneTag)
           else:
             guardFloat(pc, cached.regA(pc))
             guardFloat(pc, cached.arg2[pc].int)
@@ -2032,6 +2090,24 @@ defineEmitRanges:
             loadSlot(jit.a,
               irmE.instrs[pcIter - pcLo].licmFrom + emitOffset)
             storeSlot(jit.a, cached.regDst(pc) + emitOffset)
+          elif irmE.instrs.len > 0 and pc notin fragDirect and
+             irmE.instrs[pcIter - pcLo].ptrSlot >= 0:
+            convertRisky(pc, cached.regA(pc), true)
+            when defined(amd64):
+              discard
+            else:
+              guardFloat(pc, cached.arg2[pc].int)
+            flushCache()
+            nregGetPtr(jit.a, cast[pointer](jitGetDynSlow),
+                  kindOf(pc, cached.regA(pc)).kindToTypeId or
+                  (kindOf(pc, cached.arg2[pc].int).kindToTypeId shl 8),
+                  cached.regDst(pc) + emitOffset,
+                  cached.regA(pc) + emitOffset,
+                  cached.arg2[pc].int + emitOffset,
+                  irmE.instrs[pcIter - pcLo].ptrSlot + emitOffset,
+                  irmE.instrs[pcIter - pcLo].ptrBaseSlot + emitOffset,
+                  irmE.instrs[pcIter - pcLo].ptrEndSlot + emitOffset,
+                  irmE.instrs[pcIter - pcLo].ptrOff, pc, laneTag)
           else:
             # Receiver may hold raw float bits (a previous GetDyn
             # float-element lane): convert it in place so the slow
@@ -3501,8 +3577,13 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
         let licmUsed = licmHoist(irmPlan, cached, chunk, allocFrameSize,
           inStates, encInStates)
         allocFrameSize += licmUsed
+        let ptrUsed = inductionPtr(irmPlan, cached, chunk, allocFrameSize,
+          inStates, encInStates)
+        allocFrameSize += ptrUsed
         when defined(features.vancode.jitLog):
           stderr.writeLine "[ir] licm ", theProc.name, " used=", licmUsed
+        when defined(features.vancode.jitLog):
+          stderr.writeLine "[ir] ptrbump ", theProc.name, " used=", ptrUsed
         when defined(features.vancode.jitLog):
           stderr.writeLine "[ir] sink ", theProc.name, " used=", sinkUsed
     emitRange(vm, jit, theProc, isMain, cached, chunk, ownerScript,
@@ -4288,9 +4369,15 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
         let licmUsedF = licmHoist(irmPlanF, cached, chunk, allocFrameSize,
           inStates, encInStates)
         allocFrameSize += licmUsedF
+        let ptrUsedF = inductionPtr(irmPlanF, cached, chunk,
+          allocFrameSize, inStates, encInStates)
+        allocFrameSize += ptrUsedF
         when defined(features.vancode.jitLog):
           stderr.writeLine "[ir] fragment licm top=", frag.topPc,
             " used=", licmUsedF
+        when defined(features.vancode.jitLog):
+          stderr.writeLine "[ir] fragment ptrbump top=", frag.topPc,
+            " used=", ptrUsedF
         elemSpecF = elemIntSpec(irmPlanF, cached, chunk, inStates)
         when defined(features.vancode.jitLog):
           stderr.writeLine "[ir] fragment elemspec top=", frag.topPc,

@@ -2431,6 +2431,241 @@ proc nregGetI*(a: var Assembler, slowFn: pointer, kinds: int32,
     nregStore(a, dst)
     a.localLabel(doneLbl)
 
+proc nregPtrInit*(a: var Assembler, sRecv, sIdx, sPtr, sBase, sEnd: int) =
+  ## Initialize induction pointer scratches from the receiver
+  ## and index slots: base = fieldsPtr + blockDataOff,
+  ## end = base + len*16, ptr = base + idx*16. Mirrors the
+  ## receiver validation prologue of `nregGetI`. Any failure
+  ## (non-array receiver, stale ring epoch, idx outside
+  ## [0, len)) zeroes all three scratches, which makes every
+  ## `nregGetPtr` access take the slow bridge until the next
+  ## init on a later loop entry.
+  let invLbl = "rpX" & $sPtr
+  let doneLbl = "rpV" & $sPtr
+  let ringBase = jitRingBase()
+  let epochBase = jitRingEpochBase()
+  let dRecv = sRecv * 8
+  let dIdx = sIdx * 8
+  let dPtr = sPtr * 8
+  let dBase = sBase * 8
+  let dEnd = sEnd * 8
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov rsi, [rbx + dRecv]
+      mov rax, rsi
+      `shr` rax, 32
+      test eax, eax
+      jz fwd(invLbl)
+      mov ecx, esi
+      `and` ecx, jitRingMask
+      `shl` rcx, 3
+      movabs r8, ringBase
+      add r8, rcx
+      mov r9, [r8]
+      `shr` rcx, 1
+      movabs r8, epochBase
+      add r8, rcx
+      cmp [r8], eax
+      jne fwd(invLbl)
+      mov rax, [r9]
+      cmp rax, tyArrayObject
+      jne fwd(invLbl)
+      mov r8, [r9 + offValObj]
+      test r8, r8
+      jz fwd(invLbl)
+      cmp byte [r8], 0
+      jne fwd(invLbl)
+      mov r10, [r8 + offObjFields]
+      mov rcx, [r8 + offObjFieldsPtr]
+      test rcx, rcx
+      jz fwd(invLbl)
+      mov r11, [rbx + dIdx]
+      cmp r11, 0
+      jl fwd(invLbl)
+      cmp r11, r10
+      jge fwd(invLbl)
+      lea rax, [rcx + blockDataOff]
+      mov [rbx + dBase], rax
+      mov rdx, r10
+      `shl` rdx, 4
+      add rdx, rax
+      mov [rbx + dEnd], rdx
+      mov r10, r11
+      `shl` r10, 4
+      add r10, rax
+      mov [rbx + dPtr], r10
+      jmp fwd(doneLbl)
+    a.localLabel(invLbl)
+    dynasm a:
+      arch x64
+      `xor` eax, eax
+      mov [rbx + dPtr], rax
+      mov [rbx + dBase], rax
+      mov [rbx + dEnd], rax
+    a.localLabel(doneLbl)
+  else:
+    let rb0 = int(cast[uint64](ringBase) and 0xFFFF'u64)
+    let rb1 = int((cast[uint64](ringBase) shr 16) and 0xFFFF'u64)
+    let rb2 = int((cast[uint64](ringBase) shr 32) and 0xFFFF'u64)
+    let rb3 = int((cast[uint64](ringBase) shr 48) and 0xFFFF'u64)
+    let eb0 = int(cast[uint64](epochBase) and 0xFFFF'u64)
+    let eb1 = int((cast[uint64](epochBase) shr 16) and 0xFFFF'u64)
+    let eb2 = int((cast[uint64](epochBase) shr 32) and 0xFFFF'u64)
+    let eb3 = int((cast[uint64](epochBase) shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      ldr x10, [x19, dRecv]
+      lsr x11, x10, 32
+      cbz x11, fwd(invLbl)
+      `and` x12, x10, jitRingMask
+      lsl x12, x12, 3
+      movz x13, rb0
+      movk x13, rb1, lsl, 16
+      movk x13, rb2, lsl, 32
+      movk x13, rb3, lsl, 48
+      add x13, x13, x12
+      ldr x14, [x13]
+      lsr x12, x12, 1
+      movz x13, eb0
+      movk x13, eb1, lsl, 16
+      movk x13, eb2, lsl, 32
+      movk x13, eb3, lsl, 48
+      add x13, x13, x12
+      ldr w15, [x13]
+      cmp w15, w11
+      b.ne fwd(invLbl)
+      ldr x13, [x14]
+      cmp x13, tyArrayObject
+      b.ne fwd(invLbl)
+      ldr x13, [x14, offValObj]
+      cbz x13, fwd(invLbl)
+      ldr w14, [x13]
+      `and` w14, w14, 0xFF
+      cbnz w14, fwd(invLbl)
+      ldr x14, [x13, offObjFields]
+      ldr x15, [x13, offObjFieldsPtr]
+      cbz x15, fwd(invLbl)
+      ldr x9, [x19, dIdx]
+      cmp x9, 0
+      b.lt fwd(invLbl)
+      cmp x9, x14
+      b.ge fwd(invLbl)
+      add x10, x15, blockDataOff
+      str x10, [x19, dBase]
+      lsl x11, x14, 4
+      add x11, x11, x10
+      str x11, [x19, dEnd]
+      lsl x9, x9, 4
+      add x9, x9, x10
+      str x9, [x19, dPtr]
+      b fwd(doneLbl)
+    a.localLabel(invLbl)
+    dynasm a:
+      arch aarch64
+      str xzr, [x19, dPtr]
+      str xzr, [x19, dBase]
+      str xzr, [x19, dEnd]
+    a.localLabel(doneLbl)
+
+proc nregPtrBump*(a: var Assembler, sPtr: int, stepBytes: int64) =
+  ## Pointer scratch += stepBytes in place (induction update).
+  let disp = sPtr * 8
+  let step = stepBytes.int
+  when defined(amd64):
+    if step > 0:
+      dynasm a:
+        arch x64
+        add qword [rbx + disp], step
+    elif step < 0:
+      dynasm a:
+        arch x64
+        sub qword [rbx + disp], -step
+  else:
+    if step > 0:
+      dynasm a:
+        arch aarch64
+        ldr x9, [x19, disp]
+        add x9, x9, step
+        str x9, [x19, disp]
+    elif step < 0:
+      dynasm a:
+        arch aarch64
+        ldr x9, [x19, disp]
+        sub x9, x9, -step
+        str x9, [x19, disp]
+
+proc nregGetPtr*(a: var Assembler, slowFn: pointer, kinds: int32,
+    dst, sRecv, sKey, sPtr, sBase, sEnd: int, off: int64, pc: int,
+    tag: string = "") =
+  ## dst = element at [sPtr] + off: the strength-reduced load
+  ## lane. The pointer is range-checked against the base/end
+  ## scratches (zeroed scratches always fail the check) and the
+  ## element must be a raw int; anything else marshals to the
+  ## ordinary slow bridge with receiver and key slots, exactly
+  ## like `nregGetI`. Labels are pc-suffixed.
+  let slowLbl = "rpS" & $pc & tag
+  let doneLbl = "rpD" & $pc & tag
+  let dDst = dst * 8
+  let dPtr = sPtr * 8
+  let dBase = sBase * 8
+  let dEnd = sEnd * 8
+  let offI = off.int
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov r12, [rbx + dPtr]
+    if offI != 0:
+      dynasm a:
+        arch x64
+        lea r12, [r12 + offI]
+    dynasm a:
+      arch x64
+      cmp r12, [rbx + dBase]
+      jb fwd(slowLbl)
+      cmp r12, [rbx + dEnd]
+      jae fwd(slowLbl)
+      mov rax, [r12]
+      cmp rax, tyInt
+      jne fwd(slowLbl)
+      mov rax, [r12 + offVsInt]
+      mov [rbx + dDst], rax
+      jmp fwd(doneLbl)
+    a.localLabel(slowLbl)
+    nregBridge2(a, slowFn, sRecv, sKey, kinds)
+    nregStore(a, dst)
+    a.localLabel(doneLbl)
+  else:
+    dynasm a:
+      arch aarch64
+      ldr x9, [x19, dPtr]
+    if offI > 0:
+      dynasm a:
+        arch aarch64
+        add x9, x9, offI
+    elif offI < 0:
+      dynasm a:
+        arch aarch64
+        sub x9, x9, -offI
+    dynasm a:
+      arch aarch64
+      ldr x10, [x19, dBase]
+      cmp x9, x10
+      b.lo fwd(slowLbl)
+      ldr x10, [x19, dEnd]
+      cmp x9, x10
+      b.hs fwd(slowLbl)
+      ldr x11, [x9]
+      cmp x11, tyInt
+      b.ne fwd(slowLbl)
+      ldr x11, [x9, offVsInt]
+      str x11, [x19, dDst]
+      b fwd(doneLbl)
+    a.localLabel(slowLbl)
+    nregBridge2(a, slowFn, sRecv, sKey, kinds)
+    nregStore(a, dst)
+    a.localLabel(doneLbl)
+
 proc nregSetI*(a: var Assembler, slowFn: pointer, kinds: int32,
     sArr, sIdx, sVal: int, pc: int, tag: string = "") =
   ## [sArr][sIdx] = sVal: slot-direct port of `nsetI`. The
