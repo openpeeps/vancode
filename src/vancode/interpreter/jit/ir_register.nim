@@ -85,6 +85,7 @@ type
     ptrEndSlot*: int = -1 ## inductionPtr: scratch one-past-end pointer
     ptrOff*: int64 = 0 ## inductionPtr: byte offset from the induction element
     ptrStep*: int64 = 0 ## inductionPtr: byte bump emitted at this update
+    pureCall*: bool = false ## CallD to a proven-pure intrinsic bridge
     arg2*: int64         ## raw operand fields, copied for lowering parity
     arg3*: int64
 
@@ -773,7 +774,9 @@ proc licmHoist*(m: var IrModule, cached: CachedOps, chunk: Chunk,
   ## Candidates: GetF/GetI loads and GetDyn "length" loads inside a
   ## JumpBack loop whose receiver (and key, except a LoadS const
   ## key) is defined outside the loop. Disqualifiers: any ieCall
-  ## in the loop; any ieUnknown instruction reading the receiver;
+  ## in the loop that is not marked pureCall (proven-pure
+  ## intrinsic bridge, marked by the driver); any ieUnknown
+  ## instruction reading the receiver;
   ## any container write in the loop on another receiver (aliasing
   ## unproven) or on the same receiver (except other-field SetF
   ## for a GetF candidate); raw-float receiver/key encodings
@@ -846,7 +849,11 @@ proc licmHoist*(m: var IrModule, cached: CachedOps, chunk: Chunk,
       continue
     var hasCall = false
     for ins in m.instrs:
-      if ins.pc >= top and ins.pc <= back and ins.effect == ieCall:
+      # Proven-pure intrinsic calls (pureCall, marked by the
+      # driver from regIntrinsicFor) do not mutate anything the
+      # hoisted load could observe; other calls still block LICM.
+      if ins.pc >= top and ins.pc <= back and ins.effect == ieCall and
+         not ins.pureCall:
         hasCall = true
         break
     if hasCall:

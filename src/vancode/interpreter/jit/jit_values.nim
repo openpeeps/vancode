@@ -249,6 +249,16 @@ proc jitRingCompactLapIndexed*(slotsPtr: pointer, idxPtr: pointer,
 proc jitClearRingSaves*() =
   jitRingSaveStack.setLen(0)
 
+var jitByteCharTags*: array[256, int64]
+  ## Cached ring tags for jitBoxByteStr's interned 1-char strings.
+  ## Entries validate by epoch at every use: lap compaction may
+  ## clear a tag's ring slot, after which the entry is re-rooted
+  ## on next box. Baked into inline GetDyn string lanes by
+  ## address (jitByteCharTagsBase).
+
+proc jitByteCharTagsBase*(): int64 =
+  cast[int64](addr jitByteCharTags[0])
+
 proc jitRingEpochBase*(): int64 =
   ## Base address of the ring epoch table (baked into JIT guards).
   result = cast[int64](addr jitRingEpoch[0])

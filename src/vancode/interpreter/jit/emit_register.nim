@@ -2666,6 +2666,112 @@ proc nregGetPtr*(a: var Assembler, slowFn: pointer, kinds: int32,
     nregStore(a, dst)
     a.localLabel(doneLbl)
 
+proc nregCharCodeAt*(a: var Assembler, slowFn: pointer, kinds: int32,
+    dst, sRecv, sKey: int, pc: int, tag: string = "") =
+  ## dst = charCodeAt([sRecv], [sKey]): inline ASCII cached-rope
+  ## byte load (mirrors the nregGetDyn string lane without the
+  ## box call), marshaled slow bridge for every other shape
+  ## (non-string receiver, uncached/non-ASCII rope, out-of-range
+  ## or non-int key). The bridge packs NaN bits out of range, so
+  ## the fallback preserves exact semantics. ARM64 marshals
+  ## straight to the bridge.
+  let slowLbl = "ccS" & $pc & tag
+  let doneLbl = "ccD" & $pc & tag
+  let dDst = dst * 8
+  let dRecv = sRecv * 8
+  let dKey = sKey * 8
+  when defined(amd64):
+    let ringBase = jitRingBase()
+    let epochBase = jitRingEpochBase()
+    dynasm a:
+      arch x64
+      mov r12, [rbx + dKey]
+      cmp r12, 0
+      jl fwd(slowLbl)
+      mov rsi, [rbx + dRecv]
+      mov rax, rsi
+      `shr` rax, 32
+      test eax, eax
+      jz fwd(slowLbl)
+      mov ecx, esi
+      `and` ecx, jitRingMask
+      `shl` rcx, 3
+      movabs r8, ringBase
+      add r8, rcx
+      mov r9, [r8]
+      `shr` rcx, 1
+      movabs r8, epochBase
+      add r8, rcx
+      cmp [r8], eax
+      jne fwd(slowLbl)
+      mov rax, [r9]
+      cmp rax, tyString
+      jne fwd(slowLbl)
+      mov r8, [r9 + offValObj]
+      test r8, r8
+      jz fwd(slowLbl)
+      cmp byte [r8 + offRopeAscii], 0
+      je fwd(slowLbl)
+      cmp byte [r8 + offRopeCacheReady], 0
+      je fwd(slowLbl)
+      mov r10, [r8 + offRopeCache]
+      cmp r12, r10
+      jge fwd(slowLbl)
+      mov r10, [r8 + offRopeCachePtr]
+      add r10, r12
+      movzx eax, byte [r10 + blockDataOff]
+      mov [rbx + dDst], rax
+      jmp fwd(doneLbl)
+    a.localLabel(slowLbl)
+    nregBridge2(a, slowFn, sRecv, sKey, kinds)
+    nregStore(a, dst)
+    a.localLabel(doneLbl)
+  else:
+    nregBridge2(a, slowFn, sRecv, sKey, kinds)
+    nregStore(a, dst)
+
+proc nregModFloatInt*(a: var Assembler, slowFn: pointer, kinds: int32,
+    dst, sA, sB: int, pc: int, tag: string = "") =
+  ## dst = [sA] % [sB] for proven float-bits dividend and raw-int
+  ## divisor encodings: integral/range-checked cvttsd2si +
+  ## idiv remainder, stored back as float bits (the `%`
+  ## intrinsic result kind). Anything unverifiable (NaN, inf,
+  ## overflow sentinel, zero divisor) takes the slow bridge.
+  ## ARM64 marshals straight to the bridge.
+  let slowLbl = "mdS" & $pc & tag
+  let doneLbl = "mdD" & $pc & tag
+  let dDst = dst * 8
+  let dA = sA * 8
+  let dB = sB * 8
+  when defined(amd64):
+    let minI64 = int64.low
+    dynasm a:
+      arch x64
+      movq xmm0, [rbx + dA]
+      cvttsd2si rax, xmm0
+      cvtsi2sd xmm1, rax
+      ucomisd xmm0, xmm1
+      jp fwd(slowLbl)
+      jne fwd(slowLbl)
+      movabs rcx, minI64
+      cmp rax, rcx
+      je fwd(slowLbl)
+      mov rcx, [rbx + dB]
+      test rcx, rcx
+      jz fwd(slowLbl)
+      cqo
+      idiv rcx
+      cvtsi2sd xmm0, rdx
+      movq [rbx + dDst], xmm0
+      jmp fwd(doneLbl)
+    a.localLabel(slowLbl)
+    nregBridge2(a, slowFn, sA, sB, kinds)
+    nregStore(a, dst)
+    a.localLabel(doneLbl)
+  else:
+    nregBridge2(a, slowFn, sA, sB, kinds)
+    nregStore(a, dst)
+
 proc nregSetI*(a: var Assembler, slowFn: pointer, kinds: int32,
     sArr, sIdx, sVal: int, pc: int, tag: string = "") =
   ## [sArr][sIdx] = sVal: slot-direct port of `nsetI`. The
@@ -3328,6 +3434,8 @@ proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
   let boxAddr = cast[int64](boxFn)
   let ringBase = jitRingBase()
   let epochBase = jitRingEpochBase()
+  let byteTagsBase = jitByteCharTagsBase()
+  let byteBoxLbl = "gdB" & $pc & tag
   let intOnlyK = arrIntOnly.int
   let dDst = dst * 8
   let dRecv = sRecv * 8
@@ -3539,6 +3647,28 @@ proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
         mov r10, [r8 + offRopeCachePtr]
         add r10, r12
         movzx ecx, byte [r10 + blockDataOff]
+        mov r11d, ecx
+        movabs r10, byteTagsBase
+        `shl` r11, 3
+        add r10, r11
+        mov rax, [r10]
+        test rax, rax
+        jz fwd(byteBoxLbl)
+        mov edx, eax
+        `and` edx, jitRingMask
+        `shl` rdx, 3
+        `shr` rdx, 1
+        movabs r10, epochBase
+        add r10, rdx
+        mov edx, eax
+        `shr` edx, 32
+        cmp [r10], edx
+        jne fwd(byteBoxLbl)
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+      a.localLabel(byteBoxLbl)
+      dynasm a:
+        arch x64
         push rbx
         mov rbx, rsp
         `and` rsp, -16
@@ -3567,6 +3697,28 @@ proc nregGetDyn*(a: var Assembler, slowFn: pointer, kinds: int32,
         mov r10, [r8 + offRopeCachePtr]
         add r10, r12
         movzx edi, byte [r10 + blockDataOff]
+        mov r11d, edi
+        movabs r10, byteTagsBase
+        `shl` r11, 3
+        add r10, r11
+        mov rax, [r10]
+        test rax, rax
+        jz fwd(byteBoxLbl)
+        mov ecx, eax
+        `and` ecx, jitRingMask
+        `shl` rcx, 3
+        `shr` rcx, 1
+        movabs r10, epochBase
+        add r10, rcx
+        mov ecx, eax
+        `shr` ecx, 32
+        cmp [r10], ecx
+        jne fwd(byteBoxLbl)
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+      a.localLabel(byteBoxLbl)
+      dynasm a:
+        arch x64
         push rbx
         mov rbx, rsp
         `and` rsp, -16

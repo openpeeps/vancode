@@ -231,8 +231,11 @@ proc transferKinds(oc: Opcode, cached: CachedOps, pc: int,
       # Sub/mul additionally refine on numeric-only operand masks
       # (plain attempts): their int-lane raw results must not sit
       # in skFloat slots, where kind-trusting bridges would read
-      # raw int bits as denormal floats. Boxed attempts keep the
-      # float kind (sub/mul int lanes are disabled there).
+      # raw int bits as denormal floats. Proven-kind refinement
+      # (both operands skInt/skBool) survives boxed attempts too:
+      # the runtime result is then an exact int either way and
+      # the skInt post-kind keeps consumers consistent. Mask-only
+      # refinement stays plain-attempts-only.
       let ka = srcK(cached.regA(pc))
       let kb = srcK(cached.regB(pc))
       var refined = ka in {skInt, skBool} and kb in {skInt, skBool}
@@ -2213,7 +2216,11 @@ defineEmitRanges:
               kindOf(pc, cached.regDst(pc)) != skInt)
           elif dynIsBin and dynOpId == dopAdd.int32 and
              (ka == skRef or kb == skRef):
-            # String-add lane: pure bridge call, marshaled from slots.
+            # String-add lane: pure bridge call, marshaled from
+            # slots. The encoding disjuncts speculate on
+            # mixed-kind accumulators (loop-header meets degrade
+            # string accumulators to unknown); jitDynStrAdd
+            # resolves first and falls through exact otherwise.
             flushCache()
             nregBridge2(jit.a, cast[pointer](jitDynStrAdd),
               aRegD + emitOffset, bRegD + emitOffset, kindsPacked)
@@ -2821,10 +2828,27 @@ defineEmitRanges:
                 normFloatOperand(pc, argBase + gi)
                 guardFloat(pc, argBase + gi)
               if intrArity == 2:
-                nregBridge2(jit.a, intr.fn,
-                  argBase + emitOffset, argBase + 1 + emitOffset,
-                  argKinds[0] or (argKinds[1] shl 8))
-                storeSlot(jit.a, cached.regDst(pc) + emitOffset)
+                if intr.fn == cast[pointer](jitStrCharCodeAt):
+                  nregCharCodeAt(jit.a, intr.fn,
+                    argKinds[0] or (argKinds[1] shl 8),
+                    cached.regDst(pc) + emitOffset,
+                    argBase + emitOffset, argBase + 1 + emitOffset,
+                    pc, laneTag)
+                elif intr.fn == cast[pointer](jitArithMod) and
+                    encOf(pc, argBase) == {efRawFloat} and
+                    encOf(pc, argBase + 1).len > 0 and
+                    (encOf(pc, argBase + 1) -
+                      {efRawInt, efRawBool}).len == 0:
+                  nregModFloatInt(jit.a, intr.fn,
+                    argKinds[0] or (argKinds[1] shl 8),
+                    cached.regDst(pc) + emitOffset,
+                    argBase + emitOffset, argBase + 1 + emitOffset,
+                    pc, laneTag)
+                else:
+                  nregBridge2(jit.a, intr.fn,
+                    argBase + emitOffset, argBase + 1 + emitOffset,
+                    argKinds[0] or (argKinds[1] shl 8))
+                  storeSlot(jit.a, cached.regDst(pc) + emitOffset)
               elif intr.fn == cast[pointer](jitMathFloor):
                 nregFloorGuarded(jit.a, intr.fn, argKinds[0],
                   cached.regDst(pc) + emitOffset,
@@ -3586,6 +3610,13 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
       else:
         let sinkUsed = sinkObjects(irmPlan, cached, allocFrameSize)
         allocFrameSize += sinkUsed
+        for insP in irmPlan.instrs.mitems:
+          if insP.op == opcRCallD and insP.pc < callTps.len:
+            let tpP = callTps[insP.pc]
+            if tpP != nil:
+              let intrP = regIntrinsicFor(tpP.name)
+              if intrP.fn != nil and regIntrinsicArity(intrP.fn) > 0:
+                insP.pureCall = true
         let licmUsed = licmHoist(irmPlan, cached, chunk, allocFrameSize,
           inStates, encInStates)
         allocFrameSize += licmUsed
@@ -4390,6 +4421,13 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
         when defined(features.vancode.jitLog):
           stderr.writeLine "[ir] fragment sink top=", frag.topPc,
             " used=", usedF, " fields=", fieldsF.len
+        for insP in irmPlanF.instrs.mitems:
+          if insP.op == opcRCallD and insP.pc < callTps.len:
+            let tpP = callTps[insP.pc]
+            if tpP != nil:
+              let intrP = regIntrinsicFor(tpP.name)
+              if intrP.fn != nil and regIntrinsicArity(intrP.fn) > 0:
+                insP.pureCall = true
         let licmUsedF = licmHoist(irmPlanF, cached, chunk, allocFrameSize,
           inStates, encInStates)
         allocFrameSize += licmUsedF

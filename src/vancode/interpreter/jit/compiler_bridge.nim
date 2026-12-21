@@ -2695,12 +2695,21 @@ proc jitBoxByteStr*(b: int64): int64 {.cdecl, exportc.} =
   ## Boxing for the inline string-read stage: rooted 1-char string
   ## Value for an ASCII byte (interned per byte value; string
   ## Values are immutable, so sharing one per byte is safe).
+  ## The ring tag itself is cached (jitByteCharTags) and reused
+  ## while its epoch validates, so hot string-index loops do not
+  ## append a fresh root per character.
   let bi = (b and 0xFF).int
+  let cachedTag = jitByteCharTags[bi]
+  if cachedTag != 0:
+    let (_, ok) = jitTryUnroot(cachedTag)
+    if ok:
+      return cachedTag
   var v = jitByteStrCache[bi]
   if v == nil:
     v = initValue($chr(bi))
     jitByteStrCache[bi] = v
-  jitRootValue(v)
+  result = jitRootValue(v)
+  jitByteCharTags[bi] = result
 
 proc jitBridgePushG*(namePtr: pointer): int64 {.cdecl, exportc.} =
   ## JIT bridge: push a global variable value by name. Reads the LIVE
