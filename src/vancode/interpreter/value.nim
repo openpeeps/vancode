@@ -867,6 +867,70 @@ proc dynToNumber*(v: Value): float =
     except ValueError: 0.0/0.0
   else: 0.0/0.0
 
+proc jsFloatString*(f: float64): string =
+  ## JS Number::toString (ECMA-262, radix 10): shortest
+  ## round-trip digits rendered in JS notation — positional
+  ## decimal for 1e-6 <= |x| < 1e21, scientific outside that
+  ## range. Nim's `$float` supplies the shortest digits but
+  ## picks notation by its own thresholds ("1e+20" for 1e20,
+  ## "0.0000001" for 1e-7, "15865458461461454.0" for 1.586e16),
+  ## so parse its digits/exponent and re-render per JS rules.
+  ## The digits are observable semantics: string concatenation
+  ## feeds them back through ToNumber, so a ".0" here changes
+  ## later arithmetic (the typeFlip fuzz case).
+  if f != f:
+    return "NaN"
+  if f == Inf:
+    return "Infinity"
+  if f == -Inf:
+    return "-Infinity"
+  if f == 0.0:
+    return "0"
+  var s = $f
+  var neg = false
+  if s[0] == '-':
+    neg = true
+    s = s[1 .. ^1]
+  var mant = s
+  var expPart = 0
+  let ePos = s.find('e')
+  if ePos >= 0:
+    mant = s[0 ..< ePos]
+    expPart = parseInt(s[ePos + 1 .. ^1])
+  var intDigits = mant
+  var fracDigits = ""
+  let dotPos = mant.find('.')
+  if dotPos >= 0:
+    intDigits = mant[0 ..< dotPos]
+    fracDigits = mant[dotPos + 1 .. ^1]
+  var digits = intDigits & fracDigits
+  var n = intDigits.len + expPart
+    ## Decimal point position: value = digits * 10^(n - k).
+  var lead = 0
+  while lead < digits.len and digits[lead] == '0':
+    inc lead
+  digits = digits[lead .. ^1]
+  n -= lead
+  var trail = digits.len
+  while trail > 0 and digits[trail - 1] == '0':
+    dec trail
+  digits = digits[0 ..< trail]
+  if digits.len == 0:
+    return "0"
+  let k = digits.len
+  result = if neg: "-" else: ""
+  if k <= n and n <= 21:
+    result.add(digits & repeat("0", n - k))
+  elif 0 < n and n <= 21:
+    result.add(digits[0 ..< n] & "." & digits[n .. ^1])
+  elif -6 < n and n <= 0:
+    result.add("0." & repeat("0", -n) & digits)
+  else:
+    result.add(digits[0])
+    if k > 1:
+      result.add("." & digits[1 .. ^1])
+    result.add("e" & (if n - 1 >= 0: "+" else: "") & $(n - 1))
+
 proc dynDisplayString*(v: Value): string =
   ## JS ToString for the dynamic `+` concat path.
   if v == nil:
@@ -888,7 +952,7 @@ proc dynDisplayString*(v: Value): string =
         abs(v.floatVal) < 9007199254740991.0:
       $v.floatVal.int64
     else:
-      $v.floatVal
+      jsFloatString(v.floatVal)
   of tyString:
     if v.stringVal == nil: ""
     else: strFlat(v)

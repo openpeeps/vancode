@@ -137,7 +137,13 @@ proc regIntrinsicFor*(name: string):
     of "!=": result = (cast[pointer](jitCmpNe), skBool)
     of "neg": result = (cast[pointer](jitNegNum), skFloat)
     of "charCodeAt", "charcodeat":
-      result = (cast[pointer](jitStrCharCodeAt), skInt)
+      # Result is NOT proven int: in-range reads pack a raw ord,
+      # out-of-range reads pack NaN float bits, nil receivers a
+      # tagged nil. Seeding skInt put float bits in slots that
+      # kind-trusting consumers decode as tyInt (huge-int
+      # misreads); skUnknown routes consumers through the
+      # shape-resolving lanes and risky-operand normalization.
+      result = (cast[pointer](jitStrCharCodeAt), skUnknown)
     else: result = (nil, skUnknown)
 
 proc regIntrinsicArity*(fn: pointer): int =
@@ -189,6 +195,63 @@ proc regIntLaneOp*(op: int32): bool {.inline.} =
   ## them, so the predicate stays register-local).
   dynIntLaneOp(op) or op in {dopSub.int32, dopMul.int32}
 
+proc dynIntLaneEligible*(dynOpId: int32, ka, kb: SlotKind,
+    encA, encB: EncodedMask, boxedFloats: bool): bool {.inline.} =
+  ## The ONE eligibility predicate for the register DynOp int
+  ## lanes (guarded and direct forms share it). Emission branch
+  ## selection, the encoded-state mirror's lane branch, and its
+  ## operand-normalization mirror must all use this proc so the
+  ## three-way agreement (kind refinement, lane taken, enc mask)
+  ## holds by construction. Sub/mul additionally require
+  ## raw-float-free operand masks (their int lane would read
+  ## genuine float bits as ints) and are disabled in boxed
+  ## attempts; every op requires the raw-trust kind gate.
+  regIntLaneOp(dynOpId) and
+    (not boxedFloats or
+     dynOpId notin {dopSub.int32, dopMul.int32}) and
+    (dynOpId notin {dopSub.int32, dopMul.int32} or
+     (efRawFloat notin encA and efRawFloat notin encB)) and
+    dynIntLaneKindOk(ka.kindToTypeId) and
+    dynIntLaneKindOk(kb.kindToTypeId)
+
+proc dynArithRefined*(dop: DynOpId, ka, kb: SlotKind,
+    encA, encB: EncodedMask, boxedFloats: bool,
+    haveEnc: bool = true): bool {.inline.} =
+  ## Operand-refined `skInt` post-kind for dopAdd/dopSub/dopMul.
+  ## Refinement (post-kind skInt) holds IFF emission takes the
+  ## int lane and stores a raw-int result there (no float-lane
+  ## preemption exists for sub/mul; for add the earlier lanes
+  ## need ref/float-proven operands, which the kind gate below
+  ## already excludes). Kind-only analyses (haveEnc=false, the
+  ## inlined-leaf prechecks in `analyzeLeaf`, which run without
+  ## encoded state) refine on proven operand kinds plus the
+  ## kind gate alone; every emitRange driver passes enc state,
+  ## so the gated form is the one emission observes.
+  if dop in {dopSub, dopMul} and boxedFloats:
+    return false
+  if not dynIntLaneKindOk(ka.kindToTypeId) or
+      not dynIntLaneKindOk(kb.kindToTypeId):
+    return false
+  if ka in {skInt, skBool} and kb in {skInt, skBool}:
+    if not haveEnc:
+      return true
+    # Encoded form must not admit genuine float bits: a proven
+    # kind over a float-capable mask (charCodeAt-style results)
+    # would otherwise claim skInt for a float-lane outcome.
+    if efRawFloat notin encA and efRawFloat notin encB:
+      return true
+    return false
+  if dop == dopAdd or not haveEnc:
+    return false
+  # Mask refinement (sub/mul only): numeric-only operand masks
+  # keep the int lane exact (the guarded probe resolves or
+  # falls back; raw float forms are excluded here, so no float
+  # bits can be trusted as ints on the fast path).
+  let numForms = {efRawInt, efRawFloat, efTaggedInt, efTaggedFloat}
+  efRawFloat notin encA and efRawFloat notin encB and
+    encA.len > 0 and encB.len > 0 and
+    (encA - numForms).len == 0 and (encB - numForms).len == 0
+
 proc transferKinds(oc: Opcode, cached: CachedOps, pc: int,
     st: var seq[int], callTarget: Proc = nil,
     inlineRk: SlotKind = skUnknown,
@@ -222,34 +285,21 @@ proc transferKinds(oc: Opcode, cached: CachedOps, pc: int,
   of opcRDynOp:
     let dop = DynOpId(cached.arg2[pc].int)
     if dop in {dopAdd, dopSub, dopMul}:
-      # Operand-refined result kind (the trace walk's inference):
-      # provably numeric-int operands take the int lane, whose
-      # result travels raw int (slow path packs tagged-or-int, so
-      # resolve-first consumers stay exact on runtime surprises).
-      # Without this, back-edge meets degrade loop-carried int
-      # accumulators to unknown and every lap goes generic-bridge.
-      # Sub/mul additionally refine on numeric-only operand masks
-      # (plain attempts): their int-lane raw results must not sit
-      # in skFloat slots, where kind-trusting bridges would read
-      # raw int bits as denormal floats. Proven-kind refinement
-      # (both operands skInt/skBool) survives boxed attempts too:
-      # the runtime result is then an exact int either way and
-      # the skInt post-kind keeps consumers consistent. Mask-only
-      # refinement stays plain-attempts-only.
+      # Operand-refined result kind (`dynArithRefined`): the
+      # post-kind is skInt iff emission takes the int lane and
+      # stores a raw-int result there. Without refinement,
+      # back-edge meets degrade loop-carried int accumulators
+      # to unknown and every lap goes generic-bridge. The
+      # predicate is shared with the encoded-state mirror so
+      # kind, lane, and mask cannot diverge (a float-lane
+      # result in an skInt slot is read back as a huge int by
+      # kind-trusting consumers).
       let ka = srcK(cached.regA(pc))
       let kb = srcK(cached.regB(pc))
-      var refined = ka in {skInt, skBool} and kb in {skInt, skBool}
-      if dop != dopAdd and boxedFloats:
-        refined = false
-      if not refined and dop != dopAdd and not boxedFloats and
-          encSt.len > 0:
-        let numForms = {efRawInt, efRawFloat, efTaggedInt, efTaggedFloat}
-        let aM = encodedAt(encSt, cached.regA(pc))
-        let bM = encodedAt(encSt, cached.regB(pc))
-        refined = dynIntLaneKindOk(ka.kindToTypeId) and
-          dynIntLaneKindOk(kb.kindToTypeId) and aM.len > 0 and
-          bM.len > 0 and (aM - numForms).len == 0 and
-          (bM - numForms).len == 0
+      let refined = dynArithRefined(dop, ka, kb,
+        encodedAt(encSt, cached.regA(pc)),
+        encodedAt(encSt, cached.regB(pc)),
+        boxedFloats, encSt.len > 0)
       if refined:
         st.setKind(dst(), skInt)
       elif dop == dopAdd:
@@ -418,14 +468,9 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
     elif dynIsBin and dop == dopAdd and ka == skFloat and kb == skFloat:
       # Float-add lane boxes its raw result back to tagged float.
       mask = addMask
-    elif dynIsBin and regIntLaneOp(dynOpId) and
-        (not boxedFloats or
-         dynOpId notin {dopSub.int32, dopMul.int32}) and
-        (dynOpId notin {dopSub.int32, dopMul.int32} or
-         (efRawFloat notin srcEnc(cached.regA(pc)) and
-          efRawFloat notin srcEnc(cached.regB(pc)))) and
-        dynIntLaneKindOk(ka.kindToTypeId) and
-        dynIntLaneKindOk(kb.kindToTypeId):
+    elif dynIsBin and dynIntLaneEligible(dynOpId, ka, kb,
+        srcEnc(cached.regA(pc)), srcEnc(cached.regB(pc)),
+        boxedFloats):
       if dop in {dopEq, dopNe}:
         mask = {efRawBool}
       elif dop == dopMod:
@@ -441,16 +486,12 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
         # on the fast path too, so raw ints never appear; when it
         # refines to skInt the fast path stores raw ints and only
         # the overflow fallback adds the float forms. The refined
-        # predicate must mirror transferKinds, not the dst
-        # pre-kind (unknown at loop-header meets).
-        let numFormsM = {efRawInt, efRawFloat, efTaggedInt, efTaggedFloat}
-        let refinedM = (ka in {skInt, skBool} and kb in {skInt, skBool}) or
-          (not boxedFloats and dynIntLaneKindOk(ka.kindToTypeId) and
-           dynIntLaneKindOk(kb.kindToTypeId) and
-           srcEnc(cached.regA(pc)).len > 0 and
-           srcEnc(cached.regB(pc)).len > 0 and
-           (srcEnc(cached.regA(pc)) - numFormsM).len == 0 and
-           (srcEnc(cached.regB(pc)) - numFormsM).len == 0)
+        # predicate is shared with transferKinds
+        # (`dynArithRefined`), not the dst pre-kind (unknown at
+        # loop-header meets).
+        let refinedM = dynArithRefined(dop, ka, kb,
+          srcEnc(cached.regA(pc)), srcEnc(cached.regB(pc)),
+          boxedFloats)
         if refinedM:
           mask = {efRawInt, efRawFloat, efTaggedFloat}
         else:
@@ -505,13 +546,8 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
       let b5D = dynIsBin and dop == dopAdd and
         (provFloatA or provFloatB) and
         (aPreD - numericD).len == 0 and (bPreD - numericD).len == 0
-      let b6D = dynIsBin and regIntLaneOp(dynOpId) and
-        (not boxedFloats or
-         dynOpId notin {dopSub.int32, dopMul.int32}) and
-        (dynOpId notin {dopSub.int32, dopMul.int32} or
-         (efRawFloat notin aPreD and efRawFloat notin bPreD)) and
-        dynIntLaneKindOk(ka.kindToTypeId) and
-        dynIntLaneKindOk(kb.kindToTypeId)
+      let b6D = dynIsBin and dynIntLaneEligible(dynOpId, ka, kb,
+        aPreD, bPreD, boxedFloats)
       let intDirDD = aPreD.len > 0 and bPreD.len > 0 and
         (aPreD - {efRawInt, efRawBool}).len == 0 and
         (bPreD - {efRawInt, efRawBool}).len == 0
@@ -587,17 +623,24 @@ proc transferEncodedKinds*(oc: Opcode, cached: CachedOps, pc: int,
       else:
         var rk = resultKindOf(callTarget)
         var isIntrinsic = false
+        var intrFn: pointer = nil
         if callTarget.kind == pkForeign:
           let intrRk = regIntrinsicFor(callTarget.name)
           if intrRk.fn != nil and regIntrinsicArity(intrRk.fn) > 0:
             rk = intrRk.resKind
             isIntrinsic = true
+            intrFn = intrRk.fn
         if isIntrinsic:
-          case rk
-          of skFloat: mask = floatArithMask()
-          of skBool: mask = {efRawBool}
-          of skInt: mask = {efRawInt, efRawFloat, efTaggedRef}
-          else: mask = encAll
+          if intrFn == cast[pointer](jitStrCharCodeAt):
+            # Raw ord in range, NaN bits out of range, tagged nil
+            # on nil receiver (see regIntrinsicFor).
+            mask = {efRawInt, efRawFloat, efTaggedRef}
+          else:
+            case rk
+            of skFloat: mask = floatArithMask()
+            of skBool: mask = {efRawBool}
+            of skInt: mask = {efRawInt, efRawFloat, efTaggedRef}
+            else: mask = encAll
         else:
           case rk
           of skBool: mask = {efRawBool}
@@ -945,7 +988,12 @@ proc computeFloatRisky(cached: CachedOps, lo, hi: int,
     of opcRCallD:
       if opc2 < callTps.len and callTps[opc2] != nil and
           callTps[opc2].hasResult and
-          resultKindOf(callTps[opc2]) == skFloat:
+          (resultKindOf(callTps[opc2]) == skFloat or
+           (callTps[opc2].kind == pkForeign and
+            regIntrinsicFor(callTps[opc2].name).fn ==
+              cast[pointer](jitStrCharCodeAt))):
+        # charCodeAt results may carry NaN bits (out of range)
+        # under an unknown kind: risky like float producers.
         riskyDst = cached.regDst(opc2)
     of opcRGetDyn:
       # The plain-attempt general-array lane loads float elements
@@ -2174,13 +2222,22 @@ defineEmitRanges:
           let ka = kindOf(pc, aRegD)
           let insDynE = if irmE.instrs.len > 0:
             irmE.instrs[pcIter - pcLo] else: IrInstr()
+          # BinInt direct-reads raw slot bits: the kind disjunct
+          # must additionally prove raw-int/bool-only encodings
+          # (a refined arith result's mask admits tagged/float
+          # fallback forms); the elemInt disjunct stands on the
+          # int-only array entry guard instead.
           let elemCmpOk = irmE.instrs.len > 0 and dynIsBin and
             dynOpId in {dopEq.int32, dopLt.int32, dopGt.int32} and
             insDynE.srcVals.len >= 2 and
-            ((kindOf(pc, aRegD) == skInt) or
+            (((kindOf(pc, aRegD) == skInt and
+              encOf(pc, aRegD).len > 0 and
+              (encOf(pc, aRegD) - {efRawInt, efRawBool}).len == 0)) or
               (insDynE.srcVals[0] in defIdxByVal and
                 irmE.instrs[defIdxByVal[insDynE.srcVals[0]]].elemInt)) and
-            ((kindOf(pc, bRegD) == skInt) or
+            (((kindOf(pc, bRegD) == skInt and
+              encOf(pc, bRegD).len > 0 and
+              (encOf(pc, bRegD) - {efRawInt, efRawBool}).len == 0)) or
               (insDynE.srcVals[1] in defIdxByVal and
                 irmE.instrs[defIdxByVal[insDynE.srcVals[1]]].elemInt))
           let kindsPacked = ka.kindToTypeId or (kb.kindToTypeId shl 8)
@@ -2311,13 +2368,8 @@ defineEmitRanges:
                 untagD)
             nregCallSlotImm(jit.a, cast[pointer](jitBoxSlot),
               cached.regDst(pc) + emitOffset, tyFloat.int32)
-          elif dynIsBin and regIntLaneOp(dynOpId) and
-               (not boxedFloats or
-                dynOpId notin {dopSub.int32, dopMul.int32}) and
-               (dynOpId notin {dopSub.int32, dopMul.int32} or
-                (efRawFloat notin encAD and efRawFloat notin encBD)) and
-               dynIntLaneKindOk(ka.kindToTypeId) and
-               dynIntLaneKindOk(kb.kindToTypeId):
+          elif dynIsBin and dynIntLaneEligible(dynOpId, ka, kb,
+               encAD, encBD, boxedFloats):
             let intDirD = encAD.len > 0 and encBD.len > 0 and
               (encAD - {efRawInt, efRawBool}).len == 0 and
               (encBD - {efRawInt, efRawBool}).len == 0

@@ -567,7 +567,7 @@ proc throwDisplay*(v: Value): string =
     elif v.floatVal == -Inf: "-Infinity"
     elif v.floatVal == trunc(v.floatVal) and
         abs(v.floatVal) < 9007199254740991.0: $v.floatVal.int64
-    else: $v.floatVal
+    else: jsFloatString(v.floatVal)
   of tyString:
     strFlat(v)
   of tyObjectStorage:

@@ -223,6 +223,70 @@ else:
         nil, skUnknown, true)
       check encSt[3] == {efRawFloat, efTaggedFloat}
 
+    test "charCodeAt intrinsic result is not proven int":
+      # Out-of-range reads return NaN float bits and nil
+      # receivers a tagged nil, so the seeded kind must stay
+      # unknown (an skInt seed made kind-trusting consumers
+      # read NaN bits as huge ints).
+      check regIntrinsicFor("charCodeAt").fn != nil
+      check regIntrinsicFor("charCodeAt").resKind == skUnknown
+      check regIntrinsicFor("charcodeat").resKind == skUnknown
+
+    test "sub/mul refinement and lane eligibility agree":
+      # Refinement (post-kind skInt) holds iff the int lane is
+      # eligible: proven-int kinds over a mask admitting raw
+      # float bits (charCodeAt-style operand) must NOT refine,
+      # or the float-lane result lands in an skInt slot.
+      check not dynArithRefined(dopSub, skInt, skInt,
+        {efRawInt, efRawFloat, efTaggedRef}, {efRawInt}, false)
+      check dynArithRefined(dopSub, skInt, skInt,
+        {efRawInt}, {efRawInt}, false)
+      check not dynArithRefined(dopSub, skInt, skInt,
+        {efRawInt}, {efRawInt}, true)
+      check dynArithRefined(dopMul, skUnknown, skInt,
+        {efRawInt, efTaggedInt}, {efRawInt}, false)
+      check not dynArithRefined(dopMul, skUnknown, skInt,
+        {efRawInt, efTaggedFloat, efTaggedRef}, {efRawInt}, false)
+      check not dynArithRefined(dopAdd, skUnknown, skInt,
+        {efRawInt}, {efRawInt}, false)
+      check not dynIntLaneEligible(dopSub.int32, skInt, skInt,
+        {efRawInt, efRawFloat}, {efRawInt}, false)
+      check dynIntLaneEligible(dopSub.int32, skInt, skInt,
+        {efRawInt}, {efRawInt}, false)
+      # Encoded mirror: skInt operands over a float-capable mask
+      # route sub to the float mask, matching the kind walk.
+      var pc = newChunk("encsub")
+      pc.emit(opcRDynOp); pc.emit(3'u16); pc.emit(0'u16); pc.emit(1'u16)
+      pc.emit(dopSub.uint8)
+      pc.emit(opcRHalt); pc.emit(3'u16)
+      let cc = newVm().getCachedOps(pc)
+      var kindSt = newSeq[int](4)
+      var encSt = newSeq[EncodedMask](4)
+      kindSt[0] = skInt.ord
+      kindSt[1] = skInt.ord
+      kindSt[2] = skUnknown.ord
+      kindSt[3] = skUnknown.ord
+      encSt[0] = {efRawInt, efRawFloat, efTaggedRef}
+      encSt[1] = {efRawInt}
+      encSt[2] = encAll
+      encSt[3] = encAll
+      transferEncodedKinds(opcRDynOp, cc, 0, kindSt, encSt)
+      check encSt[3] == {efRawFloat}
+
+    test "js float string follows JS notation rules":
+      check jsFloatString(1e16) == "10000000000000000"
+      check jsFloatString(1.5865458461461454e16) == "15865458461461454"
+      check jsFloatString(1e20) == "100000000000000000000"
+      check jsFloatString(1e21) == "1e+21"
+      check jsFloatString(1.23e21) == "1.23e+21"
+      check jsFloatString(1e-6) == "0.000001"
+      check jsFloatString(1e-7) == "1e-7"
+      check jsFloatString(0.1 + 0.2) == "0.30000000000000004"
+      check jsFloatString(-0.0) == "0"
+      check jsFloatString(5e-324) == "5e-324"
+      check jsFloatString(1.5) == "1.5"
+      check jsFloatString(100.0) == "100"
+
     test "seeded inline result kind follows argument kinds":
       var leaf = newChunk("bump")
       leaf.emit(opcRDynOp); leaf.emit(2'u16); leaf.emit(0'u16)

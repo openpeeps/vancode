@@ -576,6 +576,54 @@ else:
       check pAdd.jitForeign != nil and pMul.jitForeign != nil and
         pCat.jitForeign != nil and pFAdd.jitForeign != nil
 
+    test "chained dynop sub/add keeps kind, lane, and mask in agreement":
+      # Regression: a refined sub result's enc mask admits raw
+      # float forms (overflow fallback), so a second sub over it
+      # must not claim an skInt post-kind from the proven-int
+      # operand kind alone. Pre-fix the second sub took the float
+      # lane (storing float bits) under an skInt post-kind and
+      # the trailing add read those bits as a huge raw int.
+      let e = newEnv()
+      var capFs: seq[float64] = @[]
+      e.script.addProc(e.module, "capF", @[paramDef("v", ttyFloat)], ttyVoid,
+        proc (a: StackView, c: int): Value = capFs.add(a[0].floatVal))
+      var capFId = -1
+      for i, p in e.script.procs:
+        if p.name.toLowerAscii == "capf": capFId = i
+      check capFId >= 0
+      var ch = newChunk("regjit")
+      ch.emit(opcRLoadI); ch.emit(0'u16); ch.emit(10'i64)
+      ch.emit(opcRLoadI); ch.emit(1'u16); ch.emit(3'i64)
+      ch.emit(opcRLoadI); ch.emit(2'u16); ch.emit(1'i64)
+      ch.emit(opcRDynOp); ch.emit(3'u16); ch.emit(0'u16)
+      ch.emit(1'u16); ch.emit(dopSub.uint8)
+      ch.emit(opcRDynOp); ch.emit(4'u16); ch.emit(3'u16)
+      ch.emit(2'u16); ch.emit(dopSub.uint8)
+      ch.emit(opcRDynOp); ch.emit(5'u16); ch.emit(4'u16)
+      ch.emit(2'u16); ch.emit(dopAdd.uint8)
+      ch.emit(opcRReturnVal); ch.emit(5'u16)
+      let pChain = Proc(name: "chain", kind: pkNative, chunk: ch,
+        paramCount: 0, hasResult: true, jitReturnFloat: true)
+      pChain.procId = e.script.procs.len
+      e.script.procs.add(pChain)
+      var main = e.chunk
+      for _ in 0 ..< 2:
+        main.emit(opcRCallD); main.emit(0'u16); main.emit(1'u16)
+        main.emit(0'u8); main.emit(main.getString("regjit"))
+        main.emit(pChain.procId.uint16)
+        main.emit(opcRCallD); main.emit(1'u16); main.emit(0'u16)
+        main.emit(1'u8); main.emit(main.getString("regjit"))
+        main.emit(capFId.uint16)
+      main.emit(opcRHalt); main.emit(1'u16)
+      let prefs = VMPreferences(enableHotCodeDetection: true,
+        hotProcThreshold: 2)
+      let machine = newVirtualMachine(prefs)
+      machine.installJit()
+      machine.prewarmScriptOps(e.script)
+      discard machine.interpret(e.script, main)
+      check capFs == @[7.0, 7.0]
+      check pChain.jitForeign != nil
+
     test "straight-line hot loop records a validated fragment":
       let e = newEnv()
       var caps: seq[int64] = @[]

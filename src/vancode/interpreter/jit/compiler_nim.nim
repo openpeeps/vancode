@@ -202,7 +202,7 @@ proc intrinsicBridgeFor*(name: string): tuple[fn: pointer, resKind: SlotKind] =
     of "==": result = (cast[pointer](jitCmpEq), skBool)
     of "!=": result = (cast[pointer](jitCmpNe), skBool)
     of "neg": result = (cast[pointer](jitNegNum), skFloat)
-    of "charCodeAt", "charcodeat": result = (cast[pointer](jitStrCharCodeAt), skInt)
+    of "charCodeAt", "charcodeat": result = (cast[pointer](jitStrCharCodeAt), skUnknown) # skUnknown: NaN bits OOB / tagged nil, not proven int
     else: result = (nil, skUnknown)
 
 proc intrinsicClass*(name: string): tuple[arith, cmp, math,
