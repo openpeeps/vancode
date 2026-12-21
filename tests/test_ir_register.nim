@@ -11,8 +11,9 @@ import ../src/vancode/interpreter/stdlib/syslib
 import ../src/vancode/interpreter/stdlib/utils
 import ../src/vancode/interpreter/jit/jit
 import ../src/vancode/interpreter/jit/compiler
-import ../src/vancode/interpreter/jit/ir_register
 import ../src/vancode/interpreter/jit/jit_values
+when defined(features.vancode.registerVm):
+  import ../src/vancode/interpreter/jit/ir_register
 
 when not defined(features.vancode.registerVm):
   suite "ir register":
