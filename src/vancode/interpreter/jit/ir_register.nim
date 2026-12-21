@@ -1968,3 +1968,508 @@ proc verifyIr*(m: IrModule): seq[string] =
       if v >= 0 and v notin avail[i]:
         result.add("pc=" & $ins.pc & " use of value " & $v &
           " (slot=" & $ins.srcSlots[j] & ") has no reaching def")
+
+# ---------------------------------------------------------------------------
+# SSA conversion prototype (decision gate: analysis only, no lowering).
+#
+# Minimal SSA over the recorded range graph: basic blocks from leaders,
+# Cooper-style dominators, Cytron iterated-dominance-frontier phi
+# placement per slot, renaming with per-slot version stacks. Produces
+# value ids independent of frame slots (slot only seeds entry values),
+# a dominator tree, and def/use chains consumable by later analyses.
+# Unreachable blocks (dead code after returns) are excluded; their
+# instructions keep useVal/defVal = -1. This prototype is invoked only
+# under jitLog at plan sites today; whether it earns a lowering path is
+# the gate decision, measured with coverage, conversion cost, live
+# range pressure, and missed-opportunity counters (SsaStats).
+# ---------------------------------------------------------------------------
+
+type
+  SsaBlock* = object
+    startIdx*: int      ## first instruction index in the module
+    endIdx*: int        ## one past the last instruction index
+    preds*: seq[int]
+    succs*: seq[int]
+    idom*: int = -1
+    domChildren*: seq[int]
+    phiSlots*: seq[int] ## slots with a phi in this block
+    phiVal*: seq[int]   ## parallel SSA value ids
+    phiOps*: seq[seq[int]] ## parallel to phiSlots, then preds (-1 unset)
+
+  SsaModule* = object
+    blocks*: seq[SsaBlock]
+    reachable*: seq[bool]
+    valBlock*: seq[int] ## defining block per SSA value, -1 = entry value
+    valInstr*: seq[int] ## defining instruction index, -1 = phi/entry
+    useVal*: seq[seq[int]] ## per instruction, per srcSlot: SSA value id
+    defVal*: seq[int]   ## per instruction: SSA value id defined, -1 none
+    entryVals*: seq[int] ## per slot entry SSA value id
+    phiCount*: int
+
+  SsaStats* = object
+    totalInstrs*: int     ## reachable instructions converted
+    redundantLoads*: int  ## ieRead instrs repeating a dominating load
+    invariantArith*: int  ## pure instrs in loops with all-outside operands
+    loopCarried*: int     ## phis sitting in loop head blocks
+    peakLive*: int        ## peak simultaneously live SSA values (RPO linarized)
+    sinkEscapes*: int     ## identity-needing uses of sunk objects
+
+proc convertSsa*(m: IrModule): tuple[ok: bool, ssa: SsaModule,
+    stats: SsaStats] =
+  ## Convert a recorded module to minimal SSA. Analysis only: the
+  ## source module is not modified and nothing is lowered from the
+  ## result yet. ok=false only for an empty/unrecorded module.
+  let n = m.instrs.len
+  result.stats.totalInstrs = n
+  if n == 0:
+    return (false, SsaModule(), result.stats)
+  var outM = SsaModule()
+  # Basic blocks from leaders.
+  var idxOfPc = initTable[int, int]()
+  for i, ins in m.instrs:
+    idxOfPc[ins.pc] = i
+  var isLeader = newSeq[bool](n)
+  isLeader[0] = true
+  for i, ins in m.instrs:
+    for s in ins.succs:
+      if s in idxOfPc:
+        isLeader[idxOfPc[s]] = true
+    if i + 1 < n and (ins.pc + 1) notin ins.succs:
+      isLeader[i + 1] = true
+  var blockOf = newSeqWith(n, -1)
+  for i in 0 ..< n:
+    if isLeader[i]:
+      outM.blocks.add(SsaBlock(startIdx: i, endIdx: i + 1))
+      blockOf[i] = outM.blocks.len - 1
+    else:
+      blockOf[i] = outM.blocks.len - 1
+      outM.blocks[^1].endIdx = i + 1
+  let nb = outM.blocks.len
+  for bi in 0 ..< nb:
+    var succSet: seq[int] = @[]
+    for i in outM.blocks[bi].startIdx ..< outM.blocks[bi].endIdx:
+      for s in m.instrs[i].succs:
+        if s in idxOfPc and blockOf[idxOfPc[s]] notin succSet:
+          succSet.add(blockOf[idxOfPc[s]])
+    outM.blocks[bi].succs = succSet
+    for sb in outM.blocks[bi].succs:
+      outM.blocks[sb].preds.add(bi)
+  # Reachability from block 0.
+  outM.reachable = newSeqWith(nb, false)
+  var stack = @[0]
+  outM.reachable[0] = true
+  while stack.len > 0:
+    let b = stack.pop()
+    for sb in outM.blocks[b].succs:
+      if not outM.reachable[sb]:
+        outM.reachable[sb] = true
+        stack.add(sb)
+  # Reverse postorder (iterative DFS) over reachable blocks.
+  var visited = newSeqWith(nb, false)
+  var post: seq[int] = @[]
+  var dfsStack: seq[tuple[b, childIdx: int]] = @[(0, 0)]
+  visited[0] = true
+  while dfsStack.len > 0:
+    let top = dfsStack[^1]
+    if top.childIdx < outM.blocks[top.b].succs.len:
+      let sb = outM.blocks[top.b].succs[top.childIdx]
+      dfsStack[^1].childIdx += 1
+      if outM.reachable[sb] and not visited[sb]:
+        visited[sb] = true
+        dfsStack.add((sb, 0))
+    else:
+      post.add(top.b)
+      discard dfsStack.pop()
+  var rpo: seq[int] = @[]
+  for i in countdown(post.high, 0):
+    rpo.add(post[i])
+  var rpoNum = newSeqWith(nb, -1)
+  for pos, b in rpo:
+    rpoNum[b] = pos
+  proc intersect(mm: IrModule, blocks: seq[SsaBlock], rpoNum: seq[int],
+      a0, b0: int): int =
+    var a = a0
+    var b = b0
+    while a != b:
+      while rpoNum[a] > rpoNum[b]:
+        a = blocks[a].idom
+      while rpoNum[b] > rpoNum[a]:
+        b = blocks[b].idom
+    a
+  for bi in 0 ..< nb:
+    outM.blocks[bi].idom = -1
+  outM.blocks[0].idom = 0
+  var changed = true
+  while changed:
+    changed = false
+    for b in rpo:
+      if b == 0:
+        continue
+      var newIdom = -1
+      for p in outM.blocks[b].preds:
+        if not outM.reachable[p] or outM.blocks[p].idom < 0:
+          continue
+        if newIdom < 0:
+          newIdom = p
+        else:
+          newIdom = intersect(m, outM.blocks, rpoNum, p, newIdom)
+      if newIdom >= 0 and outM.blocks[b].idom != newIdom:
+        outM.blocks[b].idom = newIdom
+        changed = true
+  for b in rpo:
+    if b != 0 and outM.blocks[b].idom >= 0:
+      outM.blocks[outM.blocks[b].idom].domChildren.add(b)
+  # Dominance frontiers.
+  var df = newSeq[HashSet[int]](nb)
+  for b in 0 ..< nb:
+    # Block 0 has a virtual entry predecessor (range entry), so
+    # loop heads at the range start still get frontiers.
+    let effPreds = outM.blocks[b].preds.len + (if b == 0: 1 else: 0)
+    if not outM.reachable[b] or effPreds < 2:
+      continue
+    for p in outM.blocks[b].preds:
+      if not outM.reachable[p]:
+        continue
+      var runner = p
+      while runner >= 0 and runner != outM.blocks[b].idom:
+        df[runner].incl(b)
+        if runner == outM.blocks[b].idom:
+          break
+        runner = outM.blocks[runner].idom
+  # Phi placement per slot (iterated dominance frontiers).
+  let frameSize = m.frameSize
+  var defBlocks = newSeq[seq[int]](frameSize)
+  for i, ins in m.instrs:
+    let b = blockOf[i]
+    if not outM.reachable[b]:
+      continue
+    for d in ins.defSlots:
+      if d >= 0 and d < frameSize and b notin defBlocks[d]:
+        defBlocks[d].add(b)
+  for slot in 0 ..< frameSize:
+    if defBlocks[slot].len == 0:
+      continue
+    var placed = initHashSet[int]()
+    var ever = initHashSet[int]()
+    var work: seq[int] = @[]
+    for b in defBlocks[slot]:
+      work.add(b)
+      ever.incl(b)
+    while work.len > 0:
+      let b = work.pop()
+      for y in df[b]:
+        if y in placed:
+          continue
+        placed.incl(y)
+        outM.blocks[y].phiSlots.add(slot)
+        outM.blocks[y].phiVal.add(-1)
+        outM.blocks[y].phiOps.add(newSeqWith(
+          outM.blocks[y].preds.len + (if y == 0: 1 else: 0), -1))
+        inc outM.phiCount
+        if y notin ever:
+          ever.incl(y)
+          work.add(y)
+  # Renaming walk over the dominator tree.
+  outM.entryVals = newSeq[int](frameSize)
+  proc newVal(ssa: var SsaModule, blk, instr: int): int =
+    result = ssa.valBlock.len
+    ssa.valBlock.add(blk)
+    ssa.valInstr.add(instr)
+  for slot in 0 ..< frameSize:
+    outM.entryVals[slot] = outM.newVal(-1, -1)
+  outM.useVal = newSeq[seq[int]](n)
+  outM.defVal = newSeqWith(n, -1)
+  var stacks = newSeq[seq[int]](frameSize)
+  for slot in 0 ..< frameSize:
+    stacks[slot] = @[outM.entryVals[slot]]
+  proc rename(ssa: var SsaModule, b: int) =
+    var pushed: seq[int] = @[]
+    for k, slot in ssa.blocks[b].phiSlots:
+      let v = ssa.newVal(b, -1)
+      ssa.blocks[b].phiVal[k] = v
+      if b == 0:
+        ssa.blocks[b].phiOps[k][0] = ssa.entryVals[slot]
+      stacks[slot].add(v)
+      pushed.add(slot)
+    for i in ssa.blocks[b].startIdx ..< ssa.blocks[b].endIdx:
+      let ins = m.instrs[i]
+      ssa.useVal[i] = newSeq[int](ins.srcSlots.len)
+      for j, slot in ins.srcSlots:
+        if slot >= 0 and slot < frameSize and stacks[slot].len > 0:
+          ssa.useVal[i][j] = stacks[slot][^1]
+        else:
+          ssa.useVal[i][j] = -1
+      for d in ins.defSlots:
+        if d >= 0 and d < frameSize:
+          let v = ssa.newVal(b, i)
+          ssa.defVal[i] = v
+          stacks[d].add(v)
+          pushed.add(d)
+    for sb in ssa.blocks[b].succs:
+      if not outM.reachable[sb]:
+        continue
+      let predPos = outM.blocks[sb].preds.find(b)
+      if predPos < 0:
+        continue
+      let opIdx = predPos + (if sb == 0: 1 else: 0)
+      for k, slot in ssa.blocks[sb].phiSlots:
+        if stacks[slot].len > 0:
+          ssa.blocks[sb].phiOps[k][opIdx] = stacks[slot][^1]
+    for child in ssa.blocks[b].domChildren:
+      ssa.rename(child)
+    for slot in pushed:
+      discard stacks[slot].pop()
+  if outM.reachable[0]:
+    outM.rename(0)
+  result = (true, outM, result.stats)
+  # Statistics on the converted module.
+  result.stats.totalInstrs = 0
+  var ownerBlock = newSeqWith(n, -1)
+  for bi in 0 ..< nb:
+    for i in outM.blocks[bi].startIdx ..< outM.blocks[bi].endIdx:
+      ownerBlock[i] = bi
+  for bi in 0 ..< nb:
+    if outM.reachable[bi]:
+      result.stats.totalInstrs += outM.blocks[bi].endIdx -
+        outM.blocks[bi].startIdx
+  proc dominates(ssa: SsaModule, a, b: int): bool =
+    var x = b
+    while x >= 0:
+      if x == a:
+        return true
+      if x == 0:
+        return false
+      x = ssa.blocks[x].idom
+    false
+  # Redundant dominating loads.
+  var seenLoad = initTable[string, int]()
+  for i in 0 ..< n:
+    let b = ownerBlock[i]
+    if b < 0 or not outM.reachable[b]:
+      continue
+    let ins = m.instrs[i]
+    if ins.effect != ieRead:
+      continue
+    var key = $ins.op.ord & "/" & $ins.arg2 & "/"
+    for v in outM.useVal[i]:
+      key.add($v & ",")
+    if key in seenLoad:
+      let fb = ownerBlock[seenLoad[key]]
+      if fb == b or dominates(outM, fb, b):
+        inc result.stats.redundantLoads
+    else:
+      seenLoad[key] = i
+  # Natural loops from backedges.
+  var loopBlocksAll = initHashSet[int]()
+  var loopHeadBlocks = initHashSet[int]()
+  for b in 0 ..< nb:
+    if not outM.reachable[b]:
+      continue
+    for sb in outM.blocks[b].succs:
+      if outM.reachable[sb] and dominates(outM, sb, b):
+        loopHeadBlocks.incl(sb)
+        var loopSet = initHashSet[int]()
+        loopSet.incl(sb)
+        loopSet.incl(b)
+        var st = @[b]
+        while st.len > 0:
+          let x = st.pop()
+          for p in outM.blocks[x].preds:
+            if outM.reachable[p] and p notin loopSet:
+              loopSet.incl(p)
+              st.add(p)
+        for lb in loopSet:
+          loopBlocksAll.incl(lb)
+  var invariantSeen = initHashSet[int]()
+  for i in 0 ..< n:
+    let b = ownerBlock[i]
+    if b < 0 or b notin loopBlocksAll or i in invariantSeen:
+      continue
+    let ins = m.instrs[i]
+    if ins.effect != iePure:
+      continue
+    var allOutside = true
+    for v in outM.useVal[i]:
+      if v >= 0 and outM.valBlock[v] >= 0 and
+         outM.valBlock[v] in loopBlocksAll:
+        allOutside = false
+        break
+    if allOutside and outM.useVal[i].len > 0:
+      invariantSeen.incl(i)
+      inc result.stats.invariantArith
+  for b in loopHeadBlocks:
+    result.stats.loopCarried += outM.blocks[b].phiSlots.len
+  # Peak live values under RPO linearization.
+  var linPos = newSeqWith(nb, 0)
+  var cursor = 0
+  for b in rpo:
+    linPos[b] = cursor
+    cursor += outM.blocks[b].endIdx - outM.blocks[b].startIdx
+  let linTotal = cursor
+  if linTotal > 0 and outM.valBlock.len > 0:
+    var firstPos = newSeqWith(outM.valBlock.len, -1)
+    var lastPos = newSeqWith(outM.valBlock.len, -1)
+    for i in 0 ..< n:
+      let b = ownerBlock[i]
+      if b < 0 or not outM.reachable[b]:
+        continue
+      let pos = linPos[b] + (i - outM.blocks[b].startIdx)
+      for v in outM.useVal[i]:
+        if v >= 0:
+          if firstPos[v] < 0 or pos < firstPos[v]:
+            firstPos[v] = pos
+          if pos > lastPos[v]:
+            lastPos[v] = pos
+      let dv = outM.defVal[i]
+      if dv >= 0 and (firstPos[dv] < 0 or pos < firstPos[dv]):
+        firstPos[dv] = pos
+    for b in rpo:
+      let bstart = linPos[b]
+      let bend = bstart + (outM.blocks[b].endIdx -
+        outM.blocks[b].startIdx) - 1
+      for k, slot in outM.blocks[b].phiSlots:
+        let pv = outM.blocks[b].phiVal[k]
+        if pv >= 0 and (firstPos[pv] < 0 or bstart < firstPos[pv]):
+          firstPos[pv] = bstart
+        for pi, op in outM.blocks[b].phiOps[k]:
+          if op >= 0 and not (b == 0 and pi == 0):
+            let predIdx = (if b == 0: pi - 1 else: pi)
+            let pb = outM.blocks[b].preds[predIdx]
+            let pend = linPos[pb] + (outM.blocks[pb].endIdx -
+              outM.blocks[pb].startIdx) - 1
+            if pend > lastPos[op]:
+              lastPos[op] = pend
+            if firstPos[op] < 0:
+              firstPos[op] = pend
+    var diff = newSeq[int](linTotal + 2)
+    for v in 0 ..< outM.valBlock.len:
+      if firstPos[v] >= 0 and lastPos[v] >= firstPos[v]:
+        diff[firstPos[v]] += 1
+        if lastPos[v] + 1 < diff.len:
+          diff[lastPos[v] + 1] -= 1
+    var cur = 0
+    for p in 0 ..< linTotal:
+      cur += diff[p]
+      if cur > result.stats.peakLive:
+        result.stats.peakLive = cur
+  # Sink escape uses: canonical values of sunk ConstrObj defs flowing
+  # into identity-needing positions (store value, global store,
+  # return, call arguments).
+  var canon = initTable[int, int]()
+  for ins in m.instrs:
+    if ins.op == opcRMove and ins.srcVals.len >= 1 and
+       ins.defVals.len == 1 and ins.defVals[0] >= 0 and
+       ins.srcVals[0] >= 0:
+      canon[ins.defVals[0]] = canonChase(canon, ins.srcVals[0])
+  var sunkVals = initHashSet[int]()
+  for ins in m.instrs:
+    if ins.sunkInit and ins.defVals.len == 1 and ins.defVals[0] >= 0:
+      sunkVals.incl(canonChase(canon, ins.defVals[0]))
+  if sunkVals.len > 0:
+    for ins in m.instrs:
+      var escIdx: seq[int] = @[]
+      case ins.op
+      of opcRReturnVal, opcRHalt, opcRStoreG:
+        if ins.srcVals.len >= 1:
+          escIdx = @[0]
+      of opcRSetF:
+        if ins.srcVals.len >= 2:
+          escIdx = @[1]
+      of opcRSetI, opcRSetJ, opcRSetDyn:
+        if ins.srcVals.len >= 3:
+          escIdx = @[2]
+      of opcRCallD:
+        for j in 1 ..< ins.srcVals.len:
+          escIdx.add(j)
+      of opcRCallI:
+        for j in 0 ..< ins.srcVals.len:
+          escIdx.add(j)
+      else:
+        discard
+      for j in escIdx:
+        let sv = ins.srcVals[j]
+        if sv >= 0 and canonChase(canon, sv) in sunkVals:
+          inc result.stats.sinkEscapes
+          break
+  result = (true, outM, result.stats)
+
+proc verifySsa*(m: IrModule, ssa: SsaModule): seq[string] =
+  ## Dominance verification for convertSsa output: every use value
+  ## is defined by a dominating instruction (or a dominating phi,
+  ## or the entry value), and every phi operand is defined in the
+  ## corresponding predecessor block (or dominates it).
+  proc dominates(ssa: SsaModule, a, b: int): bool =
+    var x = b
+    while x >= 0:
+      if x == a:
+        return true
+      if x == 0:
+        return false
+      x = ssa.blocks[x].idom
+    false
+  let n = m.instrs.len
+  var ownerBlock = newSeqWith(n, -1)
+  for bi, blk in ssa.blocks:
+    for i in blk.startIdx ..< blk.endIdx:
+      ownerBlock[i] = bi
+  for bi, blk in ssa.blocks:
+    if bi >= ssa.reachable.len or not ssa.reachable[bi]:
+      continue
+    for k, slot in blk.phiSlots:
+      discard slot
+      let pv = blk.phiVal[k]
+      if pv < 0 or pv >= ssa.valBlock.len or ssa.valBlock[pv] != bi or
+         ssa.valInstr[pv] != -1:
+        result.add("phi value " & $pv & " in block " & $bi &
+          " has bad def metadata")
+      for pi, op in blk.phiOps[k]:
+        if bi == 0 and pi == 0:
+          # Virtual entry operand: must be the slot entry value.
+          if op < 0 or op >= ssa.valBlock.len or
+             ssa.valBlock[op] != -1:
+            result.add("phi in block 0 slot=" & $slot &
+              " bad entry operand")
+          continue
+        let predIdx = (if bi == 0: pi - 1 else: pi)
+        let pb0 = blk.preds[predIdx]
+        if pb0 >= ssa.reachable.len or not ssa.reachable[pb0]:
+          continue
+        if op < 0 or op >= ssa.valBlock.len:
+          result.add("phi in block " & $bi & " slot=" & $slot &
+            " missing operand for pred " & $pi)
+          continue
+        let vb = ssa.valBlock[op]
+        let pb = blk.preds[predIdx]
+        if vb >= 0 and vb != pb and not dominates(ssa, vb, pb):
+          result.add("phi operand v" & $op & " (block " & $vb &
+            ") does not dominate pred block " & $pb)
+  for i in 0 ..< n:
+    let b = ownerBlock[i]
+    if b < 0 or b >= ssa.reachable.len or not ssa.reachable[b]:
+      continue
+    let ins = m.instrs[i]
+    for j, slot in ins.srcSlots:
+      if slot < 0 or slot >= m.frameSize:
+        continue
+      if j >= ssa.useVal[i].len:
+        result.add("pc=" & $ins.pc & " missing SSA use")
+        continue
+      let v = ssa.useVal[i][j]
+      if v < 0:
+        result.add("pc=" & $ins.pc & " unresolved SSA use slot=" &
+          $slot)
+        continue
+      if v >= ssa.valBlock.len:
+        result.add("pc=" & $ins.pc & " SSA value " & $v &
+          " out of range")
+        continue
+      let vb = ssa.valBlock[v]
+      if vb < 0:
+        continue
+      if vb == b:
+        if ssa.valInstr[v] >= i:
+          result.add("pc=" & $ins.pc & " use of v" & $v &
+            " defined later in same block")
+      elif not dominates(ssa, vb, b):
+        result.add("pc=" & $ins.pc & " use of v" & $v & " (block " &
+          $vb & ") not dominated by def block")

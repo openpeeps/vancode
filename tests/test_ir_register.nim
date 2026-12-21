@@ -558,3 +558,70 @@ else:
       check used == 0
       for ins in m.instrs:
         check ins.ptrSlot < 0
+
+    test "convertSsa converts loop proc with phis and verifies":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+      discard e.genAll(sumToProg())
+      let machine = newVirtualMachine(VMPreferences(
+        enableHotCodeDetection: true, hotProcThreshold: 2))
+      var procChunk: Chunk = nil
+      for pr in e.script.procs:
+        if pr.name == "sumto":
+          procChunk = pr.chunk
+      check procChunk != nil
+      let cached = machine.getCachedOps(procChunk)
+      let m = recordIr(cached, 0, cached.opcodes.len, cached.frameSize)
+      let (ok, ssa, stats) = convertSsa(m)
+      check ok
+      check verifySsa(m, ssa).len == 0
+      check ssa.phiCount >= 1
+      check ssa.entryVals.len == cached.frameSize
+      check stats.totalInstrs > 0
+      check stats.loopCarried >= 1
+      check stats.peakLive >= 1
+      var sawDef = false
+      for v in ssa.defVal:
+        if v >= 0:
+          sawDef = true
+      check sawDef
+
+    test "convertSsa converts fragment range and verifies":
+      let e = newEnv()
+      var caps: seq[int64] = @[]
+      e.script.addProc(e.module, "cap", @[paramDef("v", ttyInt)], ttyVoid,
+        proc (a: StackView, c: int): Value = caps.add(a[0].intVal))
+      let arrLit = newTree(nkArray,
+        newIntLit(3), newIntLit(1), newIntLit(2))
+      let prog: seq[Node] = @[
+        mkVar("a", "", arrLit),
+        mkVar("s", "int", newIntLit(0)),
+        mkVar("i", "int", newIntLit(0)),
+        newTree(nkWhile,
+          newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(3)),
+          newTree(nkBlock,
+            newTree(nkInfix, newIdent("="), newIdent("s"),
+              newTree(nkInfix, newIdent("+"), newIdent("s"),
+                newTree(nkBracket, newIdent("a"), newIdent("i")))),
+            newTree(nkInfix, newIdent("="), newIdent("i"),
+              newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))),
+        capCall("cap", newIdent("s"))]
+      let (_, mainChunk) = e.genAll(prog)
+      let machine = newVirtualMachine(VMPreferences(
+        enableHotCodeDetection: true, hotProcThreshold: 2))
+      let cached = machine.getCachedOps(mainChunk)
+      var topPc = -1
+      var backPc = -1
+      for pc, oc in cached.opcodes:
+        if oc == opcRJumpBack:
+          backPc = pc
+          topPc = cached.jumpTargets[pc]
+      check topPc >= 0 and backPc > topPc
+      let m = recordIr(cached, topPc, backPc + 1, cached.frameSize)
+      let (ok, ssa, stats) = convertSsa(m)
+      check ok
+      check verifySsa(m, ssa).len == 0
+      check stats.totalInstrs > 0
+      check ssa.phiCount >= 1

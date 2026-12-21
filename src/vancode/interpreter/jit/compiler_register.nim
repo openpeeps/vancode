@@ -25,7 +25,7 @@
 ## code: bail is always available. Host-defined opcodes compile
 ## only when a `jitAllow` branch admits them and a
 ## `jitEmit` branch emits them (see `jitRegAdmitted`).
-import std/[tables, sysatomics, macros]
+import std/[tables, sysatomics, macros, monotimes, times]
 import pkg/voodoo/extensibles
 import dynasm
 
@@ -3585,6 +3585,18 @@ proc compileProcRegisterAttempt(vm: Vm, theProc: Proc,
         when defined(features.vancode.jitLog):
           stderr.writeLine "[ir] ptrbump ", theProc.name, " used=", ptrUsed
         when defined(features.vancode.jitLog):
+          # SSA decision-gate probe: analysis only, no lowering.
+          let ssaT0 = getMonoTime()
+          let (ssaOk, ssaM, ssaStats) = convertSsa(irmPlan)
+          let ssaUs = (getMonoTime() - ssaT0).inMicroseconds
+          stderr.writeLine "[ssa-gate] proc=", theProc.name, " ok=", ssaOk,
+            " instrs=", ssaStats.totalInstrs, " blocks=", ssaM.blocks.len,
+            " phis=", ssaM.phiCount, " redundant=",
+            ssaStats.redundantLoads, " invariant=",
+            ssaStats.invariantArith, " loopCarried=",
+            ssaStats.loopCarried, " peakLive=", ssaStats.peakLive,
+            " sinkEscapes=", ssaStats.sinkEscapes, " us=", ssaUs
+        when defined(features.vancode.jitLog):
           stderr.writeLine "[ir] sink ", theProc.name, " used=", sinkUsed
     emitRange(vm, jit, theProc, isMain, cached, chunk, ownerScript,
       nil, initTable[int, int](), inStates,
@@ -4378,6 +4390,18 @@ proc compileFragmentRegisterAttempt(vm: Vm, script: Script, chunk: Chunk,
         when defined(features.vancode.jitLog):
           stderr.writeLine "[ir] fragment ptrbump top=", frag.topPc,
             " used=", ptrUsedF
+        when defined(features.vancode.jitLog):
+          # SSA decision-gate probe: analysis only, no lowering.
+          let ssaT0 = getMonoTime()
+          let (ssaOkF, ssaMF, ssaStatsF) = convertSsa(irmPlanF)
+          let ssaUsF = (getMonoTime() - ssaT0).inMicroseconds
+          stderr.writeLine "[ssa-gate] fragment top=", frag.topPc,
+            " ok=", ssaOkF, " instrs=", ssaStatsF.totalInstrs,
+            " blocks=", ssaMF.blocks.len, " phis=", ssaMF.phiCount,
+            " redundant=", ssaStatsF.redundantLoads, " invariant=",
+            ssaStatsF.invariantArith, " loopCarried=",
+            ssaStatsF.loopCarried, " peakLive=", ssaStatsF.peakLive,
+            " sinkEscapes=", ssaStatsF.sinkEscapes, " us=", ssaUsF
         elemSpecF = elemIntSpec(irmPlanF, cached, chunk, inStates)
         when defined(features.vancode.jitLog):
           stderr.writeLine "[ir] fragment elemspec top=", frag.topPc,
