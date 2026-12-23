@@ -3,6 +3,7 @@
 
 import std/math
 import ../../../abi/value
+import ../../../abi/types
 import ../../heap
 import ../../code
 import ../../feedback
@@ -342,6 +343,56 @@ proc jitOptBuilderFreeze*(execPtr, infoPtr: pointer): cint {.cdecl.} =
   if isEmpty(frozen):
     return 0
   cast[ptr uint64](info.outPtr)[] = bitsOf(frozen)
+  1
+
+proc jitOptNewArray*(rt: Runtime, elems: ptr UncheckedArray[Value],
+    count: int32, outValue: ptr Value): cint {.cdecl.} =
+  ## Generic array allocation for optimizing code (`ioNewArray`):
+  ## builds a fresh array holding tagged copies of `elems[0..<count]`.
+  if rt == nil or outValue == nil or count < 0 or
+      (count > 0 and elems == nil):
+    return 0
+  let arr = newArrayValue(rt, int(count))
+  if isEmpty(arr):
+    return 0
+  for i in 0 ..< int(count):
+    arraySet(arr, i, elems[i])
+  outValue[] = arr
+  1
+
+proc jitOptNewObject*(rt: Runtime, outValue: ptr Value): cint {.cdecl.} =
+  ## Generic empty-object allocation for optimizing code (`ioNewObject`).
+  if rt == nil or outValue == nil:
+    return 0
+  let obj = newObjectValue(rt)
+  if isEmpty(obj):
+    return 0
+  outValue[] = obj
+  1
+
+proc jitOptPropGet*(rt: Runtime, base: Value, key: KeyId,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## Generic property read for optimizing code when no shape IC is
+  ## learned yet: own/prototype lookup with core semantics (missing
+  ## property reads as undefined). Returns 0 to deopt for non-objects.
+  if rt == nil or outValue == nil:
+    return 0
+  if not isCell(base) or kindOfCell(base) != cellObject:
+    return 0
+  let found = objectLookup(rt, base, key)
+  outValue[] = if found.found: found.value else: undefinedValue()
+  1
+
+proc jitOptPropSet*(rt: Runtime, base: Value, key: KeyId,
+    value: Value): cint {.cdecl.} =
+  ## Generic property write for optimizing code when no shape IC is
+  ## learned yet: full shape-transition semantics via the heap.
+  ## Returns 0 to deopt for non-objects.
+  if rt == nil:
+    return 0
+  if not isCell(base) or kindOfCell(base) != cellObject:
+    return 0
+  discard objectAddProperty(rt, base, key, value)
   1
 
 proc jitOptCallHelper*(argsPtr, infoPtr: pointer): cint {.cdecl.} =

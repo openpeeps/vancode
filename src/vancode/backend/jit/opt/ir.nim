@@ -74,6 +74,12 @@ type
     ioStringConcat
     ioStringIndex
     ioStringCharCodeAt
+    ioArrayGet
+    ioArraySet
+    ioPropGet
+    ioPropSet
+    ioNewArray
+    ioNewObject
     ioBuilderNew
     ioBuilderAppend
     ioBuilderLength
@@ -251,7 +257,8 @@ proc writesDstSlot(op: OpcodeId): bool {.inline.} =
   if op == opStoreGlobal or op == opStoreModuleGlobal or op == opJump or
       op == opJumpIfFalse or op == opJumpIfTrue or op == opReturn or
       op == opThrow or op == opHalt or op == opLoopHint or
-      op == opPushHandler or op == opPopHandler or op == opNop:
+      op == opPushHandler or op == opPopHandler or op == opSetIndex or
+      op == opSetProperty or op == opNop:
     return false
   true
 
@@ -647,16 +654,89 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
       return trUnsupported
     let prof = feedbackAt(ctx.srcCb, int(ins.site)).array
     let modes = uint32(prof.observedModes)
-    if (modes and arrayModeString) == 0 or
-        (modes and (arrayModeInt32 or arrayModeDouble or
-          arrayModeContiguous or arrayModeGeneric)) != 0:
+    let stringMode = (modes and arrayModeString) != 0
+    let arrayMode = (modes and (arrayModeInt32 or arrayModeDouble or
+      arrayModeContiguous or arrayModeGeneric)) != 0
+    if stringMode == arrayMode:
       return trUnsupported
     let base = slots[int(ins.a)]
     let index = slots[int(ins.b)]
     let res = newValue(fn, otTagged, blk, snapPc)
-    let idx = makeInst(ioStringIndex, res, base, index, 0, syncDst,
-      snapPc, optNoValue, 0)
+    let idx = makeInst(
+      if arrayMode: ioArrayGet else: ioStringIndex,
+      res, base, index, 0, syncDst, snapPc, optNoValue, 0)
     if ctx.inlined: fn.insts.data[int(idx)].flags = irFlagInlined
+    slots[int(ins.dst)] = res
+    return trOk
+  of opSetIndex:
+    if ins.a < 0 or ins.b < 0 or ins.dst < 0:
+      return trUnsupported
+    if int(ins.site) < 0 or int(ins.site) >= ctx.srcCb.feedbackCount:
+      return trUnsupported
+    let modes = uint32(
+      feedbackAt(ctx.srcCb, int(ins.site)).array.observedModes)
+    if (modes and arrayModeString) != 0 or
+        (modes and (arrayModeInt32 or arrayModeDouble or
+          arrayModeContiguous or arrayModeGeneric)) == 0:
+      return trUnsupported
+    let base = slots[int(ins.a)]
+    let index = slots[int(ins.b)]
+    let value = slots[int(ins.dst)]
+    discard makeInst(ioArraySet, optNoValue, base, index, 0, -1,
+      snapPc, value, 0)
+    return trOk
+  of opGetProperty:
+    if ins.dst < 0 or ins.a < 0:
+      return trUnsupported
+    let base = slots[int(ins.a)]
+    let res = newValue(fn, otTagged, blk, snapPc)
+    var shapeImm = uint64(uint32(ins.key))
+    var offsetAux = -1'i32
+    if int(ins.site) >= 0 and int(ins.site) < ctx.srcCb.feedbackCount:
+      let fb = feedbackAt(ctx.srcCb, int(ins.site))
+      if fb.propIcShape != 0 and fb.propIcOffset >= 0:
+        shapeImm = uint64(fb.propIcShape)
+        offsetAux = fb.propIcOffset
+    let idx = makeInst(ioPropGet, res, base, optNoValue,
+      shapeImm, syncDst, snapPc, offsetAux, 0)
+    if ctx.inlined: fn.insts.data[int(idx)].flags = irFlagInlined
+    slots[int(ins.dst)] = res
+    return trOk
+  of opSetProperty:
+    if ins.a < 0 or ins.dst < 0:
+      return trUnsupported
+    let base = slots[int(ins.a)]
+    let value = slots[int(ins.dst)]
+    var shapeImm = uint64(uint32(ins.key))
+    var offsetAux = -1'i32
+    if int(ins.site) >= 0 and int(ins.site) < ctx.srcCb.feedbackCount:
+      let fb = feedbackAt(ctx.srcCb, int(ins.site))
+      if fb.propIcShape != 0 and fb.propIcOffset >= 0:
+        shapeImm = uint64(fb.propIcShape)
+        offsetAux = fb.propIcOffset
+    discard makeInst(ioPropSet, optNoValue, base, value,
+      shapeImm, -1, snapPc, offsetAux, 0)
+    return trOk
+  of opNewArray:
+    if ins.dst < 0 or ins.imm < 0:
+      return trUnsupported
+    let count = int(ins.imm)
+    if count > 0 and (ins.a < 0 or int(ins.a) + count > fn.frameSize):
+      return trUnsupported
+    let argOff = fn.callArgs.len
+    for i in 0 ..< count:
+      fn.callArgs.add(slots[int(ins.a) + int32(i)])
+    let res = newValue(fn, otTagged, blk, snapPc)
+    discard makeInst(ioNewArray, res, optNoValue, optNoValue, 0,
+      syncDst, snapPc, int32(argOff), int32(count))
+    slots[int(ins.dst)] = res
+    return trOk
+  of opNewObject:
+    if ins.dst < 0:
+      return trUnsupported
+    let res = newValue(fn, otTagged, blk, snapPc)
+    discard makeInst(ioNewObject, res, optNoValue, optNoValue, 0,
+      syncDst, snapPc, optNoValue, 0)
     slots[int(ins.dst)] = res
     return trOk
   of opBitAnd, opBitOr, opBitXor, opShl, opShr, opUShr:
@@ -1490,8 +1570,9 @@ proc materializeTypes(fn: var IrFunction): bool =
       else:
         baseType[v] = uint8(otTagged)
     of ioEntrySlot, ioLoadGlobal, ioLoadModuleGlobal, ioGetLength,
-        ioStringConcat, ioStringIndex, ioStringCharCodeAt,
-        ioBuilderLength, ioBuilderFreeze, ioHostCall, ioCall:
+        ioStringConcat, ioStringIndex, ioStringCharCodeAt, ioArrayGet,
+        ioPropGet, ioNewArray, ioNewObject, ioBuilderLength,
+        ioBuilderFreeze, ioHostCall, ioCall:
       baseType[v] = uint8(otTagged)
     of ioBuilderNew:
       baseType[v] = uint8(otBuilder)
@@ -1597,10 +1678,30 @@ proc materializeTypes(fn: var IrFunction): bool =
       of ioGetLength:
         inst.a = versionOf(mc, inst.a, otTagged)
         if inst.a < 0: ok = false
-      of ioStringConcat, ioStringIndex, ioStringCharCodeAt:
+      of ioStringConcat, ioStringIndex, ioStringCharCodeAt, ioArrayGet:
         inst.a = versionOf(mc, inst.a, otTagged)
         inst.b = versionOf(mc, inst.b, otTagged)
         if inst.a < 0 or inst.b < 0: ok = false
+      of ioArraySet:
+        inst.a = versionOf(mc, inst.a, otTagged)
+        inst.b = versionOf(mc, inst.b, otTagged)
+        inst.aux = versionOf(mc, inst.aux, otTagged)
+        if inst.a < 0 or inst.b < 0 or inst.aux < 0: ok = false
+      of ioPropGet:
+        inst.a = versionOf(mc, inst.a, otTagged)
+        if inst.a < 0: ok = false
+      of ioPropSet:
+        inst.a = versionOf(mc, inst.a, otTagged)
+        inst.b = versionOf(mc, inst.b, otTagged)
+        if inst.a < 0 or inst.b < 0: ok = false
+      of ioNewArray:
+        let off = int(inst.aux)
+        let cnt = int(inst.aux2)
+        for k in 0 ..< cnt:
+          let v = fn.callArgs.data[off + k]
+          let nv2 = versionOf(mc, v, otTagged)
+          if nv2 < 0: ok = false
+          else: fn.callArgs.data[off + k] = nv2
       of ioBuilderNew:
         inst.a = versionOf(mc, inst.a, otTagged)
         if inst.a < 0: ok = false
@@ -1727,7 +1828,7 @@ proc eliminateMoves(fn: var IrFunction) =
         if v >= 0:
           fn.phiIns.data[off + k].value = resolveAlias(alias, v)
     elif inst.op == ioHostCall or inst.op == ioCall or
-        inst.op == ioInlineGuard:
+        inst.op == ioInlineGuard or inst.op == ioNewArray:
       if inst.op == ioCall and inst.a >= 0:
         inst.a = resolveAlias(alias, inst.a)
         fn.insts.data[i] = inst
@@ -1748,6 +1849,8 @@ proc eliminateMoves(fn: var IrFunction) =
         inst.a = resolveAlias(alias, inst.a)
       if inst.b >= 0:
         inst.b = resolveAlias(alias, inst.b)
+      if inst.op == ioArraySet and inst.aux >= 0:
+        inst.aux = resolveAlias(alias, inst.aux)
       fn.insts.data[i] = inst
   # Rewrite snapshot slot maps.
   if fn.slotMap != nil:
@@ -1799,7 +1902,9 @@ proc pruneDeadCode(fn: var IrFunction) =
     let op = fn.insts.data[i].op
     case op
     of ioStoreGlobal, ioStoreModuleGlobal, ioGetLength, ioStringConcat,
-        ioStringIndex, ioStringCharCodeAt, ioBuilderNew, ioBuilderAppend,
+        ioStringIndex, ioStringCharCodeAt, ioArrayGet, ioArraySet,
+        ioPropGet, ioPropSet, ioNewArray, ioNewObject, ioBuilderNew,
+        ioBuilderAppend,
         ioBuilderFreeze, ioHostCall, ioCall, ioGuardValue, ioInlineGuard,
         ioReturn, ioReturnEmpty, ioJump, ioBranchFalse, ioBranchTrue,
         ioHalt:
@@ -1817,7 +1922,7 @@ proc pruneDeadCode(fn: var IrFunction) =
       let cnt = int(inst.aux2)
       for k in 0 ..< cnt:
         markVal(fn.phiIns.data[off + k].value)
-    of ioHostCall, ioCall, ioInlineGuard:
+    of ioHostCall, ioCall, ioInlineGuard, ioNewArray:
       if inst.op in {ioCall, ioInlineGuard} and inst.a >= 0:
         markVal(inst.a)
       let off = int(inst.aux)
@@ -1827,6 +1932,7 @@ proc pruneDeadCode(fn: var IrFunction) =
     else:
       if inst.a >= 0: markVal(inst.a)
       if inst.b >= 0: markVal(inst.b)
+      if inst.op == ioArraySet and inst.aux >= 0: markVal(inst.aux)
   freeRawVec(work)
 
   # Filter block instruction lists and phi counts.

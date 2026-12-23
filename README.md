@@ -301,9 +301,9 @@ ship; unchecked items are ordered roughly by priority within each group.
 - [x] String operations in the optimizing tier: concat, index, `charCodeAt`, with inline rope allocation and safepoint root sync
 - [x] Generic string-builder lowering for concat loops, with escape freezing and deopt materialization
 - [x] Feedback-guided policy: per-site profiles, per-pc exit profiling, exponential backoff (up to 32x), and feedback-versioned invalidation with reoptimization when observed facts change
-- [ ] Array and property operations in the optimizing tier (`opSetIndex`, `opGetProperty`/`opSetProperty`, array `opGetIndex`); functions using them currently stay in Baseline
+- [x] Array and property operations in the optimizing tier: guarded inline `opGetIndex`/`opSetIndex` and shape-IC `opGetProperty`/`opSetProperty`, plus generic helper fallbacks for unlearned sites and `opNewArray`/`opNewObject` allocation, so array/object literals no longer exclude a function from the tier
 - [ ] Handler ops in the optimizing tier, so try/catch bodies optimize their non-throwing hot path instead of declining to Baseline
-- [ ] Closures and allocation ops in the optimizing tier (`opNewFunction`, capture load/store, env scopes, `opNewArray`, `opNewObject`)
+- [ ] Closures in the optimizing tier (`opNewFunction`, capture load/store, env scopes)
 - [ ] Extension opcodes in the optimizing tier through a synthesized-context helper, so guard-lowered frontend ops can run inside optimized code
 - [ ] Loop optimizations beyond constant hoisting: LICM, CSE, bounds- and check-elimination, induction strength reduction
 - [ ] Broader inlining: multi-block callees, callees with loops, and nesting depth above 1

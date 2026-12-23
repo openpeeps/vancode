@@ -245,3 +245,80 @@ suite "jit scenarios (tier-up correctness)":
       newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(20_000)), body),
       newIdent("n")])
     check asNumber(res) == 20000.0
+
+  test "array get/set hot loop stays exact":
+    # a = [0,0,0,0]; s = 0; i = 0
+    # while i < 100000 { a[0] = a[0] + 1; a[1] = a[1] + 2
+    #                     s = s + a[0] + a[1]; i = i + 1 } s
+    # s = sum_{k=1..100000} 3k
+    let body = blk(
+      assign2(newTree(nkBracket, newIdent("a"), newIntLit(0)),
+        binOp("+", newTree(nkBracket, newIdent("a"), newIntLit(0)),
+          newIntLit(1))),
+      assign2(newTree(nkBracket, newIdent("a"), newIntLit(1)),
+        binOp("+", newTree(nkBracket, newIdent("a"), newIntLit(1)),
+          newIntLit(2))),
+      assign("s", binOp("+",
+        binOp("+", newIdent("s"),
+          newTree(nkBracket, newIdent("a"), newIntLit(0))),
+        newTree(nkBracket, newIdent("a"), newIntLit(1)))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let res = runProg(@[
+      declVar("a", newTree(nkArray,
+        newIntLit(0), newIntLit(0), newIntLit(0), newIntLit(0))),
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(100_000)), body),
+      newIdent("s")])
+    check asNumber(res) == 15_000_150_000.0
+
+  test "array double-index hot loop stays exact":
+    # a = [0,0,0,0]; s = 0.0; f = 0.0 (any-typed, runtime double)
+    # while f < 100000.0 { d = f % 4.0; a[d] = a[d] + 1; s = s + a[d]
+    #                      f = f + 1.0 } s
+    let body = blk(
+      assign("d", binOp("%", newIdent("f"), newFloatLit(4.0))),
+      assign2(newTree(nkBracket, newIdent("a"), newIdent("d")),
+        binOp("+", newTree(nkBracket, newIdent("a"), newIdent("d")),
+          newIntLit(1))),
+      assign("s", binOp("+", newIdent("s"),
+        newTree(nkBracket, newIdent("a"), newIdent("d")))),
+      assign("f", binOp("+", newIdent("f"), newFloatLit(1.0))))
+    let res = runProg(@[
+      declVar("a", newTree(nkArray,
+        newIntLit(0), newIntLit(0), newIntLit(0), newIntLit(0))),
+      declVar("s", newFloatLit(0.0)),
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("f")], newIdent("any"), newFloatLit(0.0)))),
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("d")], newIdent("any"), newFloatLit(0.0)))),
+      newTree(nkWhile, binOp("<", newIdent("f"), newFloatLit(100_000.0)),
+        body),
+      newIdent("s")])
+    check asNumber(res) == 1_250_050_000.0
+
+  test "property get/set hot loop with shape flip stays exact":
+    # o = {x: 1}; s = 0; i = 0
+    # while i < 100000 { if i == 50000 { o = {x: o.x + 1000, y: 9} }
+    #                     s = s + o.x; o.x = o.x + 1; i = i + 1 } s
+    let body = blk(
+      newTree(nkIf, binOp("==", newIdent("i"), newIntLit(50_000)),
+        blk(assign("o", newTree(nkObjectStorage,
+          newTree(nkColon, newIdent("x"),
+            binOp("+", newTree(nkDot, newIdent("o"), newIdent("x")),
+              newIntLit(1000))),
+          newTree(nkColon, newIdent("y"), newIntLit(9)))))),
+      assign("s", binOp("+", newIdent("s"),
+        newTree(nkDot, newIdent("o"), newIdent("x")))),
+      assign2(newTree(nkDot, newIdent("o"), newIdent("x")),
+        binOp("+", newTree(nkDot, newIdent("o"), newIdent("x")),
+          newIntLit(1))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let res = runProg(@[
+      declVar("o", newTree(nkObjectStorage,
+        newTree(nkColon, newIdent("x"), newIntLit(1)))),
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(100_000)), body),
+      newIdent("s")])
+    check asNumber(res) == 5_050_050_000.0
