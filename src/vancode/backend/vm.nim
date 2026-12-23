@@ -295,7 +295,10 @@ var currentCtxThread {.threadvar.}: ExecContext
   ## Maintained by `runInterpreter`; lets host hooks reenter the VM
   ## via `callFunctionValue` without a signature change.
 
-const maxInterpreterDepth* = 4096
+when defined(windows):
+  const maxInterpreterDepth* = 512
+else:
+  const maxInterpreterDepth* = 4096
   ## Maximum nested `runInterpreter` activations on one thread.
   ## Script-to-script calls run as nested interpreter activations
   ## (parent ctx drives `ctx.child`), so unbounded cold recursion
@@ -305,7 +308,11 @@ const maxInterpreterDepth* = 4096
   ## a catchable "call stack overflow" throw instead. Hot code
   ## compiles to native calls and is bound by the OS stack as in
   ## any engine; self tail-calls never nest at all (frontend
-  ## lowering turns them into jumps).
+  ## lowering turns them into jumps). The Windows limit is lower:
+  ## its default main-thread stack is 1MB (vs 8MB on common
+  ## macOS/Linux defaults), and interpreter activations are fat —
+  ## 4096 levels overflow it before the guard can trip (observed
+  ## as a silent process crash in CI, 2026-12-23).
 
 var interpreterDepthThread {.threadvar.}: int32
   ## Live `runInterpreter` nesting depth on this thread (includes

@@ -8,6 +8,7 @@
 import std/[options, strutils, unittest]
 
 import vancode/abi/value
+import vancode/backend/vm
 import vancode/frontend/[ast, script, symbols]
 import vancode/ffi/[client, loader]
 
@@ -137,7 +138,7 @@ suite "jit scenarios (tier-up correctness)":
       let module = newModule("test", some("test"))
       module.initSystemTypes()
       let gen = initCompiler(script, module)
-      gen.genScript(chainProg(2000))
+      gen.genScript(chainProg(maxInterpreterDepth div 2))
       check asNumber(interpret(script)) == 0.0
     block:
       var msg = ""
@@ -146,7 +147,7 @@ suite "jit scenarios (tier-up correctness)":
         let module = newModule("test", some("test"))
         module.initSystemTypes()
         let gen = initCompiler(script, module)
-        gen.genScript(chainProg(6000))
+        gen.genScript(chainProg(maxInterpreterDepth + 1000))
         discard interpret(script)
       except CatchableError as e:
         msg = e.msg
