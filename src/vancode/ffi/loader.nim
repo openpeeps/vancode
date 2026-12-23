@@ -47,6 +47,7 @@ type
     script: Script
     externalHost: HostCallProc
     externalExt: ExtensionProc
+    externalIntrinsic: HostIntrinsicProc
     externalCtx: pointer
 
   RuntimeSession* = ref object
@@ -133,6 +134,19 @@ proc sessionHostCall(ctx: pointer, rt: Runtime, callee: Value,
   if hc.externalHost != nil:
     return hc.externalHost(hc.externalCtx, rt, callee, args, argc, outValue)
   hostCallUnhandled
+
+proc sessionIntrinsicCall(ctx: pointer, rt: Runtime, callee: Value,
+    argc: int32): HostIntrinsic {.cdecl.} =
+  ## Intrinsic classifier for a runtime session: unwraps the session
+  ## context to the caller's external context, mirroring
+  ## `sessionExtCall`, so host intrinsic classifiers observe the same
+  ## external context as host/extension hooks.
+  if ctx == nil:
+    return hiNone
+  let hc = cast[SessionHostCtx](ctx)
+  if hc.externalIntrinsic != nil:
+    return hc.externalIntrinsic(hc.externalCtx, rt, callee, argc)
+  hiNone
 
 proc sessionExtCall(ctx: pointer, rt: Runtime, execCtx: pointer,
     instr: ptr Instr, outValue: ptr Value): cint {.cdecl.} =
@@ -265,14 +279,17 @@ proc newRuntimeSession*(script: Script, ext: ExtensionProc = nil,
     closeRuntimeSession(result)
     return nil
   if intrinsic != nil:
-    setHostIntrinsic(result.state, intrinsic)
+    setHostIntrinsic(result.state, cast[pointer](sessionIntrinsicCall))
   if stringAddConcat:
     setStringAddConcat(result.state, true)
   if asyncMint != nil:
     discard setAsyncHooks(result.state, externalHookCtx, asyncMint,
       asyncSettle, asyncSuspended)
   result.hookCtx = SessionHostCtx(script: script, externalHost: host,
-    externalExt: ext, externalCtx: externalHookCtx)
+    externalExt: ext,
+    externalIntrinsic: (if intrinsic != nil:
+      cast[HostIntrinsicProc](intrinsic) else: nil),
+    externalCtx: externalHookCtx)
   result.hookHost = sessionHostCall
 
 ## Destroy a session's run state, code blocks, and unlinked code (per-call; also clears its runtime modules' init state).

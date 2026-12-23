@@ -205,6 +205,18 @@ proc genericExtensionHook(state: VanCodeRunState, ctx: ExecContext,
   else:
     return 0
 
+proc combinedIntrinsicHook(ctx: pointer, rt: Runtime, callee: Value,
+    argc: int32): HostIntrinsic {.cdecl.} =
+  ## Unwrap the runtime hook context to the caller's external context
+  ## (mirroring the combined host/extension hooks) before invoking
+  ## the run state's intrinsic classifier.
+  if ctx == nil:
+    return hiNone
+  let hc = cast[VanCodeHookCtx](ctx)
+  if hc.state == nil or hc.state.resolveHostIntrinsic == nil:
+    return hiNone
+  hc.state.resolveHostIntrinsic(hc.externalHookCtx, rt, callee, argc)
+
 proc combinedExtensionHook(hookCtx: pointer, rt: Runtime,
     execCtxPtr: pointer, instrPtr: ptr Instr,
     outValue: ptr Value): cint {.cdecl.} =
@@ -290,7 +302,7 @@ proc installSegmentHooks(state: VanCodeRunState, ctx: ExecContext,
     ctx.hooks.callHost = combinedHostHook
   if languageHostResolve != nil:
     ctx.hooks.resolveHostCall = combinedHostResolveHook
-  ctx.hooks.resolveHostIntrinsic = state.resolveHostIntrinsic
+  ctx.hooks.resolveHostIntrinsic = combinedIntrinsicHook
   ctx.hooks.stringAddConcat = state.stringAddConcat
   ctx.hooks.asyncMint = combinedAsyncMintHook
   ctx.hooks.asyncSettle = combinedAsyncSettleHook
