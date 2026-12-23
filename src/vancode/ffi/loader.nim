@@ -1,0 +1,560 @@
+# Host-side loader: CompiledScript/CompiledModule -> backend runtime modules,
+# code blocks, and execution. Uses the Nim FFI client only; the backend
+# implementation is not imported.
+
+import std/[tables]
+import ../abi/value, ../abi/types, ../abi/instr
+import ../frontend/ast
+import ../frontend/compiler
+import ../frontend/symbols
+import ../frontend/script
+import ./client
+
+type
+  LoadedModule* = ref object
+    rt*: Runtime
+    state*: pointer
+    codeBlocks*: seq[pointer]
+    unlinkeds*: seq[pointer]
+    top*: pointer
+    result*: Value
+    status*: int32
+    script*: Script
+
+  SessionModule* = object
+    ## One compiled module loaded into a persistent runtime session.
+    moduleId*: uint32
+    initId*: uint32
+    initCb*: pointer
+    globalCount*: int
+
+  SessionHostCtx = ref object
+    script: Script
+    externalHost: HostCallProc
+    externalExt: ExtensionProc
+    externalCtx: pointer
+
+  RuntimeSession* = ref object
+    ## Persistent runtime that can compile and load additional modules while
+    ## keeping globals, GC state, and JIT code alive. Module init functions
+    ## may execute reentrantly from host procs (for example `require`).
+    rt*: Runtime
+    state*: pointer
+    script*: Script
+    ext*: ExtensionProc
+    resolve*: HostResolveProc
+    externalHookCtx*: pointer
+    hookHost*: HostCallProc
+    hookCtx: SessionHostCtx
+    codeBlocks*: seq[pointer]
+    unlinkeds*: seq[pointer]
+    keyMap: seq[KeyId]
+    loadedFns*: Table[uint32, pointer]
+    modules*: Table[uint32, SessionModule]
+    runtimeModules: Table[uint32, int]
+    result*: Value
+    status*: int32
+
+proc closeRuntimeSession*(session: RuntimeSession)
+
+proc closeLoadedModule*(lm: LoadedModule) =
+  if lm == nil:
+    return
+  if lm.state != nil:
+    destroyRunState(lm.state)
+    lm.state = nil
+  if lm.rt != nil:
+    for cb in lm.codeBlocks:
+      destroyCodeBlock(lm.rt, cb)
+  lm.codeBlocks.setLen(0)
+  for u in lm.unlinkeds:
+    destroyUnlinked(u)
+  lm.unlinkeds.setLen(0)
+  lm.top = nil
+  lm.script = nil
+  if lm.rt != nil:
+    destroyRuntime(lm.rt)
+    lm.rt = nil
+
+proc materializeConst(rt: Runtime, c: ConstDesc): Value =
+  case c.kind
+  of ckBits:
+    fromBits(c.bits)
+  of ckString:
+    hostStringValue(rt, c.str)
+
+proc sessionHostCall(ctx: pointer, rt: Runtime, callee: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## Combined host hook for a runtime session: Script host procs take
+  ## precedence for int32 host ids, then the caller-supplied language host
+  ## hook handles everything else.
+  if ctx == nil:
+    return hostCallUnhandled
+  let hc = cast[SessionHostCtx](ctx)
+  if hc.script != nil and isInt32(callee):
+    let hostId = int(asInt32(callee))
+    if hostId >= 0 and hostId < hc.script.hostProcs.len:
+      let def = hc.script.hostProcs[hostId]
+      if def.impl != nil:
+        let res = def.impl(cast[pointer](rt), args, argc, outValue)
+        if res != hostCallUnhandled:
+          return res
+  if hc.externalHost != nil:
+    return hc.externalHost(hc.externalCtx, rt, callee, args, argc, outValue)
+  hostCallUnhandled
+
+proc sessionExtCall(ctx: pointer, rt: Runtime, execCtx: pointer,
+    instr: ptr Instr, outValue: ptr Value): cint {.cdecl.} =
+  ## Combined extension hook for a runtime session: unwraps the
+  ## session context to the caller's external context, mirroring
+  ## `sessionHostCall`, so language extension hooks observe the same
+  ## external context as host hooks.
+  if ctx == nil:
+    return 0
+  let hc = cast[SessionHostCtx](ctx)
+  if hc.externalExt != nil:
+    return hc.externalExt(hc.externalCtx, rt, execCtx, instr, outValue)
+  0
+
+proc keyFor(session: RuntimeSession, oldId: int): KeyId =
+  while session.keyMap.len <= oldId:
+    let hostIndex = session.keyMap.len
+    let name =
+      if hostIndex >= 1 and
+          hostIndex - 1 < session.script.ctx.module.keys.len:
+        session.script.ctx.module.keys[hostIndex - 1]
+      else:
+        ""
+    session.keyMap.add(internKeyZ(session.rt, name.cstring))
+  session.keyMap[oldId]
+
+proc ensureSessionRuntimeModule(session: RuntimeSession, moduleId: uint32,
+    globalCount: int): bool =
+  let current = session.runtimeModules.getOrDefault(moduleId, -1)
+  if current < 0 or globalCount > current:
+    let want = max(globalCount, current)
+    if not createModule(session.rt, uint64(moduleId), want):
+      return false
+    session.runtimeModules[moduleId] = want
+  true
+
+proc loadFunction(session: RuntimeSession, fn: CompiledFunction): pointer =
+  if fn.id in session.loadedFns:
+    return session.loadedFns[fn.id]
+  var instrs = newSeq[Instr](fn.instrs.len)
+  for i, ins in fn.instrs:
+    var copy = ins
+    if copy.key != KeyId(0):
+      let oldId = int(uint32(copy.key))
+      if oldId > 0:
+        copy.key = session.keyFor(oldId)
+    instrs[i] = copy
+
+  var constVals = newSeq[uint64](fn.constants.len)
+  var rootCount = 0
+  for i, c in fn.constants:
+    let v = materializeConst(session.rt, c)
+    constVals[i] = bitsOf(v)
+    discard pushRoot(session.rt, v)
+    inc rootCount
+
+  let instrPtr =
+    if instrs.len > 0: cast[pointer](addr instrs[0]) else: nil
+  let constPtr =
+    if constVals.len > 0: cast[pointer](addr constVals[0]) else: nil
+  let unlinked = createUnlinked(instrPtr, int64(instrs.len),
+    int64(fn.paramCount), int64(fn.frameSize), 0, fn.isAsync)
+  var cb: pointer = nil
+  if unlinked != nil:
+    if not session.ensureSessionRuntimeModule(fn.moduleId, 0):
+      destroyUnlinked(unlinked)
+    else:
+      cb = createCodeBlockInModule(session.rt, uint64(fn.moduleId),
+        uint64(fn.id), unlinked, constPtr, int64(constVals.len))
+      if cb == nil:
+        destroyUnlinked(unlinked)
+  for i in 0 ..< rootCount:
+    discard popRoot(session.rt)
+  if cb != nil:
+    session.unlinkeds.add(unlinked)
+    session.codeBlocks.add(cb)
+    session.loadedFns[fn.id] = cb
+  cb
+
+proc loadPendingFunctions(session: RuntimeSession): bool =
+  for fn in session.script.ctx.module.functions:
+    if fn.id notin session.loadedFns:
+      if session.loadFunction(fn) == nil:
+        return false
+  true
+
+proc loadCompiledModule(session: RuntimeSession, module: Module,
+    unit: CompiledModuleUnit): SessionModule =
+  if not session.ensureSessionRuntimeModule(unit.moduleId, unit.globalCount):
+    raise newException(ValueError, "vancode session: failed to create module")
+  let initCb =
+    if unit.initId != 0'u32: session.loadedFns.getOrDefault(unit.initId, nil)
+    else: nil
+  result = SessionModule(
+    moduleId: unit.moduleId,
+    initId: unit.initId,
+    initCb: initCb,
+    globalCount: unit.globalCount)
+  session.modules[unit.moduleId] = result
+  discard module
+
+proc newRuntimeSession*(script: Script, ext: ExtensionProc = nil,
+    host: HostCallProc = nil, resolve: HostResolveProc = nil,
+    intrinsic: pointer = nil, stringAddConcat: bool = false,
+    externalHookCtx: pointer = nil,
+    asyncMint: AsyncMintProc = nil,
+    asyncSettle: AsyncSettleProc = nil,
+    asyncSuspended: SuspendedProc = nil): RuntimeSession =
+  ## Create a persistent runtime session for `script`. Modules may be
+  ## compiled and loaded later with `compileAndLoadModule`; execution can
+  ## reenter the session from a host proc.
+  result = RuntimeSession(
+    script: script,
+    ext: sessionExtCall,
+    resolve: resolve,
+    externalHookCtx: externalHookCtx,
+    codeBlocks: @[],
+    unlinkeds: @[],
+    keyMap: @[KeyId(0)],
+    loadedFns: initTable[uint32, pointer](),
+    modules: initTable[uint32, SessionModule](),
+    runtimeModules: initTable[uint32, int](),
+    result: emptyValue(),
+    status: runError)
+  result.rt = newRuntime()
+  if result.rt == nil:
+    return nil
+  result.state = createRunState(result.rt)
+  if result.state == nil:
+    closeRuntimeSession(result)
+    return nil
+  if intrinsic != nil:
+    setHostIntrinsic(result.state, intrinsic)
+  if stringAddConcat:
+    setStringAddConcat(result.state, true)
+  if asyncMint != nil:
+    discard setAsyncHooks(result.state, externalHookCtx, asyncMint,
+      asyncSettle, asyncSuspended)
+  result.hookCtx = SessionHostCtx(script: script, externalHost: host,
+    externalExt: ext, externalCtx: externalHookCtx)
+  result.hookHost = sessionHostCall
+
+proc closeRuntimeSession*(session: RuntimeSession) =
+  if session == nil:
+    return
+  if session.state != nil:
+    destroyRunState(session.state)
+    session.state = nil
+  if session.rt != nil:
+    for cb in session.codeBlocks:
+      destroyCodeBlock(session.rt, cb)
+    session.codeBlocks.setLen(0)
+    for u in session.unlinkeds:
+      destroyUnlinked(u)
+    session.unlinkeds.setLen(0)
+    destroyRuntime(session.rt)
+    session.rt = nil
+  session.loadedFns.clear()
+  session.modules.clear()
+  session.runtimeModules.clear()
+  session.keyMap.setLen(0)
+  session.hookCtx = nil
+  session.hookHost = nil
+  session.script = nil
+
+proc compileAndLoadModule*(session: RuntimeSession, module: Module,
+    program: Ast): SessionModule =
+  ## Compile `module` (and any statically imported modules) into the
+  ## session's script and load the new functions into its live runtime.
+  if session == nil or session.script == nil or module == nil:
+    raise newException(ValueError, "vancode session: invalid module compile")
+  discard compileModule(session.script, module, program)
+  if not session.loadPendingFunctions():
+    raise newException(ValueError,
+      "vancode session: failed to load compiled functions")
+  for m in session.script.moduleList:
+    if m.compiled and m.id notin session.modules:
+      discard session.loadCompiledModule(m, m.compiledUnit)
+  if module.id notin session.modules:
+    raise newException(ValueError, "vancode session: module was not loaded")
+  session.modules[module.id]
+
+proc executeModule*(session: RuntimeSession,
+    loaded: SessionModule): tuple[result: Value, status: int32] =
+  ## Execute one loaded module init function. Safe to call reentrantly from
+  ## a host proc while another module init is running.
+  if session == nil or session.rt == nil or session.state == nil or
+      loaded.initCb == nil:
+    return (emptyValue(), runError)
+  discard setModuleInitState(session.rt, uint64(loaded.moduleId), 1)
+  var outBits: uint64 = 0
+  let status = executeRaw(session.state, loaded.initCb,
+    cast[pointer](session.hookCtx), cast[pointer](session.ext),
+    cast[pointer](session.hookHost), cast[pointer](session.resolve),
+    addr outBits)
+  let value = fromBits(outBits)
+  session.status = status
+  session.result = value
+  if status == runReturn or status == runDone:
+    discard setModuleInitState(session.rt, uint64(loaded.moduleId), 2)
+  else:
+    discard setModuleInitState(session.rt, uint64(loaded.moduleId), 3)
+  (value, status)
+
+proc executeFunction*(session: RuntimeSession, fn: Value,
+    args: openArray[Value], thisValue: Value = emptyValue(),
+    maxSteps: int64 = 0): tuple[result: Value, status: int32] =
+  ## Invoke a function value out-of-VM on the session runtime with
+  ## the session's hooks (event loops, embedded drivers). Safe to
+  ## call between module executions, not reentrantly mid-run (use
+  ## `callFunction` from host hooks for that).
+  if session == nil or session.rt == nil or session.state == nil:
+    return (emptyValue(), runError)
+  executeFunction(session.state, fn, args, thisValue, maxSteps,
+    cast[pointer](session.hookCtx), session.ext, session.hookHost,
+    session.resolve)
+
+proc executeFunctionSuspended*(session: RuntimeSession, fn: Value,
+    args: openArray[Value], thisValue: Value = emptyValue(),
+    maxSteps: int64 = 0): tuple[result: Value, status: int32,
+    handle: uint64] =
+  ## `executeFunction` plus the parked-tree handle for async
+  ## functions whose first segment suspended (`runSuspended`).
+  if session == nil or session.rt == nil or session.state == nil:
+    return (emptyValue(), runError, 0'u64)
+  executeFunctionSuspended(session.state, fn, args, thisValue, maxSteps,
+    cast[pointer](session.hookCtx), session.ext, session.hookHost,
+    session.resolve)
+
+proc resumeSuspended*(session: RuntimeSession, handle: uint64,
+    mode: int32, v: Value, maxSteps: int64 = 0):
+    tuple[result: Value, status: int32, handle: uint64] =
+  ## Drive one segment of a parked async root on this session.
+  ## `mode` 0 delivers `v`, 1 unwinds it as the rejection.
+  if session == nil or session.rt == nil or session.state == nil:
+    return (emptyValue(), runError, 0'u64)
+  resumeSuspended(session.state, handle, mode, v, maxSteps,
+    cast[pointer](session.hookCtx), session.ext, session.hookHost,
+    session.resolve)
+
+proc destroySuspended*(session: RuntimeSession, handle: uint64) =
+  ## Release a parked async root without settling it.
+  if handle != 0:
+    destroySuspended(handle)
+
+proc scriptHostCall(ctx: pointer, rt: Runtime, callee: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## C-ABI trampoline dispatching host calls to Script Nim closures by
+  ## host proc id encoded as an int32 callee value.
+  if ctx == nil or outValue == nil:
+    return 0
+  let script = cast[Script](ctx)
+  if not isInt32(callee):
+    return 0
+  let hostId = int(asInt32(callee))
+  if hostId < 0 or hostId >= script.hostProcs.len:
+    return 0
+  let def = script.hostProcs[hostId]
+  if def.impl == nil:
+    return 0
+  def.impl(cast[pointer](rt), args, argc, outValue)
+
+proc runCompiledScript*(module: CompiledScript,
+    ext: ExtensionProc = nil, host: HostCallProc = nil,
+    resolve: HostResolveProc = nil,
+    intrinsic: pointer = nil,
+    stringAddConcat: bool = false,
+    script: Script = nil): LoadedModule =
+  result = LoadedModule(
+    rt: newRuntime(),
+    state: nil,
+    codeBlocks: @[],
+    unlinkeds: @[],
+    top: nil,
+    result: emptyValue(),
+    status: runError,
+    script: script)
+  if result.rt == nil:
+    return nil
+  result.state = createRunState(result.rt)
+  if result.state == nil:
+    closeLoadedModule(result)
+    return nil
+  if intrinsic != nil:
+    setHostIntrinsic(result.state, intrinsic)
+  if stringAddConcat:
+    setStringAddConcat(result.state, true)
+  let usingScriptHost = script != nil and host != nil and
+    host == scriptHostCall
+  let hookCtxPtr = if usingScriptHost: cast[pointer](script) else: nil
+
+  var keyMap = newSeq[KeyId](module.keys.len + 1)
+  for i, name in module.keys:
+    keyMap[i + 1] = internKeyZ(result.rt, name.cstring)
+
+  var unitByModule = initTable[uint32, CompiledModuleUnit]()
+  for unit in module.modules:
+    unitByModule[unit.moduleId] = unit
+    if not createModule(result.rt, uint64(unit.moduleId), unit.globalCount):
+      closeLoadedModule(result)
+      return nil
+
+  var cbById = initTable[uint32, pointer]()
+  for fn in module.functions:
+    var instrs = newSeq[Instr](fn.instrs.len)
+    for i, ins in fn.instrs:
+      var copy = ins
+      if copy.key != KeyId(0):
+        let oldId = int(uint32(copy.key))
+        if oldId > 0 and oldId < keyMap.len:
+          copy.key = keyMap[oldId]
+      instrs[i] = copy
+
+    var constVals = newSeq[uint64](fn.constants.len)
+    var rootCount = 0
+    for i, c in fn.constants:
+      let v = materializeConst(result.rt, c)
+      constVals[i] = bitsOf(v)
+      discard pushRoot(result.rt, v)
+      inc rootCount
+
+    let instrPtr =
+      if instrs.len > 0: cast[pointer](addr instrs[0]) else: nil
+    let constPtr =
+      if constVals.len > 0: cast[pointer](addr constVals[0]) else: nil
+    let unlinked = createUnlinked(instrPtr, int64(instrs.len),
+      int64(fn.paramCount), int64(fn.frameSize), 0)
+    var cb: pointer = nil
+    if unlinked != nil:
+      let moduleId = fn.moduleId
+      if not createModule(result.rt, uint64(moduleId), 0):
+        # Module already exists; createModule returns true for existing.
+        discard
+      cb = createCodeBlockInModule(result.rt, uint64(moduleId),
+        uint64(fn.id), unlinked, constPtr, int64(constVals.len))
+    for i in 0 ..< rootCount:
+      discard popRoot(result.rt)
+    if unlinked == nil or cb == nil:
+      if unlinked != nil:
+        destroyUnlinked(unlinked)
+      closeLoadedModule(result)
+      return nil
+    result.unlinkeds.add(unlinked)
+    result.codeBlocks.add(cb)
+    cbById[fn.id] = cb
+    if fn.id == module.topId:
+      result.top = cb
+
+  # Initialize host variables in their owning module namespaces.
+  for hv in module.hostVars:
+    let v = materializeConst(result.rt, hv.value)
+    discard pushRoot(result.rt, v)
+    let ok = moduleSetGlobal(result.rt, uint64(hv.moduleId),
+      int(hv.slot), v)
+    discard popRoot(result.rt)
+    if not ok:
+      closeLoadedModule(result)
+      return nil
+
+  if module.modules.len == 0:
+    if result.top == nil:
+      closeLoadedModule(result)
+      return nil
+    var outBits: uint64 = 0
+    result.status = executeRaw(result.state, result.top, hookCtxPtr,
+      cast[pointer](ext), cast[pointer](host), cast[pointer](resolve),
+      addr outBits)
+    result.result = fromBits(outBits)
+    return result
+
+  # Execute module init functions once in dependency order. The entry
+  # module's init function supplies the script result/status.
+  var ranEntry = false
+  for unit in module.modules:
+    if unit.initId == 0'u32:
+      continue
+    let cb = cbById.getOrDefault(unit.initId, nil)
+    if cb == nil:
+      closeLoadedModule(result)
+      return nil
+    discard setModuleInitState(result.rt, uint64(unit.moduleId), 1)
+    var outBits: uint64 = 0
+    let status = executeRaw(result.state, cb, hookCtxPtr,
+      cast[pointer](ext), cast[pointer](host), cast[pointer](resolve),
+      addr outBits)
+    if status == runReturn or status == runDone:
+      discard setModuleInitState(result.rt, uint64(unit.moduleId), 2)
+    else:
+      discard setModuleInitState(result.rt, uint64(unit.moduleId), 3)
+      result.status = status
+      result.result = fromBits(outBits)
+      return result
+    if unit.moduleId == module.entryModuleId:
+      ranEntry = true
+      result.status = status
+      result.result = fromBits(outBits)
+  if not ranEntry:
+    closeLoadedModule(result)
+    return nil
+  return result
+
+proc runScript*(script: Script, ext: ExtensionProc = nil,
+    host: HostCallProc = nil, resolve: HostResolveProc = nil,
+    intrinsic: pointer = nil,
+    stringAddConcat: bool = false): LoadedModule =
+  if script == nil or not script.hasCompiled:
+    return nil
+  var hostHook = host
+  if hostHook == nil and script.hostProcs.len > 0:
+    hostHook = scriptHostCall
+  result = runCompiledScript(script.compiled, ext, hostHook, resolve,
+    intrinsic, stringAddConcat, script)
+
+proc runCompiledModule*(module: CompiledModule,
+    ext: ExtensionProc = nil, host: HostCallProc = nil,
+    resolve: HostResolveProc = nil,
+    intrinsic: pointer = nil,
+    stringAddConcat: bool = false): LoadedModule =
+  var cs = CompiledScript(
+    functions: module.functions,
+    entryModuleId: 0'u32,
+    topId: module.topId,
+    topFrameSize: module.topFrameSize,
+    keys: module.keys,
+    modules: @[CompiledModuleUnit(
+      moduleId: 0'u32,
+      name: "<module>",
+      globalCount: max(module.globalCount, globalSlotCount),
+      initId: module.topId,
+      initFrameSize: module.topFrameSize)])
+  result = runCompiledScript(cs, ext, host, resolve, intrinsic,
+    stringAddConcat)
+
+proc interpret*(script: Script): Value =
+  ## Friendly one-shot run (legacy `interpret` shape): execute the
+  ## script's compiled program in a fresh runtime and return the
+  ## completion value. Raises CatchableError on load failure, on a
+  ## recorded friendly foreign-proc failure (`Script.hostError`),
+  ## or on a non-completion run status.
+  if script == nil:
+    raise newException(CatchableError, "interpret: nil script")
+  let loaded = runScript(script)
+  if loaded == nil:
+    raise newException(CatchableError, "interpret: failed to load script")
+  let status = loaded.status
+  let res = loaded.result
+  let hostError = script.hostError
+  closeLoadedModule(loaded)
+  if hostError.len > 0:
+    raise newException(CatchableError, hostError)
+  if not isRunOk(status):
+    raise newException(CatchableError,
+      "interpret: runtime error (status " & $status & ")")
+  res

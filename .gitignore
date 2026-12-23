@@ -1,13 +1,3 @@
-.DS_Store
+dist/
 nimcache/
-nimblecache/
-htmldocs/
-testresults/
-/tests/*
-!/tests/*.nim
-!/tests/*.nims
-
-/examples/*
-!/examples/*.nim
-!/examples/*.nims
-!/examples/*.ms
+.DS_Store

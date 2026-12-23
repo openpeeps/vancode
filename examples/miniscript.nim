@@ -19,8 +19,9 @@
 #   # line comments start with `#`
 import std/[options, os, strutils]
 
-import ../src/vancode/interpreter/[ast, codegen, chunk, value, vm, sym]
-import ../src/vancode/interpreter/stdlib/syslib
+import ../src/vancode/frontend/[ast, symbols, script]
+import ../src/vancode/abi/value
+import ../src/vancode/ffi/[client, loader]
 
 # ---------------------------------------------------------------- lexing ---
 
@@ -242,11 +243,9 @@ proc runSource(src: string, fileName: string) =
   let nodes = parseProgram(src)
   let astScript = Ast(sourcePath: fileName, nodes: nodes)
 
-  let mainChunk = newChunk(fileName)
-  let script = newScript(mainChunk)
+  let script = newScript()
   let module = newModule("miniscript", some("miniscript"))
   module.initSystemTypes()
-  script.initSystemOps(module)
 
   # Host builtins, exposed to scripts through FFI overloading.
   script.addProc(module, "print", @[paramDef("x", ttyInt)], ttyVoid,
@@ -257,19 +256,18 @@ proc runSource(src: string, fileName: string) =
       echo args[0].floatVal)
   script.addProc(module, "print", @[paramDef("x", ttyString)], ttyVoid,
     proc (args: StackView, argc: int): Value =
-      echo args[0].stringVal[])
+      echo args[0].stringVal)
   script.addProc(module, "print", @[paramDef("x", ttyBool)], ttyVoid,
     proc (args: StackView, argc: int): Value =
       echo args[0].boolVal)
   script.addProc(module, "len", @[paramDef("s", ttyString)], ttyInt,
     proc (args: StackView, argc: int): Value =
-      initValue(args[0].stringVal[].len.int64))
+      initValue(args[0].stringVal.len.int64))
 
-  let gen = initCompiler(script, module, mainChunk, nil, nil)
-  gen.genScript(astScript, none(string))
+  let gen = initCompiler(script, module)
+  gen.genScript(astScript)
 
-  let vmInstance = newVm()
-  discard vmInstance.interpret(script, mainChunk)
+  discard interpret(script)
 
 when isMainModule:
   if paramCount() > 0:

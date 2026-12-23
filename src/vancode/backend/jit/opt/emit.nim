@@ -1,0 +1,5221 @@
+# Optimizing-tier code generator for the typed SSA subset.
+#
+# Values live in unboxed native stack spills (one 8-byte slot per SSA
+# value). Bytecode-level results are also boxed into the canonical frame
+# slot, which keeps GC roots and deopt resume points exact. Guards exit to
+# Baseline at the instruction's resume pc.
+
+import dynasm
+import ../../../abi/value
+import ../../../abi/types
+import ../../../abi/instr
+import ../../heap
+import ../../code
+import ../../feedback
+import ../layout
+import ./deopt
+import ./ir
+import ./rawvec
+
+const
+  optTrueBitsU = uint64(trueBits)
+  optFalseBitsU = uint64(falseBits)
+  optNumberTagU = uint64(numberTag)
+  optNotCellMaskU = uint64(notCellMask)
+  optDoubleOffsetU = uint64(doubleEncodeOffset)
+  optPureNaNBitsU = uint64(pureNaNBits)
+  stringKindU = 1
+  stringRopeFlagU = 2
+  stringFlatFlagU = 4
+  stringLatin1U = 1
+  stringUtf16U = 2
+
+type
+  EmitResult* = object
+    ok*: bool
+    buf*: ExecutableBuffer
+    osrOffsets*: ptr UncheckedArray[int32]
+    snapBlock*: pointer
+    rootBlock*: pointer
+    fastEntryOffset*: int32
+    instrCount*: int32
+
+  EmitCtx = object
+    a: Assembler
+    fn: ptr IrFunction
+    spillBytes: int
+    phiTempBase: int
+    hostArgBase: int
+    hostOutBase: int
+    callInfoBase: int
+    callOutOff: int
+    calleeFrameBase: int
+    boxSrc: ptr UncheckedArray[int32]
+    tailCall: ptr UncheckedArray[bool]
+    hasFastEntry: bool
+    fastModeOff: int
+    fastBodyLbl: LabelName
+    fastRestartLbl: LabelName
+    fastEntryOffset: int32
+    maxPhiCount: int
+    maxHostArgc: int
+    snapBase: pointer
+    snapStride: int
+    rootBase: pointer
+    rootOffs: ptr UncheckedArray[int32]
+    frameSize: int
+    valReg: ptr UncheckedArray[int8]
+    regOwner: array[16, int32]
+    regAllocOn: bool
+    crossBlock: ptr UncheckedArray[bool]
+    emitBlock: ptr UncheckedArray[int32]
+    defPos: ptr UncheckedArray[int32]
+    lastUse: ptr UncheckedArray[int32]
+    regFirst: int
+    regCount: int
+    curBlock: int32
+    inlineEnd: int32
+    inlineDynLbl: LabelName
+    inlineDoneLbl: LabelName
+    inlineGuardIdx: int32
+    labelSeq: int
+    failed: bool
+
+proc newLabel(ctx: var EmitCtx, prefix: string): LabelName =
+  result = makeLabelName(prefix, ctx.labelSeq)
+  inc ctx.labelSeq
+
+proc blockLabel(blk: int32): LabelName {.inline.} =
+  makeLabelName("ob", int(blk))
+
+proc spillOff(v: int32): int {.inline.} = int(v) * 8
+
+when defined(arm64):
+  proc armLoadImm64X9(a: var Assembler, bits: uint64) =
+    let u = bits
+    let p0 = int(u and 0xFFFF'u64)
+    let p1 = int((u shr 16) and 0xFFFF'u64)
+    let p2 = int((u shr 32) and 0xFFFF'u64)
+    let p3 = int((u shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      movz x9, p0
+      movk x9, p1, lsl, 16
+      movk x9, p2, lsl, 32
+      movk x9, p3, lsl, 48
+
+  proc armLoadImm64X10(a: var Assembler, bits: uint64) =
+    let u = bits
+    let p0 = int(u and 0xFFFF'u64)
+    let p1 = int((u shr 16) and 0xFFFF'u64)
+    let p2 = int((u shr 32) and 0xFFFF'u64)
+    let p3 = int((u shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      movz x10, p0
+      movk x10, p1, lsl, 16
+      movk x10, p2, lsl, 32
+      movk x10, p3, lsl, 48
+
+  proc armLoadImm64X11(a: var Assembler, bits: uint64) =
+    let u = bits
+    let p0 = int(u and 0xFFFF'u64)
+    let p1 = int((u shr 16) and 0xFFFF'u64)
+    let p2 = int((u shr 32) and 0xFFFF'u64)
+    let p3 = int((u shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      movz x11, p0
+      movk x11, p1, lsl, 16
+      movk x11, p2, lsl, 32
+      movk x11, p3, lsl, 48
+
+  proc armLoadImm64X13(a: var Assembler, bits: uint64) =
+    let u = bits
+    let p0 = int(u and 0xFFFF'u64)
+    let p1 = int((u shr 16) and 0xFFFF'u64)
+    let p2 = int((u shr 32) and 0xFFFF'u64)
+    let p3 = int((u shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      movz x13, p0
+      movk x13, p1, lsl, 16
+      movk x13, p2, lsl, 32
+      movk x13, p3, lsl, 48
+
+  proc armLoadImm64X14(a: var Assembler, bits: uint64) =
+    let u = bits
+    let p0 = int(u and 0xFFFF'u64)
+    let p1 = int((u shr 16) and 0xFFFF'u64)
+    let p2 = int((u shr 32) and 0xFFFF'u64)
+    let p3 = int((u shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      movz x14, p0
+      movk x14, p1, lsl, 16
+      movk x14, p2, lsl, 32
+      movk x14, p3, lsl, 48
+
+  proc armLoadImm64X16(a: var Assembler, bits: uint64) =
+    let u = bits
+    let p0 = int(u and 0xFFFF'u64)
+    let p1 = int((u shr 16) and 0xFFFF'u64)
+    let p2 = int((u shr 32) and 0xFFFF'u64)
+    let p3 = int((u shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      movz x16, p0
+      movk x16, p1, lsl, 16
+      movk x16, p2, lsl, 32
+      movk x16, p3, lsl, 48
+
+# --------------------------------------------------------------------------
+# Dynamic register helpers (block-local double allocation)
+# --------------------------------------------------------------------------
+
+const
+  optScratchCount = 3
+
+when defined(amd64):
+  proc x64MemOff(base: Register, off: int): MemOp {.inline.} =
+    MemOp(hasBase: true, base: base, hasDisp: true, disp: int64(off))
+
+  proc x64MovXmm(a: var Assembler, dst, src: int) =
+    if dst != src:
+      encSseRegReg(a, 0xF2'u8, 0x10'u8, Rx(dst), Rx(src))
+
+  proc x64LoadSpillXmm(a: var Assembler, dst: int, off: int) =
+    encSseRegMem(a, 0xF2'u8, 0x10'u8, Rx(dst), x64MemOff(rbp, off), true)
+
+  proc x64StoreSpillXmm(a: var Assembler, src: int, off: int) =
+    encSseMemReg(a, 0xF2'u8, 0x11'u8, x64MemOff(rbp, off), Rx(src), true)
+
+  proc x64AluXmm(a: var Assembler, opcode: uint8, dst, src: int) =
+    encSseRegReg(a, 0xF2'u8, opcode, Rx(dst), Rx(src))
+
+  proc x64Roundsd(a: var Assembler, dst, src: int, mode: uint8) =
+    let rex = 0x40'u8 or (if dst >= 8: 4'u8 else: 0'u8) or
+      (if src >= 8: 1'u8 else: 0'u8)
+    a.push(0x66'u8)
+    a.push(rex)
+    a.push(0x0F'u8)
+    a.push(0x3A'u8)
+    a.push(0x0B'u8)
+    a.push(uint8(0xC0 or ((dst and 7) shl 3) or (src and 7)))
+    a.push(mode)
+
+elif defined(arm64):
+  proc a64Word(a: var Assembler, w: uint32) {.inline.} =
+    a.pushU32(w)
+
+  proc armFmovRR(a: var Assembler, dst, src: int) =
+    if dst != src:
+      a64Word(a, 0x1E604000'u32 or (uint32(src and 31) shl 5) or
+        uint32(dst and 31))
+
+  proc armFmovDFromX(a: var Assembler, d, x: int) =
+    a64Word(a, 0x9E670000'u32 or (uint32(x and 31) shl 5) or
+      uint32(d and 31))
+
+  proc armFmovXFromD(a: var Assembler, x, d: int) =
+    a64Word(a, 0x9E660000'u32 or (uint32(d and 31) shl 5) or
+      uint32(x and 31))
+
+  proc armFArith(a: var Assembler, base: uint32, d, n, m: int) =
+    a64Word(a, base or (uint32(m and 31) shl 16) or
+      (uint32(n and 31) shl 5) or uint32(d and 31))
+
+  proc armFUnary(a: var Assembler, base: uint32, d, n: int) =
+    a64Word(a, base or (uint32(n and 31) shl 5) or uint32(d and 31))
+
+  proc armFcmpRR(a: var Assembler, n, m: int) =
+    a64Word(a, 0x1E602000'u32 or (uint32(m and 31) shl 16) or
+      (uint32(n and 31) shl 5))
+
+proc valRegOf(ctx: EmitCtx, v: int32): int {.inline.} =
+  if v < 0 or v >= ctx.fn.numValues:
+    return -1
+  int(ctx.valReg[int(v)])
+
+proc loadDoubleToReg(ctx: var EmitCtx, v: int32, dst: int) =
+  let r = valRegOf(ctx, v)
+  when defined(amd64):
+    if r >= 0:
+      x64MovXmm(ctx.a, dst, r)
+    else:
+      x64LoadSpillXmm(ctx.a, dst, spillOff(v))
+  elif defined(arm64):
+    if r >= 0:
+      armFmovRR(ctx.a, dst, r)
+    else:
+      let off = spillOff(v)
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, off]
+      armFmovDFromX(ctx.a, dst, 9)
+
+proc storeDoubleFromReg(ctx: var EmitCtx, v: int32, src: int) =
+  let r = valRegOf(ctx, v)
+  when defined(amd64):
+    if r >= 0:
+      x64MovXmm(ctx.a, r, src)
+    else:
+      x64StoreSpillXmm(ctx.a, src, spillOff(v))
+  elif defined(arm64):
+    if r >= 0:
+      armFmovRR(ctx.a, r, src)
+    else:
+      let off = spillOff(v)
+      armFmovXFromD(ctx.a, 9, src)
+      dynasm ctx.a:
+        arch aarch64
+        str x9, [x24, off]
+
+proc loadDoubleBitsToReg(ctx: var EmitCtx, dst: int, bits: uint64) =
+  let b = cast[int64](bits)
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      movabs rax, b
+    encMovqXmmGpr(ctx.a, Rx(dst), rax)
+  elif defined(arm64):
+    armLoadImm64X9(ctx.a, bits)
+    armFmovDFromX(ctx.a, dst, 9)
+
+proc purifyNanInReg(ctx: var EmitCtx, reg: int) =
+  let nanBits = cast[int64](optPureNaNBitsU)
+  when defined(amd64):
+    let nanLbl = ctx.newLabel("pnN")
+    let doneLbl = ctx.newLabel("pnD")
+    encUcomisdRegReg(ctx.a, Rx(reg), Rx(reg))
+    dynasm ctx.a:
+      arch x64
+      jp fwd(nanLbl)
+      jmp fwd(doneLbl)
+    ctx.a.localLabel(nanLbl)
+    dynasm ctx.a:
+      arch x64
+      movabs rax, nanBits
+    encMovqXmmGpr(ctx.a, Rx(reg), rax)
+    ctx.a.localLabel(doneLbl)
+  elif defined(arm64):
+    let nanLbl = ctx.newLabel("pnN")
+    let doneLbl = ctx.newLabel("pnD")
+    armFcmpRR(ctx.a, reg, reg)
+    dynasm ctx.a:
+      arch aarch64
+      b.vs fwd(nanLbl)
+      b fwd(doneLbl)
+    ctx.a.localLabel(nanLbl)
+    armLoadImm64X9(ctx.a, optPureNaNBitsU)
+    armFmovDFromX(ctx.a, reg, 9)
+    ctx.a.localLabel(doneLbl)
+
+proc loadTwoDoubles(ctx: var EmitCtx, a, b: int32) =
+  let ra = valRegOf(ctx, a)
+  let rb = valRegOf(ctx, b)
+  when defined(amd64):
+    if ra >= 0:
+      x64MovXmm(ctx.a, 0, ra)
+    else:
+      x64LoadSpillXmm(ctx.a, 0, spillOff(a))
+    if rb >= 0:
+      x64MovXmm(ctx.a, 1, rb)
+    else:
+      x64LoadSpillXmm(ctx.a, 1, spillOff(b))
+  elif defined(arm64):
+    if ra >= 0:
+      armFmovRR(ctx.a, 0, ra)
+    else:
+      let off = spillOff(a)
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, off]
+      armFmovDFromX(ctx.a, 0, 9)
+    if rb >= 0:
+      armFmovRR(ctx.a, 1, rb)
+    else:
+      let off = spillOff(b)
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, off]
+      armFmovDFromX(ctx.a, 1, 9)
+
+proc clearBlockRegs(ctx: var EmitCtx) =
+  for i in 0 ..< int(ctx.fn.numValues):
+    ctx.valReg[i] = -1'i8
+  for i in 0 ..< 16:
+    ctx.regOwner[i] = optNoValue
+
+proc prepareBlockRegs(ctx: var EmitCtx, blkId: int32) =
+  clearBlockRegs(ctx)
+  ctx.curBlock = blkId
+  if not ctx.regAllocOn:
+    return
+  let fn = ctx.fn
+  let nv = int(fn.numValues)
+  let b = fn.blocks.data[int(blkId)]
+  for i in 0 ..< nv:
+    ctx.defPos[i] = -1
+    ctx.lastUse[i] = -1
+  var pos: int32 = 0
+
+  template markUseVal(v: int32) =
+    if v >= 0 and v < nv:
+      if ctx.lastUse[int(v)] < pos:
+        ctx.lastUse[int(v)] = pos
+
+  template markDefVal(v: int32) =
+    if v >= 0 and v < nv:
+      ctx.defPos[int(v)] = pos
+
+  template markEventUses(idx: int32) =
+    block:
+      let evInst = fn.insts.data[int(idx)]
+      markUseVal(evInst.a)
+      if evInst.op == ioInlineGuard:
+        let evOff = int(evInst.aux)
+        let evCnt = int(evInst.aux2)
+        for evK in 0 ..< evCnt:
+          markUseVal(fn.callArgs.data[evOff + evK])
+      else:
+        markUseVal(evInst.b)
+        if evInst.op == ioHostCall:
+          let evOff = int(evInst.aux)
+          let evCnt = int(evInst.aux2)
+          for evK in 0 ..< evCnt:
+            markUseVal(fn.callArgs.data[evOff + evK])
+
+  var convStack = initRawVec[int32]()
+  template processConvEvents(rootValue: int32) =
+    if rootValue >= 0:
+      convStack.len = 0
+      let head = fn.valConvHead.data[int(rootValue)]
+      if head != optNoValue:
+        convStack.add(head)
+      while convStack.len > 0:
+        let c = convStack.data[convStack.len - 1]
+        convStack.len -= 1
+        let conv = fn.insts.data[int(c)]
+        markUseVal(conv.a)
+        markDefVal(conv.result)
+        inc pos
+        let nxt = conv.nextConv
+        if nxt != optNoValue:
+          convStack.add(nxt)
+        if conv.result >= 0:
+          let sub = fn.valConvHead.data[int(conv.result)]
+          if sub != optNoValue:
+            convStack.add(sub)
+  # Phi conversion events at block start.
+  for j in 0 ..< int(b.phiCount):
+    let phi = fn.insts.data[int(b.insts.data[j])]
+    processConvEvents(phi.result)
+  # Instruction and conversion events.
+  for ii in int(b.phiCount) ..< b.insts.len:
+    let idx = b.insts.data[ii]
+    let inst = fn.insts.data[int(idx)]
+    markDefVal(inst.result)
+    markEventUses(idx)
+    inc pos
+    processConvEvents(inst.result)
+  freeRawVec(convStack)
+  let totalPos = pos
+  for p in 0 ..< int(totalPos):
+    # Free registers whose last use has passed.
+    for r in 0 ..< 16:
+      let owner = ctx.regOwner[r]
+      if owner != optNoValue and ctx.lastUse[int(owner)] < int32(p):
+        ctx.regOwner[r] = optNoValue
+    # Allocate registers to values defined at this position.
+    for v in 0 ..< nv:
+      if ctx.defPos[v] != int32(p):
+        continue
+      if fn.valType.data[v] != uint8(otDouble):
+        continue
+      if ctx.crossBlock[v]:
+        continue
+      if ctx.emitBlock[v] != blkId:
+        continue
+      if ctx.lastUse[v] < int32(p):
+        continue
+      var picked = -1
+      for r in ctx.regFirst ..< ctx.regFirst + ctx.regCount:
+        if ctx.regOwner[r] == optNoValue:
+          picked = r
+          break
+      if picked >= 0:
+        ctx.valReg[v] = int8(picked)
+        ctx.regOwner[picked] = int32(v)
+
+proc emitDeopt(ctx: var EmitCtx, resumePc: int32,
+    kind: uint8 = exitBadType) =
+  # Materialize any block-local double registers into their spill slots so
+  # the snapshot reader sees current values.
+  for r in ctx.regFirst ..< ctx.regFirst + ctx.regCount:
+    let owner = ctx.regOwner[r]
+    if owner != optNoValue:
+      let off = spillOff(owner)
+      when defined(amd64):
+        x64StoreSpillXmm(ctx.a, r, off)
+      elif defined(arm64):
+        armFmovXFromD(ctx.a, 9, r)
+        dynasm ctx.a:
+          arch aarch64
+          str x9, [x24, off]
+  let snapAddr = cast[int64](cast[int](ctx.snapBase) +
+    int(resumePc) * ctx.snapStride)
+  let fnAddr = cast[int64](cast[pointer](jitOptDeoptHelper))
+  when defined(amd64):
+    when defined(windows):
+      dynasm ctx.a:
+        arch x64
+        mov rcx, r15
+        movabs rdx, snapAddr
+        mov r8, rbp
+        mov r9d, int32(kind)
+        movabs rax, fnAddr
+        call rax
+        jmp fwd("optEpi")
+    else:
+      dynasm ctx.a:
+        arch x64
+        mov rdi, r15
+        movabs rsi, snapAddr
+        mov rdx, rbp
+        mov ecx, int32(kind)
+        movabs rax, fnAddr
+        call rax
+        jmp fwd("optEpi")
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      mov x0, x23
+    armLoadImm64X10(ctx.a, cast[uint64](snapAddr))
+    dynasm ctx.a:
+      arch aarch64
+      mov x1, x10
+      mov x2, x24
+      mov w3, int32(kind)
+    armLoadImm64X16(ctx.a, cast[uint64](fnAddr))
+    dynasm ctx.a:
+      arch aarch64
+      blr x16
+      b fwd("optEpi")
+
+proc emitOsrFail(a: var Assembler, failLbl: LabelName) =
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      `xor` eax, eax
+      jmp bwd("optEpi")
+  elif defined(arm64):
+    dynasm a:
+      arch aarch64
+      mov w0, 0
+      b bwd("optEpi")
+
+proc isSafepointOp(op: IrOp): bool =
+  case op
+  of ioGetLength, ioStringConcat, ioStringIndex, ioStringCharCodeAt,
+      ioBuilderNew, ioBuilderAppend, ioBuilderFreeze,
+      ioHostCall, ioCall, ioInlineGuard:
+    true
+  else:
+    false
+
+proc addInstUsesToSet(fn: ptr IrFunction, inst: IrInst, b: int,
+    useSet: ptr UncheckedArray[uint64], words: int) =
+  template setBit(v: int32) =
+    if v >= 0 and int(v) < int(fn.numValues):
+      let wi = b * words + (int(v) shr 6)
+      useSet[wi] = useSet[wi] or (1'u64 shl (int(v) and 63))
+  if inst.op == ioHostCall or inst.op == ioCall or inst.op == ioInlineGuard:
+    if inst.op in {ioCall, ioInlineGuard}:
+      setBit(inst.a)
+    let off = int(inst.aux)
+    let cnt = int(inst.aux2)
+    for k in 0 ..< cnt:
+      setBit(fn.callArgs.data[off + k])
+  else:
+    setBit(inst.a)
+    setBit(inst.b)
+
+proc addInstUsesToList(fn: ptr IrFunction, inst: IrInst,
+    outList: var RawVec[int32]) =
+  template addVal(v: int32) =
+    if v >= 0 and int(v) < int(fn.numValues):
+      outList.add(v)
+  if inst.op == ioHostCall or inst.op == ioCall or inst.op == ioInlineGuard:
+    if inst.op in {ioCall, ioInlineGuard}:
+      addVal(inst.a)
+    let off = int(inst.aux)
+    let cnt = int(inst.aux2)
+    for k in 0 ..< cnt:
+      addVal(fn.callArgs.data[off + k])
+  else:
+    addVal(inst.a)
+    addVal(inst.b)
+
+proc addConvUseDef(fn: ptr IrFunction, value: int32, b: int,
+    useSet, defSet: ptr UncheckedArray[uint64], words: int) =
+  if value < 0 or int(value) >= int(fn.numValues):
+    return
+  var c = fn.valConvHead.data[int(value)]
+  while c != optNoValue:
+    let conv = fn.insts.data[int(c)]
+    if conv.a >= 0 and int(conv.a) < int(fn.numValues):
+      let wi = b * words + (int(conv.a) shr 6)
+      useSet[wi] = useSet[wi] or (1'u64 shl (int(conv.a) and 63))
+    if conv.result >= 0 and int(conv.result) < int(fn.numValues):
+      let wi = b * words + (int(conv.result) shr 6)
+      defSet[wi] = defSet[wi] or (1'u64 shl (int(conv.result) and 63))
+      addConvUseDef(fn, conv.result, b, useSet, defSet, words)
+    c = conv.nextConv
+
+proc collectConvChain(fn: ptr IrFunction, value: int32,
+    outList: var RawVec[int32]) =
+  if value < 0 or int(value) >= int(fn.numValues):
+    return
+  var c = fn.valConvHead.data[int(value)]
+  while c != optNoValue:
+    let conv = fn.insts.data[int(c)]
+    outList.add(c)
+    if conv.result >= 0:
+      collectConvChain(fn, conv.result, outList)
+    c = conv.nextConv
+
+proc collectExplicitSlots(fn: ptr IrFunction, inst: IrInst,
+    vals, slots: var RawVec[int32]) =
+  vals.len = 0
+  slots.len = 0
+  if (inst.flags and irFlagInlined) != 0:
+    return
+  if fn.cb == nil or fn.cb.unlinked == nil or inst.pc < 0 or
+      inst.pc >= int32(fn.cb.unlinked.instrCount):
+    return
+  let bc = fn.cb.unlinked.instrs[int(inst.pc)]
+  template addPair(v: int32, s: int32) =
+    if v >= 0 and int(v) < int(fn.numValues) and s >= 0:
+      vals.add(v)
+      slots.add(s)
+  case inst.op
+  of ioGetLength:
+    addPair(inst.a, bc.a)
+  of ioStringConcat, ioStringIndex:
+    addPair(inst.a, bc.a)
+    addPair(inst.b, bc.b)
+  of ioStringCharCodeAt:
+    addPair(inst.a, bc.b)
+    addPair(inst.b, bc.b + 1)
+  of ioBuilderAppend:
+    addPair(inst.a, bc.a)
+    addPair(inst.b, bc.b)
+  of ioBuilderLength:
+    addPair(inst.a, bc.a)
+  of ioHostCall:
+    let off = int(inst.aux)
+    let cnt = int(inst.aux2)
+    for k in 0 ..< cnt:
+      addPair(fn.callArgs.data[off + k], bc.b + int32(k))
+  of ioCall, ioInlineGuard:
+    addPair(inst.a, bc.a)
+    let off = int(inst.aux)
+    let cnt = int(inst.aux2)
+    for k in 0 ..< cnt:
+      addPair(fn.callArgs.data[off + k], bc.b + int32(k))
+  else:
+    discard
+
+proc defInstOf(fn: ptr IrFunction, v: int32): int32 =
+  for i in 0 ..< fn.insts.len:
+    if fn.insts.data[i].result == v:
+      return int32(i)
+  -1
+
+proc buildSafepointRoots(fn: ptr IrFunction,
+    offsOut: var ptr UncheckedArray[int32],
+    baseOut: var pointer) =
+  ## Compute live tagged SSA values across helper/call safepoints. The
+  ## resulting metadata block stores [count, value ids...] lists referenced
+  ## by per-instruction element offsets in offsOut.
+  offsOut = nil
+  baseOut = nil
+  let n = fn.blocks.len
+  let nv = int(fn.numValues)
+  let ni = fn.insts.len
+  if n <= 0 or nv <= 0 or ni <= 0:
+    return
+  let words = max((nv + 63) div 64, 1)
+  let useSet = cast[ptr UncheckedArray[uint64]](
+    alloc0(max(n * words, 1) * sizeof(uint64)))
+  let defSet = cast[ptr UncheckedArray[uint64]](
+    alloc0(max(n * words, 1) * sizeof(uint64)))
+  let liveIn = cast[ptr UncheckedArray[uint64]](
+    alloc0(max(n * words, 1) * sizeof(uint64)))
+  let phiUse = cast[ptr UncheckedArray[uint64]](
+    alloc0(max(n * words, 1) * sizeof(uint64)))
+  if useSet == nil or defSet == nil or liveIn == nil or phiUse == nil:
+    if useSet != nil: dealloc(cast[pointer](useSet))
+    if defSet != nil: dealloc(cast[pointer](defSet))
+    if liveIn != nil: dealloc(cast[pointer](liveIn))
+    if phiUse != nil: dealloc(cast[pointer](phiUse))
+    return
+
+  template setBit(bs: ptr UncheckedArray[uint64], b, v: int) =
+    let wi = b * words + (v shr 6)
+    bs[wi] = bs[wi] or (1'u64 shl (v and 63))
+  template hasBit(bs: ptr UncheckedArray[uint64], b, v: int): bool =
+    (bs[b * words + (v shr 6)] and (1'u64 shl (v and 63))) != 0
+
+  for bi in 0 ..< n:
+    let b = fn.blocks.data[bi]
+    for ii in 0 ..< b.insts.len:
+      let idx = b.insts.data[ii]
+      let inst = fn.insts.data[int(idx)]
+      if inst.op == ioPhi:
+        if inst.result >= 0 and int(inst.result) < nv:
+          setBit(defSet, bi, int(inst.result))
+        let off = int(inst.aux)
+        let cnt = int(inst.aux2)
+        for k in 0 ..< cnt:
+          let pred = int(fn.phiIns.data[off + k].pred)
+          let val = fn.phiIns.data[off + k].value
+          if pred >= 0 and pred < n and val >= 0 and int(val) < nv:
+            setBit(useSet, pred, int(val))
+            setBit(phiUse, pred, int(val))
+        addConvUseDef(fn, inst.result, bi, useSet, defSet, words)
+        continue
+      addInstUsesToSet(fn, inst, bi, useSet, words)
+      if inst.result >= 0 and int(inst.result) < nv:
+        setBit(defSet, bi, int(inst.result))
+        addConvUseDef(fn, inst.result, bi, useSet, defSet, words)
+
+  var changed = true
+  while changed:
+    changed = false
+    for bi in 0 ..< n:
+      let b = fn.blocks.data[bi]
+      for w in 0 ..< words:
+        var outv = 0'u64
+        for si in 0 ..< int(b.succCount):
+          let sb = int(b.succ[si])
+          if sb >= 0 and sb < n:
+            outv = outv or liveIn[sb * words + w]
+        let newv = (useSet[bi * words + w] or outv) and
+          not defSet[bi * words + w]
+        if liveIn[bi * words + w] != newv:
+          liveIn[bi * words + w] = newv
+          changed = true
+
+  let offs = cast[ptr UncheckedArray[int32]](
+    alloc0(max(ni, 1) * sizeof(int32)))
+  if offs == nil:
+    dealloc(cast[pointer](useSet))
+    dealloc(cast[pointer](defSet))
+    dealloc(cast[pointer](liveIn))
+    dealloc(cast[pointer](phiUse))
+    return
+  for i in 0 ..< ni:
+    offs[i] = -1
+  var meta = initRawVec[int32]()
+  let live = cast[ptr UncheckedArray[uint64]](
+    alloc0(max(words, 1) * sizeof(uint64)))
+  let roots = cast[ptr UncheckedArray[uint64]](
+    alloc0(max(words, 1) * sizeof(uint64)))
+  if live == nil or roots == nil:
+    if live != nil: dealloc(cast[pointer](live))
+    if roots != nil: dealloc(cast[pointer](roots))
+    freeRawVec(meta)
+    dealloc(cast[pointer](offs))
+    dealloc(cast[pointer](useSet))
+    dealloc(cast[pointer](defSet))
+    dealloc(cast[pointer](liveIn))
+    dealloc(cast[pointer](phiUse))
+    return
+  var convList = initRawVec[int32]()
+  var useList = initRawVec[int32]()
+  var idList = initRawVec[int32]()
+  var expVals = initRawVec[int32]()
+  var expSlots = initRawVec[int32]()
+  var mappedSlots = initRawVec[int32]()
+  var mappedVals = initRawVec[int32]()
+  var unmappedVals = initRawVec[int32]()
+  let slotOf = cast[ptr UncheckedArray[int32]](
+    alloc0(max(nv, 1) * sizeof(int32)))
+  let defOp = cast[ptr UncheckedArray[uint16]](
+    alloc0(max(nv, 1) * sizeof(uint16)))
+  if slotOf == nil or defOp == nil:
+    if slotOf != nil: dealloc(cast[pointer](slotOf))
+    if defOp != nil: dealloc(cast[pointer](defOp))
+    freeRawVec(convList)
+    freeRawVec(useList)
+    freeRawVec(idList)
+    freeRawVec(expVals)
+    freeRawVec(expSlots)
+    freeRawVec(mappedSlots)
+    freeRawVec(mappedVals)
+    freeRawVec(unmappedVals)
+    dealloc(cast[pointer](live))
+    dealloc(cast[pointer](roots))
+    dealloc(cast[pointer](useSet))
+    dealloc(cast[pointer](defSet))
+    dealloc(cast[pointer](liveIn))
+    dealloc(cast[pointer](phiUse))
+    return
+  for i in 0 ..< fn.insts.len:
+    let inst = fn.insts.data[i]
+    if inst.result >= 0 and int(inst.result) < nv:
+      defOp[int(inst.result)] = uint16(inst.op)
+  for bi in 0 ..< n:
+    let b = fn.blocks.data[bi]
+    for w in 0 ..< words:
+      var outv = 0'u64
+      for si in 0 ..< int(b.succCount):
+        let sb = int(b.succ[si])
+        if sb >= 0 and sb < n:
+          outv = outv or liveIn[sb * words + w]
+      live[w] = outv or phiUse[bi * words + w]
+    var ii = int(b.insts.len) - 1
+    while ii >= int(b.phiCount):
+      let idx = b.insts.data[ii]
+      let inst = fn.insts.data[int(idx)]
+      # Move backwards over the conversion chain emitted after this inst.
+      if inst.result >= 0:
+        convList.len = 0
+        collectConvChain(fn, inst.result, convList)
+        for k in countdown(convList.len - 1, 0):
+          let conv = fn.insts.data[int(convList.data[k])]
+          if conv.result >= 0 and conv.result < nv and
+              hasBit(live, 0, int(conv.result)):
+            live[int(conv.result) shr 6] =
+              live[int(conv.result) shr 6] and
+              not (1'u64 shl (int(conv.result) and 63))
+            if conv.a >= 0 and int(conv.a) < nv:
+              live[int(conv.a) shr 6] =
+                live[int(conv.a) shr 6] or
+                (1'u64 shl (int(conv.a) and 63))
+      if isSafepointOp(inst.op):
+        for w in 0 ..< words:
+          roots[w] = live[w]
+        if inst.result >= 0 and int(inst.result) < nv:
+          roots[int(inst.result) shr 6] =
+            roots[int(inst.result) shr 6] and
+            not (1'u64 shl (int(inst.result) and 63))
+        useList.len = 0
+        addInstUsesToList(fn, inst, useList)
+        for k in 0 ..< useList.len:
+          let v = int(useList.data[k])
+          roots[v shr 6] = roots[v shr 6] or (1'u64 shl (v and 63))
+        for v in 0 ..< nv:
+          slotOf[v] = -1
+        collectExplicitSlots(fn, inst, expVals, expSlots)
+        for k in 0 ..< expVals.len:
+          slotOf[int(expVals.data[k])] = expSlots.data[k]
+        let fs = int(fn.frameSize)
+        let haveSlotMap = fn.slotMap != nil and inst.pc >= 0 and
+            inst.pc < fn.instrCount
+        mappedSlots.len = 0
+        mappedVals.len = 0
+        unmappedVals.len = 0
+        for v in 0 ..< nv:
+          if (roots[v shr 6] and (1'u64 shl (v and 63))) == 0:
+            continue
+          let vt = fn.valType.data[v]
+          if vt != uint8(otTagged) and vt != uint8(otBuilder):
+            continue
+          if vt == uint8(otTagged):
+            let dop = defOp[v]
+            if dop == uint16(ioBoxDouble) or dop == uint16(ioBoxBool):
+              continue
+            if dop == uint16(ioConst) and not isCell(fromBits(fn.insts.data[
+                int(defInstOf(fn, int32(v)))].imm)):
+              continue
+          var sl = slotOf[v]
+          if sl < 0 and haveSlotMap:
+            let row = int(inst.pc) * fs
+            for s2 in 0 ..< fs:
+              if fn.slotMap[row + s2] == int32(v):
+                sl = int32(s2)
+                break
+          if sl >= 0:
+            mappedSlots.add(sl)
+            mappedVals.add(int32(v))
+          else:
+            unmappedVals.add(int32(v))
+        if mappedVals.len > 0 or unmappedVals.len > 0:
+          offs[int(idx)] = int32(meta.len)
+          meta.add(int32(mappedVals.len))
+          meta.add(int32(unmappedVals.len))
+          for k in 0 ..< mappedVals.len:
+            meta.add(mappedSlots.data[k])
+            meta.add(mappedVals.data[k])
+          for k in 0 ..< unmappedVals.len:
+            meta.add(unmappedVals.data[k])
+      # Step live backwards over the instruction itself.
+      if inst.result >= 0 and int(inst.result) < nv:
+        live[int(inst.result) shr 6] =
+          live[int(inst.result) shr 6] and
+          not (1'u64 shl (int(inst.result) and 63))
+      useList.len = 0
+      addInstUsesToList(fn, inst, useList)
+      for k in 0 ..< useList.len:
+        let v = int(useList.data[k])
+        live[v shr 6] = live[v shr 6] or (1'u64 shl (v and 63))
+      dec ii
+  freeRawVec(convList)
+  freeRawVec(useList)
+  freeRawVec(idList)
+  freeRawVec(expVals)
+  freeRawVec(expSlots)
+  freeRawVec(mappedSlots)
+  freeRawVec(mappedVals)
+  freeRawVec(unmappedVals)
+  if slotOf != nil:
+    dealloc(cast[pointer](slotOf))
+  if defOp != nil:
+    dealloc(cast[pointer](defOp))
+  dealloc(cast[pointer](live))
+  dealloc(cast[pointer](roots))
+  dealloc(cast[pointer](useSet))
+  dealloc(cast[pointer](defSet))
+  dealloc(cast[pointer](liveIn))
+  dealloc(cast[pointer](phiUse))
+  offsOut = offs
+  if meta.len > 0:
+    let mem = alloc0(meta.len * sizeof(int32))
+    if mem == nil:
+      freeRawVec(meta)
+      dealloc(cast[pointer](offs))
+      offsOut = nil
+      return
+    let dst = cast[ptr UncheckedArray[int32]](mem)
+    for i in 0 ..< meta.len:
+      dst[i] = meta.data[i]
+    baseOut = mem
+  freeRawVec(meta)
+
+proc rootPtrFor(ctx: EmitCtx, idx: int32): int64 =
+  if ctx.rootBase == nil or ctx.rootOffs == nil or idx < 0 or
+      idx >= int32(ctx.fn.insts.len):
+    return 0
+  let off = ctx.rootOffs[int(idx)]
+  if off < 0:
+    return 0
+  cast[int64](cast[int](ctx.rootBase) + int(off) * sizeof(int32))
+
+proc rootHeader(ctx: EmitCtx, idx: int32): ptr UncheckedArray[int32] {.inline.} =
+  if ctx.rootBase == nil or ctx.rootOffs == nil or idx < 0 or
+      idx >= int32(ctx.fn.insts.len):
+    return nil
+  let off = ctx.rootOffs[int(idx)]
+  if off < 0:
+    return nil
+  cast[ptr UncheckedArray[int32]](
+    cast[pointer](cast[int](ctx.rootBase) + int(off) * sizeof(int32)))
+
+proc emitPushRoots(ctx: var EmitCtx, idx: int32) =
+  let hdr = rootHeader(ctx, idx)
+  if hdr == nil:
+    return
+  let mapped = int(hdr[0])
+  let unmapped = int(hdr[1])
+  for k in 0 ..< mapped:
+    let slot = int(hdr[2 + k * 2])
+    let vid = int(hdr[3 + k * 2])
+    let slotOff = slot * 8
+    let srcOff = spillOff(int32(vid))
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbp + srcOff]
+        mov [rbx + slotOff], rax
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, srcOff]
+        str x9, [x19, slotOff]
+  if unmapped == 0:
+    return
+  let rp = rootPtrFor(ctx, idx)
+  let fnAddr = cast[int64](cast[pointer](jitOptPushRoots))
+  when defined(amd64):
+    when defined(windows):
+      dynasm ctx.a:
+        arch x64
+        mov rcx, r13
+        mov rdx, rbp
+        movabs r8, rp
+        movabs rax, fnAddr
+        call rax
+    else:
+      dynasm ctx.a:
+        arch x64
+        mov rdi, r13
+        mov rsi, rbp
+        movabs rdx, rp
+        movabs rax, fnAddr
+        call rax
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      mov x0, x21
+      mov x1, x24
+    armLoadImm64X10(ctx.a, cast[uint64](rp))
+    dynasm ctx.a:
+      arch aarch64
+      mov x2, x10
+    armLoadImm64X16(ctx.a, cast[uint64](fnAddr))
+    dynasm ctx.a:
+      arch aarch64
+      blr x16
+
+proc emitPopRoots(ctx: var EmitCtx, idx: int32) =
+  let hdr = rootHeader(ctx, idx)
+  if hdr == nil:
+    return
+  let unmapped = int(hdr[1])
+  if unmapped == 0:
+    return
+  let rp = rootPtrFor(ctx, idx)
+  let fnAddr = cast[int64](cast[pointer](jitOptPopRoots))
+  when defined(amd64):
+    when defined(windows):
+      dynasm ctx.a:
+        arch x64
+        mov rcx, r13
+        movabs rdx, rp
+        movabs rax, fnAddr
+        call rax
+    else:
+      dynasm ctx.a:
+        arch x64
+        mov rdi, r13
+        movabs rsi, rp
+        movabs rax, fnAddr
+        call rax
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      mov x0, x21
+    armLoadImm64X10(ctx.a, cast[uint64](rp))
+    dynasm ctx.a:
+      arch aarch64
+      mov x1, x10
+    armLoadImm64X16(ctx.a, cast[uint64](fnAddr))
+    dynasm ctx.a:
+      arch aarch64
+      blr x16
+
+proc emitSyncSlot(ctx: var EmitCtx, slot: int32, value: int32,
+    typ: uint8) =
+  ## Frame slots are materialized lazily from deopt snapshots, so no eager
+  ## per-instruction frame sync is emitted.
+  discard
+  discard slot
+  discard value
+  discard typ
+
+proc emitCopySpill(ctx: var EmitCtx, src, dst: int32) =
+  let so = spillOff(src)
+  let doff = spillOff(dst)
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov rax, [rbp + so]
+      mov [rbp + doff], rax
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      ldr x9, [x24, so]
+      str x9, [x24, doff]
+
+proc emitGuardNumber(ctx: var EmitCtx, inst: IrInst, osrMode: bool,
+    failLbl: LabelName) =
+  let inOff = spillOff(inst.a)
+  let outOff = spillOff(inst.result)
+  let tr = if osrMode: -1 else: valRegOf(ctx, inst.result)
+  when defined(amd64):
+    let failLbl2 = if osrMode: failLbl else: ctx.newLabel("gnF")
+    let intLbl = ctx.newLabel("gnI")
+    let okLbl = ctx.newLabel("gnO")
+    let doneLbl = ctx.newLabel("gnD")
+    let offBits = cast[int64](optDoubleOffsetU)
+    let nanBits = cast[int64](optPureNaNBitsU)
+    dynasm ctx.a:
+      arch x64
+      mov rax, [rbp + inOff]
+      mov rcx, rax
+      `shr` rcx, 49
+      test ecx, ecx
+      jz fwd(failLbl2)
+      cmp ecx, 0x7fff
+      je fwd(intLbl)
+      movabs rdx, offBits
+      sub rax, rdx
+      movq xmm0, rax
+      ucomisd xmm0, xmm0
+      jnp fwd(okLbl)
+      movabs rax, nanBits
+      movq xmm0, rax
+    ctx.a.localLabel(okLbl)
+    dynasm ctx.a:
+      arch x64
+      movq rax, xmm0
+    if tr >= 0:
+      encMovqXmmGpr(ctx.a, Rx(tr), rax)
+    else:
+      dynasm ctx.a:
+        arch x64
+        mov [rbp + outOff], rax
+    dynasm ctx.a:
+      arch x64
+      jmp fwd(doneLbl)
+    ctx.a.localLabel(intLbl)
+    dynasm ctx.a:
+      arch x64
+      `shl` rax, 32
+      `sar` rax, 32
+      cvtsi2sd xmm0, rax
+      movq rax, xmm0
+    if tr >= 0:
+      encMovqXmmGpr(ctx.a, Rx(tr), rax)
+    else:
+      dynasm ctx.a:
+        arch x64
+        mov [rbp + outOff], rax
+    dynasm ctx.a:
+      arch x64
+      jmp fwd(doneLbl)
+    if not osrMode:
+      ctx.a.localLabel(failLbl2)
+      emitDeopt(ctx, inst.resumePc)
+    ctx.a.localLabel(doneLbl)
+  elif defined(arm64):
+    let failLbl2 = if osrMode: failLbl else: ctx.newLabel("gnF")
+    let intLbl = ctx.newLabel("gnI")
+    let nanLbl = ctx.newLabel("gnN")
+    let storeLbl = ctx.newLabel("gnS")
+    let doneLbl = ctx.newLabel("gnD")
+    dynasm ctx.a:
+      arch aarch64
+      ldr x9, [x24, inOff]
+      lsr x10, x9, 49
+      cbz w10, fwd(failLbl2)
+      movz w11, 0x7fff
+      cmp w10, w11
+      b.eq fwd(intLbl)
+    armLoadImm64X11(ctx.a, optDoubleOffsetU)
+    dynasm ctx.a:
+      arch aarch64
+      sub x9, x9, x11
+      fmov d0, x9
+      fcmp d0, d0
+      b.vs fwd(nanLbl)
+      fmov x9, d0
+      b fwd(storeLbl)
+    ctx.a.localLabel(nanLbl)
+    armLoadImm64X9(ctx.a, optPureNaNBitsU)
+    dynasm ctx.a:
+      arch aarch64
+      b fwd(storeLbl)
+    ctx.a.localLabel(intLbl)
+    dynasm ctx.a:
+      arch aarch64
+      lsl x9, x9, 32
+      asr x9, x9, 32
+      scvtf d0, x9
+      fmov x9, d0
+    ctx.a.localLabel(storeLbl)
+    if tr >= 0:
+      armFmovDFromX(ctx.a, tr, 9)
+    else:
+      dynasm ctx.a:
+        arch aarch64
+        str x9, [x24, outOff]
+    dynasm ctx.a:
+      arch aarch64
+      b fwd(doneLbl)
+    if not osrMode:
+      ctx.a.localLabel(failLbl2)
+      emitDeopt(ctx, inst.resumePc)
+    ctx.a.localLabel(doneLbl)
+
+proc emitGuardBool(ctx: var EmitCtx, inst: IrInst, osrMode: bool,
+    failLbl: LabelName) =
+  let inOff = spillOff(inst.a)
+  let outOff = spillOff(inst.result)
+  when defined(amd64):
+    let failLbl2 = if osrMode: failLbl else: ctx.newLabel("gbF")
+    let doneLbl = ctx.newLabel("gbD")
+    dynasm ctx.a:
+      arch x64
+      mov rax, [rbp + inOff]
+      mov rcx, rax
+      `shr` rcx, 1
+      cmp rcx, 3
+      jne fwd(failLbl2)
+      `and` eax, 1
+      mov [rbp + outOff], rax
+      jmp fwd(doneLbl)
+    if not osrMode:
+      ctx.a.localLabel(failLbl2)
+      emitDeopt(ctx, inst.resumePc)
+    ctx.a.localLabel(doneLbl)
+  elif defined(arm64):
+    let failLbl2 = if osrMode: failLbl else: ctx.newLabel("gbF")
+    let doneLbl = ctx.newLabel("gbD")
+    dynasm ctx.a:
+      arch aarch64
+      ldr x9, [x24, inOff]
+      lsr x10, x9, 1
+      cmp x10, 3
+      b.ne fwd(failLbl2)
+      `and` x9, x9, 1
+      str x9, [x24, outOff]
+      b fwd(doneLbl)
+    if not osrMode:
+      ctx.a.localLabel(failLbl2)
+      emitDeopt(ctx, inst.resumePc)
+    ctx.a.localLabel(doneLbl)
+
+proc emitToBool(ctx: var EmitCtx, inst: IrInst) =
+  let fn = ctx.fn
+  let inType = fn.valType.data[inst.a]
+  if inType == uint8(otBool):
+    emitCopySpill(ctx, inst.a, inst.result)
+    return
+  let inOff = spillOff(inst.a)
+  let outOff = spillOff(inst.result)
+  let ra = valRegOf(ctx, inst.a)
+  when defined(amd64):
+    let falseLbl = ctx.newLabel("tbF")
+    let doneLbl = ctx.newLabel("tbD")
+    if ra >= 0:
+      encMovqGprXmm(ctx.a, rax, Rx(ra))
+    else:
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbp + inOff]
+    dynasm ctx.a:
+      arch x64
+      movq xmm0, rax
+      ucomisd xmm0, xmm0
+      jp fwd(falseLbl)
+      `shl` rax, 1
+      jz fwd(falseLbl)
+      mov eax, 1
+      jmp fwd(doneLbl)
+    ctx.a.localLabel(falseLbl)
+    dynasm ctx.a:
+      arch x64
+      `xor` eax, eax
+    ctx.a.localLabel(doneLbl)
+    dynasm ctx.a:
+      arch x64
+      mov [rbp + outOff], rax
+  elif defined(arm64):
+    let falseLbl = ctx.newLabel("tbF")
+    let doneLbl = ctx.newLabel("tbD")
+    if ra >= 0:
+      armFmovXFromD(ctx.a, 9, ra)
+    else:
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, inOff]
+    dynasm ctx.a:
+      arch aarch64
+      fmov d0, x9
+      fcmp d0, d0
+      b.vs fwd(falseLbl)
+      lsl x10, x9, 1
+      cbz x10, fwd(falseLbl)
+      mov w9, 1
+      b fwd(doneLbl)
+    ctx.a.localLabel(falseLbl)
+    dynasm ctx.a:
+      arch aarch64
+      mov w9, 0
+    ctx.a.localLabel(doneLbl)
+    dynasm ctx.a:
+      arch aarch64
+      str x9, [x24, outOff]
+
+proc emitBox(ctx: var EmitCtx, inst: IrInst) =
+  let inOff = spillOff(inst.a)
+  let outOff = spillOff(inst.result)
+  let ra = if inst.op == ioBoxDouble: valRegOf(ctx, inst.a) else: -1
+  when defined(amd64):
+    if ra >= 0:
+      encMovqGprXmm(ctx.a, rax, Rx(ra))
+    else:
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbp + inOff]
+  if inst.op == ioBoxDouble:
+    let offBits = cast[int64](optDoubleOffsetU)
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        movabs rcx, offBits
+        add rax, rcx
+  else:
+    let fb = cast[int64](optFalseBitsU)
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        add rax, fb
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov [rbp + outOff], rax
+  elif defined(arm64):
+    if ra >= 0:
+      armFmovXFromD(ctx.a, 9, ra)
+    else:
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, inOff]
+    if inst.op == ioBoxDouble:
+      armLoadImm64X10(ctx.a, optDoubleOffsetU)
+      dynasm ctx.a:
+        arch aarch64
+        add x9, x9, x10
+    else:
+      let fb = int(optFalseBitsU)
+      dynasm ctx.a:
+        arch aarch64
+        add x9, x9, fb
+    dynasm ctx.a:
+      arch aarch64
+      str x9, [x24, outOff]
+
+proc emitConversion(ctx: var EmitCtx, idx: int32, osrMode: bool,
+    failLbl: LabelName) =
+  let inst = ctx.fn.insts.data[int(idx)]
+  case inst.op
+  of ioGuardNumber:
+    emitGuardNumber(ctx, inst, osrMode, failLbl)
+  of ioGuardBool:
+    emitGuardBool(ctx, inst, osrMode, failLbl)
+  of ioToBool:
+    emitToBool(ctx, inst)
+  of ioBoxDouble, ioBoxBool:
+    emitBox(ctx, inst)
+  else:
+    ctx.failed = true
+
+proc emitConversionChain(ctx: var EmitCtx, value: int32, osrMode: bool,
+    failLbl: LabelName) =
+  if value < 0:
+    return
+  var c = ctx.fn.valConvHead.data[int(value)]
+  while c != optNoValue:
+    let conv = ctx.fn.insts.data[int(c)]
+    emitConversion(ctx, c, osrMode, failLbl)
+    if conv.result >= 0:
+      emitConversionChain(ctx, conv.result, osrMode, failLbl)
+    c = conv.nextConv
+
+proc emitPhiEdgeCopies(ctx: var EmitCtx, fromBlk, toBlk: int32) =
+  let fn = ctx.fn
+  let tb = fn.blocks.data[int(toBlk)]
+  if tb.phiCount == 0:
+    return
+  # Check whether any incoming value aliases a target phi spill slot. If
+  # not, direct copies are safe; otherwise stage through scratch slots so
+  # parallel assignment semantics are preserved.
+  var needsTemp = false
+  for j in 0 ..< int(tb.phiCount):
+    let phi = fn.insts.data[int(tb.insts.data[j])]
+    let off = int(phi.aux)
+    let cnt = int(phi.aux2)
+    var val: int32 = optNoValue
+    for k in 0 ..< cnt:
+      if fn.phiIns.data[off + k].pred == fromBlk:
+        val = fn.phiIns.data[off + k].value
+        break
+    if val < 0:
+      ctx.failed = true
+      return
+    for k in 0 ..< int(tb.phiCount):
+      let other = fn.insts.data[int(tb.insts.data[k])]
+      if other.result == val:
+        needsTemp = true
+        break
+    if needsTemp:
+      break
+  if not needsTemp:
+    for j in 0 ..< int(tb.phiCount):
+      let phi = fn.insts.data[int(tb.insts.data[j])]
+      let off = int(phi.aux)
+      let cnt = int(phi.aux2)
+      var val: int32 = optNoValue
+      for k in 0 ..< cnt:
+        if fn.phiIns.data[off + k].pred == fromBlk:
+          val = fn.phiIns.data[off + k].value
+          break
+      let srcOff = spillOff(val)
+      let dstOff = spillOff(phi.result)
+      when defined(amd64):
+        dynasm ctx.a:
+          arch x64
+          mov rax, [rbp + srcOff]
+          mov [rbp + dstOff], rax
+      elif defined(arm64):
+        dynasm ctx.a:
+          arch aarch64
+          ldr x9, [x24, srcOff]
+          str x9, [x24, dstOff]
+    return
+  for j in 0 ..< int(tb.phiCount):
+    let phi = fn.insts.data[int(tb.insts.data[j])]
+    let off = int(phi.aux)
+    let cnt = int(phi.aux2)
+    var val: int32 = optNoValue
+    for k in 0 ..< cnt:
+      if fn.phiIns.data[off + k].pred == fromBlk:
+        val = fn.phiIns.data[off + k].value
+        break
+    if val < 0:
+      ctx.failed = true
+      return
+    let srcOff = spillOff(val)
+    let tmpOff = ctx.phiTempBase + j * 8
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbp + srcOff]
+        mov [rbp + tmpOff], rax
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, srcOff]
+        str x9, [x24, tmpOff]
+  for j in 0 ..< int(tb.phiCount):
+    let phi = fn.insts.data[int(tb.insts.data[j])]
+    let dstOff = spillOff(phi.result)
+    let tmpOff = ctx.phiTempBase + j * 8
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbp + tmpOff]
+        mov [rbp + dstOff], rax
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, tmpOff]
+        str x9, [x24, dstOff]
+
+proc emitBoxValueToScratch(ctx: var EmitCtx, value: int32, scratchOff: int) =
+  let typ = ctx.fn.valType.data[int(value)]
+  let srcOff = spillOff(value)
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov rax, [rbp + srcOff]
+  if typ == uint8(otDouble):
+    let offBits = cast[int64](optDoubleOffsetU)
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        movabs rcx, offBits
+        add rax, rcx
+  elif typ == uint8(otBool):
+    let fb = cast[int64](optFalseBitsU)
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        add rax, fb
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov [rbp + scratchOff], rax
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      ldr x9, [x24, srcOff]
+    if typ == uint8(otDouble):
+      armLoadImm64X10(ctx.a, optDoubleOffsetU)
+      dynasm ctx.a:
+        arch aarch64
+        add x9, x9, x10
+    elif typ == uint8(otBool):
+      let fb = int(optFalseBitsU)
+      dynasm ctx.a:
+        arch aarch64
+        add x9, x9, fb
+    dynasm ctx.a:
+      arch aarch64
+      str x9, [x24, scratchOff]
+
+proc emitBinaryDoubleOp(ctx: var EmitCtx, inst: IrInst) =
+  let res = inst.result
+  let tr = valRegOf(ctx, res)
+  let t = if tr >= 0: tr else: 0
+  let ra = valRegOf(ctx, inst.a)
+  let rb = valRegOf(ctx, inst.b)
+  when defined(amd64):
+    let opcode =
+      case inst.op
+      of ioAddD: 0x58'u8
+      of ioSubD: 0x5C'u8
+      of ioMulD: 0x59'u8
+      else: 0x5E'u8
+    if t == 0:
+      loadDoubleToReg(ctx, inst.a, 0)
+      loadDoubleToReg(ctx, inst.b, 1)
+      x64AluXmm(ctx.a, opcode, 0, 1)
+      purifyNanInReg(ctx, 0)
+      x64StoreSpillXmm(ctx.a, 0, spillOff(res))
+    else:
+      if t == ra:
+        if rb >= 0:
+          x64AluXmm(ctx.a, opcode, t, rb)
+        else:
+          loadDoubleToReg(ctx, inst.b, 1)
+          x64AluXmm(ctx.a, opcode, t, 1)
+      elif t == rb:
+        if inst.op == ioAddD or inst.op == ioMulD:
+          if ra >= 0:
+            x64AluXmm(ctx.a, opcode, t, ra)
+          else:
+            loadDoubleToReg(ctx, inst.a, 1)
+            x64AluXmm(ctx.a, opcode, t, 1)
+        else:
+          loadDoubleToReg(ctx, inst.a, 0)
+          x64AluXmm(ctx.a, opcode, 0, t)
+          x64MovXmm(ctx.a, t, 0)
+      else:
+        loadDoubleToReg(ctx, inst.a, t)
+        if rb >= 0:
+          x64AluXmm(ctx.a, opcode, t, rb)
+        else:
+          loadDoubleToReg(ctx, inst.b, 1)
+          x64AluXmm(ctx.a, opcode, t, 1)
+      purifyNanInReg(ctx, t)
+  elif defined(arm64):
+    let base =
+      case inst.op
+      of ioAddD: 0x1E602800'u32
+      of ioSubD: 0x1E603800'u32
+      of ioMulD: 0x1E600800'u32
+      else: 0x1E601800'u32
+    if t == 0:
+      loadDoubleToReg(ctx, inst.a, 0)
+      loadDoubleToReg(ctx, inst.b, 1)
+      armFArith(ctx.a, base, 0, 0, 1)
+      purifyNanInReg(ctx, 0)
+      armFmovXFromD(ctx.a, 9, 0)
+      let off = spillOff(res)
+      dynasm ctx.a:
+        arch aarch64
+        str x9, [x24, off]
+    else:
+      if t == ra:
+        if rb >= 0:
+          armFArith(ctx.a, base, t, t, rb)
+        else:
+          loadDoubleToReg(ctx, inst.b, 1)
+          armFArith(ctx.a, base, t, t, 1)
+      elif t == rb:
+        if inst.op == ioAddD or inst.op == ioMulD:
+          if ra >= 0:
+            armFArith(ctx.a, base, t, t, ra)
+          else:
+            loadDoubleToReg(ctx, inst.a, 1)
+            armFArith(ctx.a, base, t, t, 1)
+        else:
+          loadDoubleToReg(ctx, inst.a, 0)
+          armFArith(ctx.a, base, 0, 0, t)
+          armFmovRR(ctx.a, t, 0)
+      else:
+        loadDoubleToReg(ctx, inst.a, t)
+        if rb >= 0:
+          armFArith(ctx.a, base, t, t, rb)
+        else:
+          loadDoubleToReg(ctx, inst.b, 1)
+          armFArith(ctx.a, base, t, t, 1)
+      purifyNanInReg(ctx, t)
+
+proc emitModDouble(ctx: var EmitCtx, inst: IrInst) =
+  let res = inst.result
+  let tr = valRegOf(ctx, res)
+  loadDoubleToReg(ctx, inst.a, 0)
+  loadDoubleToReg(ctx, inst.b, 1)
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      movapd xmm2, xmm0
+      divsd xmm2, xmm1
+      roundsd xmm2, xmm2, 3
+      mulsd xmm2, xmm1
+      subsd xmm0, xmm2
+    purifyNanInReg(ctx, 0)
+    if tr >= 0:
+      x64MovXmm(ctx.a, tr, 0)
+    else:
+      x64StoreSpillXmm(ctx.a, 0, spillOff(res))
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      fdiv d2, d0, d1
+      frintz d2, d2
+      fmul d2, d2, d1
+      fsub d0, d0, d2
+    purifyNanInReg(ctx, 0)
+    if tr >= 0:
+      armFmovRR(ctx.a, tr, 0)
+    else:
+      armFmovXFromD(ctx.a, 9, 0)
+      let off = spillOff(res)
+      dynasm ctx.a:
+        arch aarch64
+        str x9, [x24, off]
+
+proc emitBitwiseDoubleOp(ctx: var EmitCtx, inst: IrInst) =
+  let res = inst.result
+  let tr = valRegOf(ctx, res)
+  let isUnary = inst.op == ioBitNot
+  let failLbl = ctx.newLabel("bwF")
+  let doneLbl = ctx.newLabel("bwD")
+  loadDoubleToReg(ctx, inst.a, 0)
+  if not isUnary:
+    loadDoubleToReg(ctx, inst.b, 1)
+  when defined(amd64):
+    let minBits = cast[int64](0x8000000000000000'u64)
+    dynasm ctx.a:
+      arch x64
+      cvttsd2si r8, xmm0
+      movabs r11, minBits
+      cmp r8, r11
+      je fwd(failLbl)
+    if not isUnary:
+      dynasm ctx.a:
+        arch x64
+        cvttsd2si r9, xmm1
+        cmp r9, r11
+        je fwd(failLbl)
+    if isUnary:
+      dynasm ctx.a:
+        arch x64
+        mov eax, r8d
+        `not` eax
+        cvtsi2sd xmm0, eax
+    else:
+      case inst.op
+      of ioBitAnd:
+        dynasm ctx.a:
+          arch x64
+          mov eax, r8d
+          `and` eax, r9d
+          cvtsi2sd xmm0, eax
+      of ioBitOr:
+        dynasm ctx.a:
+          arch x64
+          mov eax, r8d
+          `or` eax, r9d
+          cvtsi2sd xmm0, eax
+      of ioBitXor:
+        dynasm ctx.a:
+          arch x64
+          mov eax, r8d
+          `xor` eax, r9d
+          cvtsi2sd xmm0, eax
+      of ioShl:
+        dynasm ctx.a:
+          arch x64
+          mov ecx, r9d
+          `and` ecx, 31
+          mov eax, r8d
+          `shl` eax, cl
+          cvtsi2sd xmm0, eax
+      of ioShr:
+        dynasm ctx.a:
+          arch x64
+          mov ecx, r9d
+          `and` ecx, 31
+          mov eax, r8d
+          `sar` eax, cl
+          cvtsi2sd xmm0, eax
+      of ioUShr:
+        dynasm ctx.a:
+          arch x64
+          mov ecx, r9d
+          `and` ecx, 31
+          mov eax, r8d
+          `shr` eax, cl
+          mov eax, eax
+          cvtsi2sd xmm0, rax
+      else:
+        discard
+    if tr >= 0:
+      x64MovXmm(ctx.a, tr, 0)
+    else:
+      x64StoreSpillXmm(ctx.a, 0, spillOff(res))
+    dynasm ctx.a:
+      arch x64
+      jmp fwd(doneLbl)
+    ctx.a.localLabel(failLbl)
+    emitDeopt(ctx, inst.pc, exitOverflow)
+    ctx.a.localLabel(doneLbl)
+  elif defined(arm64):
+    armLoadImm64X9(ctx.a, 0x43E0000000000000'u64)
+    dynasm ctx.a:
+      arch aarch64
+      fmov d2, x9
+      fcmp d0, d2
+      b.ge fwd(failLbl)
+    if not isUnary:
+      dynasm ctx.a:
+        arch aarch64
+        fcmp d1, d2
+        b.ge fwd(failLbl)
+    armLoadImm64X9(ctx.a, 0xC3E0000000000000'u64)
+    dynasm ctx.a:
+      arch aarch64
+      fmov d2, x9
+      fcmp d0, d2
+      b.le fwd(failLbl)
+    if not isUnary:
+      dynasm ctx.a:
+        arch aarch64
+        fcmp d1, d2
+        b.le fwd(failLbl)
+    dynasm ctx.a:
+      arch aarch64
+      fcvtzs x8, d0
+    if not isUnary:
+      dynasm ctx.a:
+        arch aarch64
+        fcvtzs x9, d1
+    if isUnary:
+      dynasm ctx.a:
+        arch aarch64
+        mvn w10, w8
+        sxtw x10, w10
+        scvtf d0, x10
+    else:
+      case inst.op
+      of ioBitAnd:
+        dynasm ctx.a:
+          arch aarch64
+          `and` w10, w8, w9
+          sxtw x10, w10
+          scvtf d0, x10
+      of ioBitOr:
+        dynasm ctx.a:
+          arch aarch64
+          orr w10, w8, w9
+          sxtw x10, w10
+          scvtf d0, x10
+      of ioBitXor:
+        dynasm ctx.a:
+          arch aarch64
+          eor w10, w8, w9
+          sxtw x10, w10
+          scvtf d0, x10
+      of ioShl:
+        dynasm ctx.a:
+          arch aarch64
+          `and` w9, w9, 31
+          lsl w10, w8, w9
+          sxtw x10, w10
+          scvtf d0, x10
+      of ioShr:
+        dynasm ctx.a:
+          arch aarch64
+          `and` w9, w9, 31
+          asr w10, w8, w9
+          sxtw x10, w10
+          scvtf d0, x10
+      of ioUShr:
+        dynasm ctx.a:
+          arch aarch64
+          `and` w9, w9, 31
+          lsr w10, w8, w9
+          scvtf d0, x10
+      else:
+        discard
+    if tr >= 0:
+      armFmovRR(ctx.a, tr, 0)
+    else:
+      armFmovXFromD(ctx.a, 9, 0)
+      let off = spillOff(res)
+      dynasm ctx.a:
+        arch aarch64
+        str x9, [x24, off]
+    dynasm ctx.a:
+      arch aarch64
+      b fwd(doneLbl)
+    ctx.a.localLabel(failLbl)
+    emitDeopt(ctx, inst.pc, exitOverflow)
+    ctx.a.localLabel(doneLbl)
+
+proc emitDynamicCall(ctx: var EmitCtx, inst: IrInst, finishLbl: LabelName,
+    idx: int32) =
+  let fn = ctx.fn
+  let argc = int(inst.aux2)
+  let argOff = int(inst.aux)
+  let infoBase = ctx.callInfoBase
+  let argBase = ctx.hostArgBase
+  let resOff = spillOff(inst.result)
+  let calleeOff = spillOff(inst.a)
+  let fnAddr = cast[int64](cast[pointer](jitOptCallDynamicHelper))
+  let offTarget = infoBase + offCallInfoTarget
+  let offCallee = infoBase + offCallInfoCallee
+  let offArgs = infoBase + offCallInfoArgs
+  let offArgc = infoBase + offCallInfoArgc
+  let offOut = infoBase + offCallInfoOut
+  when defined(amd64):
+    for j in 0 ..< argc:
+      let v = fn.callArgs.data[argOff + j]
+      emitBoxValueToScratch(ctx, v, argBase + j * 8)
+    dynasm ctx.a:
+      arch x64
+      mov qword [rbp + offTarget], 0
+      mov rax, [rbp + calleeOff]
+      mov [rbp + offCallee], rax
+      lea rax, [rbp + argBase]
+      mov [rbp + offArgs], rax
+      mov dword [rbp + offArgc], argc
+      mov qword [rbp + offOut], 0
+    emitPushRoots(ctx, idx)
+    when defined(windows):
+      dynasm ctx.a:
+        arch x64
+        mov rcx, r15
+        lea rdx, [rbp + infoBase]
+        movabs rax, fnAddr
+        call rax
+    else:
+      dynasm ctx.a:
+        arch x64
+        mov rdi, r15
+        lea rsi, [rbp + infoBase]
+        movabs rax, fnAddr
+        call rax
+    let statusOff = ctx.callOutOff
+    dynasm ctx.a:
+      arch x64
+      mov dword [rbp + statusOff], eax
+    emitPopRoots(ctx, idx)
+    dynasm ctx.a:
+      arch x64
+      mov eax, dword [rbp + statusOff]
+    let nonRetLbl = ctx.newLabel("dNR")
+    let otherLbl = ctx.newLabel("dOT")
+    dynasm ctx.a:
+      arch x64
+      cmp eax, runReturn
+      jne fwd(nonRetLbl)
+      mov rax, [rbp + offOut]
+      mov [rbp + resOff], rax
+      jmp fwd(finishLbl)
+    ctx.a.localLabel(nonRetLbl)
+    dynasm ctx.a:
+      arch x64
+      cmp eax, runUnhandledOp
+      jne fwd(otherLbl)
+    emitDeopt(ctx, inst.pc)
+    ctx.a.localLabel(otherLbl)
+    dynasm ctx.a:
+      arch x64
+      mov rdx, [rbp + offOut]
+      mov rcx, [r15 + offEntryOut]
+      mov [rcx], rdx
+      jmp fwd("optEpi")
+  elif defined(arm64):
+    for j in 0 ..< argc:
+      let v = fn.callArgs.data[argOff + j]
+      emitBoxValueToScratch(ctx, v, argBase + j * 8)
+    dynasm ctx.a:
+      arch aarch64
+      mov x9, 0
+      str x9, [x24, offTarget]
+      ldr x9, [x24, calleeOff]
+      str x9, [x24, offCallee]
+      add x9, x24, argBase
+      str x9, [x24, offArgs]
+      mov w9, argc
+      str w9, [x24, offArgc]
+      mov x9, 0
+      str x9, [x24, offOut]
+      mov x0, x23
+      add x1, x24, infoBase
+    emitPushRoots(ctx, idx)
+    armLoadImm64X16(ctx.a, cast[uint64](fnAddr))
+    dynasm ctx.a:
+      arch aarch64
+      blr x16
+    let statusOff = ctx.callOutOff
+    dynasm ctx.a:
+      arch aarch64
+      str w0, [x24, statusOff]
+    emitPopRoots(ctx, idx)
+    dynasm ctx.a:
+      arch aarch64
+      ldr w0, [x24, statusOff]
+    let nonRetLbl = ctx.newLabel("dNR")
+    let otherLbl = ctx.newLabel("dOT")
+    dynasm ctx.a:
+      arch aarch64
+      cmp w0, runReturn
+      b.ne fwd(nonRetLbl)
+      ldr x9, [x24, offOut]
+      str x9, [x24, resOff]
+      b fwd(finishLbl)
+    ctx.a.localLabel(nonRetLbl)
+    dynasm ctx.a:
+      arch aarch64
+      cmp w0, runUnhandledOp
+      b.ne fwd(otherLbl)
+    emitDeopt(ctx, inst.pc)
+    ctx.a.localLabel(otherLbl)
+    dynasm ctx.a:
+      arch aarch64
+      ldr x9, [x24, offOut]
+      ldr x10, [x23, offEntryOut]
+      str x9, [x10]
+      b fwd("optEpi")
+
+proc emitSlowInfoOutPc(ctx: var EmitCtx, pc: int32, outOff: int) =
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov dword [rbp + ctx.callInfoBase + offSlowInfoPc], pc
+      lea rax, [rbp + outOff]
+      mov [rbp + ctx.callInfoBase + offSlowInfoOut], rax
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      mov w9, pc
+      str w9, [x24, ctx.callInfoBase + offSlowInfoPc]
+      add x9, x24, outOff
+      str x9, [x24, ctx.callInfoBase + offSlowInfoOut]
+
+proc emitSlowInfoSpillRoots(ctx: var EmitCtx, idx: int32) =
+  let rp = rootPtrFor(ctx, idx)
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov [rbp + ctx.callInfoBase + offSlowInfoSpills], rbp
+    if rp != 0:
+      dynasm ctx.a:
+        arch x64
+        movabs rax, rp
+        mov [rbp + ctx.callInfoBase + offSlowInfoRoots], rax
+    else:
+      dynasm ctx.a:
+        arch x64
+        mov qword [rbp + ctx.callInfoBase + offSlowInfoRoots], 0
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      str x24, [x24, ctx.callInfoBase + offSlowInfoSpills]
+    if rp != 0:
+      armLoadImm64X9(ctx.a, cast[uint64](rp))
+      dynasm ctx.a:
+        arch aarch64
+        str x9, [x24, ctx.callInfoBase + offSlowInfoRoots]
+    else:
+      dynasm ctx.a:
+        arch aarch64
+        mov x9, 0
+        str x9, [x24, ctx.callInfoBase + offSlowInfoRoots]
+
+proc emitCallExecInfo(ctx: var EmitCtx, fnAddr: int64) =
+  when defined(amd64):
+    when defined(windows):
+      dynasm ctx.a:
+        arch x64
+        mov rcx, r13
+        lea rdx, [rbp + ctx.callInfoBase]
+        movabs rax, fnAddr
+        call rax
+    else:
+      dynasm ctx.a:
+        arch x64
+        mov rdi, r13
+        lea rsi, [rbp + ctx.callInfoBase]
+        movabs rax, fnAddr
+        call rax
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      mov x0, x21
+      add x1, x24, ctx.callInfoBase
+    armLoadImm64X16(ctx.a, cast[uint64](fnAddr))
+    dynasm ctx.a:
+      arch aarch64
+      blr x16
+
+proc emitCallArgsInfo(ctx: var EmitCtx, fnAddr: int64) =
+  when defined(amd64):
+    when defined(windows):
+      dynasm ctx.a:
+        arch x64
+        mov rcx, r15
+        lea rdx, [rbp + ctx.callInfoBase]
+        movabs rax, fnAddr
+        call rax
+    else:
+      dynasm ctx.a:
+        arch x64
+        mov rdi, r15
+        lea rsi, [rbp + ctx.callInfoBase]
+        movabs rax, fnAddr
+        call rax
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      mov x0, x23
+      add x1, x24, ctx.callInfoBase
+    armLoadImm64X16(ctx.a, cast[uint64](fnAddr))
+    dynasm ctx.a:
+      arch aarch64
+      blr x16
+
+proc emitCallArgsInfoRooted(ctx: var EmitCtx, idx: int32, fnAddr: int64) =
+  ## Call an args/info helper while pushing the safepoint's live tagged
+  ## roots, preserving the helper status across the pop call.
+  let statusOff = ctx.callOutOff
+  emitPushRoots(ctx, idx)
+  emitCallArgsInfo(ctx, fnAddr)
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov dword [rbp + statusOff], eax
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      str w0, [x24, statusOff]
+  emitPopRoots(ctx, idx)
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov eax, dword [rbp + statusOff]
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      ldr w0, [x24, statusOff]
+
+proc emitGetLengthOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
+  let baseOff = spillOff(inst.a)
+  let resOff = spillOff(inst.result)
+  let outScratch = ctx.hostOutBase
+  let strLbl = ctx.newLabel("glS")
+  let arrLbl = ctx.newLabel("glA")
+  let slowLbl = ctx.newLabel("glF")
+  let deoptLbl = ctx.newLabel("glDp")
+  let doneLbl = ctx.newLabel("glD")
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov rax, [rbp + baseOff]
+      movabs r11, optNotCellMaskU
+      test rax, r11
+      jnz fwd(slowLbl)
+      test rax, rax
+      jz fwd(slowLbl)
+      movzx ecx, byte [rax + offCellKind]
+      cmp ecx, stringKindU
+      je fwd(strLbl)
+      cmp ecx, 2
+      je fwd(arrLbl)
+      jmp fwd(slowLbl)
+    ctx.a.localLabel(strLbl)
+    dynasm ctx.a:
+      arch x64
+      mov ecx, [rax + offStringLength]
+      movabs rdx, optNumberTagU
+      add rcx, rdx
+      mov [rbp + resOff], rcx
+      jmp fwd(doneLbl)
+    ctx.a.localLabel(arrLbl)
+    dynasm ctx.a:
+      arch x64
+      mov ecx, [rax + offArrayLength]
+      movabs rdx, optNumberTagU
+      add rcx, rdx
+      mov [rbp + resOff], rcx
+      jmp fwd(doneLbl)
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      ldr x9, [x24, baseOff]
+    armLoadImm64X10(ctx.a, optNotCellMaskU)
+    dynasm ctx.a:
+      arch aarch64
+      tst x9, x10
+      b.ne fwd(slowLbl)
+      cbz x9, fwd(slowLbl)
+      ldrb w10, [x9, offCellKind]
+      cmp w10, stringKindU
+      b.eq fwd(strLbl)
+      cmp w10, 2
+      b.eq fwd(arrLbl)
+      b fwd(slowLbl)
+    ctx.a.localLabel(strLbl)
+    dynasm ctx.a:
+      arch aarch64
+      ldr w10, [x9, offStringLength]
+    armLoadImm64X11(ctx.a, optNumberTagU)
+    dynasm ctx.a:
+      arch aarch64
+      add x10, x10, x11
+      str x10, [x24, resOff]
+      b fwd(doneLbl)
+    ctx.a.localLabel(arrLbl)
+    dynasm ctx.a:
+      arch aarch64
+      ldr w10, [x9, offArrayLength]
+    armLoadImm64X11(ctx.a, optNumberTagU)
+    dynasm ctx.a:
+      arch aarch64
+      add x10, x10, x11
+      str x10, [x24, resOff]
+      b fwd(doneLbl)
+  ctx.a.localLabel(slowLbl)
+  if (inst.flags and irFlagInlined) != 0:
+    emitDeopt(ctx, inst.pc)
+  else:
+    let bcIns = ctx.fn.cb.unlinked.instrs[int(inst.pc)]
+    let bcAOff = int(bcIns.a) * 8
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbp + baseOff]
+        mov [rbx + bcAOff], rax
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, baseOff]
+        str x9, [x19, bcAOff]
+    emitSlowInfoOutPc(ctx, inst.pc, outScratch)
+    emitCallArgsInfoRooted(ctx, idx, cast[int64](cast[pointer](jitOptExtensionFallback)))
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        test eax, eax
+        jz fwd(deoptLbl)
+        mov rax, [rbp + outScratch]
+        mov [rbp + resOff], rax
+        jmp fwd(doneLbl)
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        cbz w0, fwd(deoptLbl)
+        ldr x9, [x24, outScratch]
+        str x9, [x24, resOff]
+        b fwd(doneLbl)
+    ctx.a.localLabel(deoptLbl)
+    emitDeopt(ctx, inst.pc)
+  ctx.a.localLabel(doneLbl)
+
+proc emitStringConcatOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
+  let aOff = spillOff(inst.a)
+  let bOff = spillOff(inst.b)
+  let resOff = spillOff(inst.result)
+  let outScratch = ctx.hostOutBase
+  let slowLbl = ctx.newLabel("ccSlow")
+  let extLbl = ctx.newLabel("ccExt")
+  let copyALbl = ctx.newLabel("ccA")
+  let copyBLbl = ctx.newLabel("ccB")
+  let extDeoptLbl = ctx.newLabel("ccEDp")
+  let slowDeoptLbl = ctx.newLabel("ccSDp")
+  let doneLbl = ctx.newLabel("ccD")
+  let offFreeRope = offRuntimeFreeLists + ropeCellClass * 8
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov rax, [rbp + aOff]
+      mov rdx, [rbp + bOff]
+      movabs r11, optNotCellMaskU
+      test rax, r11
+      jnz fwd(extLbl)
+      test rax, rax
+      jz fwd(extLbl)
+      movzx ecx, byte [rax + offCellKind]
+      cmp ecx, stringKindU
+      jne fwd(extLbl)
+      test rdx, r11
+      jnz fwd(extLbl)
+      test rdx, rdx
+      jz fwd(extLbl)
+      movzx ecx, byte [rdx + offCellKind]
+      cmp ecx, stringKindU
+      jne fwd(extLbl)
+      mov ecx, [rax + offStringLength]
+      test ecx, ecx
+      jz fwd(copyBLbl)
+      mov esi, [rdx + offStringLength]
+      test esi, esi
+      jz fwd(copyALbl)
+      mov r8d, ecx
+      add r8d, esi
+      jc fwd(slowLbl)
+      mov r9, [r13 + offExecRt]
+      mov r10, [r9 + offRuntimeHeapBytes]
+      add r10, ropeCellSize
+      cmp r10, [r9 + offRuntimeNextGcBytes]
+      ja fwd(slowLbl)
+      mov r11, [r9 + offFreeRope]
+      test r11, r11
+      jz fwd(slowLbl)
+      mov rcx, [r11]
+      mov [r9 + offFreeRope], rcx
+      mov rcx, [r9 + offRuntimeAllocated]
+      mov [r11], rcx
+      mov [r9 + offRuntimeAllocated], r11
+      mov [r9 + offRuntimeHeapBytes], r10
+      mov dword [r11 + offCellSize], ropeCellSize
+      mov byte [r11 + offCellKind], stringKindU
+      mov byte [r11 + offCellMarked], 0
+      mov word [r11 + offCellReserved], 0
+      mov dword [r11 + offCellShapeId], 0
+      mov [r11 + offStringLength], r8d
+      mov dword [r11 + offStringHash], 0
+      movzx ecx, byte [rax + offStringFlags]
+      movzx esi, byte [rdx + offStringFlags]
+      `and` ecx, esi
+      `and` ecx, 1
+      `or` ecx, stringRopeFlagU
+      mov [r11 + offStringFlags], cl
+      movzx ecx, byte [rax + offStringEncoding]
+      movzx esi, byte [rdx + offStringEncoding]
+      cmp ecx, stringUtf16U
+      cmove esi, ecx
+      mov [r11 + offStringEncoding], sil
+      mov word [r11 + offStringReserved], 0
+      mov [r11 + offStringPayload], rax
+      mov [r11 + offStringPayload + 8], rdx
+      mov [rbp + resOff], r11
+      jmp fwd(doneLbl)
+    ctx.a.localLabel(copyALbl)
+    dynasm ctx.a:
+      arch x64
+      mov [rbp + resOff], rax
+      jmp fwd(doneLbl)
+    ctx.a.localLabel(copyBLbl)
+    dynasm ctx.a:
+      arch x64
+      mov [rbp + resOff], rdx
+      jmp fwd(doneLbl)
+  elif defined(arm64):
+    # ARM64 fast path mirrors x64.
+    dynasm ctx.a:
+      arch aarch64
+      ldr x9, [x24, aOff]
+      ldr x10, [x24, bOff]
+    armLoadImm64X11(ctx.a, optNotCellMaskU)
+    dynasm ctx.a:
+      arch aarch64
+      tst x9, x11
+      b.ne fwd(extLbl)
+      cbz x9, fwd(extLbl)
+      ldrb w12, [x9, offCellKind]
+      cmp w12, stringKindU
+      b.ne fwd(extLbl)
+      tst x10, x11
+      b.ne fwd(extLbl)
+      cbz x10, fwd(extLbl)
+      ldrb w12, [x10, offCellKind]
+      cmp w12, stringKindU
+      b.ne fwd(extLbl)
+      ldr w13, [x9, offStringLength]
+      cbz w13, fwd(copyBLbl)
+      ldr w14, [x10, offStringLength]
+      cbz w14, fwd(copyALbl)
+      add w15, w13, w14
+      cmp w15, w13
+      b.lt fwd(slowLbl)
+      ldr x12, [x21, offExecRt]
+      ldr x13, [x12, offRuntimeHeapBytes]
+      add x13, x13, ropeCellSize
+      ldr x14, [x12, offRuntimeNextGcBytes]
+      cmp x13, x14
+      b.gt fwd(slowLbl)
+      ldr x11, [x12, offFreeRope]
+      cbz x11, fwd(slowLbl)
+      ldr x14, [x11]
+      str x14, [x12, offFreeRope]
+      ldr x14, [x12, offRuntimeAllocated]
+      str x14, [x11]
+      str x11, [x12, offRuntimeAllocated]
+      str x13, [x12, offRuntimeHeapBytes]
+      mov w14, ropeCellSize
+      str w14, [x11, offCellSize]
+      mov w14, stringKindU
+      strb w14, [x11, offCellKind]
+      mov w14, 0
+      strb w14, [x11, offCellMarked]
+      str w14, [x11, offCellReserved]
+      str w14, [x11, offCellShapeId]
+      str w15, [x11, offStringLength]
+      str w14, [x11, offStringHash]
+      ldrb w13, [x9, offStringFlags]
+      ldrb w14, [x10, offStringFlags]
+      `and` w13, w13, w14
+      `and` w13, w13, 1
+      orr w13, w13, stringRopeFlagU
+      strb w13, [x11, offStringFlags]
+      ldrb w13, [x9, offStringEncoding]
+      ldrb w14, [x10, offStringEncoding]
+      cmp w13, stringUtf16U
+      csel w14, w13, w14, eq
+      strb w14, [x11, offStringEncoding]
+      mov w14, 0
+      str w14, [x11, offStringReserved]
+      str x9, [x11, offStringPayload]
+      str x10, [x11, offStringPayload + 8]
+      str x11, [x24, resOff]
+      b fwd(doneLbl)
+    ctx.a.localLabel(copyALbl)
+    dynasm ctx.a:
+      arch aarch64
+      str x9, [x24, resOff]
+      b fwd(doneLbl)
+    ctx.a.localLabel(copyBLbl)
+    dynasm ctx.a:
+      arch aarch64
+      str x10, [x24, resOff]
+      b fwd(doneLbl)
+  ctx.a.localLabel(extLbl)
+  if (inst.flags and irFlagInlined) != 0:
+    emitDeopt(ctx, inst.pc)
+  else:
+    let bcIns = ctx.fn.cb.unlinked.instrs[int(inst.pc)]
+    let bcAOff = int(bcIns.a) * 8
+    let bcBOff = int(bcIns.b) * 8
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbp + aOff]
+        mov [rbx + bcAOff], rax
+        mov rax, [rbp + bOff]
+        mov [rbx + bcBOff], rax
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, aOff]
+        str x9, [x19, bcAOff]
+        ldr x9, [x24, bOff]
+        str x9, [x19, bcBOff]
+    emitSlowInfoOutPc(ctx, inst.pc, outScratch)
+    emitCallArgsInfoRooted(ctx, idx, cast[int64](cast[pointer](jitOptExtensionFallback)))
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        test eax, eax
+        jz fwd(extDeoptLbl)
+        mov rax, [rbp + outScratch]
+        mov [rbp + resOff], rax
+        jmp fwd(doneLbl)
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        cbz w0, fwd(extDeoptLbl)
+        ldr x9, [x24, outScratch]
+        str x9, [x24, resOff]
+        b fwd(doneLbl)
+    ctx.a.localLabel(extDeoptLbl)
+    emitDeopt(ctx, inst.pc)
+  ctx.a.localLabel(slowLbl)
+  if (inst.flags and irFlagInlined) != 0:
+    emitDeopt(ctx, inst.pc)
+  else:
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rax, inst.a
+        mov [rbp + ctx.callInfoBase + offSlowInfoA], rax
+        mov rax, inst.b
+        mov [rbp + ctx.callInfoBase + offSlowInfoB], rax
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        mov x9, inst.a
+        str x9, [x24, ctx.callInfoBase + offSlowInfoA]
+        mov x9, inst.b
+        str x9, [x24, ctx.callInfoBase + offSlowInfoB]
+    emitSlowInfoSpillRoots(ctx, idx)
+    emitSlowInfoOutPc(ctx, inst.pc, outScratch)
+    let statusOff = ctx.callOutOff
+    emitPushRoots(ctx, idx)
+    emitCallExecInfo(ctx, cast[int64](cast[pointer](jitOptStringConcatSlow)))
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov dword [rbp + statusOff], eax
+      emitPopRoots(ctx, idx)
+      dynasm ctx.a:
+        arch x64
+        mov eax, dword [rbp + statusOff]
+        test eax, eax
+        jz fwd(slowDeoptLbl)
+        mov rax, [rbp + outScratch]
+        mov [rbp + resOff], rax
+        jmp fwd(doneLbl)
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        str w0, [x24, statusOff]
+      emitPopRoots(ctx, idx)
+      dynasm ctx.a:
+        arch aarch64
+        ldr w0, [x24, statusOff]
+        cbz w0, fwd(slowDeoptLbl)
+        ldr x9, [x24, outScratch]
+        str x9, [x24, resOff]
+        b fwd(doneLbl)
+    ctx.a.localLabel(slowDeoptLbl)
+    emitDeopt(ctx, inst.pc)
+  ctx.a.localLabel(doneLbl)
+
+proc emitStringCharOp(ctx: var EmitCtx, idx: int32, inst: IrInst,
+    wantCode: bool) =
+  let baseOff = spillOff(inst.a)
+  let idxOff = spillOff(inst.b)
+  let resOff = spillOff(inst.result)
+  let outScratch = ctx.hostOutBase
+  let flatLbl = ctx.newLabel("scF")
+  let intIdxLbl = ctx.newLabel("scI")
+  let idxOkLbl = ctx.newLabel("scX")
+  let utf16Lbl = ctx.newLabel("scU")
+  let unitDoneLbl = ctx.newLabel("scN")
+  let slowLbl = ctx.newLabel("scS")
+  let deoptLbl = ctx.newLabel("scDp")
+  let doneLbl = ctx.newLabel("scD")
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov rax, [rbp + baseOff]
+      mov rdx, [rbp + idxOff]
+    dynasm ctx.a:
+      arch x64
+      movabs r11, optNotCellMaskU
+      test rax, r11
+      jnz fwd(slowLbl)
+      test rax, rax
+      jz fwd(slowLbl)
+    dynasm ctx.a:
+      arch x64
+      movzx ecx, byte [rax + offCellKind]
+      cmp ecx, stringKindU
+      jne fwd(slowLbl)
+    dynasm ctx.a:
+      arch x64
+      movzx ecx, byte [rax + offStringFlags]
+      mov esi, ecx
+      `and` esi, stringRopeFlagU
+      jz fwd(flatLbl)
+      mov esi, ecx
+      `and` esi, stringFlatFlagU
+      jz fwd(slowLbl)
+      mov rax, [rax + offStringPayload]
+    ctx.a.localLabel(flatLbl)
+    dynasm ctx.a:
+      arch x64
+      mov rcx, rdx
+      `shr` rcx, 49
+      cmp ecx, 0x7fff
+      je fwd(intIdxLbl)
+      test ecx, ecx
+      jz fwd(slowLbl)
+      movabs r9, optDoubleOffsetU
+      sub rdx, r9
+      movq xmm0, rdx
+      cvttsd2si r8, xmm0
+      test r8, r8
+      js fwd(slowLbl)
+      cvtsi2sd xmm1, r8
+      ucomisd xmm0, xmm1
+      jp fwd(slowLbl)
+      jne fwd(slowLbl)
+      jmp fwd(idxOkLbl)
+    ctx.a.localLabel(intIdxLbl)
+    dynasm ctx.a:
+      arch x64
+      mov r8d, edx
+      test r8d, r8d
+      js fwd(slowLbl)
+    ctx.a.localLabel(idxOkLbl)
+    dynasm ctx.a:
+      arch x64
+      mov ecx, [rax + offStringLength]
+      cmp r8, rcx
+      jae fwd(slowLbl)
+      cmp byte [rax + offStringEncoding], stringUtf16U
+      je fwd(utf16Lbl)
+      lea r10, [rax + offStringPayload]
+      movzx r9d, byte [r10 + r8*1]
+      jmp fwd(unitDoneLbl)
+    ctx.a.localLabel(utf16Lbl)
+    dynasm ctx.a:
+      arch x64
+      lea r10, [rax + offStringPayload]
+      `shl` r8, 1
+      movzx r9d, word [r10 + r8*1]
+    ctx.a.localLabel(unitDoneLbl)
+    if wantCode:
+      dynasm ctx.a:
+        arch x64
+        cvtsi2sd xmm0, r9d
+        movq rax, xmm0
+        movabs rcx, optDoubleOffsetU
+        add rax, rcx
+        mov [rbp + resOff], rax
+        jmp fwd(doneLbl)
+    else:
+      dynasm ctx.a:
+        arch x64
+        cmp r9d, 255
+        ja fwd(slowLbl)
+        mov r10, [r13 + offExecRt]
+        add r10, offRuntimeCharStrings
+        `shl` r9, 3
+        mov r11, [r10 + r9*1]
+        test r11, r11
+        jz fwd(slowLbl)
+        mov [rbp + resOff], r11
+        jmp fwd(doneLbl)
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      ldr x9, [x24, baseOff]
+      ldr x10, [x24, idxOff]
+    armLoadImm64X11(ctx.a, optNotCellMaskU)
+    dynasm ctx.a:
+      arch aarch64
+      tst x9, x11
+      b.ne fwd(slowLbl)
+      cbz x9, fwd(slowLbl)
+      ldrb w12, [x9, offCellKind]
+      cmp w12, stringKindU
+      b.ne fwd(slowLbl)
+      ldrb w12, [x9, offStringFlags]
+      mov w13, stringRopeFlagU
+      tst w12, w13
+      b.eq fwd(flatLbl)
+      mov w13, stringFlatFlagU
+      tst w12, w13
+      b.eq fwd(slowLbl)
+      ldr x9, [x9, offStringPayload]
+    ctx.a.localLabel(flatLbl)
+    dynasm ctx.a:
+      arch aarch64
+      lsr x11, x10, 49
+      movz x12, 0x7fff
+      cmp x11, x12
+      b.eq fwd(intIdxLbl)
+      cbz w11, fwd(slowLbl)
+    armLoadImm64X11(ctx.a, optDoubleOffsetU)
+    dynasm ctx.a:
+      arch aarch64
+      sub x10, x10, x11
+      fmov d0, x10
+      fcvtzs x13, d0
+      cmp x13, 0
+      b.lt fwd(slowLbl)
+      scvtf d1, x13
+      fcmp d0, d1
+      b.vs fwd(slowLbl)
+      b.ne fwd(slowLbl)
+      b fwd(idxOkLbl)
+    ctx.a.localLabel(intIdxLbl)
+    dynasm ctx.a:
+      arch aarch64
+      ldr w13, [x24, idxOff]
+      cmp w13, 0
+      b.lt fwd(slowLbl)
+    ctx.a.localLabel(idxOkLbl)
+    dynasm ctx.a:
+      arch aarch64
+      ldr w12, [x9, offStringLength]
+      cmp x13, x12
+      b.ge fwd(slowLbl)
+      ldrb w12, [x9, offStringEncoding]
+      cmp w12, stringUtf16U
+      b.eq fwd(utf16Lbl)
+      add x11, x9, offStringPayload
+      add x11, x11, x13
+      ldrb w12, [x11]
+      b fwd(unitDoneLbl)
+    ctx.a.localLabel(utf16Lbl)
+    dynasm ctx.a:
+      arch aarch64
+      add x11, x9, offStringPayload
+      lsl x14, x13, 1
+      add x11, x11, x14
+      ldrb w12, [x11]
+      ldrb w14, [x11, 1]
+      lsl w14, w14, 8
+      orr w12, w12, w14
+    ctx.a.localLabel(unitDoneLbl)
+    if wantCode:
+      dynasm ctx.a:
+        arch aarch64
+        scvtf d0, w12
+        fmov x9, d0
+      armLoadImm64X10(ctx.a, optDoubleOffsetU)
+      dynasm ctx.a:
+        arch aarch64
+        add x9, x9, x10
+        str x9, [x24, resOff]
+        b fwd(doneLbl)
+    else:
+      dynasm ctx.a:
+        arch aarch64
+        cmp w12, 255
+        b.gt fwd(slowLbl)
+        ldr x10, [x21, offExecRt]
+        add x10, x10, offRuntimeCharStrings
+        lsl x14, x12, 3
+        add x10, x10, x14
+        ldr x11, [x10]
+        cbz x11, fwd(slowLbl)
+        str x11, [x24, resOff]
+        b fwd(doneLbl)
+  ctx.a.localLabel(slowLbl)
+  if (inst.flags and irFlagInlined) != 0:
+    emitDeopt(ctx, inst.pc, exitBadIndexing)
+  else:
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbp + baseOff]
+        mov [rbp + ctx.callInfoBase + offSlowInfoA], rax
+        mov rax, [rbp + idxOff]
+        mov [rbp + ctx.callInfoBase + offSlowInfoB], rax
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, baseOff]
+        str x9, [x24, ctx.callInfoBase + offSlowInfoA]
+        ldr x9, [x24, idxOff]
+        str x9, [x24, ctx.callInfoBase + offSlowInfoB]
+    emitSlowInfoSpillRoots(ctx, idx)
+    emitSlowInfoOutPc(ctx, inst.pc, outScratch)
+    let helper = if wantCode:
+      cast[int64](cast[pointer](jitOptStringCharCodeAtSlow))
+    else:
+      cast[int64](cast[pointer](jitOptStringIndexSlow))
+    let statusOff = ctx.callOutOff
+    emitPushRoots(ctx, idx)
+    emitCallExecInfo(ctx, helper)
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov dword [rbp + statusOff], eax
+      emitPopRoots(ctx, idx)
+      dynasm ctx.a:
+        arch x64
+        mov eax, dword [rbp + statusOff]
+        test eax, eax
+        jz fwd(deoptLbl)
+        mov rax, [rbp + outScratch]
+        mov [rbp + resOff], rax
+        jmp fwd(doneLbl)
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        str w0, [x24, statusOff]
+      emitPopRoots(ctx, idx)
+      dynasm ctx.a:
+        arch aarch64
+        ldr w0, [x24, statusOff]
+        cbz w0, fwd(deoptLbl)
+        ldr x9, [x24, outScratch]
+        str x9, [x24, resOff]
+        b fwd(doneLbl)
+    ctx.a.localLabel(deoptLbl)
+    emitDeopt(ctx, inst.pc, exitBadIndexing)
+  ctx.a.localLabel(doneLbl)
+
+proc emitBuilderNewOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
+  let initOff = spillOff(inst.a)
+  let resOff = spillOff(inst.result)
+  let outScratch = ctx.hostOutBase
+  let statusOff = ctx.callOutOff
+  let deoptLbl = ctx.newLabel("bnDp")
+  let doneLbl = ctx.newLabel("bnD")
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov rax, [rbp + initOff]
+      mov [rbp + ctx.callInfoBase + offSlowInfoA], rax
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      ldr x9, [x24, initOff]
+      str x9, [x24, ctx.callInfoBase + offSlowInfoA]
+  emitSlowInfoSpillRoots(ctx, idx)
+  emitSlowInfoOutPc(ctx, inst.pc, outScratch)
+  emitPushRoots(ctx, idx)
+  emitCallExecInfo(ctx, cast[int64](cast[pointer](jitOptBuilderNew)))
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov dword [rbp + statusOff], eax
+    emitPopRoots(ctx, idx)
+    dynasm ctx.a:
+      arch x64
+      mov eax, dword [rbp + statusOff]
+      test eax, eax
+      jz fwd(deoptLbl)
+      mov rax, [rbp + outScratch]
+      mov [rbp + resOff], rax
+      jmp fwd(doneLbl)
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      str w0, [x24, statusOff]
+    emitPopRoots(ctx, idx)
+    dynasm ctx.a:
+      arch aarch64
+      ldr w0, [x24, statusOff]
+      cbz w0, fwd(deoptLbl)
+      ldr x9, [x24, outScratch]
+      str x9, [x24, resOff]
+      b fwd(doneLbl)
+  ctx.a.localLabel(deoptLbl)
+  emitDeopt(ctx, inst.pc)
+  ctx.a.localLabel(doneLbl)
+
+proc emitBuilderAppendOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
+  let bOff = spillOff(inst.a)
+  let pOff = spillOff(inst.b)
+  let outScratch = ctx.hostOutBase
+  let statusOff = ctx.callOutOff
+  let slowLbl = ctx.newLabel("baSlow")
+  let copyDoneLbl = ctx.newLabel("baCD")
+  let copyLoopLbl = ctx.newLabel("baCL")
+  let deoptLbl = ctx.newLabel("baDp")
+  let doneLbl = ctx.newLabel("baD")
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov rax, [rbp + bOff]
+      mov rdx, [rbp + pOff]
+      movabs r11, optNotCellMaskU
+      test rdx, r11
+      jnz fwd(slowLbl)
+      test rdx, rdx
+      jz fwd(slowLbl)
+      movzx ecx, byte [rdx + offCellKind]
+      cmp ecx, stringKindU
+      jne fwd(slowLbl)
+      movzx ecx, byte [rdx + offStringFlags]
+      mov esi, ecx
+      `and` esi, stringRopeFlagU
+      jnz fwd(slowLbl)
+      cmp byte [rax + offBuilderEncoding], stringLatin1U
+      jne fwd(slowLbl)
+      cmp byte [rdx + offStringEncoding], stringLatin1U
+      jne fwd(slowLbl)
+      mov r8d, [rax + offBuilderLength]
+      mov r9d, [rdx + offStringLength]
+      mov r10d, [rax + offBuilderCapacity]
+      mov ecx, r8d
+      add ecx, r9d
+      jc fwd(slowLbl)
+      cmp ecx, r10d
+      ja fwd(slowLbl)
+      test r9d, r9d
+      jz fwd(copyDoneLbl)
+      mov rdi, [rax + offBuilderData]
+      add rdi, r8
+      lea rsi, [rdx + offStringPayload]
+      mov ecx, r9d
+    ctx.a.localLabel(copyLoopLbl)
+    dynasm ctx.a:
+      arch x64
+      mov dl, byte [rsi]
+      mov [rdi], dl
+      inc rsi
+      inc rdi
+      dec rcx
+      jnz bwd(copyLoopLbl)
+    ctx.a.localLabel(copyDoneLbl)
+    dynasm ctx.a:
+      arch x64
+      add r8d, r9d
+      mov [rax + offBuilderLength], r8d
+      jmp fwd(doneLbl)
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      ldr x9, [x24, bOff]
+      ldr x10, [x24, pOff]
+    armLoadImm64X11(ctx.a, optNotCellMaskU)
+    dynasm ctx.a:
+      arch aarch64
+      tst x10, x11
+      b.ne fwd(slowLbl)
+      cbz x10, fwd(slowLbl)
+      ldrb w12, [x10, offCellKind]
+      cmp w12, stringKindU
+      b.ne fwd(slowLbl)
+      ldrb w12, [x10, offStringFlags]
+      mov w13, stringRopeFlagU
+      tst w12, w13
+      b.ne fwd(slowLbl)
+      ldrb w12, [x9, offBuilderEncoding]
+      cmp w12, stringLatin1U
+      b.ne fwd(slowLbl)
+      ldrb w12, [x10, offStringEncoding]
+      cmp w12, stringLatin1U
+      b.ne fwd(slowLbl)
+      ldr w11, [x9, offBuilderLength]
+      ldr w12, [x10, offStringLength]
+      ldr w13, [x9, offBuilderCapacity]
+      add x14, x11, x12
+      cmp x14, x13
+      b.gt fwd(slowLbl)
+      cbz x12, fwd(copyDoneLbl)
+      ldr x15, [x9, offBuilderData]
+      add x15, x15, x11
+      add x16, x10, offStringPayload
+    ctx.a.localLabel(copyLoopLbl)
+    dynasm ctx.a:
+      arch aarch64
+      ldrb w13, [x16]
+      strb w13, [x15]
+      add x15, x15, 1
+      add x16, x16, 1
+      subs x12, x12, 1
+      b.ne bwd(copyLoopLbl)
+    ctx.a.localLabel(copyDoneLbl)
+    dynasm ctx.a:
+      arch aarch64
+      str w14, [x9, offBuilderLength]
+      b fwd(doneLbl)
+  ctx.a.localLabel(slowLbl)
+  if (inst.flags and irFlagInlined) != 0:
+    emitDeopt(ctx, inst.pc)
+  else:
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbp + bOff]
+        mov [rbp + ctx.callInfoBase + offSlowInfoA], rax
+        mov rax, [rbp + pOff]
+        mov [rbp + ctx.callInfoBase + offSlowInfoB], rax
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, bOff]
+        str x9, [x24, ctx.callInfoBase + offSlowInfoA]
+        ldr x9, [x24, pOff]
+        str x9, [x24, ctx.callInfoBase + offSlowInfoB]
+    emitSlowInfoSpillRoots(ctx, idx)
+    emitSlowInfoOutPc(ctx, inst.pc, outScratch)
+    emitPushRoots(ctx, idx)
+    emitCallExecInfo(ctx, cast[int64](cast[pointer](jitOptBuilderAppend)))
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov dword [rbp + statusOff], eax
+      emitPopRoots(ctx, idx)
+      dynasm ctx.a:
+        arch x64
+        mov eax, dword [rbp + statusOff]
+        test eax, eax
+        jz fwd(deoptLbl)
+        jmp fwd(doneLbl)
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        str w0, [x24, statusOff]
+      emitPopRoots(ctx, idx)
+      dynasm ctx.a:
+        arch aarch64
+        ldr w0, [x24, statusOff]
+        cbz w0, fwd(deoptLbl)
+        b fwd(doneLbl)
+    ctx.a.localLabel(deoptLbl)
+    emitDeopt(ctx, inst.pc)
+  ctx.a.localLabel(doneLbl)
+
+proc emitBuilderLengthOp(ctx: var EmitCtx, inst: IrInst) =
+  let baseOff = spillOff(inst.a)
+  let resOff = spillOff(inst.result)
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov rax, [rbp + baseOff]
+      mov ecx, [rax + offBuilderLength]
+      movabs rdx, optNumberTagU
+      add rcx, rdx
+      mov [rbp + resOff], rcx
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      ldr x9, [x24, baseOff]
+      ldr w10, [x9, offBuilderLength]
+    armLoadImm64X11(ctx.a, optNumberTagU)
+    dynasm ctx.a:
+      arch aarch64
+      add x10, x10, x11
+      str x10, [x24, resOff]
+
+proc emitBuilderFreezeOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
+  let bOff = spillOff(inst.a)
+  let resOff = spillOff(inst.result)
+  let outScratch = ctx.hostOutBase
+  let statusOff = ctx.callOutOff
+  let deoptLbl = ctx.newLabel("bfDp")
+  let doneLbl = ctx.newLabel("bfD")
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov rax, [rbp + bOff]
+      mov [rbp + ctx.callInfoBase + offSlowInfoA], rax
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      ldr x9, [x24, bOff]
+      str x9, [x24, ctx.callInfoBase + offSlowInfoA]
+  emitSlowInfoSpillRoots(ctx, idx)
+  emitSlowInfoOutPc(ctx, inst.pc, outScratch)
+  emitPushRoots(ctx, idx)
+  emitCallExecInfo(ctx, cast[int64](cast[pointer](jitOptBuilderFreeze)))
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov dword [rbp + statusOff], eax
+    emitPopRoots(ctx, idx)
+    dynasm ctx.a:
+      arch x64
+      mov eax, dword [rbp + statusOff]
+      test eax, eax
+      jz fwd(deoptLbl)
+      mov rax, [rbp + outScratch]
+      mov [rbp + resOff], rax
+      jmp fwd(doneLbl)
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      str w0, [x24, statusOff]
+    emitPopRoots(ctx, idx)
+    dynasm ctx.a:
+      arch aarch64
+      ldr w0, [x24, statusOff]
+      cbz w0, fwd(deoptLbl)
+      ldr x9, [x24, outScratch]
+      str x9, [x24, resOff]
+      b fwd(doneLbl)
+  ctx.a.localLabel(deoptLbl)
+  emitDeopt(ctx, inst.pc)
+  ctx.a.localLabel(doneLbl)
+
+proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
+  let fn = ctx.fn
+  let inst = fn.insts.data[int(idx)]
+  let res = inst.result
+  let resOff = spillOff(res)
+  case inst.op
+  of ioNop:
+    discard
+  of ioEntrySlot:
+    let slotOff = int(inst.imm) * 8
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbx + slotOff]
+        mov [rbp + resOff], rax
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x19, slotOff]
+        str x9, [x24, resOff]
+  of ioConst:
+    let tr = valRegOf(ctx, res)
+    if tr >= 0:
+      loadDoubleBitsToReg(ctx, tr, inst.imm)
+    else:
+      let bits = cast[int64](inst.imm)
+      when defined(amd64):
+        dynasm ctx.a:
+          arch x64
+          movabs rax, bits
+          mov [rbp + resOff], rax
+      elif defined(arm64):
+        armLoadImm64X9(ctx.a, inst.imm)
+        dynasm ctx.a:
+          arch aarch64
+          str x9, [x24, resOff]
+  of ioPhi:
+    discard
+  of ioMove:
+    if fn.valType.data[int(res)] == uint8(otDouble):
+      let tr = valRegOf(ctx, res)
+      let t = if tr >= 0: tr else: 0
+      loadDoubleToReg(ctx, inst.a, t)
+      storeDoubleFromReg(ctx, res, t)
+    else:
+      emitCopySpill(ctx, inst.a, res)
+  of ioGuardNumber:
+    emitGuardNumber(ctx, inst, false, default(LabelName))
+  of ioGuardBool:
+    emitGuardBool(ctx, inst, false, default(LabelName))
+  of ioToBool:
+    emitToBool(ctx, inst)
+  of ioBoxDouble, ioBoxBool:
+    emitBox(ctx, inst)
+  of ioGuardValue:
+    let inOff = spillOff(inst.a)
+    let expected = cast[int64](inst.imm)
+    let failLbl = ctx.newLabel("gvF")
+    let doneLbl = ctx.newLabel("gvD")
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbp + inOff]
+        movabs rcx, expected
+        cmp rax, rcx
+        jne fwd(failLbl)
+        jmp fwd(doneLbl)
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, inOff]
+      armLoadImm64X10(ctx.a, inst.imm)
+      dynasm ctx.a:
+        arch aarch64
+        cmp x9, x10
+        b.ne fwd(failLbl)
+        b fwd(doneLbl)
+    ctx.a.localLabel(failLbl)
+    emitDeopt(ctx, inst.resumePc)
+    ctx.a.localLabel(doneLbl)
+  of ioInlineGuard:
+    let inOff = spillOff(inst.a)
+    let expected = cast[int64](inst.imm)
+    let dynLbl = ctx.newLabel("iDyn")
+    let doneLbl = ctx.newLabel("iDone")
+    let b = fn.blocks.data[int(blkId)]
+    var endPos = int32(b.insts.len)
+    for p in 0 ..< b.insts.len:
+      if b.insts.data[p] == idx:
+        var q = p + 1
+        while q < b.insts.len and
+            fn.insts.data[int(b.insts.data[q])].pc == inst.pc:
+          inc q
+        endPos = int32(q)
+        break
+    ctx.inlineEnd = endPos
+    ctx.inlineDynLbl = dynLbl
+    ctx.inlineDoneLbl = doneLbl
+    ctx.inlineGuardIdx = idx
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbp + inOff]
+        movabs rcx, expected
+        cmp rax, rcx
+        jne fwd(dynLbl)
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, inOff]
+      armLoadImm64X10(ctx.a, inst.imm)
+      dynasm ctx.a:
+        arch aarch64
+        cmp x9, x10
+        b.ne fwd(dynLbl)
+  of ioAddD, ioSubD, ioMulD, ioDivD:
+    emitBinaryDoubleOp(ctx, inst)
+  of ioModD:
+    emitModDouble(ctx, inst)
+  of ioBitAnd, ioBitOr, ioBitXor, ioShl, ioShr, ioUShr, ioBitNot:
+    emitBitwiseDoubleOp(ctx, inst)
+  of ioEqD, ioLtD, ioLeD, ioGtD, ioGeD:
+    loadTwoDoubles(ctx, inst.a, inst.b)
+    when defined(amd64):
+      let doneLbl = ctx.newLabel("cmD")
+      dynasm ctx.a:
+        arch x64
+        `xor` eax, eax
+        ucomisd xmm0, xmm1
+        jp fwd(doneLbl)
+      case inst.op
+      of ioEqD:
+        dynasm ctx.a:
+          arch x64
+          sete al
+      of ioLtD:
+        dynasm ctx.a:
+          arch x64
+          setb al
+      of ioLeD:
+        dynasm ctx.a:
+          arch x64
+          setbe al
+      of ioGtD:
+        dynasm ctx.a:
+          arch x64
+          seta al
+      else:
+        dynasm ctx.a:
+          arch x64
+          setae al
+      dynasm ctx.a:
+        arch x64
+        movzx eax, al
+      ctx.a.localLabel(doneLbl)
+      dynasm ctx.a:
+        arch x64
+        mov [rbp + resOff], rax
+    elif defined(arm64):
+      let falseLbl = ctx.newLabel("cmF")
+      let doneLbl = ctx.newLabel("cmD")
+      dynasm ctx.a:
+        arch aarch64
+        fcmp d0, d1
+        b.vs fwd(falseLbl)
+      case inst.op
+      of ioEqD:
+        dynasm ctx.a:
+          arch aarch64
+          cset w9, eq
+      of ioLtD:
+        dynasm ctx.a:
+          arch aarch64
+          cset w9, lt
+      of ioLeD:
+        dynasm ctx.a:
+          arch aarch64
+          cset w9, le
+      of ioGtD:
+        dynasm ctx.a:
+          arch aarch64
+          cset w9, gt
+      else:
+        dynasm ctx.a:
+          arch aarch64
+          cset w9, ge
+      dynasm ctx.a:
+        arch aarch64
+        b fwd(doneLbl)
+      ctx.a.localLabel(falseLbl)
+      dynasm ctx.a:
+        arch aarch64
+        mov w9, 0
+      ctx.a.localLabel(doneLbl)
+      dynasm ctx.a:
+        arch aarch64
+        str x9, [x24, resOff]
+  of ioLoadGlobal:
+    let slot = int32(inst.imm)
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rax, [r12 + offCodeModule]
+        mov rax, [rax + offModuleGlobals]
+        mov ecx, slot
+        mov rax, [rax + rcx*8]
+        mov [rbp + resOff], rax
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x20, offCodeModule]
+        ldr x9, [x9, offModuleGlobals]
+        mov x10, slot
+        ldr x9, [x9, x10, lsl, 3]
+        str x9, [x24, resOff]
+    emitSyncSlot(ctx, inst.syncSlot, res, uint8(otTagged))
+  of ioStoreGlobal:
+    let slot = int32(inst.imm)
+    let srcOff = spillOff(inst.a)
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbp + srcOff]
+        mov rcx, [r12 + offCodeModule]
+        mov rcx, [rcx + offModuleGlobals]
+        mov edx, slot
+        mov [rcx + rdx*8], rax
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, srcOff]
+        ldr x10, [x20, offCodeModule]
+        ldr x10, [x10, offModuleGlobals]
+        mov x11, slot
+        str x9, [x10, x11, lsl, 3]
+  of ioLoadModuleGlobal:
+    let slot = int32(inst.imm)
+    let modId = inst.aux
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov r8, [r13 + offExecRt]
+        mov r8, [r8 + offRuntimeModules]
+        mov eax, modId
+        mov r8, [r8 + rax*8]
+        mov r8, [r8 + offModuleGlobals]
+        mov eax, slot
+        mov rax, [r8 + rax*8]
+        mov [rbp + resOff], rax
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x21, offExecRt]
+        ldr x9, [x9, offRuntimeModules]
+        mov w10, modId
+        ldr x9, [x9, x10, lsl, 3]
+        ldr x9, [x9, offModuleGlobals]
+        mov w10, slot
+        ldr x9, [x9, x10, lsl, 3]
+        str x9, [x24, resOff]
+    emitSyncSlot(ctx, inst.syncSlot, res, uint8(otTagged))
+  of ioStoreModuleGlobal:
+    let slot = int32(inst.imm)
+    let modId = inst.aux
+    let srcOff = spillOff(inst.a)
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov r8, [r13 + offExecRt]
+        mov r8, [r8 + offRuntimeModules]
+        mov eax, modId
+        mov r8, [r8 + rax*8]
+        mov r8, [r8 + offModuleGlobals]
+        mov rax, [rbp + srcOff]
+        mov ecx, slot
+        mov [r8 + rcx*8], rax
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x21, offExecRt]
+        ldr x9, [x9, offRuntimeModules]
+        mov w10, modId
+        ldr x9, [x9, x10, lsl, 3]
+        ldr x9, [x9, offModuleGlobals]
+        ldr x11, [x24, srcOff]
+        mov w10, slot
+        str x11, [x9, x10, lsl, 3]
+  of ioGetLength:
+    emitGetLengthOp(ctx, idx, inst)
+  of ioStringConcat:
+    emitStringConcatOp(ctx, idx, inst)
+  of ioStringIndex:
+    emitStringCharOp(ctx, idx, inst, false)
+  of ioStringCharCodeAt:
+    emitStringCharOp(ctx, idx, inst, true)
+  of ioBuilderNew:
+    emitBuilderNewOp(ctx, idx, inst)
+  of ioBuilderAppend:
+    emitBuilderAppendOp(ctx, idx, inst)
+  of ioBuilderLength:
+    emitBuilderLengthOp(ctx, inst)
+  of ioBuilderFreeze:
+    emitBuilderFreezeOp(ctx, idx, inst)
+  of ioHostCall:
+    let argc = int(inst.aux2)
+    let argOff = int(inst.aux)
+    let argBase = ctx.hostArgBase
+    let outScratch = ctx.hostOutBase
+    for j in 0 ..< argc:
+      let v = fn.callArgs.data[argOff + j]
+      emitBoxValueToScratch(ctx, v, argBase + j * 8)
+    let fnAddr = cast[int64](cast[int](inst.imm))
+    emitPushRoots(ctx, idx)
+    when defined(amd64):
+      when defined(windows):
+        dynasm ctx.a:
+          arch x64
+          mov rcx, [r13 + offExecRt]
+          lea rdx, [rbp + argBase]
+          mov r8d, argc
+          lea r9, [rbp + outScratch]
+          movabs rax, fnAddr
+          call rax
+      else:
+        dynasm ctx.a:
+          arch x64
+          mov rdi, [r13 + offExecRt]
+          lea rsi, [rbp + argBase]
+          mov edx, argc
+          lea rcx, [rbp + outScratch]
+          movabs rax, fnAddr
+          call rax
+      let statusOff = ctx.callOutOff
+      dynasm ctx.a:
+        arch x64
+        mov dword [rbp + statusOff], eax
+      emitPopRoots(ctx, idx)
+      dynasm ctx.a:
+        arch x64
+        mov eax, dword [rbp + statusOff]
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x0, [x21, offExecRt]
+        add x1, x24, argBase
+        mov w2, argc
+        add x3, x24, outScratch
+      armLoadImm64X16(ctx.a, cast[uint64](fnAddr))
+      dynasm ctx.a:
+        arch aarch64
+        blr x16
+      let statusOff = ctx.callOutOff
+      dynasm ctx.a:
+        arch aarch64
+        str w0, [x24, statusOff]
+      emitPopRoots(ctx, idx)
+      dynasm ctx.a:
+        arch aarch64
+        ldr w0, [x24, statusOff]
+    let failLbl = ctx.newLabel("hcF")
+    let doneLbl = ctx.newLabel("hcD")
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        test eax, eax
+        jz fwd(failLbl)
+        mov rax, [rbp + outScratch]
+        mov [rbp + resOff], rax
+        jmp fwd(doneLbl)
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        cbz w0, fwd(failLbl)
+        ldr x9, [x24, outScratch]
+        str x9, [x24, resOff]
+        b fwd(doneLbl)
+    ctx.a.localLabel(failLbl)
+    emitDeopt(ctx, inst.pc, exitOther)
+    ctx.a.localLabel(doneLbl)
+    emitSyncSlot(ctx, inst.syncSlot, res, uint8(otTagged))
+  of ioCall:
+    let argc = int(inst.aux2)
+    let argOff = int(inst.aux)
+    let infoBase = ctx.callInfoBase
+    let outOff = ctx.callOutOff
+    let frameOff = ctx.calleeFrameBase
+    let targetIdx = int(inst.imm)
+    if targetIdx < 0 or targetIdx >= fn.callTargets.len:
+      ctx.failed = true
+      return
+    let target = fn.callTargets.data[targetIdx]
+    let targetCb = cast[CodeBlock](target.cb)
+    if targetCb == nil or targetCb.unlinked == nil:
+      ctx.failed = true
+      return
+    let frameSize = int(targetCb.unlinked.frameSize)
+    let paramCount = int(targetCb.unlinked.paramCount)
+    let copyArgs = min(argc, paramCount)
+    let targetAddr = cast[int64](cast[int](target.cb))
+    let calleeBits = cast[int64](target.calleeBits)
+    let isSelf = cast[pointer](targetCb) == cast[pointer](fn.cb)
+    let calleeVal = inst.a
+    let hasGuard = calleeVal >= 0 and int(calleeVal) < fn.numValues
+    let dynLbl = ctx.newLabel("cDyn")
+    let finishLbl = ctx.newLabel("cFin")
+    if hasGuard:
+      let calleeOff = spillOff(calleeVal)
+      when defined(amd64):
+        dynasm ctx.a:
+          arch x64
+          mov rax, [rbp + calleeOff]
+          movabs rcx, calleeBits
+          cmp rax, rcx
+          jne fwd(dynLbl)
+      elif defined(arm64):
+        dynasm ctx.a:
+          arch aarch64
+          ldr x9, [x24, calleeOff]
+        armLoadImm64X10(ctx.a, target.calleeBits)
+        dynasm ctx.a:
+          arch aarch64
+          cmp x9, x10
+          b.ne fwd(dynLbl)
+    if ctx.hasFastEntry and isSelf:
+      if not ctx.tailCall[int(idx)]:
+        emitPushRoots(ctx, idx)
+      for i in 0 ..< argc:
+        let v = fn.callArgs.data[argOff + i]
+        if v < 0 or int(v) >= fn.numValues:
+          ctx.failed = true
+          return
+        let src = ctx.boxSrc[int(v)]
+        if src < 0:
+          ctx.failed = true
+          return
+        loadDoubleToReg(ctx, src, i)
+      if ctx.tailCall[int(idx)]:
+        when defined(amd64):
+          dynasm ctx.a:
+            arch x64
+            jmp fwd(ctx.fastRestartLbl)
+        elif defined(arm64):
+          dynasm ctx.a:
+            arch aarch64
+            b fwd(ctx.fastRestartLbl)
+      else:
+        let okLbl = ctx.newLabel("fcO")
+        let statusOff = ctx.callInfoBase + offEntryPc
+        let dblScratch = ctx.callOutOff
+        let fastFailLbl =
+          if hasGuard: dynLbl
+          else: ctx.newLabel("fcF")
+        when defined(amd64):
+          dynasm ctx.a:
+            arch x64
+            mov rax, [r12 + offCodeOptCode]
+            test rax, rax
+            jz fwd(fastFailLbl)
+            mov rax, [rax + offJitCodeFastEntry]
+            test rax, rax
+            jz fwd(fastFailLbl)
+            call rax
+            movq [rbp + dblScratch], xmm0
+            mov dword [rbp + statusOff], eax
+          emitPopRoots(ctx, idx)
+          dynasm ctx.a:
+            arch x64
+            mov eax, dword [rbp + statusOff]
+            test eax, eax
+            jz fwd(okLbl)
+          emitDeopt(ctx, inst.pc)
+          ctx.a.localLabel(okLbl)
+          let dOff = cast[int64](optDoubleOffsetU)
+          dynasm ctx.a:
+            arch x64
+            mov rax, [rbp + dblScratch]
+            movabs rcx, dOff
+            add rax, rcx
+            mov [rbp + resOff], rax
+        elif defined(arm64):
+          dynasm ctx.a:
+            arch aarch64
+            ldr x13, [x20, offCodeOptCode]
+            cbz x13, fwd(fastFailLbl)
+            ldr x13, [x13, offJitCodeFastEntry]
+            cbz x13, fwd(fastFailLbl)
+            blr x13
+            fmov x9, d0
+            str x9, [x24, dblScratch]
+            str w0, [x24, statusOff]
+          emitPopRoots(ctx, idx)
+          dynasm ctx.a:
+            arch aarch64
+            ldr w0, [x24, statusOff]
+            cbz w0, fwd(okLbl)
+          emitDeopt(ctx, inst.pc)
+          ctx.a.localLabel(okLbl)
+          dynasm ctx.a:
+            arch aarch64
+            ldr x9, [x24, dblScratch]
+          armLoadImm64X10(ctx.a, optDoubleOffsetU)
+          dynasm ctx.a:
+            arch aarch64
+            add x9, x9, x10
+            str x9, [x24, resOff]
+        if hasGuard:
+          when defined(amd64):
+            dynasm ctx.a:
+              arch x64
+              jmp fwd(finishLbl)
+          elif defined(arm64):
+            dynasm ctx.a:
+              arch aarch64
+              b fwd(finishLbl)
+        else:
+          ctx.a.localLabel(fastFailLbl)
+          emitDynamicCall(ctx, inst, finishLbl, idx)
+          ctx.a.localLabel(finishLbl)
+      if hasGuard:
+        ctx.a.localLabel(dynLbl)
+        emitDynamicCall(ctx, inst, finishLbl, idx)
+        ctx.a.localLabel(finishLbl)
+      return
+    if hasGuard and not isSelf:
+      let targetOkLbl = ctx.newLabel("cTO")
+      when defined(amd64):
+        dynasm ctx.a:
+          arch x64
+          movabs rsi, targetAddr
+          mov rdx, [rsi + offCodeOptCode]
+          test rdx, rdx
+          jnz fwd(targetOkLbl)
+          mov rdx, [rsi + offCodeJitCode]
+          test rdx, rdx
+          jz fwd(dynLbl)
+        ctx.a.localLabel(targetOkLbl)
+      elif defined(arm64):
+        armLoadImm64X14(ctx.a, cast[uint64](targetAddr))
+        dynasm ctx.a:
+          arch aarch64
+          ldr x13, [x14, offCodeOptCode]
+          cbnz x13, fwd(targetOkLbl)
+          ldr x13, [x14, offCodeJitCode]
+          cbz x13, fwd(dynLbl)
+        ctx.a.localLabel(targetOkLbl)
+    let offExec = infoBase + offEntryExec
+    let offCb = infoBase + offEntryCb
+    let offFrame = infoBase + offEntryFrame
+    let offPc = infoBase + offEntryPc
+    let offCallee = infoBase + offEntryCallee
+    let offThis = infoBase + offEntryThis
+    let offOutPtr = infoBase + offEntryOut
+    when defined(amd64):
+      let fNext = offFrameNext
+      let fSlots = offFrameSlots
+      let fCount = offFrameCount
+      let fObjSize = frameObjSize
+      dynasm ctx.a:
+        arch x64
+        lea rax, [rbp + frameOff]
+        mov qword [rax + fNext], 0
+        lea rcx, [rax + fObjSize]
+        mov [rax + fSlots], rcx
+        mov rdx, frameSize
+        mov [rax + fCount], rdx
+      for i in 0 ..< frameSize:
+        let slotDisp = i * 8
+        dynasm ctx.a:
+          arch x64
+          mov qword [rcx + slotDisp], 0
+      for i in 0 ..< copyArgs:
+        let v = fn.callArgs.data[argOff + i]
+        let srcOff = spillOff(v)
+        let slotDisp = i * 8
+        dynasm ctx.a:
+          arch x64
+          mov rdx, [rbp + srcOff]
+          mov [rcx + slotDisp], rdx
+      dynasm ctx.a:
+        arch x64
+        mov r8, [r13 + offExecRt]
+        mov rdx, [r8 + offRuntimeFrames]
+        mov [rax + fNext], rdx
+        mov [r8 + offRuntimeFrames], rax
+        mov edx, [r8 + offRuntimeFrameCount]
+        inc edx
+        mov [r8 + offRuntimeFrameCount], edx
+        mov [rbp + offExec], r13
+        movabs rdx, targetAddr
+        mov [rbp + offCb], rdx
+        mov [rbp + offFrame], rax
+        mov qword [rbp + offPc], 0
+        movabs rdx, calleeBits
+        mov [rbp + offCallee], rdx
+        mov rdx, [r15 + offEntryThis]
+        mov [rbp + offThis], rdx
+        lea rdx, [rbp + outOff]
+        mov [rbp + offOutPtr], rdx
+        mov qword [rbp + outOff], 0
+      emitPushRoots(ctx, idx)
+      if isSelf:
+        let haveOptLbl = ctx.newLabel("cSO")
+        let haveLbl = ctx.newLabel("cSE")
+        dynasm ctx.a:
+          arch x64
+          mov rdx, [r12 + offCodeOptCode]
+          test rdx, rdx
+          jz fwd(haveOptLbl)
+          mov rdx, [rdx + offJitCodeEntry]
+          jmp fwd(haveLbl)
+        ctx.a.localLabel(haveOptLbl)
+        dynasm ctx.a:
+          arch x64
+          mov rdx, [r12 + offCodeJitCode]
+          mov rdx, [rdx + offJitCodeEntry]
+        ctx.a.localLabel(haveLbl)
+        dynasm ctx.a:
+          arch x64
+          mov rax, rdx
+      else:
+        let haveOptLbl = ctx.newLabel("cHO")
+        let haveLbl = ctx.newLabel("cHE")
+        dynasm ctx.a:
+          arch x64
+          movabs rsi, targetAddr
+          mov rdx, [rsi + offCodeOptCode]
+          test rdx, rdx
+          jz fwd(haveOptLbl)
+          mov rdx, [rdx + offJitCodeEntry]
+          jmp fwd(haveLbl)
+        ctx.a.localLabel(haveOptLbl)
+        dynasm ctx.a:
+          arch x64
+          mov rdx, [rsi + offCodeJitCode]
+          mov rdx, [rdx + offJitCodeEntry]
+        ctx.a.localLabel(haveLbl)
+        dynasm ctx.a:
+          arch x64
+          mov rax, rdx
+      when defined(windows):
+        dynasm ctx.a:
+          arch x64
+          lea rcx, [rbp + infoBase]
+          call rax
+      else:
+        dynasm ctx.a:
+          arch x64
+          lea rdi, [rbp + infoBase]
+          call rax
+      dynasm ctx.a:
+        arch x64
+        mov dword [rbp + infoBase + offEntryPc], eax
+      emitPopRoots(ctx, idx)
+      dynasm ctx.a:
+        arch x64
+        mov eax, dword [rbp + infoBase + offEntryPc]
+      let nonRetLbl = ctx.newLabel("cNR")
+      let doneLbl = ctx.newLabel("cDN")
+      dynasm ctx.a:
+        arch x64
+        mov r8, [r13 + offExecRt]
+        lea rdx, [rbp + frameOff]
+        mov rcx, [rdx + fNext]
+        mov [r8 + offRuntimeFrames], rcx
+        mov ecx, [r8 + offRuntimeFrameCount]
+        dec ecx
+        mov [r8 + offRuntimeFrameCount], ecx
+        cmp eax, runReturn
+        jne fwd(nonRetLbl)
+        mov rdx, [rbp + outOff]
+        mov [rbp + resOff], rdx
+        jmp fwd(doneLbl)
+      ctx.a.localLabel(nonRetLbl)
+      dynasm ctx.a:
+        arch x64
+        mov rdx, [rbp + outOff]
+        mov rcx, [r15 + offEntryOut]
+        mov [rcx], rdx
+        jmp fwd("optEpi")
+      ctx.a.localLabel(doneLbl)
+    elif defined(arm64):
+      let fNext = offFrameNext
+      let fSlots = offFrameSlots
+      let fCount = offFrameCount
+      let fObjSize = frameObjSize
+      dynasm ctx.a:
+        arch aarch64
+        add x9, x24, frameOff
+        mov x10, 0
+        str x10, [x9, fNext]
+        add x11, x9, fObjSize
+        str x11, [x9, fSlots]
+        mov x10, frameSize
+        str x10, [x9, fCount]
+      for i in 0 ..< frameSize:
+        let slotDisp = i * 8
+        dynasm ctx.a:
+          arch aarch64
+          mov x10, 0
+          str x10, [x11, slotDisp]
+      for i in 0 ..< copyArgs:
+        let v = fn.callArgs.data[argOff + i]
+        let srcOff = spillOff(v)
+        let slotDisp = i * 8
+        dynasm ctx.a:
+          arch aarch64
+          ldr x10, [x24, srcOff]
+          str x10, [x11, slotDisp]
+      dynasm ctx.a:
+        arch aarch64
+        ldr x12, [x21, offExecRt]
+        ldr x13, [x12, offRuntimeFrames]
+        str x13, [x9, fNext]
+        str x9, [x12, offRuntimeFrames]
+        ldr w13, [x12, offRuntimeFrameCount]
+        add w13, w13, 1
+        str w13, [x12, offRuntimeFrameCount]
+        str x21, [x24, offExec]
+      armLoadImm64X13(ctx.a, cast[uint64](targetAddr))
+      dynasm ctx.a:
+        arch aarch64
+        str x13, [x24, offCb]
+        str x9, [x24, offFrame]
+        mov w13, 0
+        str w13, [x24, offPc]
+      armLoadImm64X13(ctx.a, cast[uint64](calleeBits))
+      dynasm ctx.a:
+        arch aarch64
+        str x13, [x24, offCallee]
+        ldr x13, [x23, offEntryThis]
+        str x13, [x24, offThis]
+        add x13, x24, outOff
+        str x13, [x24, offOutPtr]
+        mov x13, 0
+        str x13, [x24, outOff]
+      emitPushRoots(ctx, idx)
+      if isSelf:
+        let haveOptLbl = ctx.newLabel("cSO")
+        let haveLbl = ctx.newLabel("cSE")
+        dynasm ctx.a:
+          arch aarch64
+          ldr x13, [x20, offCodeOptCode]
+          cbnz x13, fwd(haveOptLbl)
+          ldr x13, [x20, offCodeJitCode]
+          ldr x13, [x13, offJitCodeEntry]
+          b fwd(haveLbl)
+        ctx.a.localLabel(haveOptLbl)
+        dynasm ctx.a:
+          arch aarch64
+          ldr x13, [x13, offJitCodeEntry]
+        ctx.a.localLabel(haveLbl)
+      else:
+        let haveOptLbl = ctx.newLabel("cHO")
+        let haveLbl = ctx.newLabel("cHE")
+        armLoadImm64X14(ctx.a, cast[uint64](targetAddr))
+        dynasm ctx.a:
+          arch aarch64
+          ldr x13, [x14, offCodeOptCode]
+          cbnz x13, fwd(haveOptLbl)
+          ldr x13, [x14, offCodeJitCode]
+          ldr x13, [x13, offJitCodeEntry]
+          b fwd(haveLbl)
+        ctx.a.localLabel(haveOptLbl)
+        dynasm ctx.a:
+          arch aarch64
+          ldr x13, [x13, offJitCodeEntry]
+        ctx.a.localLabel(haveLbl)
+      let nonRetLbl = ctx.newLabel("cNR")
+      let doneLbl = ctx.newLabel("cDN")
+      dynasm ctx.a:
+        arch aarch64
+        add x0, x24, infoBase
+        blr x13
+        str w0, [x24, infoBase + offEntryPc]
+      emitPopRoots(ctx, idx)
+      dynasm ctx.a:
+        arch aarch64
+        ldr w0, [x24, infoBase + offEntryPc]
+        add x9, x24, frameOff
+        ldr x12, [x21, offExecRt]
+        ldr x10, [x9, fNext]
+        str x10, [x12, offRuntimeFrames]
+        ldr w10, [x12, offRuntimeFrameCount]
+        sub w10, w10, 1
+        str w10, [x12, offRuntimeFrameCount]
+        cmp w0, runReturn
+        b.ne fwd(nonRetLbl)
+        ldr x9, [x24, outOff]
+        str x9, [x24, resOff]
+        b fwd(doneLbl)
+      ctx.a.localLabel(nonRetLbl)
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, outOff]
+        ldr x10, [x23, offEntryOut]
+        str x9, [x10]
+        b fwd("optEpi")
+      ctx.a.localLabel(doneLbl)
+    if hasGuard:
+      when defined(amd64):
+        dynasm ctx.a:
+          arch x64
+          jmp fwd(finishLbl)
+      elif defined(arm64):
+        dynasm ctx.a:
+          arch aarch64
+          b fwd(finishLbl)
+      ctx.a.localLabel(dynLbl)
+      emitDynamicCall(ctx, inst, finishLbl, idx)
+      ctx.a.localLabel(finishLbl)
+  of ioIntrinsicFloor, ioIntrinsicCeil, ioIntrinsicAbs, ioIntrinsicSqrt:
+    let tr = valRegOf(ctx, res)
+    let t = if tr >= 0: tr else: 0
+    loadDoubleToReg(ctx, inst.a, t)
+    when defined(amd64):
+      case inst.op
+      of ioIntrinsicFloor:
+        x64Roundsd(ctx.a, t, t, 1'u8)
+      of ioIntrinsicCeil:
+        x64Roundsd(ctx.a, t, t, 2'u8)
+      of ioIntrinsicSqrt:
+        encSseRegReg(ctx.a, 0xF2'u8, 0x51'u8, Rx(t), Rx(t))
+      else:
+        let maskBits = 0x7fffffffffffffff'i64
+        encMovqGprXmm(ctx.a, rax, Rx(t))
+        dynasm ctx.a:
+          arch x64
+          movabs rcx, maskBits
+          `and` rax, rcx
+        encMovqXmmGpr(ctx.a, Rx(t), rax)
+      if inst.op != ioIntrinsicAbs:
+        purifyNanInReg(ctx, t)
+      if tr < 0:
+        x64StoreSpillXmm(ctx.a, 0, resOff)
+    elif defined(arm64):
+      case inst.op
+      of ioIntrinsicFloor:
+        armFUnary(ctx.a, 0x1E654000'u32, t, t)
+      of ioIntrinsicCeil:
+        armFUnary(ctx.a, 0x1E64C000'u32, t, t)
+      of ioIntrinsicSqrt:
+        armFUnary(ctx.a, 0x1E61C000'u32, t, t)
+      else:
+        armFmovXFromD(ctx.a, 9, t)
+        dynasm ctx.a:
+          arch aarch64
+          lsl x9, x9, 1
+          lsr x9, x9, 1
+        armFmovDFromX(ctx.a, t, 9)
+      if inst.op != ioIntrinsicAbs:
+        purifyNanInReg(ctx, t)
+      if tr < 0:
+        armFmovXFromD(ctx.a, 9, 0)
+        dynasm ctx.a:
+          arch aarch64
+          str x9, [x24, resOff]
+  of ioReturn:
+    let inOff = spillOff(inst.a)
+    if ctx.hasFastEntry:
+      let normalLbl = ctx.newLabel("rtN")
+      let fmOff = ctx.fastModeOff
+      var src: int32 = -1
+      if inst.a >= 0 and inst.a < fn.numValues:
+        src = ctx.boxSrc[int(inst.a)]
+      when defined(amd64):
+        dynasm ctx.a:
+          arch x64
+          cmp qword [rbp + fmOff], 0
+          je fwd(normalLbl)
+        if src >= 0:
+          loadDoubleToReg(ctx, src, 0)
+          dynasm ctx.a:
+            arch x64
+            `xor` eax, eax
+            jmp fwd("optEpi")
+        else:
+          let intLbl = ctx.newLabel("rfI")
+          let okLbl = ctx.newLabel("rfO")
+          let failLbl = ctx.newLabel("rfF")
+          let offBits = cast[int64](optDoubleOffsetU)
+          let nanBits = cast[int64](optPureNaNBitsU)
+          dynasm ctx.a:
+            arch x64
+            mov rax, [rbp + inOff]
+            mov rcx, rax
+            `shr` rcx, 49
+            test ecx, ecx
+            jz fwd(failLbl)
+            cmp ecx, 0x7fff
+            je fwd(intLbl)
+            movabs rdx, offBits
+            sub rax, rdx
+            movq xmm0, rax
+            ucomisd xmm0, xmm0
+            jnp fwd(okLbl)
+            movabs rax, nanBits
+            movq xmm0, rax
+          ctx.a.localLabel(okLbl)
+          dynasm ctx.a:
+            arch x64
+            `xor` eax, eax
+            jmp fwd("optEpi")
+          ctx.a.localLabel(intLbl)
+          dynasm ctx.a:
+            arch x64
+            `shl` rax, 32
+            `sar` rax, 32
+            cvtsi2sd xmm0, rax
+            `xor` eax, eax
+            jmp fwd("optEpi")
+          ctx.a.localLabel(failLbl)
+          dynasm ctx.a:
+            arch x64
+            mov eax, 1
+            jmp fwd("optEpi")
+      elif defined(arm64):
+        dynasm ctx.a:
+          arch aarch64
+          ldr x9, [x24, fmOff]
+          cbz x9, fwd(normalLbl)
+        if src >= 0:
+          loadDoubleToReg(ctx, src, 0)
+          dynasm ctx.a:
+            arch aarch64
+            mov w0, 0
+            b fwd("optEpi")
+        else:
+          let intLbl = ctx.newLabel("rfI")
+          let nanLbl = ctx.newLabel("rfN")
+          let okLbl = ctx.newLabel("rfO")
+          let failLbl = ctx.newLabel("rfF")
+          dynasm ctx.a:
+            arch aarch64
+            ldr x9, [x24, inOff]
+            lsr x10, x9, 49
+            cbz w10, fwd(failLbl)
+            movz w11, 0x7fff
+            cmp w10, w11
+            b.eq fwd(intLbl)
+          armLoadImm64X11(ctx.a, optDoubleOffsetU)
+          dynasm ctx.a:
+            arch aarch64
+            sub x9, x9, x11
+            fmov d0, x9
+            fcmp d0, d0
+            b.vs fwd(nanLbl)
+            b fwd(okLbl)
+          ctx.a.localLabel(nanLbl)
+          armLoadImm64X9(ctx.a, optPureNaNBitsU)
+          dynasm ctx.a:
+            arch aarch64
+            fmov d0, x9
+            b fwd(okLbl)
+          ctx.a.localLabel(intLbl)
+          dynasm ctx.a:
+            arch aarch64
+            lsl x9, x9, 32
+            asr x9, x9, 32
+            scvtf d0, x9
+          ctx.a.localLabel(okLbl)
+          dynasm ctx.a:
+            arch aarch64
+            mov w0, 0
+            b fwd("optEpi")
+          ctx.a.localLabel(failLbl)
+          dynasm ctx.a:
+            arch aarch64
+            mov w0, 1
+            b fwd("optEpi")
+      ctx.a.localLabel(normalLbl)
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbp + inOff]
+        mov rcx, [r15 + offEntryOut]
+        mov [rcx], rax
+        mov eax, runReturn
+        jmp fwd("optEpi")
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, inOff]
+        ldr x10, [x23, offEntryOut]
+        str x9, [x10]
+        mov w0, runReturn
+        b fwd("optEpi")
+  of ioReturnEmpty:
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rcx, [r15 + offEntryOut]
+        mov qword [rcx], 0
+        mov eax, runReturn
+        jmp fwd("optEpi")
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x10, [x23, offEntryOut]
+        mov x9, 0
+        str x9, [x10]
+        mov w0, runReturn
+        b fwd("optEpi")
+  of ioHalt:
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rcx, [r15 + offEntryOut]
+        mov qword [rcx], 0
+        mov eax, runDone
+        jmp fwd("optEpi")
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x10, [x23, offEntryOut]
+        mov x9, 0
+        str x9, [x10]
+        mov w0, runDone
+        b fwd("optEpi")
+  of ioJump:
+    let target = int32(inst.aux)
+    emitPhiEdgeCopies(ctx, blkId, target)
+    let lbl = blockLabel(target)
+    when defined(amd64):
+      if target > blkId:
+        dynasm ctx.a:
+          arch x64
+          jmp fwd(lbl)
+      else:
+        dynasm ctx.a:
+          arch x64
+          jmp bwd(lbl)
+    elif defined(arm64):
+      if target > blkId:
+        dynasm ctx.a:
+          arch aarch64
+          b fwd(lbl)
+      else:
+        dynasm ctx.a:
+          arch aarch64
+          b bwd(lbl)
+  of ioBranchFalse, ioBranchTrue:
+    let condOff = spillOff(inst.a)
+    let target = int32(inst.aux)
+    let blk = fn.blocks.data[int(blkId)]
+    if blk.succCount < 2:
+      ctx.failed = true
+      return
+    let fallBlk = if blk.succ[0] == target: blk.succ[1] else: blk.succ[0]
+    let takenLbl = ctx.newLabel("brT")
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbp + condOff]
+        test rax, rax
+      if inst.op == ioBranchFalse:
+        dynasm ctx.a:
+          arch x64
+          jz fwd(takenLbl)
+      else:
+        dynasm ctx.a:
+          arch x64
+          jnz fwd(takenLbl)
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, condOff]
+      if inst.op == ioBranchFalse:
+        dynasm ctx.a:
+          arch aarch64
+          cbz x9, fwd(takenLbl)
+      else:
+        dynasm ctx.a:
+          arch aarch64
+          cbnz x9, fwd(takenLbl)
+    emitPhiEdgeCopies(ctx, blkId, fallBlk)
+    let fallLbl = blockLabel(fallBlk)
+    when defined(amd64):
+      if fallBlk > blkId:
+        dynasm ctx.a:
+          arch x64
+          jmp fwd(fallLbl)
+      else:
+        dynasm ctx.a:
+          arch x64
+          jmp bwd(fallLbl)
+    elif defined(arm64):
+      if fallBlk > blkId:
+        dynasm ctx.a:
+          arch aarch64
+          b fwd(fallLbl)
+      else:
+        dynasm ctx.a:
+          arch aarch64
+          b bwd(fallLbl)
+    ctx.a.localLabel(takenLbl)
+    emitPhiEdgeCopies(ctx, blkId, target)
+    let targetLbl = blockLabel(target)
+    when defined(amd64):
+      if target > blkId:
+        dynasm ctx.a:
+          arch x64
+          jmp fwd(targetLbl)
+      else:
+        dynasm ctx.a:
+          arch x64
+          jmp bwd(targetLbl)
+    elif defined(arm64):
+      if target > blkId:
+        dynasm ctx.a:
+          arch aarch64
+          b fwd(targetLbl)
+      else:
+        dynasm ctx.a:
+          arch aarch64
+          b bwd(targetLbl)
+  else:
+    ctx.failed = true
+
+proc emitInstWithConvs(ctx: var EmitCtx, blkId: int32, idx: int32) =
+  let inst = ctx.fn.insts.data[int(idx)]
+  emitSingleInst(ctx, blkId, idx)
+  if ctx.failed:
+    return
+  if inst.result >= 0:
+    emitConversionChain(ctx, inst.result, false, default(LabelName))
+
+# --------------------------------------------------------------------------
+# OSR entry stubs
+# --------------------------------------------------------------------------
+
+proc findConvBase(fn: ptr IrFunction, convValue: int32,
+    ownerBlock: var int32): int32 =
+  ## Map a conversion result value to the value whose conversion chain
+  ## owns it, and to the block where that chain is emitted.
+  result = optNoValue
+  ownerBlock = -1
+  let nv = int(fn.numValues)
+  for v in 0 ..< nv:
+    var c = fn.valConvHead.data[v]
+    while c != optNoValue:
+      if fn.insts.data[int(c)].result == convValue:
+        result = int32(v)
+        var cur = int32(v)
+        var ob = fn.valDefBlock.data[int(cur)]
+        var steps = 0
+        while ob < 0 and steps < 16:
+          var parent: int32 = optNoValue
+          for pv in 0 ..< nv:
+            var pc = fn.valConvHead.data[pv]
+            while pc != optNoValue:
+              if fn.insts.data[int(pc)].result == cur:
+                parent = int32(pv)
+                break
+              pc = fn.insts.data[int(pc)].nextConv
+            if parent >= 0:
+              break
+          if parent < 0:
+            break
+          cur = parent
+          ob = fn.valDefBlock.data[int(cur)]
+          inc steps
+        ownerBlock = ob
+        return
+      c = fn.insts.data[int(c)].nextConv
+  return optNoValue
+
+proc computeLoopBlocks(fn: ptr IrFunction, header: int32,
+    inLoop: ptr UncheckedArray[bool]) =
+  let n = fn.blocks.len
+  for i in 0 ..< n:
+    inLoop[i] = false
+  inLoop[int(header)] = true
+  var work = initRawVec[int32]()
+  for pi in 0 ..< fn.blocks.data[int(header)].preds.len:
+    let p = fn.blocks.data[int(header)].preds.data[pi]
+    if fn.blocks.data[int(p)].startPc > fn.blocks.data[int(header)].startPc:
+      if not inLoop[int(p)]:
+        inLoop[int(p)] = true
+        work.add(p)
+  while work.len > 0:
+    let b = work.data[work.len - 1]
+    work.len -= 1
+    for pi in 0 ..< fn.blocks.data[int(b)].preds.len:
+      let p = fn.blocks.data[int(b)].preds.data[pi]
+      if not inLoop[int(p)]:
+        inLoop[int(p)] = true
+        work.add(p)
+  freeRawVec(work)
+
+proc computeOsrLiveIn(fn: ptr IrFunction, header: int32,
+    liveInOut: ptr UncheckedArray[bool]) =
+  let n = fn.blocks.len
+  let nv = int(fn.numValues)
+  let words = max((nv + 63) div 64, 1)
+  let useSet = cast[ptr UncheckedArray[uint64]](
+    alloc0(max(n * words, 1) * sizeof(uint64)))
+  let defSet = cast[ptr UncheckedArray[uint64]](
+    alloc0(max(n * words, 1) * sizeof(uint64)))
+  let live = cast[ptr UncheckedArray[uint64]](
+    alloc0(max(n * words, 1) * sizeof(uint64)))
+  for v in 0 ..< nv:
+    liveInOut[v] = false
+  if useSet == nil or defSet == nil or live == nil:
+    if useSet != nil: dealloc(cast[pointer](useSet))
+    if defSet != nil: dealloc(cast[pointer](defSet))
+    if live != nil: dealloc(cast[pointer](live))
+    return
+
+  template setBit(bs: ptr UncheckedArray[uint64], b, v: int) =
+    let wi = b * words + (v shr 6)
+    bs[wi] = bs[wi] or (1'u64 shl (v and 63))
+  template hasBit(bs: ptr UncheckedArray[uint64], b, v: int): bool =
+    (bs[b * words + (v shr 6)] and (1'u64 shl (v and 63))) != 0
+
+  var convStack = initRawVec[int32]()
+  template processConvs(b: int, root: int32) =
+    if root >= 0 and int(root) < nv:
+      convStack.len = 0
+      let head = fn.valConvHead.data[int(root)]
+      if head != optNoValue:
+        convStack.add(head)
+      while convStack.len > 0:
+        let c = convStack.data[convStack.len - 1]
+        convStack.len -= 1
+        let conv = fn.insts.data[int(c)]
+        if conv.a >= 0 and int(conv.a) < nv:
+          setBit(useSet, b, int(conv.a))
+        if conv.result >= 0 and int(conv.result) < nv:
+          setBit(defSet, b, int(conv.result))
+          let sub = fn.valConvHead.data[int(conv.result)]
+          if sub != optNoValue:
+            convStack.add(sub)
+        let nxt = conv.nextConv
+        if nxt != optNoValue:
+          convStack.add(nxt)
+
+  for bi in 0 ..< n:
+    let b = fn.blocks.data[bi]
+    for ii in 0 ..< b.insts.len:
+      let inst = fn.insts.data[int(b.insts.data[ii])]
+      if inst.op == ioPhi:
+        if inst.result >= 0 and int(inst.result) < nv:
+          setBit(defSet, bi, int(inst.result))
+        let off = int(inst.aux)
+        let cnt = int(inst.aux2)
+        for k in 0 ..< cnt:
+          let pred = int(fn.phiIns.data[off + k].pred)
+          let val = fn.phiIns.data[off + k].value
+          if pred >= 0 and pred < n and val >= 0 and int(val) < nv:
+            setBit(useSet, pred, int(val))
+        processConvs(bi, inst.result)
+        continue
+      if inst.op == ioHostCall or inst.op == ioCall or
+          inst.op == ioInlineGuard:
+        if inst.op in {ioCall, ioInlineGuard} and inst.a >= 0 and
+            int(inst.a) < nv:
+          setBit(useSet, bi, int(inst.a))
+        let off = int(inst.aux)
+        let cnt = int(inst.aux2)
+        for k in 0 ..< cnt:
+          let v = fn.callArgs.data[off + k]
+          if v >= 0 and int(v) < nv:
+            setBit(useSet, bi, int(v))
+      else:
+        if inst.a >= 0 and int(inst.a) < nv:
+          setBit(useSet, bi, int(inst.a))
+        if inst.b >= 0 and int(inst.b) < nv:
+          setBit(useSet, bi, int(inst.b))
+      if inst.result >= 0 and int(inst.result) < nv:
+        setBit(defSet, bi, int(inst.result))
+        processConvs(bi, inst.result)
+  freeRawVec(convStack)
+
+  var changed = true
+  while changed:
+    changed = false
+    for bi in 0 ..< n:
+      let b = fn.blocks.data[bi]
+      for w in 0 ..< words:
+        var outv = 0'u64
+        for si in 0 ..< int(b.succCount):
+          let sb = int(b.succ[si])
+          if sb >= 0 and sb < n:
+            outv = outv or live[sb * words + w]
+        let newv = (useSet[bi * words + w] or outv) and
+          not defSet[bi * words + w]
+        if live[bi * words + w] != newv:
+          live[bi * words + w] = newv
+          changed = true
+  for v in 0 ..< nv:
+    liveInOut[v] = hasBit(live, int(header), v)
+  dealloc(cast[pointer](useSet))
+  dealloc(cast[pointer](defSet))
+  dealloc(cast[pointer](live))
+
+proc findSlotForValue(fn: ptr IrFunction, headerPc: int32, v: int32): int =
+  if fn.slotMap == nil:
+    return -1
+  let fs = int(fn.frameSize)
+  let row = int(headerPc) * fs
+  for s in 0 ..< fs:
+    if fn.slotMap[row + s] == v:
+      return s
+  -1
+
+proc emitOsrFrameToValue(ctx: var EmitCtx, slot: int, valueId: int32,
+    typ: uint8, failLbl: LabelName) =
+  let slotOff = slot * 8
+  let outOff = spillOff(valueId)
+  if typ == uint8(otTagged):
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbx + slotOff]
+        mov [rbp + outOff], rax
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x19, slotOff]
+        str x9, [x24, outOff]
+  else:
+    let tmpOff = ctx.hostOutBase
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbx + slotOff]
+        mov [rbp + tmpOff], rax
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x19, slotOff]
+        str x9, [x24, tmpOff]
+    let scratchId = int32(tmpOff div 8)
+    if typ == uint8(otDouble):
+      var gi = IrInst(op: ioGuardNumber, result: valueId, a: scratchId,
+        pc: 0, resumePc: 0)
+      emitGuardNumber(ctx, gi, true, failLbl)
+    else:
+      var gi = IrInst(op: ioGuardBool, result: valueId, a: scratchId,
+        pc: 0, resumePc: 0)
+      emitGuardBool(ctx, gi, true, failLbl)
+
+proc osrMaterializable(fn: ptr IrFunction, v: int32,
+    inLoop: ptr UncheckedArray[bool], headerPc: int32,
+    isPhi: ptr UncheckedArray[bool]): bool =
+  if v < 0:
+    return true
+  if isPhi[int(v)]:
+    return true
+  let db = fn.valDefBlock.data[int(v)]
+  if db >= 0:
+    if inLoop[int(db)]:
+      return true
+    let b = fn.blocks.data[int(db)]
+    for ii in 0 ..< b.insts.len:
+      let idx = b.insts.data[ii]
+      if fn.insts.data[int(idx)].result == v:
+        let op = fn.insts.data[int(idx)].op
+        if op == ioConst or op == ioEntrySlot:
+          return true
+        break
+    return findSlotForValue(fn, headerPc, v) >= 0
+  var owner: int32 = -1
+  let base = findConvBase(fn, v, owner)
+  if base < 0:
+    return false
+  if owner >= 0 and inLoop[int(owner)]:
+    return true
+  osrMaterializable(fn, base, inLoop, headerPc, isPhi)
+
+proc emitOsrMaterialize(ctx: var EmitCtx, fn: ptr IrFunction, v: int32,
+    inLoop, materialized, isPhi: ptr UncheckedArray[bool],
+    headerPc: int32, failLbl: LabelName): bool =
+  if v < 0:
+    return true
+  if isPhi[int(v)]:
+    return true
+  if materialized[int(v)]:
+    return true
+  let db0 = fn.valDefBlock.data[int(v)]
+  if db0 >= 0 and inLoop[int(db0)]:
+    return true
+  materialized[int(v)] = true
+  let db = fn.valDefBlock.data[int(v)]
+  if db >= 0:
+    let b = fn.blocks.data[int(db)]
+    for ii in 0 ..< b.insts.len:
+      let idx = b.insts.data[ii]
+      if fn.insts.data[int(idx)].result != v:
+        continue
+      let inst = fn.insts.data[int(idx)]
+      if inst.op == ioConst:
+        let bits = cast[int64](inst.imm)
+        let outOff = spillOff(v)
+        when defined(amd64):
+          dynasm ctx.a:
+            arch x64
+            movabs rax, bits
+            mov [rbp + outOff], rax
+        elif defined(arm64):
+          armLoadImm64X9(ctx.a, inst.imm)
+          dynasm ctx.a:
+            arch aarch64
+            str x9, [x24, outOff]
+        return true
+      elif inst.op == ioEntrySlot:
+        emitOsrFrameToValue(ctx, int(inst.imm), v, uint8(otTagged), failLbl)
+        return true
+      else:
+        let slot = findSlotForValue(fn, headerPc, v)
+        if slot < 0:
+          return false
+        emitOsrFrameToValue(ctx, slot, v, fn.valType.data[int(v)], failLbl)
+        return true
+    return false
+  # Conversion value: materialize base first, then run the conversion.
+  var owner: int32 = -1
+  let base = findConvBase(fn, v, owner)
+  if base < 0:
+    return false
+  if not emitOsrMaterialize(ctx, fn, base, inLoop, materialized, isPhi,
+      headerPc, failLbl):
+    return false
+  var convIdx: int32 = optNoValue
+  var c = fn.valConvHead.data[int(base)]
+  while c != optNoValue:
+    if fn.insts.data[int(c)].result == v:
+      convIdx = c
+      break
+    c = fn.insts.data[int(c)].nextConv
+  if convIdx == optNoValue:
+    return false
+  emitConversion(ctx, convIdx, true, failLbl)
+  true
+
+proc emitOsrStub(ctx: var EmitCtx, header: int32, offsets: ptr UncheckedArray[int32]) =
+  let fn = ctx.fn
+  let hb = fn.blocks.data[int(header)]
+  let headerPc = hb.startPc
+  let failLbl = ctx.newLabel("osrF")
+  var inLoop = cast[ptr UncheckedArray[bool]](
+    alloc0(fn.blocks.len * sizeof(bool)))
+  computeLoopBlocks(fn, header, inLoop)
+  let materialized = cast[ptr UncheckedArray[bool]](
+    alloc0(fn.numValues * sizeof(bool)))
+  let liveIn = cast[ptr UncheckedArray[bool]](
+    alloc0(fn.numValues * sizeof(bool)))
+  let isPhi = cast[ptr UncheckedArray[bool]](
+    alloc0(fn.numValues * sizeof(bool)))
+  var unsupported = false
+
+  computeOsrLiveIn(fn, header, liveIn)
+  for bi in 0 ..< fn.blocks.len:
+    let b = fn.blocks.data[bi]
+    for j in 0 ..< int(b.phiCount):
+      let phi = fn.insts.data[int(b.insts.data[j])]
+      if phi.result >= 0:
+        isPhi[int(phi.result)] = true
+
+  for v in 0 ..< fn.numValues:
+    if liveIn[v] and not isPhi[v] and
+        not osrMaterializable(fn, int32(v), inLoop, headerPc, isPhi):
+      when defined(features.vancode.jitLog):
+        stderr.writeLine("osr unsupported block=" & $header & " v=" & $v &
+          " defBlock=" & $fn.valDefBlock.data[v] & " isPhi=" &
+          $isPhi[v])
+      unsupported = true
+      break
+  if unsupported:
+    dealloc(cast[pointer](inLoop))
+    dealloc(cast[pointer](materialized))
+    dealloc(cast[pointer](liveIn))
+    dealloc(cast[pointer](isPhi))
+    return
+
+  when defined(features.vancode.jitLog):
+    stderr.writeLine("osr stub emit block=" & $header & " pc=" & $headerPc &
+      " phis=" & $hb.phiCount)
+  offsets[int(headerPc)] = int32(ctx.a.offset())
+  # Initialize header phis and any live-in phi values (outer loop state)
+  # from their canonical frame slots.
+  for bi in 0 ..< fn.blocks.len:
+    let b = fn.blocks.data[bi]
+    for j in 0 ..< int(b.phiCount):
+      let phi = fn.insts.data[int(b.insts.data[j])]
+      if phi.result < 0:
+        continue
+      if bi != int(header) and not liveIn[int(phi.result)]:
+        continue
+      let slot = int(phi.imm)
+      let typ = fn.valType.data[int(phi.result)]
+      emitOsrFrameToValue(ctx, slot, phi.result, typ, failLbl)
+      materialized[int(phi.result)] = true
+
+  # Emit live-in materialization.
+  for v in 0 ..< fn.numValues:
+    if liveIn[v] and not materialized[v] and
+        not emitOsrMaterialize(ctx, fn, int32(v), inLoop, materialized,
+          isPhi, headerPc, failLbl):
+      ctx.failed = true
+      break
+  if not ctx.failed:
+    let lbl = blockLabel(header)
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        jmp bwd(lbl)
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        b bwd(lbl)
+  ctx.a.localLabel(failLbl)
+  emitOsrFail(ctx.a, failLbl)
+  dealloc(cast[pointer](inLoop))
+  dealloc(cast[pointer](materialized))
+  dealloc(cast[pointer](liveIn))
+  dealloc(cast[pointer](isPhi))
+
+# --------------------------------------------------------------------------
+# Function emission
+# --------------------------------------------------------------------------
+
+proc markSnapshotUsedPcs(fn: ptr IrFunction, used: ptr UncheckedArray[bool],
+    value: int32) =
+  if value < 0:
+    return
+  var c = fn.valConvHead.data[int(value)]
+  while c != optNoValue:
+    let conv = fn.insts.data[int(c)]
+    if (conv.op == ioGuardNumber or conv.op == ioGuardBool) and
+        conv.resumePc >= 0 and conv.resumePc <= int32(fn.instrCount):
+      used[int(conv.resumePc)] = true
+    if conv.result >= 0:
+      markSnapshotUsedPcs(fn, used, conv.result)
+    c = conv.nextConv
+
+proc markConvDefs(fn: ptr IrFunction, bi: int32,
+    emitBlock: ptr UncheckedArray[int32], value: int32) =
+  if value < 0:
+    return
+  var c = fn.valConvHead.data[int(value)]
+  while c != optNoValue:
+    let conv = fn.insts.data[int(c)]
+    if conv.result >= 0:
+      emitBlock[int(conv.result)] = bi
+      markConvDefs(fn, bi, emitBlock, conv.result)
+    c = conv.nextConv
+
+proc markConvUses(fn: ptr IrFunction, bi: int32,
+    emitBlock: ptr UncheckedArray[int32],
+    crossBlock: ptr UncheckedArray[bool], value: int32) =
+  if value < 0:
+    return
+  var c = fn.valConvHead.data[int(value)]
+  while c != optNoValue:
+    let conv = fn.insts.data[int(c)]
+    if conv.a >= 0 and emitBlock[int(conv.a)] >= 0 and
+        emitBlock[int(conv.a)] != bi:
+      crossBlock[int(conv.a)] = true
+    if conv.result >= 0:
+      markConvUses(fn, bi, emitBlock, crossBlock, conv.result)
+    c = conv.nextConv
+
+proc analyzeRegisterAllocation(fn: ptr IrFunction,
+    emitBlock: ptr UncheckedArray[int32],
+    crossBlock: ptr UncheckedArray[bool]): bool =
+  let nv = int(fn.numValues)
+  for v in 0 ..< nv:
+    emitBlock[v] = -1
+    crossBlock[v] = false
+  var hasHostCall = false
+  # First pass: definition block for every value and phi/edge constraints.
+  for bi in 0 ..< fn.blocks.len:
+    let b = fn.blocks.data[bi]
+    for ii in 0 ..< b.insts.len:
+      let idx = b.insts.data[ii]
+      let inst = fn.insts.data[int(idx)]
+      if inst.op == ioHostCall or inst.op == ioCall:
+        hasHostCall = true
+      if inst.result >= 0:
+        emitBlock[int(inst.result)] = int32(bi)
+        if inst.op == ioPhi:
+          crossBlock[int(inst.result)] = true
+          let off = int(inst.aux)
+          let cnt = int(inst.aux2)
+          for k in 0 ..< cnt:
+            let v = fn.phiIns.data[off + k].value
+            if v >= 0:
+              crossBlock[int(v)] = true
+        markConvDefs(fn, int32(bi), emitBlock, inst.result)
+  # Second pass: mark values used outside their defining block.
+  for bi in 0 ..< fn.blocks.len:
+    let b = fn.blocks.data[bi]
+    for ii in 0 ..< b.insts.len:
+      let idx = b.insts.data[ii]
+      let inst = fn.insts.data[int(idx)]
+      if inst.op != ioPhi:
+        if inst.a >= 0 and emitBlock[int(inst.a)] >= 0 and
+            emitBlock[int(inst.a)] != int32(bi):
+          crossBlock[int(inst.a)] = true
+        if inst.b >= 0 and emitBlock[int(inst.b)] >= 0 and
+            emitBlock[int(inst.b)] != int32(bi):
+          crossBlock[int(inst.b)] = true
+        if inst.op == ioHostCall or inst.op == ioCall:
+          let off = int(inst.aux)
+          let cnt = int(inst.aux2)
+          for k in 0 ..< cnt:
+            let v = fn.callArgs.data[off + k]
+            if v >= 0 and emitBlock[int(v)] >= 0 and
+                emitBlock[int(v)] != int32(bi):
+              crossBlock[int(v)] = true
+      if inst.result >= 0:
+        markConvUses(fn, int32(bi), emitBlock, crossBlock, inst.result)
+  not hasHostCall
+
+proc analyzeFastEntry(fn: ptr IrFunction, boxSrc: ptr UncheckedArray[int32],
+    tailCall: ptr UncheckedArray[bool]): bool =
+  let nv = int(fn.numValues)
+  let ni = fn.insts.len
+  for i in 0 ..< nv:
+    boxSrc[i] = -1
+  for i in 0 ..< ni:
+    tailCall[i] = false
+  for i in 0 ..< ni:
+    let inst = fn.insts.data[i]
+    if inst.op == ioBoxDouble and inst.result >= 0:
+      boxSrc[int(inst.result)] = inst.a
+  if fn.cb == nil or fn.cb.unlinked == nil:
+    return false
+  let paramCount = int(fn.cb.unlinked.paramCount)
+  if paramCount <= 0 or paramCount > 4 or paramCount > int(fn.frameSize):
+    return false
+  var hasSelfCall = false
+  for bi in 0 ..< fn.blocks.len:
+    let b = fn.blocks.data[bi]
+    for ii in 0 ..< b.insts.len:
+      let idx = b.insts.data[ii]
+      let inst = fn.insts.data[int(idx)]
+      case inst.op
+      of ioGetLength, ioStringConcat, ioStringIndex, ioStringCharCodeAt,
+          ioBuilderNew, ioBuilderAppend, ioBuilderLength, ioBuilderFreeze,
+          ioHostCall, ioStoreGlobal, ioReturnEmpty, ioHalt, ioInlineGuard:
+        return false
+      of ioCall:
+        let ti = int(inst.imm)
+        if ti < 0 or ti >= fn.callTargets.len:
+          return false
+        let target = fn.callTargets.data[ti]
+        if cast[pointer](target.cb) != cast[pointer](fn.cb):
+          return false
+        hasSelfCall = true
+        let argc = int(inst.aux2)
+        if argc != paramCount:
+          return false
+        let argOff = int(inst.aux)
+        for k in 0 ..< argc:
+          let v = fn.callArgs.data[argOff + k]
+          if v < 0 or v >= nv or boxSrc[int(v)] < 0:
+            return false
+      of ioReturn:
+        if inst.a < 0 or inst.a >= nv:
+          return false
+      else:
+        discard
+  if not hasSelfCall:
+    return false
+  for slot in 0 ..< paramCount:
+    if slot >= fn.entrySlots.len:
+      return false
+    let ev = fn.entrySlots.data[slot]
+    var found = false
+    var c = fn.valConvHead.data[int(ev)]
+    while c != optNoValue:
+      let conv = fn.insts.data[int(c)]
+      if conv.op == ioGuardNumber and conv.result >= 0 and
+          int(conv.result) < fn.liveVal.len and
+          fn.liveVal.data[int(conv.result)] != 0'u8:
+        found = true
+        break
+      c = conv.nextConv
+    if not found:
+      return false
+  # Mark self tail calls: ioCall immediately followed by ioReturn of its result.
+  let defInst = cast[ptr UncheckedArray[int32]](
+    alloc0(max(nv, 1) * sizeof(int32)))
+  for i in 0 ..< nv:
+    defInst[i] = -1
+  for i in 0 ..< ni:
+    let r = fn.insts.data[i].result
+    if r >= 0 and r < nv:
+      defInst[int(r)] = int32(i)
+  for bi in 0 ..< fn.blocks.len:
+    let b = fn.blocks.data[bi]
+    for ii in 0 ..< b.insts.len - 1:
+      let callIdx = b.insts.data[ii]
+      let nextIdx = b.insts.data[ii + 1]
+      let callInst = fn.insts.data[int(callIdx)]
+      let nextInst = fn.insts.data[int(nextIdx)]
+      if callInst.op != ioCall:
+        continue
+      if nextInst.op == ioReturn:
+        if nextInst.a < 0 or nextInst.a >= nv:
+          continue
+        let dsrc = boxSrc[int(nextInst.a)]
+        if dsrc < 0:
+          continue
+        let di = defInst[int(dsrc)]
+        if di >= 0 and fn.insts.data[int(di)].op == ioGuardNumber and
+            fn.insts.data[int(di)].a == callInst.result:
+          tailCall[int(callIdx)] = true
+      elif nextInst.op == ioJump:
+        let tb = fn.blocks.data[int(nextInst.aux)]
+        if tb.phiCount == 1 and tb.insts.len == 2:
+          let phi = fn.insts.data[int(tb.insts.data[0])]
+          let ret = fn.insts.data[int(tb.insts.data[1])]
+          if ret.op == ioReturn and ret.a == phi.result:
+            let off = int(phi.aux)
+            let cnt = int(phi.aux2)
+            for k in 0 ..< cnt:
+              if fn.phiIns.data[off + k].pred == int32(bi) and
+                  fn.phiIns.data[off + k].value == callInst.result:
+                tailCall[int(callIdx)] = true
+                break
+  dealloc(cast[pointer](defInst))
+  true
+
+proc emitFastEntryConvChain(ctx: var EmitCtx, value: int32, slot: int,
+    skipTopGuard: bool) =
+  if value < 0:
+    return
+  var c = ctx.fn.valConvHead.data[int(value)]
+  while c != optNoValue:
+    let conv = ctx.fn.insts.data[int(c)]
+    if skipTopGuard and conv.op == ioGuardNumber:
+      let outOff = spillOff(conv.result)
+      when defined(amd64):
+        encMovqGprXmm(ctx.a, rax, Rx(slot))
+        dynasm ctx.a:
+          arch x64
+          mov [rbp + outOff], rax
+      elif defined(arm64):
+        armFmovXFromD(ctx.a, 9, slot)
+        dynasm ctx.a:
+          arch aarch64
+          str x9, [x24, outOff]
+      if conv.result >= 0:
+        emitFastEntryConvChain(ctx, conv.result, slot, false)
+    else:
+      emitConversion(ctx, c, false, default(LabelName))
+      if conv.result >= 0:
+        emitFastEntryConvChain(ctx, conv.result, slot, false)
+    c = conv.nextConv
+
+proc emitOptimized*(fn: var IrFunction): EmitResult =
+  result.ok = false
+  result.buf = ExecutableBuffer(mem: nil, mappedSize: 0, length: 0)
+  result.osrOffsets = nil
+  result.rootBlock = nil
+  result.fastEntryOffset = -1
+  result.instrCount = fn.instrCount
+  when not defined(amd64) and not defined(arm64):
+    return
+
+  var maxPhi = 0
+  var maxHostArgc = 0
+  var maxCallArgc = 0
+  for bi in 0 ..< fn.blocks.len:
+    if int(fn.blocks.data[bi].phiCount) > maxPhi:
+      maxPhi = int(fn.blocks.data[bi].phiCount)
+  for i in 0 ..< fn.insts.len:
+    let inst = fn.insts.data[i]
+    if inst.op == ioHostCall and int(inst.aux2) > maxHostArgc:
+      maxHostArgc = int(inst.aux2)
+    elif inst.op == ioCall and int(inst.aux2) > maxCallArgc:
+      maxCallArgc = int(inst.aux2)
+  let maxScratchArgc = max(maxHostArgc, maxCallArgc)
+  let numValues = int(fn.numValues)
+  let callInfoSize = (max(sizeof(OptCallInfo), sizeof(JitEntryArgs)) + 7) and not 7
+  let hostOutBaseInit = numValues * 8 + maxPhi * 8 + maxScratchArgc * 8
+  let callInfoBaseInit = hostOutBaseInit + 8
+  let callOutOffInit = callInfoBaseInit + callInfoSize
+  var maxCalleeFrame = 0
+  for i in 0 ..< fn.insts.len:
+    let inst = fn.insts.data[i]
+    if inst.op == ioCall:
+      let ti = int(inst.imm)
+      if ti >= 0 and ti < fn.callTargets.len:
+        let cb = cast[CodeBlock](fn.callTargets.data[ti].cb)
+        if cb != nil and cb.unlinked != nil:
+          let bytes = frameObjSize + int(cb.unlinked.frameSize) * valueSize
+          if bytes > maxCalleeFrame:
+            maxCalleeFrame = bytes
+  let fastModeOffInit = callOutOffInit + 8
+  var calleeFrameBaseInit = fastModeOffInit + 8
+  calleeFrameBaseInit = (calleeFrameBaseInit + 15) and not 15
+  let calleeFrameBytes = (max(maxCalleeFrame, 16) + 15) and not 15
+  var ctx = EmitCtx(
+    fn: addr fn,
+    spillBytes: numValues * 8,
+    phiTempBase: numValues * 8,
+    hostArgBase: numValues * 8 + maxPhi * 8,
+    hostOutBase: hostOutBaseInit,
+    callInfoBase: callInfoBaseInit,
+    callOutOff: callOutOffInit,
+    calleeFrameBase: calleeFrameBaseInit,
+    fastModeOff: fastModeOffInit,
+    fastBodyLbl: makeLabelName("fBody", 0),
+    fastRestartLbl: makeLabelName("fRest", 0),
+    maxPhiCount: maxPhi,
+    maxHostArgc: maxScratchArgc,
+    rootBase: nil,
+    rootOffs: nil,
+    inlineEnd: -1,
+    inlineGuardIdx: -1,
+    labelSeq: 0,
+    failed: false)
+  let boxSrcArr = cast[ptr UncheckedArray[int32]](
+    alloc0(max(numValues, 1) * sizeof(int32)))
+  let tailCallArr = cast[ptr UncheckedArray[bool]](
+    alloc0(max(fn.insts.len, 1) * sizeof(bool)))
+  if boxSrcArr == nil or tailCallArr == nil:
+    if boxSrcArr != nil: dealloc(cast[pointer](boxSrcArr))
+    if tailCallArr != nil: dealloc(cast[pointer](tailCallArr))
+    return
+  ctx.boxSrc = boxSrcArr
+  ctx.tailCall = tailCallArr
+  ctx.hasFastEntry = analyzeFastEntry(addr fn, boxSrcArr, tailCallArr)
+  when defined(features.vancode.jitLog):
+    stderr.writeLine("opt fastEntry cb=" & $fn.cb.id & " enabled=" &
+      $ctx.hasFastEntry)
+  ctx.frameSize = int(fn.frameSize)
+  let nvAlloc = int(fn.numValues)
+  let emitBlockArr = cast[ptr UncheckedArray[int32]](
+    alloc0(max(nvAlloc, 1) * sizeof(int32)))
+  let crossBlockArr = cast[ptr UncheckedArray[bool]](
+    alloc0(max(nvAlloc, 1) * sizeof(bool)))
+  let valRegArr = cast[ptr UncheckedArray[int8]](
+    alloc0(max(nvAlloc, 1) * sizeof(int8)))
+  let defPosArr = cast[ptr UncheckedArray[int32]](
+    alloc0(max(nvAlloc, 1) * sizeof(int32)))
+  let lastUseArr = cast[ptr UncheckedArray[int32]](
+    alloc0(max(nvAlloc, 1) * sizeof(int32)))
+  if emitBlockArr == nil or crossBlockArr == nil or valRegArr == nil or
+      defPosArr == nil or lastUseArr == nil:
+    if emitBlockArr != nil: dealloc(cast[pointer](emitBlockArr))
+    if crossBlockArr != nil: dealloc(cast[pointer](crossBlockArr))
+    if valRegArr != nil: dealloc(cast[pointer](valRegArr))
+    if defPosArr != nil: dealloc(cast[pointer](defPosArr))
+    if lastUseArr != nil: dealloc(cast[pointer](lastUseArr))
+    return
+  for i in 0 ..< nvAlloc:
+    valRegArr[i] = -1'i8
+    defPosArr[i] = -1
+    lastUseArr[i] = -1
+  ctx.regFirst = 3
+  when defined(amd64):
+    when defined(windows):
+      ctx.regCount = 3
+    else:
+      ctx.regCount = 13
+  else:
+    ctx.regCount = 13
+  ctx.valReg = valRegArr
+  ctx.emitBlock = emitBlockArr
+  ctx.crossBlock = crossBlockArr
+  ctx.defPos = defPosArr
+  ctx.lastUse = lastUseArr
+  for i in 0 ..< 16:
+    ctx.regOwner[i] = optNoValue
+  ctx.regAllocOn = analyzeRegisterAllocation(addr fn, emitBlockArr,
+    crossBlockArr)
+  var rootBase: pointer = nil
+  var rootOffs: ptr UncheckedArray[int32] = nil
+  buildSafepointRoots(addr fn, rootOffs, rootBase)
+  ctx.rootBase = rootBase
+  ctx.rootOffs = rootOffs
+  # Build compact deopt snapshots (one descriptor per bytecode pc).
+  let instrCountI = int(fn.instrCount)
+  let stride = sizeof(SnapshotHeader) + int(fn.frameSize) *
+    sizeof(SnapshotEntry)
+  let snapMem = alloc0(max((instrCountI + 1) * stride, 1))
+  if snapMem == nil:
+    return
+  zeroMem(snapMem, max((instrCountI + 1) * stride, 1))
+  let used = cast[ptr UncheckedArray[bool]](
+    alloc0(max(instrCountI + 1, 1) * sizeof(bool)))
+  let valIsEntry = cast[ptr UncheckedArray[bool]](
+    alloc0(max(int(fn.numValues), 1) * sizeof(bool)))
+  for bi in 0 ..< fn.blocks.len:
+    let b = fn.blocks.data[bi]
+    for ii in 0 ..< b.insts.len:
+      let inst = fn.insts.data[int(b.insts.data[ii])]
+      if inst.op == ioEntrySlot and inst.result >= 0:
+        valIsEntry[int(inst.result)] = true
+      if inst.op == ioGuardValue and inst.resumePc >= 0 and
+          inst.resumePc <= instrCountI:
+        used[int(inst.resumePc)] = true
+      if inst.op == ioHostCall and inst.pc >= 0 and inst.pc <= instrCountI:
+        used[int(inst.pc)] = true
+      if inst.op in {ioCall, ioInlineGuard} and inst.pc >= 0 and
+          inst.pc <= instrCountI:
+        used[int(inst.pc)] = true
+      if inst.op in {ioGetLength, ioStringConcat, ioStringIndex,
+          ioStringCharCodeAt, ioBuilderNew, ioBuilderAppend,
+          ioBuilderFreeze} and inst.pc >= 0 and inst.pc <= instrCountI:
+        used[int(inst.pc)] = true
+      if inst.op in {ioBitAnd, ioBitOr, ioBitXor, ioShl, ioShr, ioUShr,
+          ioBitNot} and inst.pc >= 0 and inst.pc <= instrCountI:
+        used[int(inst.pc)] = true
+      if inst.result >= 0:
+        markSnapshotUsedPcs(addr fn, used, inst.result)
+  for pc in 0 ..< min(instrCountI + 1, int(fn.instrCount)):
+    if not used[pc]:
+      continue
+    let hdrPtr = cast[ptr SnapshotHeader](
+      cast[pointer](cast[int](snapMem) + pc * stride))
+    hdrPtr.resumePc = int32(pc)
+    hdrPtr.slotCount = int32(fn.frameSize)
+    let entries = cast[ptr UncheckedArray[SnapshotEntry]](
+      cast[pointer](cast[int](snapMem) + pc * stride +
+        sizeof(SnapshotHeader)))
+    for slot in 0 ..< int(fn.frameSize):
+      var e = SnapshotEntry(slot: int32(slot), value: -1, kind: 4'u8)
+      let v = fn.slotMap[pc * int(fn.frameSize) + slot]
+      if v >= 0 and v < int(fn.numValues):
+        if int(v) < fn.liveVal.len and fn.liveVal.data[int(v)] != 0'u8:
+          e.value = v
+          let t = fn.valType.data[int(v)]
+          if t == uint8(otDouble):
+            e.kind = 2'u8
+          elif t == uint8(otBool):
+            e.kind = 3'u8
+          elif t == uint8(otBuilder):
+            e.kind = 5'u8
+          else:
+            e.kind = 1'u8
+      entries[slot] = e
+  dealloc(cast[pointer](used))
+  dealloc(cast[pointer](valIsEntry))
+  ctx.snapBase = snapMem
+  ctx.snapStride = stride
+
+  let scratchBytes = (maxPhi + maxScratchArgc + 1) * 8 + callInfoSize + 16 +
+    (calleeFrameBaseInit - fastModeOffInit - 8) + calleeFrameBytes
+  let baseBytes = ctx.spillBytes + scratchBytes
+  var shadow = 0
+  when defined(amd64):
+    when defined(windows):
+      shadow = 32
+  var totalBytes = shadow + baseBytes
+  when defined(amd64):
+    let rem = totalBytes mod 16
+    let want = 8
+    if rem != want:
+      totalBytes += (want - rem + 16) mod 16
+  else:
+    let rem = totalBytes mod 16
+    if rem != 0:
+      totalBytes += 16 - rem
+
+  ctx.a = initAssembler(
+    when defined(amd64): akX64 else: akAarch64)
+  let entryLbl = blockLabel(0)
+
+  # Prologue.
+  let fmOff = ctx.fastModeOff
+  when defined(amd64):
+    when defined(windows):
+      dynasm ctx.a:
+        arch x64
+        push rbp
+        mov rbp, rsp
+        push rbx
+        push r12
+        push r13
+        push r14
+        push r15
+        sub rsp, totalBytes
+        lea rbp, [rsp + 32]
+        mov r15, rcx
+    else:
+      dynasm ctx.a:
+        arch x64
+        push rbp
+        mov rbp, rsp
+        push rbx
+        push r12
+        push r13
+        push r14
+        push r15
+        sub rsp, totalBytes
+        mov rbp, rsp
+        mov r15, rdi
+    dynasm ctx.a:
+      arch x64
+      mov r13, [r15 + offEntryExec]
+      mov r12, [r15 + offEntryCb]
+      mov r14, [r15 + offEntryFrame]
+      mov rbx, [r14 + offFrameSlots]
+      mov qword [rbp + fmOff], 0
+      mov eax, [r15 + offEntryPc]
+      test eax, eax
+      jz fwd(entryLbl)
+      mov rcx, [r12 + offCodeOptCode]
+      mov rcx, [rcx + offJitCodePcTable]
+      mov rax, [rcx + rax*8]
+      jmp rax
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      stp x29, x30, [sp, -80], pre
+      mov x29, sp
+      stp x19, x20, [sp, 16]
+      stp x21, x22, [sp, 32]
+      stp x23, x24, [sp, 48]
+      sub sp, sp, totalBytes
+      mov x24, sp
+      mov x23, x0
+      ldr x21, [x23, offEntryExec]
+      ldr x20, [x23, offEntryCb]
+      ldr x22, [x23, offEntryFrame]
+      ldr x19, [x22, offFrameSlots]
+      mov x9, 0
+      str x9, [x24, fmOff]
+      ldr w9, [x23, offEntryPc]
+      cbz w9, fwd(entryLbl)
+      ldr x10, [x20, offCodeOptCode]
+      ldr x10, [x10, offJitCodePcTable]
+      ldr x10, [x10, x9, lsl, 3]
+      br x10
+
+  # Blocks.
+  var fastBodyEmitted = false
+  for bi in 0 ..< fn.blocks.len:
+    let b = fn.blocks.data[bi]
+    let blkId = int32(bi)
+    prepareBlockRegs(ctx, blkId)
+    ctx.a.localLabel(blockLabel(blkId))
+    for j in 0 ..< int(b.phiCount):
+      let phi = fn.insts.data[int(b.insts.data[j])]
+      emitConversionChain(ctx, phi.result, false, default(LabelName))
+      if ctx.failed:
+        break
+    if ctx.failed:
+      break
+    for ii in int(b.phiCount) ..< b.insts.len:
+      if blkId == 0 and ctx.hasFastEntry and not fastBodyEmitted:
+        let nextInst = fn.insts.data[int(b.insts.data[ii])]
+        if nextInst.op != ioEntrySlot:
+          ctx.a.localLabel(ctx.fastBodyLbl)
+          fastBodyEmitted = true
+      emitInstWithConvs(ctx, blkId, b.insts.data[ii])
+      if ctx.failed:
+        break
+      if ctx.inlineEnd >= 0 and ii + 1 == int(ctx.inlineEnd):
+        when defined(amd64):
+          dynasm ctx.a:
+            arch x64
+            jmp fwd(ctx.inlineDoneLbl)
+        elif defined(arm64):
+          dynasm ctx.a:
+            arch aarch64
+            b fwd(ctx.inlineDoneLbl)
+        ctx.a.localLabel(ctx.inlineDynLbl)
+        let guard = fn.insts.data[int(ctx.inlineGuardIdx)]
+        var fake = guard
+        fake.result = guard.b
+        let convLbl = ctx.newLabel("iCnv")
+        emitDynamicCall(ctx, fake, convLbl, ctx.inlineGuardIdx)
+        ctx.a.localLabel(convLbl)
+        emitConversionChain(ctx, guard.b, false, default(LabelName))
+        ctx.a.localLabel(ctx.inlineDoneLbl)
+        ctx.inlineEnd = -1
+        ctx.inlineGuardIdx = -1
+    if ctx.failed:
+      break
+
+  if ctx.hasFastEntry and not fastBodyEmitted:
+    ctx.failed = true
+  if not ctx.failed:
+    # Shared epilogue.
+    ctx.a.localLabel("optEpi")
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rsp, rbp
+        add rsp, totalBytes - shadow
+        pop r15
+        pop r14
+        pop r13
+        pop r12
+        pop rbx
+        pop rbp
+        ret
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        add sp, sp, totalBytes
+        ldp x23, x24, [sp, 48]
+        ldp x21, x22, [sp, 32]
+        ldp x19, x20, [sp, 16]
+        ldp x29, x30, [sp], 80
+        ret()
+
+    # Fast self-recursive entry with unboxed double args in xmm0..3/d0..3.
+    if ctx.hasFastEntry and not ctx.failed:
+      ctx.fastEntryOffset = int32(ctx.a.offset())
+      let fmOff = ctx.fastModeOff
+      let frameOff = ctx.calleeFrameBase
+      let infoBase = ctx.callInfoBase
+      let outOff = ctx.callOutOff
+      let frameSize = int(fn.frameSize)
+      let paramCount = int(fn.cb.unlinked.paramCount)
+      let entrySlots = fn.entrySlots
+      when defined(amd64):
+        when defined(windows):
+          dynasm ctx.a:
+            arch x64
+            push rbp
+            mov rbp, rsp
+            push rbx
+            push r12
+            push r13
+            push r14
+            push r15
+            sub rsp, totalBytes
+            lea rbp, [rsp + 32]
+        else:
+          dynasm ctx.a:
+            arch x64
+            push rbp
+            mov rbp, rsp
+            push rbx
+            push r12
+            push r13
+            push r14
+            push r15
+            sub rsp, totalBytes
+            mov rbp, rsp
+        let fNext = offFrameNext
+        let fSlots = offFrameSlots
+        let fCount = offFrameCount
+        let fObjSize = frameObjSize
+        let offExec = offEntryExec
+        let offCb = offEntryCb
+        let offFrame = offEntryFrame
+        let offPc = offEntryPc
+        let offCallee = offEntryCallee
+        let offThis = offEntryThis
+        let offOutPtr = offEntryOut
+        let offLinked = offEntryFrameLinked
+        dynasm ctx.a:
+          arch x64
+          lea r14, [rbp + frameOff]
+          lea rbx, [r14 + fObjSize]
+          mov qword [r14 + fNext], 0
+          mov [r14 + fSlots], rbx
+          mov rdx, frameSize
+          mov [r14 + fCount], rdx
+          lea r15, [rbp + infoBase]
+          mov [r15 + offExec], r13
+          mov [r15 + offCb], r12
+          mov [r15 + offFrame], r14
+          mov qword [r15 + offPc], 0
+          mov qword [r15 + offCallee], 0
+          mov qword [r15 + offThis], 0
+          lea rax, [rbp + outOff]
+          mov [r15 + offOutPtr], rax
+          mov qword [r15 + offLinked], 0
+          mov qword [rbp + outOff], 0
+          mov qword [rbp + fmOff], 1
+          jmp fwd(ctx.fastRestartLbl)
+      elif defined(arm64):
+        let fNext = offFrameNext
+        let fSlots = offFrameSlots
+        let fCount = offFrameCount
+        let fObjSize = frameObjSize
+        let offExec = offEntryExec
+        let offCb = offEntryCb
+        let offFrame = offEntryFrame
+        let offPc = offEntryPc
+        let offCallee = offEntryCallee
+        let offThis = offEntryThis
+        let offOutPtr = offEntryOut
+        let offLinked = offEntryFrameLinked
+        dynasm ctx.a:
+          arch aarch64
+          stp x29, x30, [sp, -80], pre
+          mov x29, sp
+          stp x19, x20, [sp, 16]
+          stp x21, x22, [sp, 32]
+          stp x23, x24, [sp, 48]
+          sub sp, sp, totalBytes
+          mov x24, sp
+          add x22, x24, frameOff
+          add x19, x22, fObjSize
+          mov x9, 0
+          str x9, [x22, fNext]
+          str x19, [x22, fSlots]
+          mov x9, frameSize
+          str x9, [x22, fCount]
+          add x23, x24, infoBase
+          str x21, [x23, offExec]
+          str x20, [x23, offCb]
+          str x22, [x23, offFrame]
+          mov x9, 0
+          str x9, [x23, offPc]
+          str x9, [x23, offCallee]
+          str x9, [x23, offThis]
+          add x10, x24, outOff
+          str x10, [x23, offOutPtr]
+          str x9, [x23, offLinked]
+          str x9, [x24, outOff]
+          mov x9, 1
+          str x9, [x24, fmOff]
+          b fwd(ctx.fastRestartLbl)
+      # Shared restart path for fast entry and self tail calls.
+      ctx.a.localLabel(ctx.fastRestartLbl)
+      when defined(amd64):
+        let dOff = cast[int64](optDoubleOffsetU)
+        dynasm ctx.a:
+          arch x64
+          mov qword [rbp + spillOff(entrySlots.data[0])], 0
+        for slot in 1 ..< frameSize:
+          let off = spillOff(entrySlots.data[slot])
+          dynasm ctx.a:
+            arch x64
+            mov qword [rbp + off], 0
+        for i in 0 ..< paramCount:
+          let off = spillOff(entrySlots.data[i])
+          encMovqGprXmm(ctx.a, rax, Rx(i))
+          dynasm ctx.a:
+            arch x64
+            movabs rcx, dOff
+            add rax, rcx
+            mov [rbp + off], rax
+        for slot in 0 ..< frameSize:
+          emitFastEntryConvChain(ctx, entrySlots.data[slot], slot,
+            slot < paramCount)
+        dynasm ctx.a:
+          arch x64
+          jmp bwd(ctx.fastBodyLbl)
+      elif defined(arm64):
+        dynasm ctx.a:
+          arch aarch64
+          mov x9, 0
+        for slot in 0 ..< frameSize:
+          let off = spillOff(entrySlots.data[slot])
+          dynasm ctx.a:
+            arch aarch64
+            str x9, [x24, off]
+        for i in 0 ..< paramCount:
+          let off = spillOff(entrySlots.data[i])
+          armFmovXFromD(ctx.a, 9, i)
+          armLoadImm64X10(ctx.a, optDoubleOffsetU)
+          dynasm ctx.a:
+            arch aarch64
+            add x9, x9, x10
+            str x9, [x24, off]
+        for slot in 0 ..< frameSize:
+          emitFastEntryConvChain(ctx, entrySlots.data[slot], slot,
+            slot < paramCount)
+        dynasm ctx.a:
+          arch aarch64
+          b bwd(ctx.fastBodyLbl)
+      result.fastEntryOffset = ctx.fastEntryOffset
+
+    # OSR stubs for loop headers (pc > 0). They use spill locations only.
+    clearBlockRegs(ctx)
+    let osrOffsets = cast[ptr UncheckedArray[int32]](
+      alloc0(int(fn.instrCount) * sizeof(int32)))
+    if osrOffsets == nil:
+      ctx.failed = true
+    else:
+      for i in 0 ..< int(fn.instrCount):
+        osrOffsets[i] = -1
+      osrOffsets[0] = 0
+      for bi in 1 ..< fn.blocks.len:
+        let b = fn.blocks.data[bi]
+        if b.isLoopHeader and b.startPc > 0:
+          emitOsrStub(ctx, int32(bi), osrOffsets)
+          if ctx.failed:
+            break
+      if ctx.failed:
+        dealloc(cast[pointer](osrOffsets))
+      else:
+        result.osrOffsets = osrOffsets
+
+  dealloc(cast[pointer](emitBlockArr))
+  dealloc(cast[pointer](crossBlockArr))
+  dealloc(cast[pointer](valRegArr))
+  dealloc(cast[pointer](defPosArr))
+  dealloc(cast[pointer](lastUseArr))
+  dealloc(cast[pointer](boxSrcArr))
+  dealloc(cast[pointer](tailCallArr))
+  if rootOffs != nil:
+    dealloc(cast[pointer](rootOffs))
+    rootOffs = nil
+  if ctx.failed:
+    ctx.a.destroy()
+    dealloc(ctx.snapBase)
+    if rootBase != nil:
+      dealloc(rootBase)
+    return
+  var buf = ctx.a.finalize()
+  result.buf = buf
+  result.snapBlock = ctx.snapBase
+  result.rootBlock = rootBase
+  result.ok = true

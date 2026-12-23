@@ -1,0 +1,831 @@
+# Host-side Nim bindings to the vancode native library C ABI.
+#
+# This module is part of the Nim library layer (host memory manager). It
+# loads `libvancode.dylib` / `.so` / `.dll` and exposes Nim-friendly wrappers
+# around the C ABI. The backend implementation is not imported.
+
+import std/[os, unicode]
+import ../abi/value, ../abi/types, ../abi/instr
+
+const
+  vancodeLibPath {.strdefine.} =
+    when defined(macosx):
+      currentSourcePath().parentDir.parentDir.parentDir.parentDir /
+        "dist/libvancode.dylib"
+    elif defined(windows):
+      currentSourcePath().parentDir.parentDir.parentDir.parentDir /
+        "dist/libvancode.dll"
+    else:
+      currentSourcePath().parentDir.parentDir.parentDir.parentDir /
+        "dist/libvancode.so"
+
+type
+  Runtime* = pointer
+  ExtensionProc* = proc(ctx: pointer, rt: Runtime, execCtx: pointer,
+    instr: ptr Instr, outValue: ptr Value): cint {.cdecl.}
+  HostCallProc* = proc(ctx: pointer, rt: Runtime, callee: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.}
+  HostFastProc* = proc(rt: Runtime, args: ptr UncheckedArray[Value],
+    argc: int32, outValue: ptr Value): cint {.cdecl.}
+  HostResolveProc* = proc(ctx: pointer, rt: Runtime, callee: Value,
+    argc: int32): HostFastProc {.cdecl.}
+  HostIntrinsic* = distinct int32
+  HostIntrinsicProc* = proc(ctx: pointer, rt: Runtime, callee: Value,
+    argc: int32): HostIntrinsic {.cdecl.}
+  AsyncMintProc* = proc(ctx: pointer, rt: Runtime,
+    outValue: ptr Value): cint {.cdecl.}
+    ## Mirror of the backend async hook types (see backend/vm.nim).
+  AsyncSettleProc* = proc(ctx: pointer, rt: Runtime, promise: Value,
+    rejected: int32, val: Value): cint {.cdecl.}
+  SuspendedProc* = proc(ctx: pointer, rt: Runtime,
+    suspended: pointer): cint {.cdecl.}
+
+const
+  hiNone* = HostIntrinsic(0)
+  hiFloorDouble* = HostIntrinsic(1)
+  hiCeilDouble* = HostIntrinsic(2)
+  hiAbsDouble* = HostIntrinsic(3)
+  hiSqrtDouble* = HostIntrinsic(4)
+  hiStringCharCodeAt* = HostIntrinsic(5)
+  hiStringCharAt* = HostIntrinsic(6)
+
+proc `==`*(a, b: HostIntrinsic): bool {.inline.} =
+  int32(a) == int32(b)
+
+proc vancodeNimMain() {.importc, cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeNimDestroyGlobals() {.importc, cdecl, dynlib: vancodeLibPath,
+  raises: [].}
+
+proc vancodeCreateRuntime(): pointer {.importc: "vancode_create_runtime",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeDestroyRuntime(rt: pointer) {.importc: "vancode_destroy_runtime",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeCreateRunState(rt: pointer): pointer {.importc: "vancode_create_run_state",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeSetHostIntrinsic(state: pointer, fn: pointer) {.importc: "vancode_set_host_intrinsic",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeSetStringAddConcat(state: pointer, enabled: cint) {.importc: "vancode_set_string_add_concat",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeDestroyRunState(state: pointer) {.importc: "vancode_destroy_run_state",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeExecuteRaw(state, cb, hookCtx, ext, host, resolve: pointer,
+  outResult: ptr uint64): int32 {.importc: "vancode_execute", cdecl,
+  dynlib: vancodeLibPath, raises: [].}
+proc vancodeCurrentContext(rt: pointer): pointer {.importc: "vancode_current_context",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeCallFunction(ctxPtr: pointer, fnBits: uint64,
+  argsBits: pointer, argc: int64, thisBits: uint64,
+  maxSteps: int64, outResult: ptr uint64): int32 {.importc: "vancode_call_function",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeExecuteFunction(state: pointer, fnBits: uint64,
+  argsBits: pointer, argc: int64, thisBits: uint64,
+  maxSteps: int64, hookCtx: pointer,
+  ext: ExtensionProc, host: HostCallProc, resolve: HostResolveProc,
+  outResult: ptr uint64): int32 {.importc: "vancode_execute_function",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeExecuteFunctionSuspended(state: pointer, fnBits: uint64,
+  argsBits: pointer, argc: int64, thisBits: uint64,
+  maxSteps: int64, hookCtx: pointer,
+  ext: ExtensionProc, host: HostCallProc, resolve: HostResolveProc,
+  outResult: ptr uint64, outHandle: ptr uint64): int32 {.importc: "vancode_execute_function_suspended",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeResumeSuspended(state: pointer, handle: uint64,
+  mode: int64, valueBits: uint64, maxSteps: int64, hookCtx: pointer,
+  ext: ExtensionProc, host: HostCallProc, resolve: HostResolveProc,
+  outResult: ptr uint64, outHandle: ptr uint64): int32 {.importc: "vancode_resume_suspended",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeDestroySuspended(handle: uint64): cint {.importc: "vancode_destroy_suspended",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeSetAsyncHooks(state: pointer, hookCtx: pointer,
+  mint: pointer, settle: pointer, suspended: pointer): cint {.importc: "vancode_set_async_hooks",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+
+proc vancodeCreateUnlinked(instrs: pointer, count, paramCount, frameSize: int64,
+  nameKey: uint64, isAsync: int64): pointer {.importc: "vancode_create_unlinked", cdecl,
+  dynlib: vancodeLibPath, raises: [].}
+proc vancodeDestroyUnlinked(code: pointer) {.importc: "vancode_destroy_unlinked",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeCreateCodeBlock(rt: pointer, id: uint64, unlinked: pointer,
+  constants: pointer, constantCount: int64): pointer {.importc: "vancode_create_codeblock",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeDestroyCodeBlock(rt: pointer, cb: pointer) {.importc: "vancode_destroy_codeblock",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeCreateModule(rt: pointer, moduleId: uint64,
+  globalCount: int64): cint {.importc: "vancode_create_module",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeModuleGetGlobal(rt: pointer, moduleId: uint64, idx: int64,
+  outValue: ptr uint64): cint {.importc: "vancode_module_get_global",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeModuleSetGlobal(rt: pointer, moduleId: uint64, idx: int64,
+  value: uint64): cint {.importc: "vancode_module_set_global",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeModuleNamespace(rt: pointer, moduleId: uint64): uint64 {.importc: "vancode_module_namespace",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeSetModuleNamespace(rt: pointer, moduleId: uint64,
+  value: uint64): cint {.importc: "vancode_set_module_namespace",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeModuleInitState(rt: pointer, moduleId: uint64): cint {.importc: "vancode_module_init_state",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeSetModuleInitState(rt: pointer, moduleId: uint64,
+  state: cint): cint {.importc: "vancode_set_module_init_state",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeCreateCodeBlockInModule(rt: pointer, moduleId: uint64,
+  id: uint64, unlinked: pointer, constants: pointer,
+  constantCount: int64): pointer {.importc: "vancode_create_codeblock_in_module",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+
+proc vancodeStringFromCstr(rt: pointer, s: cstring): uint64 {.importc: "vancode_string_from_cstr",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeStringFromBytes(rt: pointer, data: pointer, length: int64): uint64 {.importc: "vancode_string_from_bytes",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeStringFromUtf16(rt: pointer, units: pointer, length: int64): uint64 {.importc: "vancode_string_from_utf16",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeStringLength(v: uint64): int64 {.importc: "vancode_string_length",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeStringUnitAt(v: uint64, idx: int64): cint {.importc: "vancode_string_unit_at",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeStringEncoding(v: uint64): cint {.importc: "vancode_string_encoding",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeStringEquals(a, b: uint64): cint {.importc: "vancode_string_equals",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeStringConcat(rt: pointer, a, b: uint64): uint64 {.importc: "vancode_string_concat",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeStringFlatten(rt: pointer, v: uint64): uint64 {.importc: "vancode_string_flatten",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeStringChar(rt: pointer, unit: int32): uint64 {.importc: "vancode_string_char",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeStringCharCodeAt(rt: pointer, v: uint64, idx: int64): cint {.importc: "vancode_string_char_code_at",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeStringCharAt(rt: pointer, v: uint64, idx: int64): uint64 {.importc: "vancode_string_char_at",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeFrameSlots(ctx: pointer): pointer {.importc: "vancode_frame_slots",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+
+proc vancodePushRoot(rt: pointer, v: uint64): int64 {.importc: "vancode_push_root",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodePopRoot(rt: pointer): uint64 {.importc: "vancode_pop_root",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeCollect(rt: pointer): int64 {.importc: "vancode_collect",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+
+proc vancodeInternKeyBytes(rt: pointer, data: pointer, length: int64): uint64 {.importc: "vancode_intern_key_bytes",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeEmptyShape(rt: pointer): uint64 {.importc: "vancode_empty_shape",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeTransitionShape(rt: pointer, parent: uint64, key: uint64): uint64 {.importc: "vancode_transition_shape",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeNewObject(rt: pointer, shapeId: uint64): uint64 {.importc: "vancode_new_object",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeObjectAddProperty(rt: pointer, obj, key, value: uint64): uint64 {.importc: "vancode_object_add_property",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeObjectLookup(rt: pointer, obj, key: uint64, outValue: ptr uint64): cint {.importc: "vancode_object_lookup",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeObjectLookupOwn(rt: pointer, obj, key: uint64, outValue: ptr uint64): cint {.importc: "vancode_object_lookup_own",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeObjectGet(obj: uint64, idx: int64): uint64 {.importc: "vancode_object_get",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeObjectSet(obj: uint64, idx: int64, val: uint64): cint {.importc: "vancode_object_set",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeSetObjectPrototype(rt: pointer, obj, proto: uint64): cint {.importc: "vancode_set_object_prototype",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeObjectShapeId(obj: uint64): uint64 {.importc: "vancode_object_shape_id",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeObjectSlotCount(obj: uint64): int64 {.importc: "vancode_object_slot_count",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeObjectOffsetOfKey(rt: pointer, obj, key: uint64): int64 {.importc: "vancode_object_offset_of_key",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeShapePrototype(rt: pointer, shapeId: uint64): uint64 {.importc: "vancode_shape_prototype",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeShapeKeyCount(rt: pointer, shapeId: uint64): int64 {.importc: "vancode_shape_key_count",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeShapeKeyAt(rt: pointer, shapeId: uint64, idx: int64): uint64 {.importc: "vancode_shape_key_at",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeKeyLength(rt: pointer, key: uint64): int64 {.importc: "vancode_key_length",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeKeyByteAt(rt: pointer, key: uint64, idx: int64): cint {.importc: "vancode_key_byte_at",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+
+proc vancodeNewArray(rt: pointer, capacity: int64): uint64 {.importc: "vancode_new_array",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeArrayLength(v: uint64): int64 {.importc: "vancode_array_length",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeArrayGet(v: uint64, idx: int64): uint64 {.importc: "vancode_array_get",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeArraySet(v: uint64, idx: int64, val: uint64): cint {.importc: "vancode_array_set",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeArrayPush(v: uint64, val: uint64): cint {.importc: "vancode_array_push",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeArrayPop(v: uint64): uint64 {.importc: "vancode_array_pop",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeArraySetLength(v: uint64, newLen: int64): cint {.importc: "vancode_array_set_length",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+
+proc vancodeNewArrayBuffer(rt: pointer, byteLen: int64): uint64 {.importc: "vancode_new_array_buffer",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeNewUint8Array(rt: pointer, buffer: uint64, byteOffset: int64,
+  length: int64, clamped: cint): uint64 {.importc: "vancode_new_uint8_array",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeNewUint8ArrayFromBytes(rt: pointer, data: pointer, len: int64,
+  clamped: cint): uint64 {.importc: "vancode_new_uint8_array_from_bytes",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeArrayBufferLength(v: uint64): int64 {.importc: "vancode_array_buffer_length",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeBytesLength(v: uint64): int64 {.importc: "vancode_bytes_length",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeBytesGet(v: uint64, idx: int64): int64 {.importc: "vancode_bytes_get",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeBytesSet(v: uint64, idx: int64, val: cint): cint {.importc: "vancode_bytes_set",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeBytesBuffer(v: uint64): uint64 {.importc: "vancode_bytes_buffer",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeBytesByteOffset(v: uint64): int64 {.importc: "vancode_bytes_byte_offset",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeBytesClamped(v: uint64): cint {.importc: "vancode_bytes_clamped",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeBytesCopyTo(v: uint64, dst: pointer, len: int64): cint {.importc: "vancode_bytes_copy_to",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeBytesCopyFrom(v: uint64, src: pointer, len: int64): cint {.importc: "vancode_bytes_copy_from",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeNewRegExp(rt: pointer, pattern: uint64,
+  flags: cint): uint64 {.importc: "vancode_new_regexp",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeRegexPattern(v: uint64): uint64 {.importc: "vancode_regex_pattern",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeRegexFlags(v: uint64): int64 {.importc: "vancode_regex_flags",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeRegexLastIndex(v: uint64): int64 {.importc: "vancode_regex_last_index",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeSetRegexLastIndex(v: uint64, n: int64): cint {.importc: "vancode_set_regex_last_index",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeNewDataView(rt: pointer, buffer: uint64, byteOffset: int64,
+  byteLength: int64): uint64 {.importc: "vancode_new_data_view",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeDataviewBuffer(v: uint64): uint64 {.importc: "vancode_dataview_buffer",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeDataviewByteOffset(v: uint64): int64 {.importc: "vancode_dataview_byte_offset",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeDataviewByteLength(v: uint64): int64 {.importc: "vancode_dataview_byte_length",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+
+proc vancodeFrameSlot(ctx: pointer, idx: int64): uint64 {.importc: "vancode_frame_slot",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeSetFrameSlot(ctx: pointer, idx: int64, v: uint64): cint {.importc: "vancode_set_frame_slot",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+
+var initialized = false
+
+proc ensureInit() =
+  if not initialized:
+    vancodeNimMain()
+    initialized = true
+
+proc newRuntime*(): Runtime =
+  ensureInit()
+  result = vancodeCreateRuntime()
+
+proc destroyRuntime*(rt: Runtime) =
+  if rt != nil:
+    vancodeDestroyRuntime(rt)
+
+proc newStringValue*(rt: Runtime, data: ptr UncheckedArray[char],
+    len: int): Value =
+  let p = if len > 0: cast[pointer](data) else: nil
+  fromBits(vancodeStringFromBytes(rt, p, int64(len)))
+
+proc newStringValueZ*(rt: Runtime, s: cstring): Value =
+  fromBits(vancodeStringFromCstr(rt, s))
+
+proc newStringUtf16*(rt: Runtime, units: ptr UncheckedArray[uint16],
+    len: int): Value =
+  let p = if len > 0: cast[pointer](units) else: nil
+  fromBits(vancodeStringFromUtf16(rt, p, int64(len)))
+
+proc hostStringValue*(rt: Runtime, s: string): Value =
+  ## Encode a host UTF-8 string as a vancode string cell: Latin-1 bytes
+  ## when every rune fits, UTF-16 code units otherwise.
+  if s.len == 0:
+    return newStringValue(rt, nil, 0)
+  var rs: seq[int32] = @[]
+  for r in runes(s):
+    rs.add(int32(r))
+  var latin = true
+  for r in rs:
+    if r > 255:
+      latin = false
+      break
+  if latin:
+    var bytes = ""
+    for r in rs:
+      bytes.add(char(r))
+    return newStringValue(rt, cast[ptr UncheckedArray[char]](addr bytes[0]),
+      bytes.len)
+  var units: seq[uint16] = @[]
+  for r in rs:
+    if r <= 0xFFFF:
+      units.add(uint16(r))
+    else:
+      let v = r - 0x10000
+      units.add(uint16(0xD800 + (v shr 10)))
+      units.add(uint16(0xDC00 + (v and 0x3FF)))
+  newStringUtf16(rt, cast[ptr UncheckedArray[uint16]](addr units[0]),
+    units.len)
+
+proc stringLength*(v: Value): int =
+  int(vancodeStringLength(bitsOf(v)))
+
+proc stringUnitAt*(v: Value, idx: int): int32 =
+  int32(vancodeStringUnitAt(bitsOf(v), int64(idx)))
+
+proc stringEncoding*(v: Value): uint8 =
+  uint8(vancodeStringEncoding(bitsOf(v)))
+
+proc stringEquals*(a, b: Value): bool =
+  vancodeStringEquals(bitsOf(a), bitsOf(b)) != 0
+
+proc stringConcat*(rt: Runtime, a, b: Value): Value =
+  fromBits(vancodeStringConcat(rt, bitsOf(a), bitsOf(b)))
+
+proc flattenString*(rt: Runtime, v: Value): Value =
+  fromBits(vancodeStringFlatten(rt, bitsOf(v)))
+
+proc stringChar*(rt: Runtime, unit: int32): Value =
+  fromBits(vancodeStringChar(rt, unit))
+
+proc stringCharCodeAt*(rt: Runtime, v: Value, idx: int64): int32 =
+  int32(vancodeStringCharCodeAt(rt, bitsOf(v), idx))
+
+proc stringCharAt*(rt: Runtime, v: Value, idx: int64): Value =
+  fromBits(vancodeStringCharAt(rt, bitsOf(v), idx))
+
+proc stringVal*(v: Value): string =
+  ## Friendly string projection (legacy `stringVal` shape): the
+  ## flat UTF-8 text of a string cell, ropes included. "" for
+  ## non-string values. Needs no runtime handle.
+  if not isCell(v) or kindOfCell(v) != cellString:
+    return ""
+  let n = stringLength(v)
+  var i = 0
+  while i < n:
+    var cp = stringUnitAt(v, i)
+    if cp in 0xD800'i32 .. 0xDBFF'i32 and i + 1 < n:
+      let lo = stringUnitAt(v, i + 1)
+      if lo in 0xDC00'i32 .. 0xDFFF'i32:
+        cp = 0x10000 + ((cp - 0xD800) shl 10) + (lo - 0xDC00)
+        inc i
+      else:
+        cp = 0xFFFD
+    elif cp in 0xD800'i32 .. 0xDFFF'i32:
+      cp = 0xFFFD
+    result.add(toUTF8(Rune(cp)))
+    inc i
+
+proc frameSlots*(ctx: pointer): ptr UncheckedArray[Value] =
+  cast[ptr UncheckedArray[Value]](vancodeFrameSlots(ctx))
+
+proc vancodeSuspendContext(ctx: pointer, dstSlot: int64): cint {.importc: "vancode_suspend_context",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeContextAsyncPromise(ctx: pointer): uint64 {.importc: "vancode_context_async_promise",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+
+proc suspendContext*(ctx: pointer, dstSlot: int32): bool =
+  ## Park `ctx` at an await point (see backend `vancode_suspend_context`).
+  ctx != nil and vancodeSuspendContext(ctx, int64(dstSlot)) != 0
+
+proc contextAsyncPromise*(ctx: pointer): Value =
+  ## Promise-like value minted for an async root context (empty for
+  ## ordinary contexts).
+  if ctx == nil: emptyValue() else: fromBits(vancodeContextAsyncPromise(ctx))
+
+proc vancodeContextThis(ctx: pointer): uint64 {.importc: "vancode_context_this",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeNewObjectWithPrototype(rt: pointer,
+  protoBits: uint64): uint64 {.importc: "vancode_new_object_with_prototype",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeNewHostFunction(rt: pointer, hostCtx: pointer,
+  hostFn: pointer): uint64 {.importc: "vancode_new_host_function",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+
+proc contextThis*(ctx: pointer): Value =
+  ## The `this` value of the context's current call.
+  if ctx == nil: emptyValue() else: fromBits(vancodeContextThis(ctx))
+
+proc newObjectWithPrototype*(rt: Runtime, proto: Value): Value =
+  ## New object with `proto` as its shape prototype (plain object
+  ## when `proto` is empty/undefined).
+  if rt == nil: emptyValue()
+  else: fromBits(vancodeNewObjectWithPrototype(rt, bitsOf(proto)))
+
+proc newHostFunctionValue*(rt: Runtime, hostCtx: pointer,
+    hostFn: pointer): Value =
+  ## New callable host-function cell (native addon exports). The
+  ## host proc must stay valid for the run's lifetime.
+  if rt == nil or hostFn == nil: emptyValue()
+  else: fromBits(vancodeNewHostFunction(rt, hostCtx, hostFn))
+
+proc vancodeContextArgc(ctx: pointer): int64 {.importc: "vancode_context_argc",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeFrameCount(ctx: pointer): int64 {.importc: "vancode_frame_count",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+
+proc contextArgc*(ctx: pointer): int =
+  ## Actual argument count of the context's call (`arguments.length`).
+  if ctx == nil: 0 else: int(vancodeContextArgc(ctx))
+
+proc frameCount*(ctx: pointer): int =
+  ## Slot count of the context's frame.
+  if ctx == nil: 0 else: int(vancodeFrameCount(ctx))
+
+proc internKey*(rt: Runtime, data: ptr UncheckedArray[char],
+    len: int): KeyId =
+  KeyId(uint32(vancodeInternKeyBytes(rt, cast[pointer](data), int64(len))))
+
+proc internKeyZ*(rt: Runtime, s: cstring): KeyId =
+  var len = 0
+  if s != nil:
+    while cast[ptr UncheckedArray[char]](s)[len] != '\0':
+      inc len
+  internKey(rt, cast[ptr UncheckedArray[char]](s), len)
+
+proc newArrayValue*(rt: Runtime, capacity: int): Value =
+  fromBits(vancodeNewArray(rt, int64(capacity)))
+
+proc arrayLength*(v: Value): int =
+  int(vancodeArrayLength(bitsOf(v)))
+
+proc arrayGet*(v: Value, idx: int): Value =
+  fromBits(vancodeArrayGet(bitsOf(v), int64(idx)))
+
+proc arraySet*(v: Value, idx: int, value: Value) =
+  discard vancodeArraySet(bitsOf(v), int64(idx), bitsOf(value))
+
+proc arrayPush*(v: Value, value: Value) =
+  discard vancodeArrayPush(bitsOf(v), bitsOf(value))
+
+proc arrayPop*(v: Value): Value =
+  fromBits(vancodeArrayPop(bitsOf(v)))
+
+proc arraySetLength*(v: Value, newLen: int) =
+  discard vancodeArraySetLength(bitsOf(v), int64(newLen))
+
+proc isArrayBufferValue*(v: Value): bool {.inline.} =
+  isCell(v) and kindOfCell(v) == cellArrayBuffer
+
+proc isBytesValue*(v: Value): bool {.inline.} =
+  ## True for uint8 typed array views (Uint8Array and clamped).
+  isCell(v) and kindOfCell(v) == cellUint8Array
+
+proc newArrayBufferValue*(rt: Runtime, byteLen: int): Value =
+  fromBits(vancodeNewArrayBuffer(rt, int64(byteLen)))
+
+proc arrayBufferLength*(v: Value): int =
+  int(vancodeArrayBufferLength(bitsOf(v)))
+
+proc newUint8ArrayValue*(rt: Runtime, buffer: Value, byteOffset: int,
+    length: int, clamped: bool = false): Value =
+  fromBits(vancodeNewUint8Array(rt, bitsOf(buffer), int64(byteOffset),
+    int64(length), if clamped: 1 else: 0))
+
+proc uint8ArrayFromBytes*(rt: Runtime, data: pointer, len: int,
+    clamped: bool = false): Value =
+  let p = if len > 0: data else: nil
+  fromBits(vancodeNewUint8ArrayFromBytes(rt, p, int64(len),
+    if clamped: 1 else: 0))
+
+proc uint8ArrayFromString*(rt: Runtime, s: string,
+    clamped: bool = false): Value =
+  ## Typed array owning a copy of the string bytes.
+  if s.len == 0:
+    return uint8ArrayFromBytes(rt, nil, 0, clamped)
+  uint8ArrayFromBytes(rt, cast[pointer](addr s[0]), s.len, clamped)
+
+proc bytesLength*(v: Value): int =
+  int(vancodeBytesLength(bitsOf(v)))
+
+proc bytesGet*(v: Value, idx: int): int =
+  int(vancodeBytesGet(bitsOf(v), int64(idx)))
+
+proc bytesSet*(v: Value, idx: int, byteVal: uint8) =
+  discard vancodeBytesSet(bitsOf(v), int64(idx), int32(byteVal))
+
+proc bytesBuffer*(v: Value): Value =
+  fromBits(vancodeBytesBuffer(bitsOf(v)))
+
+proc bytesByteOffset*(v: Value): int =
+  int(vancodeBytesByteOffset(bitsOf(v)))
+
+proc bytesClamped*(v: Value): bool =
+  vancodeBytesClamped(bitsOf(v)) != 0
+
+proc bytesToString*(v: Value): string =
+  ## Copy the view bytes into a host string (-1 length when `v` is
+  ## not a typed array view).
+  let n = bytesLength(v)
+  if n < 0:
+    return ""
+  result = newString(n)
+  if n > 0:
+    discard vancodeBytesCopyTo(bitsOf(v), cast[pointer](addr result[0]),
+      int64(n))
+
+proc isRegExpValue*(v: Value): bool {.inline.} =
+  isCell(v) and kindOfCell(v) == cellRegExp
+
+proc newRegExpValue*(rt: Runtime, pattern: Value, flags: uint8): Value =
+  fromBits(vancodeNewRegExp(rt, bitsOf(pattern), int32(flags)))
+
+proc regexPattern*(v: Value): Value =
+  fromBits(vancodeRegexPattern(bitsOf(v)))
+
+proc regexFlags*(v: Value): int =
+  int(vancodeRegexFlags(bitsOf(v)))
+
+proc regexLastIndex*(v: Value): int64 =
+  vancodeRegexLastIndex(bitsOf(v))
+
+proc setRegexLastIndex*(v: Value, n: int64) =
+  discard vancodeSetRegexLastIndex(bitsOf(v), n)
+
+proc isDataViewValue*(v: Value): bool {.inline.} =
+  isCell(v) and kindOfCell(v) == cellDataView
+
+proc newDataViewValue*(rt: Runtime, buffer: Value, byteOffset: int,
+    byteLength: int): Value =
+  fromBits(vancodeNewDataView(rt, bitsOf(buffer), int64(byteOffset),
+    int64(byteLength)))
+
+proc dataviewBuffer*(v: Value): Value =
+  fromBits(vancodeDataviewBuffer(bitsOf(v)))
+
+proc dataviewByteOffset*(v: Value): int =
+  int(vancodeDataviewByteOffset(bitsOf(v)))
+
+proc dataviewByteLength*(v: Value): int =
+  int(vancodeDataviewByteLength(bitsOf(v)))
+
+proc setBytes*(v: Value, data: pointer, len: int, offset: int = 0): bool =
+  ## Copy host bytes into the view starting at `offset` (the whole
+  ## range must fit; false otherwise).
+  let n = bytesLength(v)
+  if n < 0 or offset < 0 or len < 0 or offset + len > n:
+    return false
+  let src = cast[ptr UncheckedArray[byte]](data)
+  for i in 0 ..< len:
+    bytesSet(v, offset + i, src[i])
+  true
+
+proc emptyShape*(rt: Runtime): uint32 =
+  uint32(vancodeEmptyShape(rt))
+
+proc transitionShape*(rt: Runtime, parent: uint32, key: KeyId): uint32 =
+  uint32(vancodeTransitionShape(rt, uint64(parent), uint64(uint32(key))))
+
+proc newObjectValue*(rt: Runtime, shapeId: uint32 = 0): Value =
+  fromBits(vancodeNewObject(rt, uint64(shapeId)))
+
+proc objectAddProperty*(rt: Runtime, obj: Value, key: KeyId,
+    value: Value): Value =
+  fromBits(vancodeObjectAddProperty(rt, bitsOf(obj), uint64(uint32(key)),
+    bitsOf(value)))
+
+proc objectLookup*(rt: Runtime, obj: Value,
+    key: KeyId): tuple[value: Value, found: bool] =
+  var outBits: uint64 = 0
+  let ok = vancodeObjectLookup(rt, bitsOf(obj), uint64(uint32(key)),
+    addr outBits)
+  (fromBits(outBits), ok != 0)
+
+proc objectLookupOwn*(rt: Runtime, obj: Value,
+    key: KeyId): tuple[value: Value, found: bool] =
+  var outBits: uint64 = 0
+  let ok = vancodeObjectLookupOwn(rt, bitsOf(obj), uint64(uint32(key)),
+    addr outBits)
+  (fromBits(outBits), ok != 0)
+
+proc objectGet*(v: Value, idx: int): Value =
+  fromBits(vancodeObjectGet(bitsOf(v), int64(idx)))
+
+proc objectSet*(v: Value, idx: int, value: Value) =
+  discard vancodeObjectSet(bitsOf(v), int64(idx), bitsOf(value))
+
+proc setObjectPrototype*(rt: Runtime, obj: Value, proto: Value) =
+  ## Replace an object's shape prototype, preserving its own slots.
+  if rt != nil:
+    discard vancodeSetObjectPrototype(rt, bitsOf(obj), bitsOf(proto))
+
+proc objectShapeId*(v: Value): uint32 =
+  uint32(vancodeObjectShapeId(bitsOf(v)))
+
+proc objectSlotCount*(v: Value): int =
+  int(vancodeObjectSlotCount(bitsOf(v)))
+
+proc objectOffsetOfKey*(rt: Runtime, obj: Value, key: KeyId): int =
+  int(vancodeObjectOffsetOfKey(rt, bitsOf(obj), uint64(uint32(key))))
+
+proc shapePrototype*(rt: Runtime, shapeId: uint32): Value =
+  fromBits(vancodeShapePrototype(rt, uint64(shapeId)))
+
+proc shapeKeyCount*(rt: Runtime, shapeId: uint32): int =
+  int(vancodeShapeKeyCount(rt, uint64(shapeId)))
+
+proc shapeKeyAt*(rt: Runtime, shapeId: uint32, idx: int): KeyId =
+  KeyId(uint32(vancodeShapeKeyAt(rt, uint64(shapeId), int64(idx))))
+
+proc keyLength*(rt: Runtime, key: KeyId): int =
+  int(vancodeKeyLength(rt, uint64(uint32(key))))
+
+proc keyByteAt*(rt: Runtime, key: KeyId, idx: int): char =
+  char(uint8(vancodeKeyByteAt(rt, uint64(uint32(key)), int64(idx))))
+
+proc frameSlot*(ctx: pointer, idx: int): Value =
+  fromBits(vancodeFrameSlot(ctx, int64(idx)))
+
+proc setFrameSlot*(ctx: pointer, idx: int, v: Value) =
+  discard vancodeSetFrameSlot(ctx, int64(idx), bitsOf(v))
+
+# Host-side wrappers used by the module loader.
+
+proc createRunState*(rt: Runtime): pointer =
+  vancodeCreateRunState(rt)
+
+proc setHostIntrinsic*(state: pointer, fn: pointer) =
+  if state != nil:
+    vancodeSetHostIntrinsic(state, fn)
+
+proc setStringAddConcat*(state: pointer, enabled: bool) =
+  if state != nil:
+    vancodeSetStringAddConcat(state, if enabled: 1.cint else: 0.cint)
+
+proc destroyRunState*(state: pointer) =
+  if state != nil:
+    vancodeDestroyRunState(state)
+
+proc createUnlinked*(instrs: pointer, count, paramCount, frameSize: int64,
+    nameKey: uint64 = 0, isAsync: bool = false): pointer =
+  vancodeCreateUnlinked(instrs, count, paramCount, frameSize, nameKey,
+    if isAsync: 1'i64 else: 0'i64)
+
+proc destroyUnlinked*(code: pointer) =
+  if code != nil:
+    vancodeDestroyUnlinked(code)
+
+proc createCodeBlock*(rt: Runtime, id: uint64, unlinked: pointer,
+    constants: pointer, constantCount: int64): pointer =
+  vancodeCreateCodeBlock(rt, id, unlinked, constants, constantCount)
+
+proc createCodeBlockInModule*(rt: Runtime, moduleId: uint64, id: uint64,
+    unlinked: pointer, constants: pointer, constantCount: int64): pointer =
+  vancodeCreateCodeBlockInModule(rt, moduleId, id, unlinked, constants,
+    constantCount)
+
+proc createModule*(rt: Runtime, moduleId: uint64, globalCount: int): bool =
+  rt != nil and vancodeCreateModule(rt, moduleId, int64(globalCount)) != 0
+
+proc moduleGetGlobal*(rt: Runtime, moduleId: uint64,
+    idx: int): tuple[value: Value, ok: bool] =
+  if rt == nil or idx < 0:
+    return (emptyValue(), false)
+  var outBits: uint64 = 0
+  let ok = vancodeModuleGetGlobal(rt, moduleId, int64(idx), addr outBits)
+  (fromBits(outBits), ok != 0)
+
+proc moduleSetGlobal*(rt: Runtime, moduleId: uint64, idx: int,
+    value: Value): bool =
+  rt != nil and idx >= 0 and
+    vancodeModuleSetGlobal(rt, moduleId, int64(idx), bitsOf(value)) != 0
+
+proc moduleNamespace*(rt: Runtime, moduleId: uint64): Value =
+  if rt == nil: emptyValue()
+  else: fromBits(vancodeModuleNamespace(rt, moduleId))
+
+proc setModuleNamespace*(rt: Runtime, moduleId: uint64, value: Value): bool =
+  rt != nil and
+    vancodeSetModuleNamespace(rt, moduleId, bitsOf(value)) != 0
+
+proc moduleInitState*(rt: Runtime, moduleId: uint64): int =
+  if rt == nil: -1
+  else: int(vancodeModuleInitState(rt, moduleId))
+
+proc setModuleInitState*(rt: Runtime, moduleId: uint64, state: int): bool =
+  rt != nil and state >= 0 and state <= 255 and
+    vancodeSetModuleInitState(rt, moduleId, cint(state)) != 0
+
+proc destroyCodeBlock*(rt: Runtime, cb: pointer) =
+  if rt != nil and cb != nil:
+    vancodeDestroyCodeBlock(rt, cb)
+
+proc pushRoot*(rt: Runtime, v: Value): int =
+  int(vancodePushRoot(rt, bitsOf(v)))
+
+proc popRoot*(rt: Runtime): Value =
+  fromBits(vancodePopRoot(rt))
+
+proc collectGarbage*(rt: Runtime): int64 =
+  ## Force a collection and return the number of swept cells.
+  if rt == nil: 0
+  else: vancodeCollect(rt)
+
+proc executeRaw*(state, cb, hookCtx, ext, host, resolve: pointer,
+    outResult: ptr uint64): int32 =
+  vancodeExecuteRaw(state, cb, hookCtx, ext, host, resolve, outResult)
+
+proc currentExecContext*(rt: Runtime): pointer =
+  ## Opaque exec-context handle for the run active on this thread
+  ## (inside host hooks), or nil outside a run. Pair with
+  ## `callFunction` for host-to-guest reentrant calls.
+  if rt == nil:
+    nil
+  else:
+    vancodeCurrentContext(rt)
+
+proc callFunction*(rt: Runtime, fn: Value, args: openArray[Value],
+    thisValue: Value = emptyValue(), maxSteps: int64 = 0):
+    tuple[result: Value, status: int32] =
+  ## Invoke a function value from a host hook running on `rt`'s
+  ## active context (see `currentExecContext`). Returns the run
+  ## status; on `runUncaughtThrow` the result holds the thrown
+  ## value. Outside a run (no current context) returns `runError`.
+  let ctx = currentExecContext(rt)
+  if ctx == nil:
+    return (emptyValue(), runError)
+  var argBits: seq[uint64] = @[]
+  for a in args:
+    argBits.add(bitsOf(a))
+  var outBits: uint64 = 0
+  let status = vancodeCallFunction(ctx, bitsOf(fn),
+    if argBits.len > 0: addr argBits[0] else: nil,
+    int64(argBits.len), bitsOf(thisValue), maxSteps, addr outBits)
+  (fromBits(outBits), status)
+
+proc executeFunction*(state: pointer, fn: Value, args: openArray[Value],
+    thisValue: Value = emptyValue(), maxSteps: int64 = 0,
+    hookCtx: pointer = nil, ext: ExtensionProc = nil,
+    host: HostCallProc = nil, resolve: HostResolveProc = nil):
+    tuple[result: Value, status: int32] =
+  ## Invoke a function value out-of-VM on a fresh top-level context
+  ## (event loops, embedded drivers) with the caller's hooks.
+  if state == nil:
+    return (emptyValue(), runError)
+  var argBits: seq[uint64] = @[]
+  for a in args:
+    argBits.add(bitsOf(a))
+  var outBits: uint64 = 0
+  let status = vancodeExecuteFunction(state, bitsOf(fn),
+    if argBits.len > 0: addr argBits[0] else: nil,
+    int64(argBits.len), bitsOf(thisValue), maxSteps, hookCtx, ext,
+    host, resolve, addr outBits)
+  (fromBits(outBits), status)
+
+proc executeFunctionSuspended*(state: pointer, fn: Value,
+    args: openArray[Value], thisValue: Value = emptyValue(),
+    maxSteps: int64 = 0,
+    hookCtx: pointer = nil, ext: ExtensionProc = nil,
+    host: HostCallProc = nil, resolve: HostResolveProc = nil):
+    tuple[result: Value, status: int32, handle: uint64] =
+  ## `executeFunction` plus the parked-tree handle (`runSuspended`
+  ## status only; 0 otherwise). Async functions report their minted
+  ## promise as `result`.
+  if state == nil:
+    return (emptyValue(), runError, 0'u64)
+  var argBits: seq[uint64] = @[]
+  for a in args:
+    argBits.add(bitsOf(a))
+  var outBits: uint64 = 0
+  var outHandle: uint64 = 0
+  let status = vancodeExecuteFunctionSuspended(state, bitsOf(fn),
+    if argBits.len > 0: addr argBits[0] else: nil,
+    int64(argBits.len), bitsOf(thisValue), maxSteps, hookCtx, ext,
+    host, resolve, addr outBits, addr outHandle)
+  (fromBits(outBits), status, outHandle)
+
+proc resumeSuspended*(state: pointer, handle: uint64,
+    mode: int32, v: Value, maxSteps: int64 = 0,
+    hookCtx: pointer = nil, ext: ExtensionProc = nil,
+    host: HostCallProc = nil, resolve: HostResolveProc = nil):
+    tuple[result: Value, status: int32, handle: uint64] =
+  ## Drive one segment of a parked async root. `mode` 0 delivers
+  ## `v` as the awaited value; 1 unwinds it as the rejection.
+  ## Re-parks return the (same) handle with `runSuspended`.
+  if state == nil or handle == 0:
+    return (emptyValue(), runError, 0'u64)
+  var outBits: uint64 = 0
+  var outHandle: uint64 = 0
+  let status = vancodeResumeSuspended(state, handle, int64(mode),
+    bitsOf(v), maxSteps, hookCtx, ext, host, resolve, addr outBits,
+    addr outHandle)
+  (fromBits(outBits), status, outHandle)
+
+proc destroySuspended*(handle: uint64) =
+  ## Release a parked async root without settling it.
+  if handle != 0:
+    discard vancodeDestroySuspended(handle)
+
+proc setAsyncHooks*(state: pointer, hookCtx: pointer,
+    mint: AsyncMintProc, settle: AsyncSettleProc,
+    suspended: SuspendedProc): bool =
+  ## Register the async-function hooks for a run state. All three
+  ## procs must be plain cdecl function pointers (no captures).
+  if state == nil:
+    return false
+  vancodeSetAsyncHooks(state, hookCtx, cast[pointer](mint),
+    cast[pointer](settle), cast[pointer](suspended)) != 0

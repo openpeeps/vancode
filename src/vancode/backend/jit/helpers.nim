@@ -1,0 +1,697 @@
+# Runtime helpers called by Baseline JIT slow paths.
+#
+# These functions use the C ABI and only receive raw pointers/values. Fast
+# paths in generated code stay allocation-free; anything that can allocate,
+# call a host hook, or enter the interpreter comes through here and re-reads
+# operands from the canonical frame slots.
+
+import std/math
+import ../../abi/value, ../heap, ../feedback, ../code, ../vm
+import ./layout
+import ./entry
+import ./state
+import ./opt/policy
+import ./opt/deopt
+
+when defined(features.vancode.jitLog):
+  var debugCallCount {.global.}: int
+  var profArithSlow {.global.}: int64
+  var profCmpSlow {.global.}: int64
+  var profExtensionSlow {.global.}: int64
+  var profFallback {.global.}: int64
+  var profTruthy {.global.}: int64
+  var profGetPropSlow {.global.}: int64
+  var profSetPropSlow {.global.}: int64
+  var profCallOp {.global.}: int64
+  var profCallOpCompiled {.global.}: int64
+  var profCallOpInterpreted {.global.}: int64
+  var profCallOpFallback {.global.}: int64
+  var profCallHost {.global.}: int64
+  var profInvokeCompiled {.global.}: int64
+  var profRunInterpreted {.global.}: int64
+  var profEnter {.global.}: int64
+  var profCallHook {.global.}: int64
+  var profOptDeopt {.global.}: int64
+  var profOptEnter {.global.}: int64
+
+  proc reportJitProfile*() =
+    stderr.writeLine("jit profile: enter=" & $profEnter &
+      " callHook=" & $profCallHook &
+      " invokeCompiled=" & $profInvokeCompiled &
+      " runInterpreted=" & $profRunInterpreted &
+      " callOp=" & $profCallOp &
+      " callOpCompiled=" & $profCallOpCompiled &
+      " callOpInterpreted=" & $profCallOpInterpreted &
+      " callOpFallback=" & $profCallOpFallback &
+      " callHost=" & $profCallHost &
+      " arithSlow=" & $profArithSlow &
+      " cmpSlow=" & $profCmpSlow &
+      " extSlow=" & $profExtensionSlow &
+      " fallback=" & $profFallback &
+      " truthy=" & $profTruthy &
+      " getPropSlow=" & $profGetPropSlow &
+      " setPropSlow=" & $profSetPropSlow &
+      " optEnter=" & $profOptEnter &
+      " optDeopt=" & $optDeoptTotal() &
+      " optSlow=" & $optStringSlowTotals())
+
+proc valueTargetId(v: Value): uint32 {.inline.} =
+  let bits = bitsOf(v)
+  result = uint32(bits xor (bits shr 32))
+  if result == 0:
+    result = 1
+
+proc validSlot(frame: Frame, idx: int32): bool {.inline.} =
+  frame != nil and idx >= 0 and int(idx) < frame.count
+
+proc clearJitHooks(hooks: var VmHooks) =
+  hooks.jitThread = nil
+  hooks.jitCall = nil
+  hooks.jitEnter = nil
+  hooks.jitCompile = nil
+  hooks.jitEnsureCompiled = nil
+
+proc runInterpreted(exec: JitExec, cb: CodeBlock, callee: Value,
+    thisValue: Value, args: ptr UncheckedArray[Value], argc: int32,
+    outResult: ptr Value): cint =
+  when defined(features.vancode.jitLog):
+    inc profRunInterpreted
+  if exec == nil or exec.rt == nil or cb == nil or cb.unlinked == nil:
+    return runError
+  let allocSize = max(int(cb.unlinked.frameSize), int(argc))
+  let frame = allocFrame(exec.rt, allocSize)
+  if args != nil and argc > 0:
+    for i in 0 ..< min(int(argc), allocSize):
+      frame.slots[i] = args[i]
+  for i in int(argc) ..< int(cb.unlinked.paramCount):
+    frame.slots[i] = undefinedValue()
+  let ctx = newExecContext(exec.rt, cb, frame, 0, callee, thisValue, argc, -1)
+  ctx.hooks = exec.hooks
+  ctx.hookCtx = exec.hookCtx
+  var status = runInterpreter(ctx, 0x3fffffff)
+  while status == runTierCheck:
+    status = runInterpreter(ctx, 0x3fffffff)
+  if status == runSuspended:
+    # Safety net: an async target reached the generic interpreted
+    # path. Preserve the tree for the host instead of freeing it
+    # under a live resume reaction; report the promise.
+    if outResult != nil:
+      outResult[] = ctx.asyncPromise
+    notifySuspended(ctx)
+    return status
+  if outResult != nil:
+    outResult[] = ctx.result
+  destroyExecContextTree(ctx)
+  freeFrame(exec.rt, frame)
+  result = status
+
+proc runAsyncInterpreted(exec: JitExec, cb: CodeBlock, callee: Value,
+    thisValue: Value, args: ptr UncheckedArray[Value], argc: int32,
+    outResult: ptr Value): cint =
+  ## First segment of an async callee invoked from compiled code:
+  ## mint the promise, run interpreter-only, then settle (terminal)
+  ## or detach (suspended). The caller always receives the promise
+  ## as its call result; only infrastructure statuses propagate.
+  if exec == nil or exec.rt == nil or cb == nil or cb.unlinked == nil:
+    return runError
+  if exec.hooks.asyncMint == nil:
+    return runError
+  var promise = emptyValue()
+  if exec.hooks.asyncMint(exec.hookCtx, exec.rt, addr promise) == 0 or
+      isEmpty(promise):
+    return runError
+  let allocSize = max(int(cb.unlinked.frameSize), int(argc))
+  let frame = allocFrame(exec.rt, allocSize)
+  if args != nil and argc > 0:
+    for i in 0 ..< min(int(argc), allocSize):
+      frame.slots[i] = args[i]
+  for i in int(argc) ..< int(cb.unlinked.paramCount):
+    frame.slots[i] = undefinedValue()
+  let ctx = newExecContext(exec.rt, cb, frame, 0, callee, thisValue,
+    argc, -1)
+  ctx.hooks = exec.hooks
+  ctx.hookCtx = exec.hookCtx
+  ctx.asyncPromise = promise
+  var status = runInterpreter(ctx, 0x3fffffff)
+  while status == runTierCheck:
+    status = runInterpreter(ctx, 0x3fffffff)
+  if outResult != nil:
+    outResult[] = promise
+  if status == runSuspended:
+    notifySuspended(ctx)
+    return runReturn
+  settleAsync(ctx, status != runReturn and status != runDone,
+    ctx.result)
+  destroyExecContextTree(ctx)
+  freeFrame(exec.rt, frame)
+  if status in {runReturn, runDone, runUncaughtThrow}:
+    return runReturn
+  status
+
+proc jitCallHook*(jitThread: pointer, rt: Runtime, cb: CodeBlock,
+    callee: Value, thisValue: Value, args: ptr UncheckedArray[Value],
+    argc: int32, outResult: ptr Value): cint {.cdecl.} =
+  discard rt
+  if jitThread == nil or cb == nil:
+    return runRunning
+  if isAsyncCode(cb):
+    return runAsyncInterpreted(cast[JitExec](jitThread), cb, callee,
+      thisValue, args, argc, outResult)
+  if cb.jitCode == nil:
+    return runRunning
+  when defined(features.vancode.jitLog):
+    inc profCallHook
+    if debugCallCount < 8:
+      inc debugCallCount
+      stderr.writeLine("jitCallHook cb=" & $cb.id)
+  let exec = cast[JitExec](jitThread)
+  maybeOptimizeOnCall(exec, cb)
+  invokeCompiled(exec, cb, callee, thisValue, args, argc, outResult)
+
+proc jitEnterHook*(jitThread: pointer, rt: Runtime, cb: CodeBlock,
+    frame: Frame, pc: int32, callee: Value, thisValue: Value,
+    argc: int32, outResult: ptr Value): cint {.cdecl.} =
+  discard rt
+  if jitThread == nil or cb == nil or cb.unlinked == nil or
+      cb.jitCode == nil or frame == nil:
+    return runRunning
+  let exec = cast[JitExec](jitThread)
+  if refreshOptimizingPolicy(cb):
+    when defined(features.vancode.jitLog):
+      stderr.writeLine("opt invalidate cb=" & $cb.id & " feedback=" &
+        $cb.feedbackVersion)
+  var jitCode = cast[JitCode](cb.jitCode)
+  let opt = activeOptimizingCode(cb)
+  if opt != nil:
+    if pc >= 0 and pc < int(opt.pcCount) and opt.pcTable != nil and
+        opt.pcTable[int(pc)] != nil:
+      jitCode = opt
+      when defined(features.vancode.jitLog):
+        inc profOptEnter
+  when defined(features.vancode.jitLog):
+    inc profEnter
+    if profEnter <= 16:
+      stderr.writeLine("jit enter cb=" & $cb.id & " pc=" & $pc &
+        " base=" & $cast[int](jitCode.codeBuf.mem) &
+        " table=" & $cast[int](jitCode.pcTable) &
+        " target=" & (if pc >= 0 and pc < int(jitCode.pcCount) and
+            jitCode.pcTable != nil:
+          $cast[int](jitCode.pcTable[pc]) else: "bad"))
+  var entryArgs = JitEntryArgs(
+    exec: cast[pointer](exec),
+    cb: cb,
+    frame: frame,
+    pc: pc,
+    callee: callee,
+    thisValue: thisValue,
+    outResult: outResult,
+    frameLinked: true,
+    argc: argc)
+  let entry = cast[JitEntryProc](jitCode.codeBuf.mem)
+  result = entry(addr entryArgs)
+
+proc jitFallbackHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    pc: int32, argsPtr: pointer): cint {.cdecl.} =
+  if execPtr == nil or cb == nil or cb.unlinked == nil or frame == nil or
+      argsPtr == nil:
+    return runError
+  let exec = cast[JitExec](execPtr)
+  let args = cast[ptr JitEntryArgs](argsPtr)
+  when defined(features.vancode.jitLog):
+    inc profFallback
+    if profFallback <= 16:
+      stderr.writeLine("jit fallback cb=" & $cb.id & " pc=" & $pc)
+  let ctx = newExecContext(exec.rt, cb, frame, pc, args.callee,
+    args.thisValue, args.argc, -1)
+  ctx.hooks = exec.hooks
+  ctx.hooks.clearJitHooks()
+  ctx.hookCtx = exec.hookCtx
+  var status = runInterpreter(ctx, 0x3fffffff)
+  while status == runTierCheck:
+    status = runInterpreter(ctx, 0x3fffffff)
+  if args.outResult != nil:
+    args.outResult[] = ctx.result
+  destroyExecContextTree(ctx)
+  result = status
+
+proc jitTruthyHelper*(v: Value): cint {.cdecl.} =
+  when defined(features.vancode.jitLog):
+    inc profTruthy
+  result = if isTruthyValue(v): 1 else: 0
+
+proc execExtensionOp(exec: JitExec, cb: CodeBlock, frame: Frame,
+    pc: int32, instr: Instr, callee: Value = emptyValue(),
+    thisValue: Value = emptyValue(), argc: int32 = 0):
+    tuple[ok: bool, value: Value] =
+  if exec.hooks.execExtension == nil:
+    return (false, emptyValue())
+  var ctxObj {.noinit.}: ExecContextObj
+  let ctx = cast[ExecContext](addr ctxObj)
+  initExecContext(ctx, exec.rt, cb, frame, pc, callee, thisValue, argc, -1)
+  ctx.hooks = exec.hooks
+  ctx.hookCtx = exec.hookCtx
+  var outValue = emptyValue()
+  let ok = exec.hooks.execExtension(exec.hookCtx, exec.rt,
+    cast[pointer](ctx), unsafeAddr instr, addr outValue)
+  if ok == 0:
+    return (false, emptyValue())
+  (true, outValue)
+
+proc storeHelperResult(cb: CodeBlock, frame: Frame, instr: Instr,
+    v: Value): cint {.inline.} =
+  if not validSlot(frame, instr.dst):
+    return runError
+  frame.slots[int(instr.dst)] = v
+  recordSiteValue(cb, int(instr.site), v)
+  0
+
+proc jitExtensionSlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    pc: int32, argsPtr: pointer): cint {.cdecl.} =
+  when defined(features.vancode.jitLog):
+    inc profExtensionSlow
+  if execPtr == nil or cb == nil or cb.unlinked == nil or frame == nil or
+      argsPtr == nil:
+    return runError
+  let exec = cast[JitExec](execPtr)
+  if pc < 0 or pc >= cb.unlinked.instrCount:
+    return runError
+  let args = cast[ptr JitEntryArgs](argsPtr)
+  let instr = instrAt(cb.unlinked, int(pc))
+  let res = execExtensionOp(exec, cb, frame, pc, instr, args.callee,
+    args.thisValue, args.argc)
+  if not res.ok:
+    return 0
+  if instr.dst >= 0:
+    let st = storeHelperResult(cb, frame, instr, res.value)
+    if st != 0:
+      return st
+  1
+
+proc jitArithSlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    pc: int32): cint {.cdecl.} =
+  when defined(features.vancode.jitLog):
+    inc profArithSlow
+  if execPtr == nil or cb == nil or cb.unlinked == nil or frame == nil:
+    return runError
+  let exec = cast[JitExec](execPtr)
+  if pc < 0 or pc >= cb.unlinked.instrCount:
+    return runError
+  let instr = instrAt(cb.unlinked, int(pc))
+  let res = execExtensionOp(exec, cb, frame, pc, instr)
+  if not res.ok:
+    return runUnhandledOp
+  if instr.dst >= 0:
+    let st = storeHelperResult(cb, frame, instr, res.value)
+    if st != 0:
+      return st
+  0
+
+proc jitStringConcatHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    pc: int32): cint {.cdecl.} =
+  ## Baseline fast path for opAddNumber on two string cells. Returns 0 when
+  ## handled, or runUnhandledOp so the caller can take the extension path.
+  if execPtr == nil or cb == nil or cb.unlinked == nil or frame == nil:
+    return runError
+  let exec = cast[JitExec](execPtr)
+  if pc < 0 or pc >= cb.unlinked.instrCount:
+    return runError
+  let instr = instrAt(cb.unlinked, int(pc))
+  if instr.op != opAddNumber or not validSlot(frame, instr.a) or
+      not validSlot(frame, instr.b) or not validSlot(frame, instr.dst):
+    return runError
+  let a = frame.slots[int(instr.a)]
+  let b = frame.slots[int(instr.b)]
+  if not (isCell(a) and kindOfCell(a) == cellString and
+      isCell(b) and kindOfCell(b) == cellString):
+    return runUnhandledOp
+  let v = stringConcat(exec.rt, a, b)
+  if isEmpty(v):
+    return runError
+  frame.slots[int(instr.dst)] = v
+  recordBinaryArithAt(cb, int(instr.site), a, b, v, false)
+  recordSiteValue(cb, int(instr.site), v)
+  0
+
+proc jitCmpSlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    pc: int32): cint {.cdecl.} =
+  when defined(features.vancode.jitLog):
+    inc profCmpSlow
+  jitArithSlowHelper(execPtr, cb, frame, pc)
+
+proc jitGetPropertySlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    pc: int32): cint {.cdecl.} =
+  when defined(features.vancode.jitLog):
+    inc profGetPropSlow
+  if execPtr == nil or cb == nil or cb.unlinked == nil or frame == nil:
+    return runError
+  if pc < 0 or pc >= cb.unlinked.instrCount:
+    return runError
+  let exec = cast[JitExec](execPtr)
+  let instr = instrAt(cb.unlinked, int(pc))
+  if not validSlot(frame, instr.a) or not validSlot(frame, instr.dst):
+    return runError
+  let base = frame.slots[int(instr.a)]
+  if isCell(base) and kindOfCell(base) == cellObject:
+    let siteFb = feedbackAt(cb, int(instr.site))
+    let shapeId = objectShapeId(base)
+    var completed = false
+    var result = undefinedValue()
+    if shapeId != 0 and siteFb.propIcShape == shapeId:
+      let icOffset = int(siteFb.propIcOffset)
+      if icOffset >= 0 and icOffset < objectSlotCount(base):
+        inc siteFb.propIcHits
+        recordPropertyHitAt(cb, int(instr.site), shapeId, icOffset)
+        result = objectGet(base, icOffset)
+        completed = true
+      else:
+        inc siteFb.propIcMisses
+    else:
+      inc siteFb.propIcMisses
+    if not completed:
+      let foundOwn = objectLookupOwn(exec.rt, base, instr.key)
+      if foundOwn.found:
+        let offset = objectOffsetOfKey(exec.rt, base, instr.key)
+        siteFb.propIcShape = shapeId
+        siteFb.propIcOffset = int32(offset)
+        recordPropertyHitAt(cb, int(instr.site), shapeId, offset)
+        result = foundOwn.value
+      else:
+        let inherited = objectLookup(exec.rt, base, instr.key)
+        if inherited.found:
+          recordPropertyHitAt(cb, int(instr.site), shapeId, -1)
+          result = inherited.value
+        else:
+          recordPropertyMissAt(cb, int(instr.site), shapeId)
+          result = undefinedValue()
+    let st = storeHelperResult(cb, frame, instr, result)
+    if st != 0:
+      return st
+    return 0
+  let res = execExtensionOp(exec, cb, frame, pc, instr)
+  if res.ok:
+    let st = storeHelperResult(cb, frame, instr, res.value)
+    if st != 0:
+      return st
+    return 0
+  recordSiteExit(cb, int(instr.site), exitBadType)
+  runUnhandledOp
+
+proc jitSetPropertySlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    pc: int32): cint {.cdecl.} =
+  when defined(features.vancode.jitLog):
+    inc profSetPropSlow
+  if execPtr == nil or cb == nil or cb.unlinked == nil or frame == nil:
+    return runError
+  if pc < 0 or pc >= cb.unlinked.instrCount:
+    return runError
+  let exec = cast[JitExec](execPtr)
+  let instr = instrAt(cb.unlinked, int(pc))
+  if not validSlot(frame, instr.a) or not validSlot(frame, instr.dst):
+    return runError
+  let base = frame.slots[int(instr.a)]
+  let value = frame.slots[int(instr.dst)]
+  if isCell(base) and kindOfCell(base) == cellObject:
+    discard objectAddProperty(exec.rt, base, instr.key, value)
+    let shapeId = objectShapeId(base)
+    let offset = objectOffsetOfKey(exec.rt, base, instr.key)
+    let siteFb = feedbackAt(cb, int(instr.site))
+    siteFb.propIcShape = shapeId
+    siteFb.propIcOffset = int32(offset)
+    recordPropertyHitAt(cb, int(instr.site), shapeId, offset)
+    return 0
+  if exec.hooks.execExtension != nil:
+    var ctxObj {.noinit.}: ExecContextObj
+    let ctx = cast[ExecContext](addr ctxObj)
+    initExecContext(ctx, exec.rt, cb, frame, pc, emptyValue(),
+      emptyValue(), 0, -1)
+    ctx.hooks = exec.hooks
+    ctx.hookCtx = exec.hookCtx
+    var outValue = emptyValue()
+    let ok = exec.hooks.execExtension(exec.hookCtx, exec.rt,
+      cast[pointer](ctx), unsafeAddr instr, addr outValue)
+    if ok != 0:
+      return 0
+  recordSiteExit(cb, int(instr.site), exitBadType)
+  runUnhandledOp
+
+proc indexFromValue(v: Value): tuple[idx: int32, ok: bool] {.inline.} =
+  if isInt32(v):
+    result = (asInt32(v), true)
+  elif isDouble(v):
+    let d = asDouble(v)
+    if d == d and d == trunc(d) and d >= float64(low(int32)) and
+        d <= float64(high(int32)):
+      result = (cast[int32](int64(d)), true)
+    else:
+      result = (0'i32, false)
+  else:
+    result = (0'i32, false)
+
+proc jitGetIndexSlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    pc: int32): cint {.cdecl.} =
+  ## Handle array/string indexing in Baseline without leaving compiled code.
+  ## Returns 0 when handled, or runUnhandledOp to fall back to the interpreter.
+  if execPtr == nil or cb == nil or cb.unlinked == nil or frame == nil:
+    return runError
+  if pc < 0 or pc >= cb.unlinked.instrCount:
+    return runError
+  let exec = cast[JitExec](execPtr)
+  let instr = instrAt(cb.unlinked, int(pc))
+  if instr.op != opGetIndex or not validSlot(frame, instr.a) or
+      not validSlot(frame, instr.b) or not validSlot(frame, instr.dst):
+    return runError
+  let base = frame.slots[int(instr.a)]
+  let index = frame.slots[int(instr.b)]
+  let (idx32, idxOk) = indexFromValue(index)
+  if isCell(base) and kindOfCell(base) == cellArray and idxOk:
+    let idx = int(idx32)
+    var result = undefinedValue()
+    if idx >= 0 and idx < arrayLength(base):
+      let elem = arrayGet(base, idx)
+      if not isEmpty(elem):
+        result = elem
+    frame.slots[int(instr.dst)] = result
+    return 0
+  if isCell(base) and kindOfCell(base) == cellString and idxOk:
+    let idx = int(idx32)
+    if idx >= 0 and idx < stringLength(base):
+      let flat = flattenString(exec.rt, base)
+      frame.slots[int(instr.dst)] =
+        singleCharString(exec.rt, stringUnitAt(flat, idx))
+    else:
+      frame.slots[int(instr.dst)] = undefinedValue()
+    return 0
+  runUnhandledOp
+
+proc ensureJitHandlerCap(exec: JitExec) {.inline.} =
+  if exec.handlerLen < exec.handlerCap:
+    return
+  let newCap = if exec.handlerCap == 0: 16'i32 else: exec.handlerCap * 2'i32
+  let bytes = int(newCap) * sizeof(JitHandler)
+  let mem = if exec.handlers == nil:
+    alloc0(bytes)
+  else:
+    realloc(cast[pointer](exec.handlers), bytes)
+  if mem == nil:
+    quit(1)
+  exec.handlers = cast[ptr UncheckedArray[JitHandler]](mem)
+  exec.handlerCap = newCap
+
+proc jitPushHandlerHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    catchSlot: int32, catchPc: int32): cint {.cdecl.} =
+  discard cb
+  if execPtr == nil or frame == nil:
+    return runError
+  let exec = cast[JitExec](execPtr)
+  ensureJitHandlerCap(exec)
+  exec.handlers[exec.handlerLen] = JitHandler(frame: frame,
+    catchPc: catchPc, catchSlot: catchSlot, reserved: 0)
+  inc exec.handlerLen
+  0
+
+proc jitPopHandlerHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    unused: int32): cint {.cdecl.} =
+  discard cb
+  discard unused
+  if execPtr == nil or frame == nil:
+    return 0
+  let exec = cast[JitExec](execPtr)
+  if exec.handlerLen > 0 and exec.handlers[exec.handlerLen - 1].frame == frame:
+    dec exec.handlerLen
+  0
+
+proc jitPopFrameHandlersHelper*(execPtr: pointer, cb: CodeBlock,
+    frame: Frame, unused: int32): cint {.cdecl.} =
+  discard cb
+  discard unused
+  if execPtr == nil or frame == nil:
+    return 0
+  let exec = cast[JitExec](execPtr)
+  while exec.handlerLen > 0 and
+      exec.handlers[exec.handlerLen - 1].frame == frame:
+    dec exec.handlerLen
+  0
+
+proc jitThrowCatchHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    thrown: Value): cint {.cdecl.} =
+  discard cb
+  if execPtr == nil or frame == nil:
+    return -1
+  let exec = cast[JitExec](execPtr)
+  if exec.handlerLen <= 0:
+    return -1
+  let top = exec.handlers[exec.handlerLen - 1]
+  if top.frame != frame:
+    return -1
+  dec exec.handlerLen
+  if top.catchSlot >= 0:
+    if top.catchSlot >= frame.count:
+      return -1
+    frame.slots[int(top.catchSlot)] = thrown
+  result = top.catchPc
+
+proc jitCallOpHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    pc: int32, argsPtr: pointer): cint {.cdecl.} =
+  when defined(features.vancode.jitLog):
+    inc profCallOp
+    if debugCallCount < 8:
+      inc debugCallCount
+      stderr.writeLine("jitCallOpHelper cb=" & $cb.id & " pc=" & $pc)
+  if execPtr == nil or cb == nil or cb.unlinked == nil or frame == nil or
+      argsPtr == nil:
+    return runError
+  if pc < 0 or pc >= cb.unlinked.instrCount:
+    return runError
+  let exec = cast[JitExec](execPtr)
+  let entryArgs = cast[ptr JitEntryArgs](argsPtr)
+  let instr = instrAt(cb.unlinked, int(pc))
+  if instr.op != opCall or not validSlot(frame, instr.a) or instr.imm < 0:
+    return jitFallbackHelper(execPtr, cb, frame, pc, argsPtr)
+  let argc = int(instr.imm)
+  let callee = frame.slots[int(instr.a)]
+  var target = callIcLookup(cb, int(instr.site), callee)
+  if target == nil:
+    target = codeBlockOfFunction(exec.rt, callee)
+    if target != nil:
+      discard learnCallIc(cb, int(instr.site), callee, target)
+  if target == nil or target.unlinked == nil:
+    when defined(features.vancode.jitLog):
+      inc profCallOpFallback
+      stderr.writeLine("jit call fallback cb=" & $cb.id & " pc=" & $pc &
+        " calleeKind=" & $uint8(kindOfCell(callee)))
+    return jitFallbackHelper(execPtr, cb, frame, pc, argsPtr)
+  when defined(features.vancode.jitLog):
+    if debugCallCount < 16:
+      inc debugCallCount
+      stderr.writeLine("jit call target=" & $target.id & " jit=" &
+        $(target.jitCode != nil) & " failed=" & $target.tier.failed &
+        " hook=" & $(exec.hooks.jitEnsureCompiled != nil) &
+        " counter=" & $target.tier.counter)
+  if target.jitCode == nil and exec.hooks.jitEnsureCompiled != nil:
+    discard exec.hooks.jitEnsureCompiled(execPtr, exec.rt, target)
+  if target.jitCode != nil:
+    maybeOptimizeOnCall(exec, target)
+  var args: ptr UncheckedArray[Value] = nil
+  if argc > 0:
+    if not validSlot(frame, instr.b) or
+        int(instr.b) + argc > frame.count:
+      return runError
+    args = cast[ptr UncheckedArray[Value]](
+      addr frame.slots[int(instr.b)])
+  var outValue = emptyValue()
+  var thisVal = entryArgs.thisValue
+  if (instr.flags and instrFlagThisBeforeArgs) != 0:
+    if not validSlot(frame, instr.b - 1):
+      return runError
+    thisVal = frame.slots[int(instr.b - 1)]
+  let status =
+    if isAsyncCode(target):
+      runAsyncInterpreted(exec, target, callee, thisVal,
+        args, int32(argc), addr outValue)
+    elif target.jitCode != nil:
+      when defined(features.vancode.jitLog):
+        inc profCallOpCompiled
+      invokeCompiled(exec, target, callee, thisVal, args,
+        int32(argc), addr outValue)
+    else:
+      when defined(features.vancode.jitLog):
+        inc profCallOpInterpreted
+      runInterpreted(exec, target, callee, thisVal, args,
+        int32(argc), addr outValue)
+  if status == runReturn:
+    if not validSlot(frame, instr.dst):
+      return runError
+    frame.slots[int(instr.dst)] = outValue
+    recordSiteValue(cb, int(instr.site), outValue)
+    recordCallAt(cb, int(instr.site), valueTargetId(callee))
+    return 0
+  if status == runUncaughtThrow:
+    if entryArgs.outResult != nil:
+      entryArgs.outResult[] = outValue
+    return runUncaughtThrow
+  if status == runDone:
+    if entryArgs.outResult != nil:
+      entryArgs.outResult[] = outValue
+    return runDone
+  return status
+
+proc jitCallHostOpHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    pc: int32, argsPtr: pointer): cint {.cdecl.} =
+  when defined(features.vancode.jitLog):
+    inc profCallHost
+  if execPtr == nil or cb == nil or cb.unlinked == nil or frame == nil or
+      argsPtr == nil:
+    return runError
+  if pc < 0 or pc >= cb.unlinked.instrCount:
+    return runError
+  let exec = cast[JitExec](execPtr)
+  let entryArgs = cast[ptr JitEntryArgs](argsPtr)
+  let instr = instrAt(cb.unlinked, int(pc))
+  if instr.op != opCallHost or not validSlot(frame, instr.a) or
+      instr.imm < 0:
+    return jitFallbackHelper(execPtr, cb, frame, pc, argsPtr)
+  let argc = int32(instr.imm)
+  let callee = frame.slots[int(instr.a)]
+  var args: ptr UncheckedArray[Value] = nil
+  if argc > 0:
+    if not validSlot(frame, instr.b) or
+        int(instr.b) + int(argc) > frame.count:
+      return runError
+    args = cast[ptr UncheckedArray[Value]](
+      addr frame.slots[int(instr.b)])
+  var outValue = emptyValue()
+  var ok: cint = 0
+  let fb = feedbackAt(cb, int(instr.site))
+  var fastFn: HostFastProc = nil
+  if fb.hostIcFn != nil and fb.hostIcCallee == callee:
+    fastFn = cast[HostFastProc](fb.hostIcFn)
+    inc fb.hostIcHits
+  elif exec.hooks.resolveHostCall != nil:
+    let resolved = exec.hooks.resolveHostCall(exec.hookCtx, exec.rt,
+      callee, argc)
+    if resolved != nil:
+      fb.hostIcFn = cast[pointer](resolved)
+      fb.hostIcCallee = callee
+      fastFn = resolved
+      inc fb.hostIcMisses
+      inc cb.feedbackVersion
+  if fastFn != nil:
+    ok = fastFn(exec.rt, args, argc, addr outValue)
+  if ok == 0:
+    if exec.hooks.callHost == nil:
+      return runError
+    ok = exec.hooks.callHost(exec.hookCtx, exec.rt, callee, args, argc,
+      addr outValue)
+  if ok == hostCallThrow:
+    if entryArgs != nil and entryArgs.outResult != nil:
+      entryArgs.outResult[] = outValue
+    return runUncaughtThrow
+  if ok == hostCallUnhandled:
+    recordSiteExit(cb, int(instr.site), exitOther)
+    return runError
+  recordCallAt(cb, int(instr.site), valueTargetId(callee))
+  if not validSlot(frame, instr.dst):
+    return runError
+  frame.slots[int(instr.dst)] = outValue
+  recordSiteValue(cb, int(instr.site), outValue)
+  0

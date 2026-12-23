@@ -1,0 +1,2294 @@
+# Non-speculative Baseline JIT compiler over vancode `UnlinkedCode`.
+#
+# One shared template compiler emits native code for x64 and ARM64 through
+# dynasm. Common operations have inline fast paths; failures and uncommon
+# operations branch to C-ABI runtime helpers. Unsupported core opcodes fall
+# back to the interpreter on the canonical frame at the exact pc.
+
+import dynasm
+import ../../abi/value, ../../abi/types, ../heap, ../code, ../vm
+import ./layout, ./helpers
+import ./opt/tier
+
+const
+  trueBitsU = uint64(trueBits)
+  falseBitsU = uint64(falseBits)
+  numberTagU = uint64(numberTag)
+  notCellMaskU = uint64(notCellMask)
+  doubleOffsetU = uint64(doubleEncodeOffset)
+  pureNanEncodedU = uint64(pureNaNBits) + uint64(doubleEncodeOffset)
+  int64MinU = 0x8000000000000000'u64
+
+proc pcLabel(pc: int): LabelName {.inline.} =
+  makeLabelName("pc", pc)
+
+proc initJitAssembler(): Assembler =
+  when defined(amd64):
+    result = newAssembler(akX64)
+  elif defined(arm64):
+    result = newAssembler(akAarch64)
+  else:
+    result = default(Assembler)
+
+when defined(arm64):
+  proc armLoadImm64X9(a: var Assembler, bits: uint64) =
+    let u = bits
+    let p0 = int(u and 0xFFFF'u64)
+    let p1 = int((u shr 16) and 0xFFFF'u64)
+    let p2 = int((u shr 32) and 0xFFFF'u64)
+    let p3 = int((u shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      movz x9, p0
+      movk x9, p1, lsl, 16
+      movk x9, p2, lsl, 32
+      movk x9, p3, lsl, 48
+
+  proc armLoadImm64X10(a: var Assembler, bits: uint64) =
+    let u = bits
+    let p0 = int(u and 0xFFFF'u64)
+    let p1 = int((u shr 16) and 0xFFFF'u64)
+    let p2 = int((u shr 32) and 0xFFFF'u64)
+    let p3 = int((u shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      movz x10, p0
+      movk x10, p1, lsl, 16
+      movk x10, p2, lsl, 32
+      movk x10, p3, lsl, 48
+
+  proc armLoadImm64X11(a: var Assembler, bits: uint64) =
+    let u = bits
+    let p0 = int(u and 0xFFFF'u64)
+    let p1 = int((u shr 16) and 0xFFFF'u64)
+    let p2 = int((u shr 32) and 0xFFFF'u64)
+    let p3 = int((u shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      movz x11, p0
+      movk x11, p1, lsl, 16
+      movk x11, p2, lsl, 32
+      movk x11, p3, lsl, 48
+
+  proc armLoadImm64X16(a: var Assembler, bits: uint64) =
+    let u = bits
+    let p0 = int(u and 0xFFFF'u64)
+    let p1 = int((u shr 16) and 0xFFFF'u64)
+    let p2 = int((u shr 32) and 0xFFFF'u64)
+    let p3 = int((u shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      movz x16, p0
+      movk x16, p1, lsl, 16
+      movk x16, p2, lsl, 32
+      movk x16, p3, lsl, 48
+
+proc emitPrologue(a: var Assembler) =
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        push rbp
+        mov rbp, rsp
+        push rbx
+        push r12
+        push r13
+        push r14
+        push r15
+        sub rsp, 40
+        mov r15, rcx
+    else:
+      dynasm a:
+        arch x64
+        push rbp
+        mov rbp, rsp
+        push rbx
+        push r12
+        push r13
+        push r14
+        push r15
+        sub rsp, 8
+        mov r15, rdi
+    dynasm a:
+      arch x64
+      mov r13, [r15 + offEntryExec]
+      mov r12, [r15 + offEntryCb]
+      mov r14, [r15 + offEntryFrame]
+      mov rbx, [r14 + offFrameSlots]
+      mov eax, [r15 + offEntryPc]
+      test eax, eax
+      jz fwd("pc0")
+      mov rcx, [r12 + offCodeJitCode]
+      mov rcx, [rcx + offJitCodePcTable]
+      mov rax, [rcx + rax*8]
+      jmp rax
+  elif defined(arm64):
+    dynasm a:
+      arch aarch64
+      stp x29, x30, [sp, -64], pre
+      mov x29, sp
+      stp x19, x20, [sp, 16]
+      stp x21, x22, [sp, 32]
+      str x23, [sp, 48]
+      mov x23, x0
+      ldr x21, [x23, offEntryExec]
+      ldr x20, [x23, offEntryCb]
+      ldr x22, [x23, offEntryFrame]
+      ldr x19, [x22, offFrameSlots]
+      ldr w9, [x23, offEntryPc]
+      cbz w9, fwd("pc0")
+      ldr x10, [x20, offCodeJitCode]
+      ldr x10, [x10, offJitCodePcTable]
+      ldr x10, [x10, x9, lsl, 3]
+      br x10
+
+proc emitEpilogue(a: var Assembler) =
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        add rsp, 40
+        pop r15
+        pop r14
+        pop r13
+        pop r12
+        pop rbx
+        pop rbp
+        ret
+    else:
+      dynasm a:
+        arch x64
+        add rsp, 8
+        pop r15
+        pop r14
+        pop r13
+        pop r12
+        pop rbx
+        pop rbp
+        ret
+  elif defined(arm64):
+    dynasm a:
+      arch aarch64
+      ldr x23, [sp, 48]
+      ldp x21, x22, [sp, 32]
+      ldp x19, x20, [sp, 16]
+      ldp x29, x30, [sp], 64
+      ret()
+
+proc emitJmpToPc(a: var Assembler, target, curPc: int) =
+  let lbl = pcLabel(target)
+  when defined(amd64):
+    if target > curPc:
+      dynasm a:
+        arch x64
+        jmp fwd(lbl)
+    else:
+      dynasm a:
+        arch x64
+        jmp bwd(lbl)
+  elif defined(arm64):
+    if target > curPc:
+      dynasm a:
+        arch aarch64
+        b fwd(lbl)
+    else:
+      dynasm a:
+        arch aarch64
+        b bwd(lbl)
+
+type BranchKind = enum
+  bkZero, bkNonZero
+
+proc emitBranchToPc(a: var Assembler, kind: BranchKind, target, curPc: int) =
+  let lbl = pcLabel(target)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      test eax, eax
+    if kind == bkZero:
+      if target > curPc:
+        dynasm a:
+          arch x64
+          jz fwd(lbl)
+      else:
+        dynasm a:
+          arch x64
+          jz bwd(lbl)
+    else:
+      if target > curPc:
+        dynasm a:
+          arch x64
+          jnz fwd(lbl)
+      else:
+        dynasm a:
+          arch x64
+          jnz bwd(lbl)
+  elif defined(arm64):
+    if kind == bkZero:
+      if target > curPc:
+        dynasm a:
+          arch aarch64
+          cbz w0, fwd(lbl)
+      else:
+        dynasm a:
+          arch aarch64
+          cbz w0, bwd(lbl)
+    else:
+      if target > curPc:
+        dynasm a:
+          arch aarch64
+          cbnz w0, fwd(lbl)
+      else:
+        dynasm a:
+          arch aarch64
+          cbnz w0, bwd(lbl)
+
+proc emitJmpEpilogue(a: var Assembler) =
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      jmp fwd("jitEpi")
+  elif defined(arm64):
+    dynasm a:
+      arch aarch64
+      b fwd("jitEpi")
+
+proc emitCall4(a: var Assembler, fn: pointer, pc: int32) =
+  let fnAddr = cast[int64](fn)
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        mov rcx, r13
+        mov rdx, r12
+        mov r8, r14
+        mov r9d, pc
+        movabs rax, fnAddr
+        call rax
+    else:
+      dynasm a:
+        arch x64
+        mov rdi, r13
+        mov rsi, r12
+        mov rdx, r14
+        mov ecx, pc
+        movabs rax, fnAddr
+        call rax
+  elif defined(arm64):
+    let u = cast[uint64](fnAddr)
+    let p0 = int(u and 0xFFFF'u64)
+    let p1 = int((u shr 16) and 0xFFFF'u64)
+    let p2 = int((u shr 32) and 0xFFFF'u64)
+    let p3 = int((u shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      mov x0, x21
+      mov x1, x20
+      mov x2, x22
+      mov x3, pc
+      movz x16, p0
+      movk x16, p1, lsl, 16
+      movk x16, p2, lsl, 32
+      movk x16, p3, lsl, 48
+      blr x16
+
+proc emitCall5(a: var Assembler, fn: pointer, pc: int32) =
+  let fnAddr = cast[int64](fn)
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        mov rcx, r13
+        mov rdx, r12
+        mov r8, r14
+        mov r9d, pc
+        mov [rsp + 32], r15
+        movabs rax, fnAddr
+        call rax
+    else:
+      dynasm a:
+        arch x64
+        mov rdi, r13
+        mov rsi, r12
+        mov rdx, r14
+        mov ecx, pc
+        mov r8, r15
+        movabs rax, fnAddr
+        call rax
+  elif defined(arm64):
+    let u = cast[uint64](fnAddr)
+    let p0 = int(u and 0xFFFF'u64)
+    let p1 = int((u shr 16) and 0xFFFF'u64)
+    let p2 = int((u shr 32) and 0xFFFF'u64)
+    let p3 = int((u shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      mov x0, x21
+      mov x1, x20
+      mov x2, x22
+      mov x3, pc
+      mov x4, x23
+      movz x16, p0
+      movk x16, p1, lsl, 16
+      movk x16, p2, lsl, 32
+      movk x16, p3, lsl, 48
+      blr x16
+
+proc emitTruthyResult(a: var Assembler, slot: int32, pc: int) =
+  ## Put 1 or 0 for slot truthiness in eax/w0.
+  let disp = int(slot) * 8
+  let trueLbl = makeLabelName("trT", pc)
+  let falseLbl = makeLabelName("trF", pc)
+  let doneLbl = makeLabelName("trD", pc)
+  let fnAddr = cast[int64](cast[pointer](jitTruthyHelper))
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov rax, [rbx + disp]
+      cmp rax, trueBitsU
+      je fwd(trueLbl)
+      cmp rax, falseBitsU
+      je fwd(falseLbl)
+    when defined(windows):
+      dynasm a:
+        arch x64
+        mov rcx, rax
+        movabs rax, fnAddr
+        call rax
+    else:
+      dynasm a:
+        arch x64
+        mov rdi, rax
+        movabs rax, fnAddr
+        call rax
+    dynasm a:
+      arch x64
+      jmp fwd(doneLbl)
+    a.localLabel(trueLbl)
+    dynasm a:
+      arch x64
+      mov eax, 1
+      jmp fwd(doneLbl)
+    a.localLabel(falseLbl)
+    dynasm a:
+      arch x64
+      `xor` eax, eax
+    a.localLabel(doneLbl)
+  elif defined(arm64):
+    dynasm a:
+      arch aarch64
+      ldr x9, [x19, disp]
+      cmp x9, 7
+      b.eq fwd(trueLbl)
+      cmp x9, 6
+      b.eq fwd(falseLbl)
+      mov x0, x9
+    armLoadImm64X16(a, cast[uint64](fnAddr))
+    dynasm a:
+      arch aarch64
+      blr x16
+      b fwd(doneLbl)
+    a.localLabel(trueLbl)
+    dynasm a:
+      arch aarch64
+      mov w0, 1
+      b fwd(doneLbl)
+    a.localLabel(falseLbl)
+    dynasm a:
+      arch aarch64
+      mov w0, 0
+    a.localLabel(doneLbl)
+
+proc emitFallback(a: var Assembler, pc: int32) =
+  emitCall5(a, cast[pointer](jitFallbackHelper), pc)
+  emitJmpEpilogue(a)
+
+proc emitExtensionSlow(a: var Assembler, pc: int32) =
+  ## Try the generic+language extension hook, then fall back to the
+  ## interpreter at the same pc when the extension did not handle the op.
+  let contLbl = makeLabelName("extC", int(pc))
+  emitCall5(a, cast[pointer](jitExtensionSlowHelper), pc)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      test eax, eax
+      jnz fwd(contLbl)
+  elif defined(arm64):
+    dynasm a:
+      arch aarch64
+      cbnz w0, fwd(contLbl)
+  emitFallback(a, pc)
+  a.localLabel(contLbl)
+
+proc emitGetIndexSlow(a: var Assembler, pc: int32) =
+  let contLbl = makeLabelName("giC", int(pc))
+  emitCall4(a, cast[pointer](jitGetIndexSlowHelper), pc)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      test eax, eax
+      jz fwd(contLbl)
+  elif defined(arm64):
+    dynasm a:
+      arch aarch64
+      cbz w0, fwd(contLbl)
+  emitFallback(a, pc)
+  a.localLabel(contLbl)
+
+proc emitArithSlow(a: var Assembler, pc: int32) =
+  emitCall4(a, cast[pointer](jitArithSlowHelper), pc)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      test eax, eax
+      jnz fwd("jitEpi")
+  elif defined(arm64):
+    dynasm a:
+      arch aarch64
+      cbnz w0, fwd("jitEpi")
+
+proc emitCmpSlow(a: var Assembler, pc: int32) =
+  emitCall4(a, cast[pointer](jitCmpSlowHelper), pc)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      test eax, eax
+      jnz fwd("jitEpi")
+  elif defined(arm64):
+    dynasm a:
+      arch aarch64
+      cbnz w0, fwd("jitEpi")
+
+proc emitCallOp(a: var Assembler, pc: int32) =
+  emitCall5(a, cast[pointer](jitCallOpHelper), pc)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      test eax, eax
+      jnz fwd("jitEpi")
+  elif defined(arm64):
+    dynasm a:
+      arch aarch64
+      cbnz w0, fwd("jitEpi")
+
+proc emitCallHostOp(a: var Assembler, pc: int32) =
+  emitCall5(a, cast[pointer](jitCallHostOpHelper), pc)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      test eax, eax
+      jnz fwd("jitEpi")
+  elif defined(arm64):
+    dynasm a:
+      arch aarch64
+      cbnz w0, fwd("jitEpi")
+
+proc emitCallHostFast(a: var Assembler, instr: Instr, pc: int) =
+  ## Inline host-call IC: call the cached fast host entry directly when the
+  ## callee matches. Misses and fallback go through the runtime helper.
+  let pc32 = int32(pc)
+  let slowLbl = makeLabelName("hSlow", pc)
+  let doneLbl = makeLabelName("hDone", pc)
+  let dCallee = int(instr.a) * 8
+  let dDst = int(instr.dst) * 8
+  let argc = int32(instr.imm)
+  let hasArgs = argc > 0
+  let dArgs = int(instr.b) * 8
+  let siteOff = int32(int(instr.site) * siteFeedbackSize)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov r8, [r12 + offCodeFeedback]
+      mov r9d, siteOff
+      add r8, r9
+      mov rax, [rbx + dCallee]
+      cmp rax, [r8 + offSiteFeedbackHostIcCallee]
+      jne fwd(slowLbl)
+      mov r10, [r8 + offSiteFeedbackHostIcFn]
+      test r10, r10
+      jz fwd(slowLbl)
+      mov rax, r10
+    when defined(windows):
+      dynasm a:
+        arch x64
+        mov rcx, [r13 + offExecRt]
+    else:
+      dynasm a:
+        arch x64
+        mov rdi, [r13 + offExecRt]
+    if hasArgs:
+      when defined(windows):
+        dynasm a:
+          arch x64
+          lea rdx, [rbx + dArgs]
+      else:
+        dynasm a:
+          arch x64
+          lea rsi, [rbx + dArgs]
+    else:
+      when defined(windows):
+        dynasm a:
+          arch x64
+          `xor` edx, edx
+      else:
+        dynasm a:
+          arch x64
+          `xor` esi, esi
+    when defined(windows):
+      dynasm a:
+        arch x64
+        mov r8d, argc
+        lea r9, [rbx + dDst]
+        call rax
+    else:
+      dynasm a:
+        arch x64
+        mov edx, argc
+        lea rcx, [rbx + dDst]
+        call rax
+    dynasm a:
+      arch x64
+      test eax, eax
+      jz fwd(slowLbl)
+      jmp fwd(doneLbl)
+    a.localLabel(slowLbl)
+    emitCallHostOp(a, pc32)
+    a.localLabel(doneLbl)
+  elif defined(arm64):
+    dynasm a:
+      arch aarch64
+      ldr x10, [x20, offCodeFeedback]
+      mov x11, siteOff
+      add x10, x10, x11
+      ldr x11, [x19, dCallee]
+      ldr x12, [x10, offSiteFeedbackHostIcCallee]
+      cmp x11, x12
+      b.ne fwd(slowLbl)
+      ldr x16, [x10, offSiteFeedbackHostIcFn]
+      cbz x16, fwd(slowLbl)
+      ldr x0, [x21, offExecRt]
+    if hasArgs:
+      dynasm a:
+        arch aarch64
+        mov x12, dArgs
+        add x1, x19, x12
+    else:
+      dynasm a:
+        arch aarch64
+        mov x1, 0
+    dynasm a:
+      arch aarch64
+      mov w2, argc
+      mov x12, dDst
+      add x3, x19, x12
+      blr x16
+      cbz w0, fwd(slowLbl)
+      b fwd(doneLbl)
+    a.localLabel(slowLbl)
+    emitCallHostOp(a, pc32)
+    a.localLabel(doneLbl)
+
+proc emitLoadNumberX64(a: var Assembler, slot: int32, xmm: int,
+    slowLbl, intLbl, doneLbl: LabelName) =
+  let disp = int(slot) * 8
+  when defined(amd64):
+    if xmm == 0:
+      dynasm a:
+        arch x64
+        mov rax, [rbx + disp]
+        mov rcx, rax
+        `shr` rcx, 49
+        test ecx, ecx
+        jz fwd(slowLbl)
+        cmp ecx, 0x7fff
+        je fwd(intLbl)
+        movabs rcx, doubleOffsetU
+        sub rax, rcx
+        movq xmm0, rax
+        jmp fwd(doneLbl)
+      a.localLabel(intLbl)
+      dynasm a:
+        arch x64
+        cvtsi2sd xmm0, eax
+      a.localLabel(doneLbl)
+    else:
+      dynasm a:
+        arch x64
+        mov rax, [rbx + disp]
+        mov rcx, rax
+        `shr` rcx, 49
+        test ecx, ecx
+        jz fwd(slowLbl)
+        cmp ecx, 0x7fff
+        je fwd(intLbl)
+        movabs rcx, doubleOffsetU
+        sub rax, rcx
+        movq xmm1, rax
+        jmp fwd(doneLbl)
+      a.localLabel(intLbl)
+      dynasm a:
+        arch x64
+        cvtsi2sd xmm1, eax
+      a.localLabel(doneLbl)
+
+proc emitLoadNumberArm(a: var Assembler, slot: int32, dreg: int,
+    slowLbl, intLbl, doneLbl: LabelName) =
+  let disp = int(slot) * 8
+  when defined(arm64):
+    if dreg == 0:
+      dynasm a:
+        arch aarch64
+        ldr x9, [x19, disp]
+        lsr x10, x9, 49
+        cbz w10, fwd(slowLbl)
+        movz w11, 0x7fff
+        cmp w10, w11
+        b.eq fwd(intLbl)
+      armLoadImm64X10(a, doubleOffsetU)
+      dynasm a:
+        arch aarch64
+        sub x9, x9, x10
+        fmov d0, x9
+        b fwd(doneLbl)
+      a.localLabel(intLbl)
+      dynasm a:
+        arch aarch64
+        lsl x9, x9, 32
+        asr x9, x9, 32
+        scvtf d0, x9
+      a.localLabel(doneLbl)
+    else:
+      dynasm a:
+        arch aarch64
+        ldr x9, [x19, disp]
+        lsr x10, x9, 49
+        cbz w10, fwd(slowLbl)
+        movz w11, 0x7fff
+        cmp w10, w11
+        b.eq fwd(intLbl)
+      armLoadImm64X10(a, doubleOffsetU)
+      dynasm a:
+        arch aarch64
+        sub x9, x9, x10
+        fmov d1, x9
+        b fwd(doneLbl)
+      a.localLabel(intLbl)
+      dynasm a:
+        arch aarch64
+        lsl x9, x9, 32
+        asr x9, x9, 32
+        scvtf d1, x9
+      a.localLabel(doneLbl)
+
+proc emitNumberArith(a: var Assembler, instr: Instr, pc: int,
+    stringAdd: bool = false) =
+  let pc32 = int32(pc)
+  let slowLbl = makeLabelName("nSlow", pc)
+  let slowExtLbl = makeLabelName("nExt", pc)
+  let doneLbl = makeLabelName("nDone", pc)
+  let nanLbl = makeLabelName("nNan", pc)
+  let intA = makeLabelName("nIntA", pc)
+  let intB = makeLabelName("nIntB", pc)
+  let doneA = makeLabelName("nDoneA", pc)
+  let doneB = makeLabelName("nDoneB", pc)
+  let dA = int(instr.a) * 8
+  let dB = int(instr.b) * 8
+  let dDst = int(instr.dst) * 8
+  when defined(amd64):
+    emitLoadNumberX64(a, instr.a, 0, slowLbl, intA, doneA)
+    emitLoadNumberX64(a, instr.b, 1, slowLbl, intB, doneB)
+    case instr.op
+    of opAddNumber:
+      dynasm a:
+        arch x64
+        addsd xmm0, xmm1
+    of opSubNumber:
+      dynasm a:
+        arch x64
+        subsd xmm0, xmm1
+    of opMulNumber:
+      dynasm a:
+        arch x64
+        mulsd xmm0, xmm1
+    of opDivNumber:
+      dynasm a:
+        arch x64
+        divsd xmm0, xmm1
+    of opModNumber:
+      dynasm a:
+        arch x64
+        movapd xmm2, xmm0
+        divsd xmm2, xmm1
+        roundsd xmm2, xmm2, 3
+        mulsd xmm2, xmm1
+        subsd xmm0, xmm2
+    else:
+      discard
+    dynasm a:
+      arch x64
+      ucomisd xmm0, xmm0
+      jp fwd(nanLbl)
+      movq rax, xmm0
+      movabs rcx, doubleOffsetU
+      add rax, rcx
+      mov [rbx + dDst], rax
+      jmp fwd(doneLbl)
+    a.localLabel(nanLbl)
+    dynasm a:
+      arch x64
+      movabs rax, pureNanEncodedU
+      mov [rbx + dDst], rax
+      jmp fwd(doneLbl)
+    a.localLabel(slowLbl)
+    if stringAdd and instr.op == opAddNumber:
+      dynasm a:
+        arch x64
+        movabs r11, notCellMaskU
+        mov rax, [rbx + dA]
+        test rax, r11
+        jnz fwd(slowExtLbl)
+        test rax, rax
+        jz fwd(slowExtLbl)
+        movzx ecx, byte [rax + offCellKind]
+        cmp ecx, 1
+        jne fwd(slowExtLbl)
+        mov rdx, [rbx + dB]
+        test rdx, r11
+        jnz fwd(slowExtLbl)
+        test rdx, rdx
+        jz fwd(slowExtLbl)
+        movzx ecx, byte [rdx + offCellKind]
+        cmp ecx, 1
+        jne fwd(slowExtLbl)
+      emitCall4(a, cast[pointer](jitStringConcatHelper), pc32)
+      dynasm a:
+        arch x64
+        test eax, eax
+        jz fwd(doneLbl)
+    a.localLabel(slowExtLbl)
+    emitArithSlow(a, pc32)
+    a.localLabel(doneLbl)
+  elif defined(arm64):
+    emitLoadNumberArm(a, instr.a, 0, slowLbl, intA, doneA)
+    emitLoadNumberArm(a, instr.b, 1, slowLbl, intB, doneB)
+    case instr.op
+    of opAddNumber:
+      dynasm a:
+        arch aarch64
+        fadd d0, d0, d1
+    of opSubNumber:
+      dynasm a:
+        arch aarch64
+        fsub d0, d0, d1
+    of opMulNumber:
+      dynasm a:
+        arch aarch64
+        fmul d0, d0, d1
+    of opDivNumber:
+      dynasm a:
+        arch aarch64
+        fdiv d0, d0, d1
+    of opModNumber:
+      dynasm a:
+        arch aarch64
+        fdiv d2, d0, d1
+        frintz d2, d2
+        fmul d2, d2, d1
+        fsub d0, d0, d2
+    else:
+      discard
+    dynasm a:
+      arch aarch64
+      fcmp d0, d0
+      b.vs fwd(nanLbl)
+      fmov x9, d0
+    armLoadImm64X10(a, doubleOffsetU)
+    dynasm a:
+      arch aarch64
+      add x9, x9, x10
+      str x9, [x19, dDst]
+      b fwd(doneLbl)
+    a.localLabel(nanLbl)
+    armLoadImm64X9(a, pureNanEncodedU)
+    dynasm a:
+      arch aarch64
+      str x9, [x19, dDst]
+      b fwd(doneLbl)
+    a.localLabel(slowLbl)
+    if stringAdd and instr.op == opAddNumber:
+      armLoadImm64X10(a, notCellMaskU)
+      dynasm a:
+        arch aarch64
+        ldr x9, [x19, dA]
+        tst x9, x10
+        b.ne fwd(slowExtLbl)
+        cbz x9, fwd(slowExtLbl)
+        ldrb w11, [x9, offCellKind]
+        cmp w11, 1
+        b.ne fwd(slowExtLbl)
+        ldr x9, [x19, dB]
+        tst x9, x10
+        b.ne fwd(slowExtLbl)
+        cbz x9, fwd(slowExtLbl)
+        ldrb w11, [x9, offCellKind]
+        cmp w11, 1
+        b.ne fwd(slowExtLbl)
+      emitCall4(a, cast[pointer](jitStringConcatHelper), pc32)
+      dynasm a:
+        arch aarch64
+        cbz w0, fwd(doneLbl)
+    a.localLabel(slowExtLbl)
+    emitArithSlow(a, pc32)
+    a.localLabel(doneLbl)
+
+proc emitNumberBitwise(a: var Assembler, instr: Instr, pc: int) =
+  let pc32 = int32(pc)
+  let slowLbl = makeLabelName("bSlow", pc)
+  let doneLbl = makeLabelName("bDone", pc)
+  let intA = makeLabelName("bIntA", pc)
+  let intB = makeLabelName("bIntB", pc)
+  let doneA = makeLabelName("bDoneA", pc)
+  let doneB = makeLabelName("bDoneB", pc)
+  let dDst = int(instr.dst) * 8
+  when defined(amd64):
+    emitLoadNumberX64(a, instr.a, 0, slowLbl, intA, doneA)
+    emitLoadNumberX64(a, instr.b, 1, slowLbl, intB, doneB)
+    dynasm a:
+      arch x64
+      cvttsd2si r8, xmm0
+      movabs r11, int64MinU
+      cmp r8, r11
+      je fwd(slowLbl)
+      cvttsd2si r9, xmm1
+      cmp r9, r11
+      je fwd(slowLbl)
+    case instr.op
+    of opBitAnd:
+      dynasm a:
+        arch x64
+        mov eax, r8d
+        `and` eax, r9d
+    of opBitOr:
+      dynasm a:
+        arch x64
+        mov eax, r8d
+        `or` eax, r9d
+    of opBitXor:
+      dynasm a:
+        arch x64
+        mov eax, r8d
+        `xor` eax, r9d
+    of opShl:
+      dynasm a:
+        arch x64
+        mov ecx, r9d
+        `and` ecx, 31
+        mov eax, r8d
+        `shl` eax, cl
+    of opShr:
+      dynasm a:
+        arch x64
+        mov ecx, r9d
+        `and` ecx, 31
+        mov eax, r8d
+        `sar` eax, cl
+    of opUShr:
+      dynasm a:
+        arch x64
+        mov ecx, r9d
+        `and` ecx, 31
+        mov eax, r8d
+        `shr` eax, cl
+    else:
+      discard
+    if instr.op == opUShr:
+      dynasm a:
+        arch x64
+        mov eax, eax
+        cvtsi2sd xmm0, rax
+        movq rax, xmm0
+        movabs rcx, doubleOffsetU
+        add rax, rcx
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+    else:
+      dynasm a:
+        arch x64
+        mov eax, eax
+        movabs rcx, numberTagU
+        add rax, rcx
+        mov [rbx + dDst], rax
+        jmp fwd(doneLbl)
+    a.localLabel(slowLbl)
+    emitArithSlow(a, pc32)
+    a.localLabel(doneLbl)
+  elif defined(arm64):
+    emitLoadNumberArm(a, instr.a, 0, slowLbl, intA, doneA)
+    emitLoadNumberArm(a, instr.b, 1, slowLbl, intB, doneB)
+    armLoadImm64X9(a, 0x43E0000000000000'u64)
+    dynasm a:
+      arch aarch64
+      fmov d2, x9
+      fcmp d0, d2
+      b.ge fwd(slowLbl)
+    armLoadImm64X9(a, 0xC3E0000000000000'u64)
+    dynasm a:
+      arch aarch64
+      fmov d2, x9
+      fcmp d0, d2
+      b.le fwd(slowLbl)
+    armLoadImm64X9(a, 0x43E0000000000000'u64)
+    dynasm a:
+      arch aarch64
+      fmov d2, x9
+      fcmp d1, d2
+      b.ge fwd(slowLbl)
+    armLoadImm64X9(a, 0xC3E0000000000000'u64)
+    dynasm a:
+      arch aarch64
+      fmov d2, x9
+      fcmp d1, d2
+      b.le fwd(slowLbl)
+      fcvtzs x11, d0
+      fcvtzs x12, d1
+    case instr.op
+    of opBitAnd:
+      dynasm a:
+        arch aarch64
+        `and` w13, w11, w12
+    of opBitOr:
+      dynasm a:
+        arch aarch64
+        orr w13, w11, w12
+    of opBitXor:
+      dynasm a:
+        arch aarch64
+        eor w13, w11, w12
+    of opShl:
+      dynasm a:
+        arch aarch64
+        `and` w12, w12, 31
+        lsl w13, w11, w12
+    of opShr:
+      dynasm a:
+        arch aarch64
+        `and` w12, w12, 31
+        asr w13, w11, w12
+    of opUShr:
+      dynasm a:
+        arch aarch64
+        `and` w12, w12, 31
+        lsr w13, w11, w12
+    else:
+      discard
+    if instr.op == opUShr:
+      dynasm a:
+        arch aarch64
+        scvtf d0, x13
+        fmov x9, d0
+      armLoadImm64X10(a, doubleOffsetU)
+      dynasm a:
+        arch aarch64
+        add x9, x9, x10
+        str x9, [x19, dDst]
+        b fwd(doneLbl)
+    else:
+      armLoadImm64X9(a, numberTagU)
+      dynasm a:
+        arch aarch64
+        add x9, x13, x9
+        str x9, [x19, dDst]
+        b fwd(doneLbl)
+    a.localLabel(slowLbl)
+    emitArithSlow(a, pc32)
+    a.localLabel(doneLbl)
+
+proc emitBitNot(a: var Assembler, instr: Instr, pc: int) =
+  let pc32 = int32(pc)
+  let slowLbl = makeLabelName("bnSlow", pc)
+  let doneLbl = makeLabelName("bnDone", pc)
+  let intLbl = makeLabelName("bnInt", pc)
+  let doneNumLbl = makeLabelName("bnDoneN", pc)
+  let dDst = int(instr.dst) * 8
+  when defined(amd64):
+    emitLoadNumberX64(a, instr.a, 0, slowLbl, intLbl, doneNumLbl)
+    dynasm a:
+      arch x64
+      cvttsd2si r8, xmm0
+      movabs r11, int64MinU
+      cmp r8, r11
+      je fwd(slowLbl)
+      mov eax, r8d
+      `not` eax
+      mov eax, eax
+      movabs rcx, numberTagU
+      add rax, rcx
+      mov [rbx + dDst], rax
+      jmp fwd(doneLbl)
+    a.localLabel(slowLbl)
+    emitArithSlow(a, pc32)
+    a.localLabel(doneLbl)
+  elif defined(arm64):
+    emitLoadNumberArm(a, instr.a, 0, slowLbl, intLbl, doneNumLbl)
+    armLoadImm64X9(a, 0x43E0000000000000'u64)
+    dynasm a:
+      arch aarch64
+      fmov d2, x9
+      fcmp d0, d2
+      b.ge fwd(slowLbl)
+    armLoadImm64X9(a, 0xC3E0000000000000'u64)
+    dynasm a:
+      arch aarch64
+      fmov d2, x9
+      fcmp d0, d2
+      b.le fwd(slowLbl)
+      fcvtzs x11, d0
+      mvn w13, w11
+    armLoadImm64X9(a, numberTagU)
+    dynasm a:
+      arch aarch64
+      add x9, x13, x9
+      str x9, [x19, dDst]
+      b fwd(doneLbl)
+    a.localLabel(slowLbl)
+    emitArithSlow(a, pc32)
+    a.localLabel(doneLbl)
+
+proc emitNumberCmp(a: var Assembler, instr: Instr, pc: int) =
+  let pc32 = int32(pc)
+  let joinLbl = makeLabelName("cJoin", pc)
+  let slowLbl = makeLabelName("cSlow", pc)
+  let doneLbl = makeLabelName("cDone", pc)
+  let intA = makeLabelName("cIntA", pc)
+  let intB = makeLabelName("cIntB", pc)
+  let doneA = makeLabelName("cDoneA", pc)
+  let doneB = makeLabelName("cDoneB", pc)
+  let dDst = int(instr.dst) * 8
+  when defined(amd64):
+    emitLoadNumberX64(a, instr.a, 0, slowLbl, intA, doneA)
+    emitLoadNumberX64(a, instr.b, 1, slowLbl, intB, doneB)
+    dynasm a:
+      arch x64
+      mov eax, falseBitsU
+      ucomisd xmm0, xmm1
+      jp fwd(doneLbl)
+    case instr.op
+    of opLt:
+      dynasm a:
+        arch x64
+        setb cl
+    of opLe:
+      dynasm a:
+        arch x64
+        setbe cl
+    of opGt:
+      dynasm a:
+        arch x64
+        seta cl
+    of opGe:
+      dynasm a:
+        arch x64
+        setae cl
+    of opEq:
+      dynasm a:
+        arch x64
+        sete cl
+    else:
+      dynasm a:
+        arch x64
+        sete cl
+    dynasm a:
+      arch x64
+      movzx ecx, cl
+      add eax, ecx
+    a.localLabel(doneLbl)
+    dynasm a:
+      arch x64
+      mov [rbx + dDst], rax
+      jmp fwd(joinLbl)
+    a.localLabel(slowLbl)
+    emitCmpSlow(a, pc32)
+    a.localLabel(joinLbl)
+  elif defined(arm64):
+    let falseLbl = makeLabelName("cFalse", pc)
+    emitLoadNumberArm(a, instr.a, 0, slowLbl, intA, doneA)
+    emitLoadNumberArm(a, instr.b, 1, slowLbl, intB, doneB)
+    dynasm a:
+      arch aarch64
+      movz x10, 6
+      fcmp d0, d1
+      b.vs fwd(falseLbl)
+    case instr.op
+    of opLt:
+      dynasm a:
+        arch aarch64
+        cset w9, lt
+    of opLe:
+      dynasm a:
+        arch aarch64
+        cset w9, le
+    of opGt:
+      dynasm a:
+        arch aarch64
+        cset w9, gt
+    of opGe:
+      dynasm a:
+        arch aarch64
+        cset w9, ge
+    of opEq:
+      dynasm a:
+        arch aarch64
+        cset w9, eq
+    else:
+      dynasm a:
+        arch aarch64
+        cset w9, eq
+    dynasm a:
+      arch aarch64
+      add x9, x10, x9
+      str x9, [x19, dDst]
+      b fwd(joinLbl)
+    a.localLabel(falseLbl)
+    dynasm a:
+      arch aarch64
+      movz x9, 6
+      str x9, [x19, dDst]
+      b fwd(joinLbl)
+    a.localLabel(slowLbl)
+    emitCmpSlow(a, pc32)
+    a.localLabel(joinLbl)
+
+proc emitGetLength(a: var Assembler, instr: Instr, pc: int) =
+  let pc32 = int32(pc)
+  let slowLbl = makeLabelName("lenS", pc)
+  let doneLbl = makeLabelName("lenD", pc)
+  let strLbl = makeLabelName("lenStr", pc)
+  let arrLbl = makeLabelName("lenArr", pc)
+  let dBase = int(instr.a) * 8
+  let dDst = int(instr.dst) * 8
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov rax, [rbx + dBase]
+      movabs r11, notCellMaskU
+      test rax, r11
+      jnz fwd(slowLbl)
+      test rax, rax
+      jz fwd(slowLbl)
+      movzx ecx, byte [rax + offCellKind]
+      cmp ecx, 1
+      je fwd(strLbl)
+      cmp ecx, 2
+      je fwd(arrLbl)
+      jmp fwd(slowLbl)
+    a.localLabel(strLbl)
+    dynasm a:
+      arch x64
+      mov ecx, [rax + offStringLength]
+      movabs rdx, numberTagU
+      add rcx, rdx
+      mov [rbx + dDst], rcx
+      jmp fwd(doneLbl)
+    a.localLabel(arrLbl)
+    dynasm a:
+      arch x64
+      mov ecx, [rax + offArrayLength]
+      movabs rdx, numberTagU
+      add rcx, rdx
+      mov [rbx + dDst], rcx
+      jmp fwd(doneLbl)
+    a.localLabel(slowLbl)
+    emitExtensionSlow(a, pc32)
+    a.localLabel(doneLbl)
+  elif defined(arm64):
+    armLoadImm64X10(a, notCellMaskU)
+    dynasm a:
+      arch aarch64
+      ldr x9, [x19, dBase]
+      tst x9, x10
+      b.ne fwd(slowLbl)
+      cbz x9, fwd(slowLbl)
+      ldrb w10, [x9, offCellKind]
+      cmp w10, 1
+      b.eq fwd(strLbl)
+      cmp w10, 2
+      b.eq fwd(arrLbl)
+      b fwd(slowLbl)
+    a.localLabel(strLbl)
+    dynasm a:
+      arch aarch64
+      ldr w10, [x9, offStringLength]
+    armLoadImm64X11(a, numberTagU)
+    dynasm a:
+      arch aarch64
+      add x10, x10, x11
+      str x10, [x19, dDst]
+      b fwd(doneLbl)
+    a.localLabel(arrLbl)
+    dynasm a:
+      arch aarch64
+      ldr w10, [x9, offArrayLength]
+    armLoadImm64X11(a, numberTagU)
+    dynasm a:
+      arch aarch64
+      add x10, x10, x11
+      str x10, [x19, dDst]
+      b fwd(doneLbl)
+    a.localLabel(slowLbl)
+    emitExtensionSlow(a, pc32)
+    a.localLabel(doneLbl)
+
+proc emitGetIndex(a: var Assembler, instr: Instr, pc: int) =
+  let pc32 = int32(pc)
+  let slowLbl = makeLabelName("giS", pc)
+  let doneLbl = makeLabelName("giD", pc)
+  let intLbl = makeLabelName("giI", pc)
+  let idxLbl = makeLabelName("giX", pc)
+  let dBase = int(instr.a) * 8
+  let dIdx = int(instr.b) * 8
+  let dDst = int(instr.dst) * 8
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov rax, [rbx + dBase]
+      movabs r11, notCellMaskU
+      test rax, r11
+      jnz fwd(slowLbl)
+      test rax, rax
+      jz fwd(slowLbl)
+      movzx ecx, byte [rax + offCellKind]
+      cmp ecx, 2
+      jne fwd(slowLbl)
+      mov rdx, [rbx + dIdx]
+      mov rcx, rdx
+      `shr` rcx, 49
+      cmp ecx, 0x7fff
+      je fwd(intLbl)
+      test ecx, ecx
+      jz fwd(slowLbl)
+      movabs r11, doubleOffsetU
+      sub rdx, r11
+      movq xmm0, rdx
+      cvttsd2si rcx, xmm0
+      test rcx, rcx
+      js fwd(slowLbl)
+      mov r8d, [rax + offArrayLength]
+      cmp rcx, r8
+      jae fwd(slowLbl)
+      cvtsi2sd xmm1, rcx
+      ucomisd xmm0, xmm1
+      jp fwd(slowLbl)
+      jne fwd(slowLbl)
+      jmp fwd(idxLbl)
+    a.localLabel(intLbl)
+    dynasm a:
+      arch x64
+      mov ecx, edx
+      test ecx, ecx
+      js fwd(slowLbl)
+      cmp ecx, [rax + offArrayLength]
+      jae fwd(slowLbl)
+    a.localLabel(idxLbl)
+    dynasm a:
+      arch x64
+      mov rdx, [rax + offArrayElems]
+      mov rdx, [rdx + rcx*8]
+      test rdx, rdx
+      jz fwd(slowLbl)
+      mov [rbx + dDst], rdx
+      jmp fwd(doneLbl)
+    a.localLabel(slowLbl)
+    emitGetIndexSlow(a, pc32)
+    a.localLabel(doneLbl)
+  elif defined(arm64):
+    armLoadImm64X10(a, notCellMaskU)
+    dynasm a:
+      arch aarch64
+      ldr x9, [x19, dBase]
+      tst x9, x10
+      b.ne fwd(slowLbl)
+      cbz x9, fwd(slowLbl)
+      ldrb w10, [x9, offCellKind]
+      cmp w10, 2
+      b.ne fwd(slowLbl)
+      ldr x11, [x19, dIdx]
+      lsr x12, x11, 49
+      movz x13, 0x7fff
+      cmp x12, x13
+      b.eq fwd(intLbl)
+      cbz w12, fwd(slowLbl)
+    armLoadImm64X10(a, doubleOffsetU)
+    dynasm a:
+      arch aarch64
+      sub x11, x11, x10
+      fmov d0, x11
+      fcvtzs x11, d0
+      cmp x11, 0
+      b.lt fwd(slowLbl)
+      ldr w12, [x9, offArrayLength]
+      cmp x11, x12
+      b.ge fwd(slowLbl)
+      scvtf d1, x11
+      fcmp d0, d1
+      b.vs fwd(slowLbl)
+      b.ne fwd(slowLbl)
+      b fwd(idxLbl)
+    a.localLabel(intLbl)
+    dynasm a:
+      arch aarch64
+      ldr w11, [x19, dIdx]
+      cmp w11, 0
+      b.lt fwd(slowLbl)
+      ldr w12, [x9, offArrayLength]
+      cmp w11, w12
+      b.ge fwd(slowLbl)
+    a.localLabel(idxLbl)
+    dynasm a:
+      arch aarch64
+      ldr x12, [x9, offArrayElems]
+      lsl x11, x11, 3
+      add x12, x12, x11
+      ldr x12, [x12]
+      cbz x12, fwd(slowLbl)
+      str x12, [x19, dDst]
+      b fwd(doneLbl)
+    a.localLabel(slowLbl)
+    emitGetIndexSlow(a, pc32)
+    a.localLabel(doneLbl)
+
+proc emitSetIndex(a: var Assembler, instr: Instr, pc: int) =
+  let pc32 = int32(pc)
+  let slowLbl = makeLabelName("siS", pc)
+  let doneLbl = makeLabelName("siD", pc)
+  let intLbl = makeLabelName("siI", pc)
+  let idxLbl = makeLabelName("siX", pc)
+  let dBase = int(instr.a) * 8
+  let dIdx = int(instr.b) * 8
+  let dVal = int(instr.dst) * 8
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov rax, [rbx + dBase]
+      movabs r11, notCellMaskU
+      test rax, r11
+      jnz fwd(slowLbl)
+      test rax, rax
+      jz fwd(slowLbl)
+      movzx ecx, byte [rax + offCellKind]
+      cmp ecx, 2
+      jne fwd(slowLbl)
+      mov rdx, [rbx + dIdx]
+      mov rcx, rdx
+      `shr` rcx, 49
+      cmp ecx, 0x7fff
+      je fwd(intLbl)
+      test ecx, ecx
+      jz fwd(slowLbl)
+      movabs r11, doubleOffsetU
+      sub rdx, r11
+      movq xmm0, rdx
+      cvttsd2si rcx, xmm0
+      test rcx, rcx
+      js fwd(slowLbl)
+      mov r8d, [rax + offArrayLength]
+      cmp rcx, r8
+      jae fwd(slowLbl)
+      cvtsi2sd xmm1, rcx
+      ucomisd xmm0, xmm1
+      jp fwd(slowLbl)
+      jne fwd(slowLbl)
+      jmp fwd(idxLbl)
+    a.localLabel(intLbl)
+    dynasm a:
+      arch x64
+      mov ecx, edx
+      test ecx, ecx
+      js fwd(slowLbl)
+      cmp ecx, [rax + offArrayLength]
+      jae fwd(slowLbl)
+    a.localLabel(idxLbl)
+    dynasm a:
+      arch x64
+      mov rdx, [rax + offArrayElems]
+      mov r8, [rbx + dVal]
+      mov [rdx + rcx*8], r8
+      jmp fwd(doneLbl)
+    a.localLabel(slowLbl)
+    emitExtensionSlow(a, pc32)
+    a.localLabel(doneLbl)
+  elif defined(arm64):
+    armLoadImm64X10(a, notCellMaskU)
+    dynasm a:
+      arch aarch64
+      ldr x9, [x19, dBase]
+      tst x9, x10
+      b.ne fwd(slowLbl)
+      cbz x9, fwd(slowLbl)
+      ldrb w10, [x9, offCellKind]
+      cmp w10, 2
+      b.ne fwd(slowLbl)
+      ldr x11, [x19, dIdx]
+      lsr x12, x11, 49
+      movz x13, 0x7fff
+      cmp x12, x13
+      b.eq fwd(intLbl)
+      cbz w12, fwd(slowLbl)
+    armLoadImm64X10(a, doubleOffsetU)
+    dynasm a:
+      arch aarch64
+      sub x11, x11, x10
+      fmov d0, x11
+      fcvtzs x11, d0
+      cmp x11, 0
+      b.lt fwd(slowLbl)
+      ldr w12, [x9, offArrayLength]
+      cmp x11, x12
+      b.ge fwd(slowLbl)
+      scvtf d1, x11
+      fcmp d0, d1
+      b.vs fwd(slowLbl)
+      b.ne fwd(slowLbl)
+      b fwd(idxLbl)
+    a.localLabel(intLbl)
+    dynasm a:
+      arch aarch64
+      ldr w11, [x19, dIdx]
+      cmp w11, 0
+      b.lt fwd(slowLbl)
+      ldr w12, [x9, offArrayLength]
+      cmp w11, w12
+      b.ge fwd(slowLbl)
+    a.localLabel(idxLbl)
+    dynasm a:
+      arch aarch64
+      ldr x12, [x9, offArrayElems]
+      ldr x13, [x19, dVal]
+      lsl x11, x11, 3
+      add x12, x12, x11
+      str x13, [x12]
+      b fwd(doneLbl)
+    a.localLabel(slowLbl)
+    emitExtensionSlow(a, pc32)
+    a.localLabel(doneLbl)
+
+proc emitGetProperty(a: var Assembler, instr: Instr, pc: int) =
+  let pc32 = int32(pc)
+  let slowLbl = makeLabelName("gpS", pc)
+  let doneLbl = makeLabelName("gpD", pc)
+  let dBase = int(instr.a) * 8
+  let dDst = int(instr.dst) * 8
+  let siteOff = int32(int(instr.site) * siteFeedbackSize)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov rax, [rbx + dBase]
+      movabs r11, notCellMaskU
+      test rax, r11
+      jnz fwd(slowLbl)
+      test rax, rax
+      jz fwd(slowLbl)
+      movzx ecx, byte [rax + offCellKind]
+      cmp ecx, 3
+      jne fwd(slowLbl)
+      mov edx, [rax + offCellShapeId]
+      mov r8, [r12 + offCodeFeedback]
+      mov r9d, siteOff
+      add r8, r9
+      cmp edx, [r8 + offSiteFeedbackPropIcShape]
+      jne fwd(slowLbl)
+      mov ecx, [r8 + offSiteFeedbackPropIcOffset]
+      test ecx, ecx
+      js fwd(slowLbl)
+      cmp ecx, [rax + offObjectSlotCount]
+      jae fwd(slowLbl)
+      mov rdx, [rax + offObjectSlots]
+      mov rdx, [rdx + rcx*8]
+      mov [rbx + dDst], rdx
+      jmp fwd(doneLbl)
+    a.localLabel(slowLbl)
+    emitCall4(a, cast[pointer](jitGetPropertySlowHelper), pc32)
+    dynasm a:
+      arch x64
+      test eax, eax
+      jnz fwd("jitEpi")
+    a.localLabel(doneLbl)
+  elif defined(arm64):
+    armLoadImm64X10(a, notCellMaskU)
+    dynasm a:
+      arch aarch64
+      ldr x9, [x19, dBase]
+      tst x9, x10
+      b.ne fwd(slowLbl)
+      cbz x9, fwd(slowLbl)
+      ldrb w10, [x9, offCellKind]
+      cmp w10, 3
+      b.ne fwd(slowLbl)
+      ldr w10, [x9, offCellShapeId]
+      ldr x11, [x20, offCodeFeedback]
+      mov x12, siteOff
+      add x11, x11, x12
+      ldr w12, [x11, offSiteFeedbackPropIcShape]
+      cmp w10, w12
+      b.ne fwd(slowLbl)
+      ldr w12, [x11, offSiteFeedbackPropIcOffset]
+      cmp w12, 0
+      b.lt fwd(slowLbl)
+      ldr w13, [x9, offObjectSlotCount]
+      cmp w12, w13
+      b.ge fwd(slowLbl)
+      ldr x13, [x9, offObjectSlots]
+      lsl x12, x12, 3
+      add x13, x13, x12
+      ldr x13, [x13]
+      str x13, [x19, dDst]
+      b fwd(doneLbl)
+    a.localLabel(slowLbl)
+    emitCall4(a, cast[pointer](jitGetPropertySlowHelper), pc32)
+    dynasm a:
+      arch aarch64
+      cbnz w0, fwd("jitEpi")
+    a.localLabel(doneLbl)
+
+proc emitSetProperty(a: var Assembler, instr: Instr, pc: int) =
+  let pc32 = int32(pc)
+  let slowLbl = makeLabelName("spS", pc)
+  let doneLbl = makeLabelName("spD", pc)
+  let dBase = int(instr.a) * 8
+  let dVal = int(instr.dst) * 8
+  let siteOff = int32(int(instr.site) * siteFeedbackSize)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov rax, [rbx + dBase]
+      movabs r11, notCellMaskU
+      test rax, r11
+      jnz fwd(slowLbl)
+      test rax, rax
+      jz fwd(slowLbl)
+      movzx ecx, byte [rax + offCellKind]
+      cmp ecx, 3
+      jne fwd(slowLbl)
+      mov edx, [rax + offCellShapeId]
+      mov r8, [r12 + offCodeFeedback]
+      mov r9d, siteOff
+      add r8, r9
+      cmp edx, [r8 + offSiteFeedbackPropIcShape]
+      jne fwd(slowLbl)
+      mov ecx, [r8 + offSiteFeedbackPropIcOffset]
+      test ecx, ecx
+      js fwd(slowLbl)
+      cmp ecx, [rax + offObjectSlotCount]
+      jae fwd(slowLbl)
+      mov rdx, [rax + offObjectSlots]
+      mov r10, [rbx + dVal]
+      mov [rdx + rcx*8], r10
+      jmp fwd(doneLbl)
+    a.localLabel(slowLbl)
+    emitCall4(a, cast[pointer](jitSetPropertySlowHelper), pc32)
+    dynasm a:
+      arch x64
+      test eax, eax
+      jnz fwd("jitEpi")
+    a.localLabel(doneLbl)
+  elif defined(arm64):
+    armLoadImm64X10(a, notCellMaskU)
+    dynasm a:
+      arch aarch64
+      ldr x9, [x19, dBase]
+      tst x9, x10
+      b.ne fwd(slowLbl)
+      cbz x9, fwd(slowLbl)
+      ldrb w10, [x9, offCellKind]
+      cmp w10, 3
+      b.ne fwd(slowLbl)
+      ldr w10, [x9, offCellShapeId]
+      ldr x11, [x20, offCodeFeedback]
+      mov x12, siteOff
+      add x11, x11, x12
+      ldr w12, [x11, offSiteFeedbackPropIcShape]
+      cmp w10, w12
+      b.ne fwd(slowLbl)
+      ldr w12, [x11, offSiteFeedbackPropIcOffset]
+      cmp w12, 0
+      b.lt fwd(slowLbl)
+      ldr w13, [x9, offObjectSlotCount]
+      cmp w12, w13
+      b.ge fwd(slowLbl)
+      ldr x13, [x9, offObjectSlots]
+      ldr x14, [x19, dVal]
+      lsl x12, x12, 3
+      add x13, x13, x12
+      str x14, [x13]
+      b fwd(doneLbl)
+    a.localLabel(slowLbl)
+    emitCall4(a, cast[pointer](jitSetPropertySlowHelper), pc32)
+    dynasm a:
+      arch aarch64
+      cbnz w0, fwd("jitEpi")
+    a.localLabel(doneLbl)
+
+proc emitPushHandler(a: var Assembler, instr: Instr) =
+  let catchSlot = int32(instr.a)
+  let catchPc = int32(instr.imm)
+  let fnAddr = cast[int64](cast[pointer](jitPushHandlerHelper))
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        mov rcx, r13
+        mov rdx, r12
+        mov r8, r14
+        mov r9d, catchSlot
+        mov [rsp + 32], catchPc
+        movabs rax, fnAddr
+        call rax
+    else:
+      dynasm a:
+        arch x64
+        mov rdi, r13
+        mov rsi, r12
+        mov rdx, r14
+        mov ecx, catchSlot
+        mov r8d, catchPc
+        movabs rax, fnAddr
+        call rax
+  elif defined(arm64):
+    let u = cast[uint64](fnAddr)
+    let p0 = int(u and 0xFFFF'u64)
+    let p1 = int((u shr 16) and 0xFFFF'u64)
+    let p2 = int((u shr 32) and 0xFFFF'u64)
+    let p3 = int((u shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      mov x0, x21
+      mov x1, x20
+      mov x2, x22
+      mov w3, catchSlot
+      mov w4, catchPc
+      movz x16, p0
+      movk x16, p1, lsl, 16
+      movk x16, p2, lsl, 32
+      movk x16, p3, lsl, 48
+      blr x16
+
+proc emitHandlerEpilogue(a: var Assembler) =
+  let throwFn = cast[int64](cast[pointer](jitThrowCatchHelper))
+  let popFn = cast[int64](cast[pointer](jitPopFrameHandlersHelper))
+  when defined(amd64):
+    let skipCatch = makeLabelName("heSkip", 0)
+    let noCatch = makeLabelName("heNo", 0)
+    when defined(windows):
+      dynasm a:
+        arch x64
+        cmp eax, runUncaughtThrow
+        jne fwd(skipCatch)
+        mov r9, [r15 + offEntryOut]
+        mov r9, [r9]
+        mov rcx, r13
+        mov rdx, r12
+        mov r8, r14
+        movabs rax, throwFn
+        call rax
+        test eax, eax
+        js fwd(noCatch)
+        mov rcx, [r12 + offCodeJitCode]
+        mov rcx, [rcx + offJitCodePcTable]
+        mov rcx, [rcx + rax*8]
+        jmp rcx
+      a.localLabel(noCatch)
+      dynasm a:
+        arch x64
+        mov eax, runUncaughtThrow
+      a.localLabel(skipCatch)
+      dynasm a:
+        arch x64
+        mov r15d, eax
+        mov rcx, r13
+        mov rdx, r12
+        mov r8, r14
+        `xor` r9d, r9d
+        movabs rax, popFn
+        call rax
+        mov eax, r15d
+    else:
+      dynasm a:
+        arch x64
+        cmp eax, runUncaughtThrow
+        jne fwd(skipCatch)
+        mov rcx, [r15 + offEntryOut]
+        mov rcx, [rcx]
+        mov rdi, r13
+        mov rsi, r12
+        mov rdx, r14
+        movabs rax, throwFn
+        call rax
+        test eax, eax
+        js fwd(noCatch)
+        mov rcx, [r12 + offCodeJitCode]
+        mov rcx, [rcx + offJitCodePcTable]
+        mov rcx, [rcx + rax*8]
+        jmp rcx
+      a.localLabel(noCatch)
+      dynasm a:
+        arch x64
+        mov eax, runUncaughtThrow
+      a.localLabel(skipCatch)
+      dynasm a:
+        arch x64
+        mov r15d, eax
+        mov rdi, r13
+        mov rsi, r12
+        mov rdx, r14
+        `xor` ecx, ecx
+        movabs rax, popFn
+        call rax
+        mov eax, r15d
+  elif defined(arm64):
+    let skipCatch = makeLabelName("heSkip", 0)
+    let noCatch = makeLabelName("heNo", 0)
+    dynasm a:
+      arch aarch64
+      cmp w0, runUncaughtThrow
+      b.ne fwd(skipCatch)
+      ldr x9, [x23, offEntryOut]
+      ldr x3, [x9]
+      mov x0, x21
+      mov x1, x20
+      mov x2, x22
+    armLoadImm64X16(a, cast[uint64](throwFn))
+    dynasm a:
+      arch aarch64
+      blr x16
+      cmp w0, 0
+      b.lt fwd(noCatch)
+      ldr x9, [x20, offCodeJitCode]
+      ldr x9, [x9, offJitCodePcTable]
+      ldr x9, [x9, x0, lsl, 3]
+      br x9
+    a.localLabel(noCatch)
+    dynasm a:
+      arch aarch64
+      mov w0, runUncaughtThrow
+    a.localLabel(skipCatch)
+    dynasm a:
+      arch aarch64
+      mov w23, w0
+      mov x0, x21
+      mov x1, x20
+      mov x2, x22
+      mov x3, 0
+    armLoadImm64X16(a, cast[uint64](popFn))
+    dynasm a:
+      arch aarch64
+      blr x16
+      mov w0, w23
+
+proc emitInstr(a: var Assembler, cb: CodeBlock, pc: int, instr: Instr,
+    stringAdd: bool = false) =
+  let pc32 = int32(pc)
+  case instr.op
+  of opNop:
+    discard
+  of opLoadEmpty:
+    if instr.dst < 0:
+      emitFallback(a, pc32)
+    else:
+      let dDst = int(instr.dst) * 8
+      when defined(amd64):
+        dynasm a:
+          arch x64
+          mov qword [rbx + dDst], 0
+      elif defined(arm64):
+        dynasm a:
+          arch aarch64
+          movz x9, 0
+          str x9, [x19, dDst]
+  of opMove:
+    if instr.dst < 0 or instr.a < 0:
+      emitFallback(a, pc32)
+    else:
+      let dDst = int(instr.dst) * 8
+      let dA = int(instr.a) * 8
+      when defined(amd64):
+        dynasm a:
+          arch x64
+          mov rax, [rbx + dA]
+          mov [rbx + dDst], rax
+      elif defined(arm64):
+        dynasm a:
+          arch aarch64
+          ldr x9, [x19, dA]
+          str x9, [x19, dDst]
+  of opLoadInt32:
+    if instr.dst < 0:
+      emitFallback(a, pc32)
+    else:
+      let bits = numberTagU or uint64(uint32(int32(instr.imm)))
+      let dDst = int(instr.dst) * 8
+      when defined(amd64):
+        dynasm a:
+          arch x64
+          movabs rax, cast[int64](bits)
+          mov [rbx + dDst], rax
+      elif defined(arm64):
+        armLoadImm64X9(a, bits)
+        dynasm a:
+          arch aarch64
+          str x9, [x19, dDst]
+  of opLoadConst:
+    if instr.dst < 0 or instr.imm < 0 or
+        instr.imm >= int64(cb.constantCount):
+      emitFallback(a, pc32)
+    else:
+      let dDst = int(instr.dst) * 8
+      let idx = int32(instr.imm)
+      when defined(amd64):
+        dynasm a:
+          arch x64
+          mov rax, [r12 + offCodeConstants]
+          mov ecx, idx
+          mov rax, [rax + rcx*8]
+          mov [rbx + dDst], rax
+      elif defined(arm64):
+        dynasm a:
+          arch aarch64
+          ldr x9, [x20, offCodeConstants]
+          mov x10, idx
+          ldr x9, [x9, x10, lsl, 3]
+          str x9, [x19, dDst]
+  of opLoadGlobal:
+    if instr.dst < 0 or instr.a < 0:
+      emitFallback(a, pc32)
+    else:
+      let dDst = int(instr.dst) * 8
+      let slot = int32(instr.a)
+      let slowLbl = makeLabelName("gLS", pc)
+      let doneLbl = makeLabelName("gLD", pc)
+      when defined(amd64):
+        dynasm a:
+          arch x64
+          mov rax, [r12 + offCodeModule]
+          test rax, rax
+          jz fwd(slowLbl)
+          mov ecx, [rax + offModuleGlobalCount]
+          cmp ecx, slot
+          jbe fwd(slowLbl)
+          mov rdx, [rax + offModuleGlobals]
+          mov ecx, slot
+          mov rax, [rdx + rcx*8]
+          mov [rbx + dDst], rax
+          jmp fwd(doneLbl)
+      elif defined(arm64):
+        dynasm a:
+          arch aarch64
+          ldr x9, [x20, offCodeModule]
+          cbz x9, fwd(slowLbl)
+          ldr w10, [x9, offModuleGlobalCount]
+          mov w11, slot
+          cmp w10, w11
+          b.ls fwd(slowLbl)
+          ldr x9, [x9, offModuleGlobals]
+          mov w10, slot
+          ldr x9, [x9, x10, lsl, 3]
+          str x9, [x19, dDst]
+          b fwd(doneLbl)
+      a.localLabel(slowLbl)
+      emitFallback(a, pc32)
+      a.localLabel(doneLbl)
+  of opStoreGlobal:
+    if instr.dst < 0 or instr.a < 0:
+      emitFallback(a, pc32)
+    else:
+      let dSrc = int(instr.dst) * 8
+      let slot = int32(instr.a)
+      let slowLbl = makeLabelName("gSS", pc)
+      let doneLbl = makeLabelName("gSD", pc)
+      when defined(amd64):
+        dynasm a:
+          arch x64
+          mov rax, [r12 + offCodeModule]
+          test rax, rax
+          jz fwd(slowLbl)
+          mov ecx, [rax + offModuleGlobalCount]
+          cmp ecx, slot
+          jbe fwd(slowLbl)
+          mov rdx, [rax + offModuleGlobals]
+          mov rax, [rbx + dSrc]
+          mov ecx, slot
+          mov [rdx + rcx*8], rax
+          jmp fwd(doneLbl)
+      elif defined(arm64):
+        dynasm a:
+          arch aarch64
+          ldr x9, [x20, offCodeModule]
+          cbz x9, fwd(slowLbl)
+          ldr w10, [x9, offModuleGlobalCount]
+          mov w11, slot
+          cmp w10, w11
+          b.ls fwd(slowLbl)
+          ldr x9, [x9, offModuleGlobals]
+          ldr x11, [x19, dSrc]
+          mov w10, slot
+          str x11, [x9, x10, lsl, 3]
+          b fwd(doneLbl)
+      a.localLabel(slowLbl)
+      emitFallback(a, pc32)
+      a.localLabel(doneLbl)
+  of opLoadModuleGlobal:
+    if instr.dst < 0 or instr.a < 0 or instr.imm < 0 or
+        instr.imm > int64(high(uint32)):
+      emitFallback(a, pc32)
+    else:
+      let dDst = int(instr.dst) * 8
+      let slot = int32(instr.a)
+      let modId = int32(instr.imm)
+      let slowLbl = makeLabelName("mgLS", pc)
+      let doneLbl = makeLabelName("mgLD", pc)
+      when defined(amd64):
+        dynasm a:
+          arch x64
+          mov r8, [r13 + offExecRt]
+          test r8, r8
+          jz fwd(slowLbl)
+          mov eax, [r8 + offRuntimeModuleLen]
+          mov r9d, modId
+          cmp eax, r9d
+          jbe fwd(slowLbl)
+          mov r8, [r8 + offRuntimeModules]
+          mov eax, modId
+          mov r8, [r8 + rax*8]
+          test r8, r8
+          jz fwd(slowLbl)
+          mov eax, [r8 + offModuleGlobalCount]
+          cmp eax, slot
+          jbe fwd(slowLbl)
+          mov r8, [r8 + offModuleGlobals]
+          mov eax, slot
+          mov rax, [r8 + rax*8]
+          mov [rbx + dDst], rax
+          jmp fwd(doneLbl)
+      elif defined(arm64):
+        dynasm a:
+          arch aarch64
+          ldr x9, [x21, offExecRt]
+          cbz x9, fwd(slowLbl)
+          ldr w10, [x9, offRuntimeModuleLen]
+          mov w11, modId
+          cmp w10, w11
+          b.ls fwd(slowLbl)
+          ldr x9, [x9, offRuntimeModules]
+          mov w10, modId
+          ldr x9, [x9, x10, lsl, 3]
+          cbz x9, fwd(slowLbl)
+          ldr w10, [x9, offModuleGlobalCount]
+          mov w11, slot
+          cmp w10, w11
+          b.ls fwd(slowLbl)
+          ldr x9, [x9, offModuleGlobals]
+          mov w10, slot
+          ldr x9, [x9, x10, lsl, 3]
+          str x9, [x19, dDst]
+          b fwd(doneLbl)
+      a.localLabel(slowLbl)
+      emitFallback(a, pc32)
+      a.localLabel(doneLbl)
+  of opStoreModuleGlobal:
+    if instr.dst < 0 or instr.a < 0 or instr.imm < 0 or
+        instr.imm > int64(high(uint32)):
+      emitFallback(a, pc32)
+    else:
+      let dSrc = int(instr.dst) * 8
+      let slot = int32(instr.a)
+      let modId = int32(instr.imm)
+      let slowLbl = makeLabelName("mgSS", pc)
+      let doneLbl = makeLabelName("mgSD", pc)
+      when defined(amd64):
+        dynasm a:
+          arch x64
+          mov r8, [r13 + offExecRt]
+          test r8, r8
+          jz fwd(slowLbl)
+          mov eax, [r8 + offRuntimeModuleLen]
+          mov r9d, modId
+          cmp eax, r9d
+          jbe fwd(slowLbl)
+          mov r8, [r8 + offRuntimeModules]
+          mov eax, modId
+          mov r8, [r8 + rax*8]
+          test r8, r8
+          jz fwd(slowLbl)
+          mov eax, [r8 + offModuleGlobalCount]
+          cmp eax, slot
+          jbe fwd(slowLbl)
+          mov r8, [r8 + offModuleGlobals]
+          mov rax, [rbx + dSrc]
+          mov ecx, slot
+          mov [r8 + rcx*8], rax
+          jmp fwd(doneLbl)
+      elif defined(arm64):
+        dynasm a:
+          arch aarch64
+          ldr x9, [x21, offExecRt]
+          cbz x9, fwd(slowLbl)
+          ldr w10, [x9, offRuntimeModuleLen]
+          mov w11, modId
+          cmp w10, w11
+          b.ls fwd(slowLbl)
+          ldr x9, [x9, offRuntimeModules]
+          mov w10, modId
+          ldr x9, [x9, x10, lsl, 3]
+          cbz x9, fwd(slowLbl)
+          ldr w10, [x9, offModuleGlobalCount]
+          mov w11, slot
+          cmp w10, w11
+          b.ls fwd(slowLbl)
+          ldr x9, [x9, offModuleGlobals]
+          ldr x11, [x19, dSrc]
+          mov w10, slot
+          str x11, [x9, x10, lsl, 3]
+          b fwd(doneLbl)
+      a.localLabel(slowLbl)
+      emitFallback(a, pc32)
+      a.localLabel(doneLbl)
+  of opAddNumber, opSubNumber, opMulNumber, opDivNumber, opModNumber:
+    if instr.dst < 0 or instr.a < 0 or instr.b < 0:
+      emitFallback(a, pc32)
+    else:
+      emitNumberArith(a, instr, pc, stringAdd)
+  of opBitAnd, opBitOr, opBitXor, opShl, opShr, opUShr:
+    if instr.dst < 0 or instr.a < 0 or instr.b < 0:
+      emitFallback(a, pc32)
+    else:
+      emitNumberBitwise(a, instr, pc)
+  of opBitNot:
+    if instr.dst < 0 or instr.a < 0:
+      emitFallback(a, pc32)
+    else:
+      emitBitNot(a, instr, pc)
+  of opEq, opLt, opLe, opGt, opGe:
+    if instr.dst < 0 or instr.a < 0 or instr.b < 0:
+      emitFallback(a, pc32)
+    else:
+      emitNumberCmp(a, instr, pc)
+  of opJump:
+    emitJmpToPc(a, int(instr.imm), pc)
+  of opJumpIfFalse, opJumpIfTrue:
+    if instr.a < 0:
+      emitFallback(a, pc32)
+    else:
+      emitTruthyResult(a, instr.a, pc)
+      if instr.op == opJumpIfTrue:
+        emitBranchToPc(a, bkNonZero, int(instr.imm), pc)
+      else:
+        emitBranchToPc(a, bkZero, int(instr.imm), pc)
+  of opReturn:
+    let dA = if instr.a >= 0: int(instr.a) * 8 else: -1
+    when defined(amd64):
+      if dA >= 0:
+        dynasm a:
+          arch x64
+          mov rax, [rbx + dA]
+      else:
+        dynasm a:
+          arch x64
+          `xor` eax, eax
+      dynasm a:
+        arch x64
+        mov rcx, [r15 + offEntryOut]
+        mov [rcx], rax
+        mov eax, runReturn
+        jmp fwd("jitEpi")
+    elif defined(arm64):
+      if dA >= 0:
+        dynasm a:
+          arch aarch64
+          ldr x9, [x19, dA]
+      else:
+        dynasm a:
+          arch aarch64
+          movz x9, 0
+      dynasm a:
+        arch aarch64
+        ldr x10, [x23, offEntryOut]
+        str x9, [x10]
+        mov w0, runReturn
+        b fwd("jitEpi")
+  of opHalt:
+    when defined(amd64):
+      dynasm a:
+        arch x64
+        mov rcx, [r15 + offEntryOut]
+        mov qword [rcx], 0
+        mov eax, runDone
+        jmp fwd("jitEpi")
+    elif defined(arm64):
+      dynasm a:
+        arch aarch64
+        ldr x10, [x23, offEntryOut]
+        movz x9, 0
+        str x9, [x10]
+        mov w0, runDone
+        b fwd("jitEpi")
+  of opPushHandler:
+    if instr.a < 0 or instr.imm < 0:
+      emitFallback(a, pc32)
+    else:
+      emitPushHandler(a, instr)
+  of opPopHandler:
+    emitCall4(a, cast[pointer](jitPopHandlerHelper), pc32)
+  of opThrow:
+    if instr.a < 0:
+      emitFallback(a, pc32)
+    else:
+      let dA = int(instr.a) * 8
+      when defined(amd64):
+        dynasm a:
+          arch x64
+          mov rax, [rbx + dA]
+          mov rcx, [r15 + offEntryOut]
+          mov [rcx], rax
+          mov eax, runUncaughtThrow
+          jmp fwd("jitEpi")
+      elif defined(arm64):
+        dynasm a:
+          arch aarch64
+          ldr x9, [x19, dA]
+          ldr x10, [x23, offEntryOut]
+          str x9, [x10]
+          mov w0, runUncaughtThrow
+          b fwd("jitEpi")
+  of opLoopHint:
+    let amount = if instr.imm > 0: int32(instr.imm) else: 1'i32
+    let skipLbl = makeLabelName("lhS", pc)
+    when defined(amd64):
+      dynasm a:
+        arch x64
+        mov eax, [r12 + offCodeTierCounter]
+        add eax, amount
+        mov [r12 + offCodeTierCounter], eax
+        cmp eax, 0
+        jl fwd(skipLbl)
+      emitCall5(a, cast[pointer](jitOptTierCheckHelper), pc32)
+      dynasm a:
+        arch x64
+        test eax, eax
+        jnz fwd("jitEpi")
+      a.localLabel(skipLbl)
+    elif defined(arm64):
+      dynasm a:
+        arch aarch64
+        ldr w9, [x20, offCodeTierCounter]
+        add w9, w9, amount
+        str w9, [x20, offCodeTierCounter]
+        cmp w9, 0
+        b.lt fwd(skipLbl)
+      emitCall5(a, cast[pointer](jitOptTierCheckHelper), pc32)
+      dynasm a:
+        arch aarch64
+        cbnz w0, fwd("jitEpi")
+      a.localLabel(skipLbl)
+  of opCall:
+    emitCallOp(a, pc32)
+  of opCallHost:
+    if instr.dst < 0 or instr.a < 0 or instr.imm < 0 or
+        (instr.imm > 0 and (instr.b < 0 or
+          int(instr.b) + int(instr.imm) > int(cb.unlinked.frameSize))):
+      emitFallback(a, pc32)
+    else:
+      emitCallHostFast(a, instr, pc)
+  of opGetLength:
+    if instr.dst < 0 or instr.a < 0:
+      emitFallback(a, pc32)
+    else:
+      emitGetLength(a, instr, pc)
+  of opGetIndex:
+    if instr.dst < 0 or instr.a < 0 or instr.b < 0:
+      emitFallback(a, pc32)
+    else:
+      emitGetIndex(a, instr, pc)
+  of opSetIndex:
+    if instr.dst < 0 or instr.a < 0 or instr.b < 0:
+      emitFallback(a, pc32)
+    else:
+      emitSetIndex(a, instr, pc)
+  of opGetProperty:
+    if instr.dst < 0 or instr.a < 0:
+      emitFallback(a, pc32)
+    else:
+      emitGetProperty(a, instr, pc)
+  of opSetProperty:
+    if instr.dst < 0 or instr.a < 0:
+      emitFallback(a, pc32)
+    else:
+      emitSetProperty(a, instr, pc)
+  of opExtension:
+    emitExtensionSlow(a, pc32)
+  else:
+    if uint16(instr.op) >= 1000'u16:
+      emitExtensionSlow(a, pc32)
+    else:
+      emitFallback(a, pc32)
+
+proc hasHandlerOps(cb: CodeBlock): bool =
+  if cb == nil or cb.unlinked == nil:
+    return true
+  for i in 0 ..< cb.unlinked.instrCount:
+    let op = cb.unlinked.instrs[i].op
+    if op == opPushHandler or op == opPopHandler or op == opThrow:
+      return true
+  false
+
+proc compileBaseline*(cb: CodeBlock, exec: JitExec = nil): JitCode =
+  ## Compile one code block to Baseline native code. Returns nil when the
+  ## block is empty or the current CPU is unsupported.
+  if cb == nil or cb.unlinked == nil or cb.unlinked.instrCount <= 0:
+    return nil
+  let hasHandlers = hasHandlerOps(cb)
+  let stringAdd = exec != nil and exec.hooks.stringAddConcat
+  when not defined(amd64) and not defined(arm64):
+    return nil
+  var a = initJitAssembler()
+  let instrCount = cb.unlinked.instrCount
+  let offsetsMem = alloc0(instrCount * sizeof(int))
+  if offsetsMem == nil:
+    return nil
+  let offsets = cast[ptr UncheckedArray[int]](offsetsMem)
+  emitPrologue(a)
+  for pc in 0 ..< instrCount:
+    offsets[pc] = int(a.offset())
+    when defined(features.vancode.jitLog):
+      let ins = cb.unlinked.instrs[pc]
+      stderr.writeLine("jit compile cb=" & $cb.id & " pc=" & $pc &
+        " off=" & $offsets[pc] & " op=" & $uint16(ins.op) &
+        " dst=" & $ins.dst & " a=" & $ins.a & " b=" & $ins.b &
+        " imm=" & $ins.imm)
+    a.localLabel(pcLabel(pc))
+    emitInstr(a, cb, pc, cb.unlinked.instrs[pc], stringAdd)
+  a.localLabel("jitEpi")
+  if hasHandlers:
+    emitHandlerEpilogue(a)
+  emitEpilogue(a)
+  var buf = a.finalize()
+  let tableMem = alloc0(instrCount * sizeof(pointer))
+  if tableMem == nil:
+    dealloc(offsetsMem)
+    destroy(buf)
+    return nil
+  let table = cast[ptr UncheckedArray[pointer]](tableMem)
+  let base = cast[int](buf.mem)
+  for i in 0 ..< instrCount:
+    table[i] = cast[pointer](base + offsets[i])
+  dealloc(offsetsMem)
+  let jcMem = alloc0(sizeof(JitCodeObj))
+  if jcMem == nil:
+    dealloc(tableMem)
+    destroy(buf)
+    return nil
+  result = cast[JitCode](jcMem)
+  result.entry = buf.mem
+  result.pcTable = table
+  result.pcCount = int32(instrCount)
+  result.frameSize = int32(cb.unlinked.frameSize)
+  result.instrCount = int32(instrCount)
+  result.hasHandlers = hasHandlers
+  result.codeBuf = buf

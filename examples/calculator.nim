@@ -1,7 +1,8 @@
 import std/[options, strutils]
 
-import ../src/vancode/interpreter/[ast, codegen, chunk, value, vm, sym]
-import ../src/vancode/interpreter/stdlib/syslib
+import ../src/vancode/frontend/[ast, symbols, script]
+import ../src/vancode/abi/value
+import ../src/vancode/ffi/loader
 
 when isMainModule:
   proc parseExpr(tokens: seq[string]): Node =
@@ -77,12 +78,10 @@ when isMainModule:
     )
 
     # Setup the script and module
-    let mainChunk = newChunk("calculator-repl")
-    let script = newScript(mainChunk)
+    let script = newScript()
     let module = newModule("calculator", some("calculator"))
 
     module.initSystemTypes()
-    script.initSystemOps(module)
 
     # Add an 'echo' procedure to print results, overloaded for int and float
     # basically, this is a FFI for Native Nim functions, we can add any proc we want
@@ -96,12 +95,11 @@ when isMainModule:
         echo args[0].floatVal)
 
     # Generate bytecode for the script
-    let gen = initCompiler(script, module, mainChunk, nil, nil)
-    gen.genScript(astScript, none(string))
+    let gen = initCompiler(script, module)
+    gen.genScript(astScript)
 
     # Execute the bytecode in the VM
-    let vmInstance = newVm()
-    vmInstance.interpret(script, mainChunk)
+    discard interpret(script)
   
   # cli stuff
   echo "Calculator REPL. Type expressions like: 1 + 1 * 3"

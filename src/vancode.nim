@@ -1,17 +1,15 @@
-# VanCode - A fast, extensible bytecode generator and VM for building
-# Domain-Specific Languages (DSLs), or general-purpose programming language
+# Language-agnostic dynamic VM/JIT core facade.
 #
-# Powered by Nim.
-#
-# (c) 2025 George Lemon | MIT License
-#          Made by Humans from OpenPeeps
-#          https://github.com/openpeeps/vancode
+# The runtime-facing core is exported from the shared ABI modules and the
+# backend modules. Host frontends should import the frontend/ffi modules
+# separately and talk to the backend through the C ABI.
 
-import ./vancode/interpreter/[ast, codegen, chunk, value, vm, sym, policy, manager, resolver]
-import ./vancode/interpreter/stdlib/[syslib, utils]
-import ./vancode/interpreter/cache/fbe as fbeCache
+import ./vancode/abi/value
+import ./vancode/abi/types
+import ./vancode/abi/instr
+import ./vancode/backend/heap
+import ./vancode/backend/feedback
+import ./vancode/backend/code
+import ./vancode/backend/vm
 
-export policy, manager, resolver, fbeCache
-when defined(nimdocs):
-  export ast, codegen, chunk, value, vm, sym
-  export syslib, utils
+export value, types, instr, heap, feedback, code, vm

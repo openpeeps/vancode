@@ -1,0 +1,1310 @@
+# Generic execution context, host hooks, and handler-stack contracts.
+#
+# The VM loop and JIT tiers are built on these structures. ExecContext is
+# the canonical resumable state: a compiled tier must be able to rebuild
+# it at a safepoint, and deoptimization resumes by restoring it and
+# dispatching at `pc` in the interpreter or Baseline tier.
+#
+# Host hooks are plain C function pointers with an opaque context. They
+# never capture Nim closures and never carry Nim managed values across an
+# allocation or callback boundary except through rooted Value slots.
+
+import std/math
+import ../abi/value
+import ../abi/instr
+import ./heap
+import ./feedback
+import ./code
+
+export instr
+
+type
+  HostCallProc* = proc (ctx: pointer, rt: Runtime, callee: Value,
+      args: ptr UncheckedArray[Value], argc: int32,
+      outValue: ptr Value): cint {.cdecl.}
+    ## Generic host operation hook. Returns nonzero on success. The
+    ## `outValue` slot must be written before returning success.
+
+  HostFunctionProc* = proc (ctx: pointer, rt: Runtime, thisValue: Value,
+      args: ptr UncheckedArray[Value], argc: int32,
+      outValue: ptr Value): cint {.cdecl.}
+    ## Per-function host entry for host-function cells (native
+    ## addons). Return contract matches `HostCallProc`
+    ## (`hostCallHandled`/`hostCallThrow`/`hostCallUnhandled`).
+
+  HostFastProc* = proc (rt: Runtime, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.cdecl.}
+    ## Resolved fast host entry, without the generic callee/context
+    ## arguments. Used by JIT host-call inline caches.
+
+  HostResolveProc* = proc (ctx: pointer, rt: Runtime, callee: Value,
+      argc: int32): HostFastProc {.cdecl.}
+    ## Resolve a host builtin value to a fast entry. Returns nil when no
+    ## fast entry exists; callers fall back to `callHost`.
+
+  HostIntrinsic* = distinct int32
+    ## Language-neutral pure numeric intrinsics the optimizing tier can
+    ## lower inline after the host adapter maps a builtin to one.
+  HostIntrinsicProc* = proc (ctx: pointer, rt: Runtime, callee: Value,
+      argc: int32): HostIntrinsic {.cdecl.}
+    ## Resolve a host builtin value to an inline numeric intrinsic.
+    ## Returns hiNone when the builtin has no intrinsic lowering.
+
+  ExtensionProc* = proc (ctx: pointer, rt: Runtime, execCtx: pointer,
+      instr: ptr Instr, outValue: ptr Value): cint {.cdecl.}
+    ## Language-adapter opcode hook. `execCtx` points to an ExecContext.
+    ## Returns nonzero when the instruction was handled and `outValue`
+    ## contains the result for the destination slot, if any.
+
+  JitCallProc* = proc (jitThread: pointer, rt: Runtime, cb: CodeBlock,
+      callee: Value, thisValue: Value, args: ptr UncheckedArray[Value],
+      argc: int32, outResult: ptr Value): cint {.cdecl.}
+    ## Compiled-tier call hook. Returns `runReturn` with `outResult` set,
+    ## `runUncaughtThrow` with the thrown value in `outResult`, `runError`,
+    ## or `runRunning` when the call was not handled.
+
+  JitEnterProc* = proc (jitThread: pointer, rt: Runtime, cb: CodeBlock,
+      frame: Frame, pc: int32, callee: Value, thisValue: Value,
+      argc: int32, outResult: ptr Value): cint {.cdecl.}
+    ## Enter compiled code on an existing canonical frame at `pc`.
+
+  JitCompileProc* = proc (jitThread: pointer, rt: Runtime,
+      cb: CodeBlock): cint {.cdecl.}
+    ## Ensure a Baseline compilation exists for `cb`. Returns nonzero when
+    ## `cb.jitCode` is available afterwards.
+
+  JitEnsureCompiledProc* = proc (jitThread: pointer, rt: Runtime,
+      cb: CodeBlock): cint {.cdecl.}
+
+  AsyncMintProc* = proc (ctx: pointer, rt: Runtime,
+      outValue: ptr Value): cint {.cdecl.}
+    ## Mint the promise-like value handed to the caller of an async
+    ## function (and stored on its exec context for settlement).
+    ## Nonzero with `outValue` written on success; zero fails the call
+    ## with `runError`.
+
+  AsyncSettleProc* = proc (ctx: pointer, rt: Runtime, promise: Value,
+      rejected: int32, val: Value): cint {.cdecl.}
+    ## Settle a previously minted async value: `rejected == 0` with
+    ## the fulfillment `val`, otherwise the rejection reason. Called
+    ## exactly once per minted value, when its root first reaches a
+    ## terminal status. Return value ignored.
+
+  SuspendedProc* = proc (ctx: pointer, rt: Runtime,
+      suspended: ExecContext): cint {.cdecl.}
+    ## An async root detached at an await point (`runSuspended`).
+    ## The host takes ownership of the preserved context tree (keyed
+    ## by its pointer bits) and resumes it later; the VM never touches
+    ## it again. Return value ignored.
+    ## Charge one execution to `cb` and compile it when its tier threshold
+    ## is reached. Returns nonzero when compiled code is available.
+
+  VmHooks* = object
+    callHost*: HostCallProc
+    execExtension*: ExtensionProc
+    getProperty*: HostCallProc
+    setProperty*: HostCallProc
+    throwValue*: HostCallProc
+    resolveHostCall*: HostResolveProc
+    resolveHostIntrinsic*: HostIntrinsicProc
+    jitThread*: pointer
+    jitCall*: JitCallProc
+    jitEnter*: JitEnterProc
+    jitCompile*: JitCompileProc
+    jitEnsureCompiled*: JitEnsureCompiledProc
+    stringAddConcat*: bool
+      ## Language policy: opAddNumber on two string cells concatenates.
+    asyncMint*: AsyncMintProc
+      ## Async-function support (see `AsyncMintProc`). Nil makes calls
+      ## to async functions fail loudly with `runError`.
+    asyncSettle*: AsyncSettleProc
+    onSuspended*: SuspendedProc
+
+  ExecContextObj* = object
+    rt*: Runtime
+    code*: CodeBlock
+    frame*: Frame
+    hooks*: VmHooks
+    hookCtx*: pointer
+    handlers*: HandlerStack
+    child*: ExecContext
+    pendingDst*: int32
+    pendingSite*: int32
+    pendingTarget*: uint32
+    pc*: int32
+    callee*: Value
+    thisValue*: Value
+    result*: Value
+    asyncPromise*: Value
+      ## Promise-like value minted for this context when it is the
+      ## root of an async function call; empty for ordinary calls.
+      ## The parent loop (or the top-level/resume driver) settles it
+      ## instead of delivering `result` when non-empty.
+    awaitDst*: int32
+      ## Destination slot an await instruction suspended on; the
+      ## resume path writes the fulfilled value there. -1 when the
+      ## context is not suspended on an await.
+    status*: int32
+    argc*: int32
+    returnPc*: int32
+
+  ExecContext* = ptr ExecContextObj
+
+  NativeEntryProc* = proc (ctx: ExecContext): int32 {.cdecl.}
+    ## Future compiled-tier entry. The return value is a bytecode pc or a
+    ## negative status defined by the tier contract.
+
+  Handler* = object
+    catchPc*: int32
+    catchSlot*: int32
+    frameDepth*: int32
+    stackDepth*: int32
+    codeId*: uint32
+
+  HandlerStackObj = object
+    handlers*: ptr UncheckedArray[Handler]
+    len*: int
+    cap*: int
+
+  HandlerStack* = ptr HandlerStackObj
+
+const
+  hiNone* = HostIntrinsic(0)
+  hiFloorDouble* = HostIntrinsic(1)
+  hiCeilDouble* = HostIntrinsic(2)
+  hiAbsDouble* = HostIntrinsic(3)
+  hiSqrtDouble* = HostIntrinsic(4)
+  hiStringCharCodeAt* = HostIntrinsic(5)
+  hiStringCharAt* = HostIntrinsic(6)
+
+proc `==`*(a, b: HostIntrinsic): bool {.inline.} =
+  int32(a) == int32(b)
+
+proc checkAlloc(p: pointer) {.inline.} =
+  if p == nil:
+    assert false
+    quit(1)
+
+proc initExecContext*(ctx: ExecContext, rt: Runtime, code: CodeBlock,
+    frame: Frame, pc: int32, callee: Value, thisValue: Value, argc: int32,
+    returnPc: int32) =
+  assert rt != nil
+  assert frame != nil
+  ctx.rt = rt
+  ctx.code = code
+  ctx.frame = frame
+  ctx.hookCtx = nil
+  ctx.handlers = nil
+  ctx.child = nil
+  ctx.pendingDst = -1
+  ctx.pendingSite = -1
+  ctx.pendingTarget = 0
+  ctx.pc = pc
+  ctx.callee = callee
+  ctx.thisValue = thisValue
+  ctx.result = emptyValue()
+  ctx.asyncPromise = emptyValue()
+  ctx.awaitDst = -1
+  ctx.status = runRunning
+  ctx.argc = argc
+  ctx.returnPc = returnPc
+
+proc newExecContext*(rt: Runtime, code: CodeBlock, frame: Frame,
+    pc: int32, callee: Value, thisValue: Value, argc: int32,
+    returnPc: int32): ExecContext =
+  let mem = alloc0(sizeof(ExecContextObj))
+  checkAlloc(mem)
+  result = cast[ExecContext](mem)
+  initExecContext(result, rt, code, frame, pc, callee, thisValue,
+    argc, returnPc)
+
+proc destroyExecContext*(ctx: ExecContext) =
+  if ctx != nil:
+    dealloc(cast[pointer](ctx))
+
+proc newHandlerStack*(initialCap: int = 16): HandlerStack =
+  assert initialCap > 0
+  let mem = alloc0(sizeof(HandlerStackObj))
+  checkAlloc(mem)
+  result = cast[HandlerStack](mem)
+  let handlersMem = alloc0(initialCap * sizeof(Handler))
+  checkAlloc(handlersMem)
+  result.handlers = cast[ptr UncheckedArray[Handler]](handlersMem)
+  result.len = 0
+  result.cap = initialCap
+
+proc destroyHandlerStack*(stack: HandlerStack) =
+  if stack == nil:
+    return
+  if stack.handlers != nil:
+    dealloc(cast[pointer](stack.handlers))
+  dealloc(cast[pointer](stack))
+
+proc growHandlerStack(stack: HandlerStack) =
+  let newCap = if stack.cap == 0: 16 else: stack.cap * 2
+  let mem = if stack.handlers == nil:
+    alloc0(newCap * sizeof(Handler))
+  else:
+    realloc(cast[pointer](stack.handlers), newCap * sizeof(Handler))
+  checkAlloc(mem)
+  stack.handlers = cast[ptr UncheckedArray[Handler]](mem)
+  stack.cap = newCap
+
+proc pushHandler*(stack: HandlerStack, handler: Handler) =
+  assert stack != nil
+  if stack.len >= stack.cap:
+    growHandlerStack(stack)
+  stack.handlers[stack.len] = handler
+  inc stack.len
+
+proc popHandler*(stack: HandlerStack): Handler =
+  assert stack != nil
+  assert stack.len > 0
+  dec stack.len
+  result = stack.handlers[stack.len]
+
+proc topHandler*(stack: HandlerStack): ptr Handler {.inline.} =
+  assert stack != nil
+  assert stack.len > 0
+  addr stack.handlers[stack.len - 1]
+
+proc handlerCount*(stack: HandlerStack): int {.inline.} =
+  if stack == nil: 0 else: stack.len
+
+proc destroyExecContextTree*(ctx: ExecContext) =
+  ## Destroy a context and descendant child contexts. Descendant frames
+  ## are owned by their parent call and are freed; the top frame remains
+  ## owned by the caller that allocated it. Handler stacks created for
+  ## contexts in the tree are freed.
+  if ctx == nil:
+    return
+  if ctx.child != nil:
+    let childFrame = ctx.child.frame
+    let childRt = ctx.rt
+    destroyExecContextTree(ctx.child)
+    if childFrame != nil and childRt != nil:
+      freeFrame(childRt, childFrame)
+    ctx.child = nil
+  if ctx.handlers != nil:
+    destroyHandlerStack(ctx.handlers)
+    ctx.handlers = nil
+  dealloc(cast[pointer](ctx))
+
+var currentCtxThread {.threadvar.}: ExecContext
+  ## Exec context currently executing on this thread (innermost).
+  ## Maintained by `runInterpreter`; lets host hooks reenter the VM
+  ## via `callFunctionValue` without a signature change.
+
+proc currentExecContext*(rt: Runtime): ExecContext =
+  ## The exec context currently executing on this thread for `rt`,
+  ## or nil when no run is active on this thread. Host hooks called
+  ## from `runInterpreter` (including via JIT entry inside it) always
+  ## observe their caller's context here.
+  if rt != nil and currentCtxThread != nil and
+      currentCtxThread.rt == rt:
+    currentCtxThread
+  else:
+    nil
+
+proc asIndex(v: Value): tuple[idx: int32, ok: bool] {.inline.} =
+  if isInt32(v):
+    result = (asInt32(v), true)
+  elif isDouble(v):
+    let d = asDouble(v)
+    if d == d and d == trunc(d) and d >= float64(low(int32)) and
+        d <= float64(high(int32)):
+      result = (cast[int32](int64(d)), true)
+    else:
+      result = (0'i32, false)
+  else:
+    result = (0'i32, false)
+
+proc slotOk(ctx: ExecContext, idx: int32): bool {.inline.} =
+  ctx != nil and ctx.frame != nil and idx >= 0 and int(idx) < ctx.frame.count
+
+proc callThisValue(ctx: ExecContext, instr: Instr): Value {.inline.} =
+  ## `this` for a call: the receiver slot before the argument block
+  ## when `instrFlagThisBeforeArgs` is set, else the caller's own
+  ## `thisValue` (plain calls).
+  if (instr.flags and instrFlagThisBeforeArgs) != 0 and
+      slotOk(ctx, instr.b - 1):
+    ctx.frame.slots[int(instr.b - 1)]
+  else:
+    ctx.thisValue
+
+proc slotValue(ctx: ExecContext, idx: int32): Value {.inline.} =
+  if slotOk(ctx, idx):
+    ctx.frame.slots[int(idx)]
+  else:
+    emptyValue()
+
+proc callTargetId(v: Value): uint32 {.inline.} =
+  let bits = bitsOf(v)
+  result = uint32(bits xor (bits shr 32))
+  if result == 0:
+    result = 1
+
+proc chargeTier(ctx: ExecContext, amount: int32): bool {.inline.} =
+  addExecution(ctx.code.tier, amount)
+
+proc jitEnterIfCompiled(ctx: ExecContext, pc: int32): bool =
+  ## Enter the compiled Baseline tier on the current canonical frame.
+  ## Returns false when no compiled entry is available.
+  if ctx == nil or ctx.hooks.jitEnter == nil or ctx.code == nil or
+      ctx.code.jitCode == nil or ctx.frame == nil or
+      isAsyncCode(ctx.code):
+    return false
+  var outValue = emptyValue()
+  let status = ctx.hooks.jitEnter(ctx.hooks.jitThread, ctx.rt, ctx.code,
+    ctx.frame, pc, ctx.callee, ctx.thisValue, ctx.argc, addr outValue)
+  ctx.result = outValue
+  ctx.status = status
+  ctx.pc = pc
+  true
+
+proc tierUpAtBoundary(ctx: ExecContext): bool =
+  ## Handle a due tier counter after `ctx.pc` has advanced past the current
+  ## instruction. With JIT hooks this compiles and enters Baseline directly;
+  ## without hooks it preserves the legacy `runTierCheck` contract. Returns
+  ## true when the interpreter loop must stop.
+  if isAsyncCode(ctx.code):
+    return false
+  if ctx.hooks.jitCompile == nil:
+    ctx.status = runTierCheck
+    return true
+  if ctx.code.jitCode == nil and not ctx.code.tier.failed:
+    discard ctx.hooks.jitCompile(ctx.hooks.jitThread, ctx.rt, ctx.code)
+  if ctx.code.jitCode != nil and jitEnterIfCompiled(ctx, ctx.pc):
+    return true
+  false
+
+proc storeDest(ctx: ExecContext, instr: Instr, v: Value): bool =
+  if not slotOk(ctx, instr.dst):
+    return false
+  ctx.frame.slots[int(instr.dst)] = v
+  recordSiteValue(ctx.code, int(instr.site), v)
+  true
+
+proc dispatchExtension(ctx: ExecContext, instr: Instr, storeResult: bool): bool =
+  if ctx.hooks.execExtension == nil:
+    return false
+  var outValue = emptyValue()
+  let ok = ctx.hooks.execExtension(ctx.hookCtx, ctx.rt, cast[pointer](ctx), addr instr, addr outValue)
+  if ok == 0:
+    return false
+  if storeResult and instr.dst >= 0:
+    discard storeDest(ctx, instr, outValue)
+  true
+
+proc intArith(kind: int32, a, b: int32, overflow: var bool): Value =
+  let ia = int64(a)
+  let ib = int64(b)
+  var r: int64 = 0
+  case kind
+  of 0: r = ia + ib
+  of 1: r = ia - ib
+  of 2: r = ia * ib
+  of 3:
+    if ib == 0:
+      return doubleValue(0.0 / 0.0)
+    r = ia div ib
+  of 4:
+    if ib == 0:
+      return doubleValue(0.0 / 0.0)
+    r = ia mod ib
+  else:
+    r = 0
+  if r >= int64(low(int32)) and r <= int64(high(int32)):
+    result = int32Value(cast[int32](r))
+  else:
+    overflow = true
+    result = doubleValue(float64(r))
+
+proc numberArith(kind: int32, a, b: float64): float64 {.inline.} =
+  case kind
+  of 0: a + b
+  of 1: a - b
+  of 2: a * b
+  of 3: a / b
+  of 4:
+    if b == 0.0:
+      0.0 / 0.0
+    else:
+      a - trunc(a / b) * b
+  else:
+    0.0
+
+proc toInt32Number(d: float64): int32 {.inline.} =
+  ## Truncate toward zero and wrap modulo 2^32 (two's complement).
+  if d != d or d == 0.0 or d == Inf or d == -Inf:
+    return 0
+  let t = d - trunc(d / 4294967296.0) * 4294967296.0
+  let r = int64(t) and 0xffffffff'i64
+  cast[int32](uint32(r))
+
+proc toInt32Value(v: Value): int32 {.inline.} =
+  if isInt32(v):
+    asInt32(v)
+  elif isDouble(v):
+    toInt32Number(asDouble(v))
+  else:
+    0
+
+proc raiseThrown(ctx: ExecContext, thrown: Value): bool =
+  ## Unwind through the current handler stack. Returns true when a handler
+  ## in this code block caught the value.
+  if ctx.handlers == nil or handlerCount(ctx.handlers) == 0:
+    ctx.result = thrown
+    ctx.status = runUncaughtThrow
+    return false
+  let handler = popHandler(ctx.handlers)
+  if handler.codeId != 0 and ctx.code != nil and handler.codeId != ctx.code.id:
+    ctx.result = thrown
+    ctx.status = runUncaughtThrow
+    return false
+  if handler.catchSlot >= 0:
+    if not slotOk(ctx, handler.catchSlot):
+      ctx.status = runError
+      return false
+    ctx.frame.slots[int(handler.catchSlot)] = thrown
+  ctx.pc = handler.catchPc
+  true
+
+proc resumeWithValue*(ctx: ExecContext, v: Value): bool =
+  ## Resume preparation for a fulfilled await: deliver `v` into the
+  ## slot the await instruction targeted (`awaitDst`) and clear the
+  ## suspension marker. False when the context cannot accept it.
+  ## The caller then drives `runInterpreter` again.
+  if ctx == nil:
+    return false
+  if ctx.awaitDst >= 0:
+    if not slotOk(ctx, ctx.awaitDst):
+      return false
+    ctx.frame.slots[int(ctx.awaitDst)] = v
+  ctx.awaitDst = -1
+  ctx.status = runRunning
+  true
+
+proc resumeWithThrow*(ctx: ExecContext, thrown: Value): bool =
+  ## Resume preparation for a rejected await: unwind `thrown`
+  ## through the suspended context's handler stack. Returns true
+  ## when a handler in this context caught it (`pc` now at the catch
+  ## block); false leaves `runUncaughtThrow` on the context for the
+  ## caller's terminal handling. Clears the suspension marker either
+  ## way; the caller drives `runInterpreter` again only on true.
+  if ctx == nil:
+    return false
+  ctx.awaitDst = -1
+  if raiseThrown(ctx, thrown):
+    ctx.status = runRunning
+    return true
+  false
+
+proc settleAsync*(ctx: ExecContext, rejected: bool, val: Value) =
+  ## Settle this context's async promise through its hooks, when it
+  ## has one. Called by the terminal-status drivers (parent loop,
+  ## top-level run, resume) exactly once per async root.
+  if ctx == nil or isEmpty(ctx.asyncPromise):
+    return
+  if ctx.hooks.asyncSettle != nil:
+    discard ctx.hooks.asyncSettle(ctx.hookCtx, ctx.rt,
+      ctx.asyncPromise, if rejected: 1'i32 else: 0'i32, val)
+
+proc notifySuspended*(ctx: ExecContext) =
+  ## Hand a suspended async root to the host (`onSuspended` hook).
+  ## Ownership of the whole context tree passes to the host, which
+  ## keys it by pointer bits and resumes it later.
+  if ctx == nil:
+    return
+  if ctx.hooks.onSuspended != nil:
+    discard ctx.hooks.onSuspended(ctx.hookCtx, ctx.rt, ctx)
+
+proc startNestedCallWithCode(ctx: ExecContext, instr: Instr, callee: Value,
+    cb: CodeBlock): bool =
+  if cb == nil or not codeBlockValid(cb) or cb.unlinked == nil:
+    return false
+  let frameSize = int(cb.unlinked.frameSize)
+  let paramCount = int(cb.unlinked.paramCount)
+  if paramCount > frameSize:
+    return false
+  let argc = int(instr.imm)
+  if argc < 0:
+    return false
+  if argc > 0 and (not slotOk(ctx, instr.b) or
+      int(instr.b) + argc > ctx.frame.count):
+    return false
+  # Allocate for the actual argc (not just frameSize) and copy every
+  # argument: `arguments` materialization reads callee frame slots
+  # for all argc entries, including extras beyond paramCount.
+  let allocSize = max(frameSize, argc)
+  let childFrame = allocFrame(ctx.rt, allocSize)
+  for i in 0 ..< min(argc, allocSize):
+    childFrame.slots[i] = ctx.frame.slots[int(instr.b) + i]
+  # Missing parameters read as `undefined` (JS semantics), not the
+  # frame's empty sentinel: `typeof` masked the difference, but
+  # `=== undefined` did not.
+  for i in argc ..< paramCount:
+    childFrame.slots[i] = undefinedValue()
+  let child = newExecContext(ctx.rt, cb, childFrame, 0, callee,
+    callThisValue(ctx, instr), int32(argc), ctx.pc + 1)
+  child.hooks = ctx.hooks
+  child.hookCtx = ctx.hookCtx
+  ctx.child = child
+  ctx.pendingDst = instr.dst
+  ctx.pendingSite = instr.site
+  ctx.pendingTarget = callTargetId(callee)
+  true
+
+proc runInterpreter*(ctx: ExecContext, maxSteps: int = 1000000): int32
+
+proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
+  ## Execute generic core bytecode until a status boundary.
+  ##
+  ## Language-specific operations dispatch to `hooks.execExtension`.
+  ## Host calls dispatch to `hooks.callHost` with consecutive frame slots
+  ## as the argument array. Successful core operations update per-site
+  ## feedback. Loop hints and host calls charge the tier counter and may
+  ## return `runTierCheck` at the next bytecode boundary.
+  if ctx == nil:
+    return runError
+  if ctx.status == runTierCheck:
+    if ctx.child != nil and ctx.child.code != nil:
+      resetTierCounter(ctx.child.code.tier, thresholdForOptimizing)
+      ctx.child.status = runRunning
+    elif ctx.code != nil:
+      resetTierCounter(ctx.code.tier, thresholdForOptimizing)
+    ctx.status = runRunning
+  elif ctx.status != runRunning:
+    return ctx.status
+  if ctx.rt == nil or ctx.code == nil or ctx.code.unlinked == nil or ctx.frame == nil:
+    ctx.status = runError
+    return ctx.status
+
+  if ctx.child == nil and ctx.hooks.jitEnter != nil and
+      ctx.code.jitCode != nil and ctx.pc >= 0:
+    if jitEnterIfCompiled(ctx, ctx.pc):
+      return ctx.status
+
+  var steps = 0
+  while ctx.status == runRunning:
+    if steps >= maxSteps:
+      ctx.status = runError
+      break
+    inc steps
+    if not codeBlockValid(ctx.code):
+      ctx.status = runError
+      break
+    if ctx.child != nil:
+      let child = ctx.child
+      let childStatus = runInterpreter(child, maxSteps)
+      if childStatus == runSuspended and
+          not isEmpty(child.asyncPromise):
+        # Async callee suspended at an await: detach its whole
+        # subtree for later resumption, hand the promise to this
+        # caller, and keep executing here.
+        let promise = child.asyncPromise
+        ctx.child = nil
+        notifySuspended(child)
+        if not slotOk(ctx, ctx.pendingDst):
+          ctx.status = runError
+          break
+        ctx.frame.slots[int(ctx.pendingDst)] = promise
+        recordSiteValue(ctx.code, int(ctx.pendingSite), promise)
+        recordCallAt(ctx.code, int(ctx.pendingSite), ctx.pendingTarget)
+        ctx.pendingDst = -1
+        ctx.pendingSite = -1
+        ctx.pendingTarget = 0
+        if chargeTier(ctx, 15):
+          if tierUpAtBoundary(ctx):
+            break
+        continue
+      elif childStatus == runReturn:
+        let isAsyncChild = not isEmpty(child.asyncPromise)
+        var childResult = child.result
+        if isAsyncChild:
+          settleAsync(child, false, childResult)
+          childResult = child.asyncPromise
+        let childFrame = child.frame
+        ctx.child = nil
+        destroyExecContextTree(child)
+        if childFrame != nil:
+          freeFrame(ctx.rt, childFrame)
+        if not slotOk(ctx, ctx.pendingDst):
+          ctx.status = runError
+          break
+        ctx.frame.slots[int(ctx.pendingDst)] = childResult
+        recordSiteValue(ctx.code, int(ctx.pendingSite), childResult)
+        recordCallAt(ctx.code, int(ctx.pendingSite), ctx.pendingTarget)
+        ctx.pendingDst = -1
+        ctx.pendingSite = -1
+        ctx.pendingTarget = 0
+        if chargeTier(ctx, 15):
+          if tierUpAtBoundary(ctx):
+            break
+        continue
+      elif childStatus == runUncaughtThrow:
+        let isAsyncChild = not isEmpty(child.asyncPromise)
+        let thrown = child.result
+        let promise = child.asyncPromise
+        let childFrame = child.frame
+        ctx.child = nil
+        if isAsyncChild:
+          settleAsync(child, true, thrown)
+        destroyExecContextTree(child)
+        if childFrame != nil:
+          freeFrame(ctx.rt, childFrame)
+        if isAsyncChild:
+          # Async calls never throw into the caller: the rejection
+          # is settled and the promise itself is delivered.
+          if not slotOk(ctx, ctx.pendingDst):
+            ctx.status = runError
+            break
+          ctx.frame.slots[int(ctx.pendingDst)] = promise
+          recordSiteValue(ctx.code, int(ctx.pendingSite), promise)
+          recordCallAt(ctx.code, int(ctx.pendingSite), ctx.pendingTarget)
+          ctx.pendingDst = -1
+          ctx.pendingSite = -1
+          ctx.pendingTarget = 0
+          if chargeTier(ctx, 15):
+            if tierUpAtBoundary(ctx):
+              break
+          continue
+        if raiseThrown(ctx, thrown):
+          continue
+        break
+      else:
+        ctx.status = childStatus
+        break
+    let pc = int(ctx.pc)
+    if pc < 0 or pc >= ctx.code.unlinked.instrCount:
+      ctx.status = runError
+      break
+    let instr = instrAt(ctx.code.unlinked, pc)
+
+    case instr.op
+    of opNop:
+      inc ctx.pc
+    of opLoadEmpty:
+      if not storeDest(ctx, instr, emptyValue()):
+        ctx.status = runError
+        break
+      inc ctx.pc
+    of opMove:
+      if not slotOk(ctx, instr.a) or not storeDest(ctx, instr, slotValue(ctx, instr.a)):
+        ctx.status = runError
+        break
+      inc ctx.pc
+    of opLoadInt32:
+      if instr.imm < int64(low(int32)) or instr.imm > int64(high(int32)) or
+          not storeDest(ctx, instr, int32Value(cast[int32](instr.imm))):
+        ctx.status = runError
+        break
+      inc ctx.pc
+    of opLoadConst:
+      if instr.imm < 0 or instr.imm >= int64(ctx.code.constantCount) or
+          not storeDest(ctx, instr, constantAt(ctx.code, int(instr.imm))):
+        ctx.status = runError
+        break
+      inc ctx.pc
+    of opAddInt32, opSubInt32, opMulInt32, opDivInt32, opModInt32:
+      let a = slotValue(ctx, instr.a)
+      let b = slotValue(ctx, instr.b)
+      if not slotOk(ctx, instr.a) or not slotOk(ctx, instr.b):
+        ctx.status = runError
+        break
+      if isInt32(a) and isInt32(b):
+        var overflow = false
+        let kind = case instr.op
+          of opAddInt32: 0'i32
+          of opSubInt32: 1'i32
+          of opMulInt32: 2'i32
+          of opDivInt32: 3'i32
+          else: 4'i32
+        let computed = intArith(kind, asInt32(a), asInt32(b), overflow)
+        recordBinaryArithAt(ctx.code, int(instr.site), a, b, computed,
+          overflow)
+        if not storeDest(ctx, instr, computed):
+          ctx.status = runError
+          break
+        inc ctx.pc
+      else:
+        if dispatchExtension(ctx, instr, true):
+          inc ctx.pc
+        else:
+          recordSiteExit(ctx.code, int(instr.site), exitBadType)
+          ctx.status = runUnhandledOp
+          break
+    of opAddNumber, opSubNumber, opMulNumber, opDivNumber, opModNumber:
+      let a = slotValue(ctx, instr.a)
+      let b = slotValue(ctx, instr.b)
+      if not slotOk(ctx, instr.a) or not slotOk(ctx, instr.b):
+        ctx.status = runError
+        break
+      if isNumber(a) and isNumber(b):
+        let kind = case instr.op
+          of opAddNumber: 0'i32
+          of opSubNumber: 1'i32
+          of opMulNumber: 2'i32
+          of opDivNumber: 3'i32
+          else: 4'i32
+        let computed = doubleValue(numberArith(kind, asNumber(a), asNumber(b)))
+        recordBinaryArithAt(ctx.code, int(instr.site), a, b, computed,
+          false)
+        if not storeDest(ctx, instr, computed):
+          ctx.status = runError
+          break
+        inc ctx.pc
+      else:
+        if dispatchExtension(ctx, instr, true):
+          inc ctx.pc
+        else:
+          recordSiteExit(ctx.code, int(instr.site), exitBadType)
+          ctx.status = runUnhandledOp
+          break
+    of opBitAnd, opBitOr, opBitXor, opShl, opShr, opUShr:
+      let a = slotValue(ctx, instr.a)
+      let b = slotValue(ctx, instr.b)
+      if not slotOk(ctx, instr.a) or not slotOk(ctx, instr.b):
+        ctx.status = runError
+        break
+      if isNumber(a) and isNumber(b):
+        let ia = toInt32Value(a)
+        let ib = toInt32Value(b)
+        let sh = uint32(ib) and 31'u32
+        let computed = case instr.op
+          of opBitAnd: int32Value(ia and ib)
+          of opBitOr: int32Value(ia or ib)
+          of opBitXor: int32Value(ia xor ib)
+          of opShl: int32Value(cast[int32](cast[uint32](ia) shl sh))
+          of opShr: int32Value(ashr(ia, int(sh)))
+          else: doubleValue(float64(cast[uint32](ia) shr sh))
+        if not storeDest(ctx, instr, computed):
+          ctx.status = runError
+          break
+        inc ctx.pc
+      else:
+        if dispatchExtension(ctx, instr, true):
+          inc ctx.pc
+        elif instr.op == opBitAnd and isCell(a) and isCell(b) and
+            kindOfCell(a) == cellString and kindOfCell(b) == cellString:
+          # No extension handled it: bare-frontend `&` on strings
+          # concatenates (the legacy surface). Host frontends with
+          # an extension hook get JS bitwise-& with coercion from
+          # the dispatch above instead.
+          if not storeDest(ctx, instr, stringConcat(ctx.rt, a, b)):
+            ctx.status = runError
+            break
+          inc ctx.pc
+        else:
+          recordSiteExit(ctx.code, int(instr.site), exitBadType)
+          ctx.status = runUnhandledOp
+          break
+    of opBitNot:
+      if not slotOk(ctx, instr.a):
+        ctx.status = runError
+        break
+      let a = slotValue(ctx, instr.a)
+      if isNumber(a):
+        let computed = int32Value(not toInt32Value(a))
+        if not storeDest(ctx, instr, computed):
+          ctx.status = runError
+          break
+        inc ctx.pc
+      else:
+        if dispatchExtension(ctx, instr, true):
+          inc ctx.pc
+        else:
+          recordSiteExit(ctx.code, int(instr.site), exitBadType)
+          ctx.status = runUnhandledOp
+          break
+    of opEq, opNe, opLt, opLe, opGt, opGe:
+      let a = slotValue(ctx, instr.a)
+      let b = slotValue(ctx, instr.b)
+      if not slotOk(ctx, instr.a) or not slotOk(ctx, instr.b):
+        ctx.status = runError
+        break
+      var handled = true
+      var cmpResult = false
+      if instr.op == opEq or instr.op == opNe:
+        if isNumber(a) and isNumber(b):
+          let eq = asNumber(a) == asNumber(b)
+          cmpResult = if instr.op == opEq: eq else: not eq
+        elif isCell(a) and isCell(b) and kindOfCell(a) == cellString and
+            kindOfCell(b) == cellString:
+          # Extension hook decides first (JS strict/loose semantics
+          # live there); the fallback below compares by content.
+          handled = false
+        else:
+          let eq = valueEquals(a, b)
+          cmpResult = if instr.op == opEq: eq else: not eq
+      elif isNumber(a) and isNumber(b):
+        let fa = asNumber(a)
+        let fb = asNumber(b)
+        case instr.op
+        of opLt: cmpResult = fa < fb
+        of opLe: cmpResult = fa <= fb
+        of opGt: cmpResult = fa > fb
+        else: cmpResult = fa >= fb
+      else:
+        handled = false
+      if handled:
+        if not storeDest(ctx, instr, boolValue(cmpResult)):
+          ctx.status = runError
+          break
+        inc ctx.pc
+      else:
+        if dispatchExtension(ctx, instr, true):
+          inc ctx.pc
+        elif (instr.op == opEq or instr.op == opNe) and
+            isCell(a) and isCell(b) and kindOfCell(a) == cellString and
+            kindOfCell(b) == cellString:
+          # No extension handled it: bare-frontend string equality
+          # by content.
+          let eq = stringEquals(a, b)
+          if not storeDest(ctx, instr,
+              boolValue(if instr.op == opEq: eq else: not eq)):
+            ctx.status = runError
+            break
+          inc ctx.pc
+        else:
+          recordSiteExit(ctx.code, int(instr.site), exitBadType)
+          ctx.status = runUnhandledOp
+          break
+    of opJump:
+      ctx.pc = int32(instr.imm)
+    of opJumpIfFalse:
+      if not slotOk(ctx, instr.a):
+        ctx.status = runError
+        break
+      if isTruthyValue(slotValue(ctx, instr.a)):
+        inc ctx.pc
+      else:
+        ctx.pc = int32(instr.imm)
+    of opJumpIfTrue:
+      if not slotOk(ctx, instr.a):
+        ctx.status = runError
+        break
+      if isTruthyValue(slotValue(ctx, instr.a)):
+        ctx.pc = int32(instr.imm)
+      else:
+        inc ctx.pc
+    of opReturn:
+      ctx.result = if slotOk(ctx, instr.a): slotValue(ctx, instr.a) else: emptyValue()
+      ctx.status = runReturn
+      inc ctx.pc
+    of opThrow:
+      if not slotOk(ctx, instr.a):
+        ctx.status = runError
+        break
+      discard raiseThrown(ctx, slotValue(ctx, instr.a))
+    of opLoopHint:
+      let amount = if instr.imm > 0: int32(instr.imm) else: 1'i32
+      let due = chargeTier(ctx, amount)
+      inc ctx.pc
+      if due:
+        if tierUpAtBoundary(ctx):
+          break
+    of opHalt:
+      ctx.result = emptyValue()
+      ctx.status = runDone
+      inc ctx.pc
+    of opCall:
+      if not slotOk(ctx, instr.a) or instr.imm < 0:
+        ctx.status = runError
+        break
+      let callee = slotValue(ctx, instr.a)
+      if isCell(callee) and kindOfCell(callee) == cellFunction:
+        # Host-function cell (native addon export): invoke its C
+        # entry directly; JIT tiers fall back here for such callees.
+        let fc = functionCell(callee)
+        if fc.hostFn != nil:
+          let hargc = int(instr.imm)
+          var hargs: ptr UncheckedArray[Value] = nil
+          if hargc > 0:
+            if not slotOk(ctx, instr.b) or
+                int(instr.b) + hargc > ctx.frame.count:
+              ctx.status = runError
+              break
+            hargs = cast[ptr UncheckedArray[Value]](
+              addr ctx.frame.slots[int(instr.b)])
+          var hout = emptyValue()
+          let hok = cast[HostFunctionProc](fc.hostFn)(fc.hostCtx, ctx.rt,
+            callThisValue(ctx, instr), hargs, int32(hargc), addr hout)
+          if hok == hostCallThrow:
+            if raiseThrown(ctx, hout):
+              continue
+            break
+          if hok == hostCallUnhandled:
+            recordSiteExit(ctx.code, int(instr.site), exitOther)
+            ctx.status = runError
+            break
+          recordCallAt(ctx.code, int(instr.site), callTargetId(callee))
+          if not storeDest(ctx, instr, hout):
+            ctx.status = runError
+            break
+          inc ctx.pc
+          if chargeTier(ctx, 15):
+            if tierUpAtBoundary(ctx):
+              break
+          continue
+      var cb = callIcLookup(ctx.code, int(instr.site), callee)
+      if cb == nil:
+        cb = codeBlockOfFunction(ctx.rt, callee)
+        if cb != nil:
+          discard learnCallIc(ctx.code, int(instr.site), callee, cb)
+      if cb != nil and isAsyncCode(cb):
+        # Async callee: interpreter only. Mint its promise up front;
+        # the child runs its first segment inline and either settles
+        # here (parent-loop handling), suspends and detaches, or is
+        # resumed later by the host. The caller always receives the
+        # promise value, never a synchronous throw.
+        if ctx.hooks.asyncMint == nil:
+          ctx.status = runError
+          break
+        var promise = emptyValue()
+        if ctx.hooks.asyncMint(ctx.hookCtx, ctx.rt, addr promise) == 0 or
+            isEmpty(promise):
+          ctx.status = runError
+          break
+        if startNestedCallWithCode(ctx, instr, callee, cb):
+          ctx.child.asyncPromise = promise
+          inc ctx.pc
+        else:
+          ctx.status = runError
+          break
+        continue
+      if cb != nil and ctx.hooks.jitEnsureCompiled != nil:
+        discard ctx.hooks.jitEnsureCompiled(ctx.hooks.jitThread, ctx.rt, cb)
+      if cb != nil and cb.jitCode != nil and ctx.hooks.jitCall != nil:
+        let argc = int(instr.imm)
+        var args: ptr UncheckedArray[Value] = nil
+        if argc > 0:
+          if not slotOk(ctx, instr.b) or
+              int(instr.b) + argc > ctx.frame.count:
+            ctx.status = runError
+            break
+          args = cast[ptr UncheckedArray[Value]](
+            addr ctx.frame.slots[int(instr.b)])
+        var outValue = emptyValue()
+        let callStatus = ctx.hooks.jitCall(ctx.hooks.jitThread, ctx.rt, cb,
+          callee, callThisValue(ctx, instr), args, int32(argc),
+          addr outValue)
+        if callStatus == runReturn:
+          if not slotOk(ctx, instr.dst):
+            ctx.status = runError
+            break
+          ctx.frame.slots[int(instr.dst)] = outValue
+          recordSiteValue(ctx.code, int(instr.site), outValue)
+          recordCallAt(ctx.code, int(instr.site), callTargetId(callee))
+          inc ctx.pc
+          if chargeTier(ctx, 15):
+            if tierUpAtBoundary(ctx):
+              break
+          continue
+        elif callStatus == runUncaughtThrow:
+          if raiseThrown(ctx, outValue):
+            continue
+          break
+        elif callStatus != runRunning:
+          ctx.status = callStatus
+          break
+      if cb != nil and startNestedCallWithCode(ctx, instr, callee, cb):
+        inc ctx.pc
+      elif dispatchExtension(ctx, instr, true):
+        inc ctx.pc
+      else:
+        recordSiteExit(ctx.code, int(instr.site), exitBadType)
+        ctx.status = runUnhandledOp
+        break
+    of opCallHost:
+      if ctx.hooks.callHost == nil or not slotOk(ctx, instr.a) or instr.imm < 0:
+        ctx.status = runError
+        break
+      let argc = int32(instr.imm)
+      let callee = slotValue(ctx, instr.a)
+      var outValue = emptyValue()
+      var args: ptr UncheckedArray[Value] = nil
+      if argc > 0:
+        if not slotOk(ctx, instr.b) or int(instr.b) + int(argc) > ctx.frame.count:
+          ctx.status = runError
+          break
+        args = cast[ptr UncheckedArray[Value]](addr ctx.frame.slots[int(instr.b)])
+      let ok = ctx.hooks.callHost(ctx.hookCtx, ctx.rt, callee, args, argc, addr outValue)
+      if ok == hostCallThrow:
+        if raiseThrown(ctx, outValue):
+          continue
+        break
+      if ok == hostCallUnhandled:
+        recordSiteExit(ctx.code, int(instr.site), exitOther)
+        ctx.status = runError
+        break
+      recordCallAt(ctx.code, int(instr.site), callTargetId(callee))
+      if not storeDest(ctx, instr, outValue):
+        ctx.status = runError
+        break
+      inc ctx.pc
+      if chargeTier(ctx, 15):
+        if tierUpAtBoundary(ctx):
+          break
+    of opGetLength:
+      if not slotOk(ctx, instr.a):
+        ctx.status = runError
+        break
+      let base = slotValue(ctx, instr.a)
+      if isCell(base) and kindOfCell(base) == cellString:
+        if not storeDest(ctx, instr, int32Value(cast[int32](stringLength(base)))):
+          ctx.status = runError
+          break
+        inc ctx.pc
+      elif isCell(base) and kindOfCell(base) == cellArray:
+        if not storeDest(ctx, instr, int32Value(cast[int32](arrayLength(base)))):
+          ctx.status = runError
+          break
+        inc ctx.pc
+      elif isCell(base) and kindOfCell(base) == cellUint8Array:
+        if not storeDest(ctx, instr, int32Value(cast[int32](bytesLength(base)))):
+          ctx.status = runError
+          break
+        inc ctx.pc
+      else:
+        if dispatchExtension(ctx, instr, true):
+          inc ctx.pc
+        else:
+          ctx.status = runUnhandledOp
+          break
+    of opGetIndex:
+      if not slotOk(ctx, instr.a) or not slotOk(ctx, instr.b):
+        ctx.status = runError
+        break
+      let base = slotValue(ctx, instr.a)
+      let index = slotValue(ctx, instr.b)
+      let (idx32, idxOk) = asIndex(index)
+      var handled = true
+      var computed = undefinedValue()
+      if isCell(base) and kindOfCell(base) == cellArray and idxOk:
+        let idx = int(idx32)
+        let found = idx >= 0 and idx < arrayLength(base) and
+          not isEmpty(arrayGet(base, idx))
+        recordArrayAccessAt(ctx.code, int(instr.site), base, idx, found)
+        if found:
+          computed = arrayGet(base, idx)
+      elif isCell(base) and kindOfCell(base) == cellString and idxOk:
+        let idx = int(idx32)
+        recordArrayAccessAt(ctx.code, int(instr.site), base, idx,
+          idx >= 0 and idx < stringLength(base))
+        if idx >= 0 and idx < stringLength(base):
+          let flat = flattenString(ctx.rt, base)
+          computed = singleCharString(ctx.rt, stringUnitAt(flat, idx))
+      else:
+        handled = false
+      if handled:
+        if not storeDest(ctx, instr, computed):
+          ctx.status = runError
+          break
+        inc ctx.pc
+      else:
+        if dispatchExtension(ctx, instr, true):
+          inc ctx.pc
+        else:
+          ctx.status = runUnhandledOp
+          break
+    of opSetIndex:
+      if not slotOk(ctx, instr.a) or not slotOk(ctx, instr.b) or not slotOk(ctx, instr.dst):
+        ctx.status = runError
+        break
+      let base = slotValue(ctx, instr.a)
+      let index = slotValue(ctx, instr.b)
+      let value = slotValue(ctx, instr.dst)
+      let (idx32, idxOk) = asIndex(index)
+      if isCell(base) and kindOfCell(base) == cellArray and idxOk:
+        let idx = int(idx32)
+        let found = idx >= 0 and idx < arrayLength(base)
+        recordArrayAccessAt(ctx.code, int(instr.site), base, idx, found)
+        if found:
+          arraySet(base, idx, value)
+          inc ctx.pc
+        elif dispatchExtension(ctx, instr, false):
+          inc ctx.pc
+        else:
+          ctx.status = runUnhandledOp
+          break
+      else:
+        if dispatchExtension(ctx, instr, false):
+          inc ctx.pc
+        else:
+          ctx.status = runUnhandledOp
+          break
+    of opGetProperty:
+      if not slotOk(ctx, instr.a):
+        ctx.status = runError
+        break
+      let base = slotValue(ctx, instr.a)
+      if isCell(base) and kindOfCell(base) == cellObject:
+        let siteFb = feedbackAt(ctx.code, int(instr.site))
+        let shapeId = objectShapeId(base)
+        var completed = false
+        if shapeId != 0 and siteFb.propIcShape == shapeId:
+          let icOffset = int(siteFb.propIcOffset)
+          if icOffset >= 0 and icOffset < objectSlotCount(base):
+            inc siteFb.propIcHits
+            recordPropertyHitAt(ctx.code, int(instr.site), shapeId, icOffset)
+            if not storeDest(ctx, instr, objectGet(base, icOffset)):
+              ctx.status = runError
+              break
+            completed = true
+          else:
+            inc siteFb.propIcMisses
+        else:
+          inc siteFb.propIcMisses
+        if not completed:
+          let foundOwn = objectLookupOwn(ctx.rt, base, instr.key)
+          if foundOwn.found:
+            let offset = objectOffsetOfKey(ctx.rt, base, instr.key)
+            siteFb.propIcShape = shapeId
+            siteFb.propIcOffset = int32(offset)
+            recordPropertyHitAt(ctx.code, int(instr.site), shapeId, offset)
+            if not storeDest(ctx, instr, foundOwn.value):
+              ctx.status = runError
+              break
+          else:
+            let inherited = objectLookup(ctx.rt, base, instr.key)
+            if inherited.found:
+              recordPropertyHitAt(ctx.code, int(instr.site), shapeId, -1)
+              if not storeDest(ctx, instr, inherited.value):
+                ctx.status = runError
+                break
+            else:
+              recordPropertyMissAt(ctx.code, int(instr.site), shapeId)
+              if not storeDest(ctx, instr, undefinedValue()):
+                ctx.status = runError
+                break
+          completed = true
+        if completed:
+          inc ctx.pc
+      else:
+        if dispatchExtension(ctx, instr, true):
+          inc ctx.pc
+        else:
+          ctx.status = runUnhandledOp
+          break
+    of opSetProperty:
+      if not slotOk(ctx, instr.a) or not slotOk(ctx, instr.dst):
+        ctx.status = runError
+        break
+      let base = slotValue(ctx, instr.a)
+      if isCell(base) and kindOfCell(base) == cellObject:
+        discard objectAddProperty(ctx.rt, base, instr.key, slotValue(ctx, instr.dst))
+        recordPropertyHitAt(ctx.code, int(instr.site), objectShapeId(base),
+          objectOffsetOfKey(ctx.rt, base, instr.key))
+        inc ctx.pc
+      else:
+        if dispatchExtension(ctx, instr, false):
+          inc ctx.pc
+        else:
+          ctx.status = runUnhandledOp
+          break
+    else:
+      if dispatchExtension(ctx, instr, true):
+        inc ctx.pc
+      else:
+        ctx.status = runUnhandledOp
+        break
+
+  result = ctx.status
+
+proc runInterpreter*(ctx: ExecContext, maxSteps: int = 1000000): int32 =
+  ## `runInterpreterInner` plus current-context tracking for host
+  ## reentrancy (`currentExecContext` / `callFunctionValue`). Nested
+  ## runs (child contexts and host callbacks) save/restore the outer
+  ## context, so hooks always observe their own caller.
+  if ctx == nil:
+    return runError
+  let prev = currentCtxThread
+  currentCtxThread = ctx
+  try:
+    result = runInterpreterInner(ctx, maxSteps)
+  finally:
+    currentCtxThread = prev
+
+proc callFunctionValue*(parent: ExecContext, fn: Value,
+    args: openArray[Value], thisValue: Value = emptyValue(),
+    maxSteps: int = 1000000): tuple[result: Value, status: int32] =
+  ## Invoke a function value reentrantly from a host hook running on
+  ## `parent` (the context `currentExecContext` reports there).
+  ##
+  ## The child context copies the parent's hooks and hookCtx (same
+  ## setup as `startNestedCallWithCode`), is linked as `parent.child`
+  ## for the duration (GC rooting + teardown), receives
+  ## `min(argc, paramCount)` argument slots, and runs to a status
+  ## boundary. Language-agnostic: any frontend compiled to function
+  ## cells can be called this way from any host proc.
+  ##
+  ## Returns `runReturn`/`runDone` with the result value, or
+  ## `runUncaughtThrow` with the thrown value in `result` (the host
+  ## should convert that to its throw channel so the caller's own
+  ## handlers see it). Other statuses (`runError`, step exhaustion)
+  ## also return in `status`. `maxSteps <= 0` means 100M steps.
+  if parent == nil or parent.rt == nil:
+    return (emptyValue(), runError)
+  let cb = codeBlockOfFunction(parent.rt, fn)
+  if cb == nil or not codeBlockValid(cb) or cb.unlinked == nil:
+    return (emptyValue(), runError)
+  let frameSize = int(cb.unlinked.frameSize)
+  let paramCount = int(cb.unlinked.paramCount)
+  if paramCount > frameSize:
+    return (emptyValue(), runError)
+  let budget = if maxSteps > 0: maxSteps else: 100_000_000
+  let argc = args.len
+  let allocSize = max(frameSize, argc)
+  let frame = allocFrame(parent.rt, allocSize)
+  for i in 0 ..< min(argc, allocSize):
+    frame.slots[i] = args[i]
+  for i in argc ..< paramCount:
+    frame.slots[i] = undefinedValue()
+  let child = newExecContext(parent.rt, cb, frame, 0, fn, thisValue,
+    int32(argc), -1)
+  child.hooks = parent.hooks
+  child.hookCtx = parent.hookCtx
+  let isAsync = isAsyncCode(cb)
+  if isAsync:
+    if parent.hooks.asyncMint == nil:
+      freeFrame(parent.rt, frame)
+      destroyExecContext(child)
+      return (emptyValue(), runError)
+    var promise = emptyValue()
+    if parent.hooks.asyncMint(parent.hookCtx, parent.rt,
+        addr promise) == 0 or isEmpty(promise):
+      freeFrame(parent.rt, frame)
+      destroyExecContext(child)
+      return (emptyValue(), runError)
+    child.asyncPromise = promise
+  let prevChild = parent.child
+  parent.child = child
+  var status = runInterpreter(child, budget)
+  while status == runTierCheck:
+    status = runInterpreter(child, budget)
+  parent.child = prevChild
+  if isAsync:
+    let promise = child.asyncPromise
+    if status == runSuspended:
+      # Detach: the host owns the tree now (registered through the
+      # hook); frame and contexts stay allocated for resumption.
+      notifySuspended(child)
+      return (promise, runSuspended)
+    if status == runReturn or status == runDone:
+      settleAsync(child, false, child.result)
+    elif status == runUncaughtThrow:
+      settleAsync(child, true, child.result)
+    let childFrame = child.frame
+    destroyExecContextTree(child)
+    if childFrame != nil:
+      freeFrame(parent.rt, childFrame)
+    # Host callers always receive the promise for async callees,
+    # never a synchronous throw.
+    return (promise, runReturn)
+  let res = child.result
+  let childFrame = child.frame
+  destroyExecContextTree(child)
+  if childFrame != nil:
+    freeFrame(parent.rt, childFrame)
+  (res, status)

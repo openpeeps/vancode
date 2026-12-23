@@ -1,0 +1,405 @@
+# Optimizing-tier deopt helper: materialize canonical frame slots from a
+# compact snapshot and resume Baseline at the exact bytecode pc.
+
+import std/math
+import ../../../abi/value
+import ../../heap
+import ../../code
+import ../../feedback
+import ../../vm
+import ../layout
+import ../entry
+
+when defined(features.vancode.jitLog):
+  var optDeoptCount {.global.}: int64
+  var optCharCodeSlowCount {.global.}: int64
+  var optStringIndexSlowCount {.global.}: int64
+  var optConcatSlowCount {.global.}: int64
+
+  proc optDeoptTotal*(): int64 =
+    optDeoptCount
+  proc optStringSlowTotals*(): tuple[cc, idx, cat: int64] =
+    (optCharCodeSlowCount, optStringIndexSlowCount, optConcatSlowCount)
+
+proc jitOptDeoptHelper*(argsPtr, snapPtr, spillPtr: pointer,
+    kind: cint): cint {.cdecl.} =
+  ## Materialize canonical frame slots from the compact deopt snapshot and
+  ## resume Baseline at the exact bytecode pc.
+  when defined(features.vancode.jitLog):
+    inc optDeoptCount
+  if argsPtr == nil or snapPtr == nil or spillPtr == nil:
+    return runError
+  let args = cast[ptr JitEntryArgs](argsPtr)
+  let cb = args.cb
+  if cb == nil or cb.jitCode == nil or args.frame == nil:
+    return runError
+  let baseCode = cast[JitCode](cb.jitCode)
+  if args.exec == nil:
+    return runError
+  let exec = cast[JitExec](args.exec)
+  let hdr = cast[ptr SnapshotHeader](snapPtr)
+  if hdr.resumePc < 0 or hdr.resumePc >= baseCode.pcCount:
+    return runError
+  let entries = cast[ptr UncheckedArray[SnapshotEntry]](
+    cast[pointer](cast[int](snapPtr) + sizeof(SnapshotHeader)))
+  let spills = cast[ptr UncheckedArray[uint64]](spillPtr)
+  let frame = args.frame
+  let slotCount = min(int(hdr.slotCount), frame.count)
+  # Freezing builder slots allocates, so root every cell-valued snapshot
+  # entry before any slot materialization can trigger a collection.
+  var rooted = 0
+  for i in 0 ..< slotCount:
+    let e = entries[i]
+    if e.slot < 0 or e.slot >= frame.count or e.value < 0:
+      continue
+    if e.kind == 1'u8 or e.kind == 5'u8:
+      let v = fromBits(spills[int(e.value)])
+      if isCell(v):
+        discard pushRoot(exec.rt, v)
+        inc rooted
+  var frozenRoots = 0
+  let frameLinked = args.frameLinked
+  for i in 0 ..< slotCount:
+    let e = entries[i]
+    if e.slot < 0 or e.slot >= frame.count:
+      continue
+    case e.kind
+    of 0'u8:
+      discard
+    of 1'u8:
+      if e.value >= 0:
+        frame.slots[int(e.slot)] = fromBits(spills[int(e.value)])
+    of 2'u8:
+      if e.value >= 0:
+        frame.slots[int(e.slot)] =
+          doubleValue(cast[float64](spills[int(e.value)]))
+    of 3'u8:
+      if e.value >= 0:
+        frame.slots[int(e.slot)] = boolValue(spills[int(e.value)] != 0'u64)
+    of 4'u8:
+      frame.slots[int(e.slot)] = emptyValue()
+    of 5'u8:
+      if e.value >= 0:
+        let bv = fromBits(spills[int(e.value)])
+        if isCell(bv) and kindOfCell(bv) == cellBuilder:
+          let frozen = builderFreeze(exec.rt, bv)
+          frame.slots[int(e.slot)] = frozen
+          if not frameLinked:
+            discard pushRoot(exec.rt, frozen)
+            inc frozenRoots
+        else:
+          frame.slots[int(e.slot)] = bv
+    else:
+      discard
+  for _ in 0 ..< frozenRoots:
+    discard popRoot(exec.rt)
+  for _ in 0 ..< rooted:
+    discard popRoot(exec.rt)
+  let exitKind =
+    if kind >= 0 and kind < exitKindCount: uint8(kind) else: exitBadType
+  let backedOff = noteOptDeopt(cb, int(hdr.resumePc), exitKind)
+  when defined(features.vancode.jitLog):
+    if backedOff:
+      stderr.writeLine("opt backoff cb=" & $cb.id & " pc=" & $hdr.resumePc &
+        " kind=" & $exitKind & " budget=" & $(-cb.tier.counter) &
+        " count=" & $cb.tier.optBackoffCount)
+  var baseArgs = args[]
+  baseArgs.pc = hdr.resumePc
+  let entry = cast[JitEntryProc](baseCode.codeBuf.mem)
+  if not baseArgs.frameLinked:
+    linkFrame(exec.rt, frame)
+    baseArgs.frameLinked = true
+    result = entry(addr baseArgs)
+    unlinkFrame(exec.rt, frame)
+  else:
+    result = entry(addr baseArgs)
+
+
+
+proc jitOptPushRoots*(execPtr, spillsPtr, rootHdrPtr: pointer): cint {.cdecl.} =
+  ## Push live tagged SSA values onto the runtime root stack for a safepoint.
+  ## The header is [count: int32, value ids...]; each id indexes an 8-byte spill.
+  if execPtr == nil or spillsPtr == nil or rootHdrPtr == nil:
+    return 0
+  let exec = cast[JitExec](execPtr)
+  if exec.rt == nil:
+    return 0
+  let hdr = cast[ptr UncheckedArray[int32]](rootHdrPtr)
+  let mapped = int(hdr[0])
+  let count = int(hdr[1])
+  let baseIdx = 2 + mapped * 2
+  let spills = cast[ptr UncheckedArray[uint64]](spillsPtr)
+  for i in 0 ..< count:
+    let v = spills[int(hdr[baseIdx + i])]
+    discard pushRoot(exec.rt, fromBits(v))
+  cint(count)
+
+proc jitOptPopRoots*(execPtr, rootHdrPtr: pointer): cint {.cdecl.} =
+  if execPtr == nil or rootHdrPtr == nil:
+    return 0
+  let exec = cast[JitExec](execPtr)
+  if exec.rt == nil:
+    return 0
+  let hdr = cast[ptr UncheckedArray[int32]](rootHdrPtr)
+  let count = int(hdr[1])
+  for i in 0 ..< count:
+    discard popRoot(exec.rt)
+  cint(count)
+
+proc indexFromValue(v: Value): tuple[idx: int32, ok: bool] {.inline.} =
+  if isInt32(v):
+    result = (asInt32(v), true)
+  elif isDouble(v):
+    let d = asDouble(v)
+    if d == d and d == trunc(d) and d >= float64(low(int32)) and
+        d <= float64(high(int32)):
+      result = (cast[int32](int64(d)), true)
+    else:
+      result = (0'i32, false)
+  else:
+    result = (0'i32, false)
+
+proc jitOptExtensionFallback*(argsPtr, infoPtr: pointer): cint {.cdecl.} =
+  ## Call the combined extension hook for one bytecode instruction. The
+  ## caller has written any operand slots the hook needs into the frame.
+  if argsPtr == nil or infoPtr == nil:
+    return 0
+  let args = cast[ptr JitEntryArgs](argsPtr)
+  let info = cast[ptr OptSlowInfo](infoPtr)
+  if args.exec == nil or args.cb == nil or args.cb.unlinked == nil or
+      args.frame == nil:
+    return 0
+  let exec = cast[JitExec](args.exec)
+  if exec.hooks.execExtension == nil:
+    return 0
+  if info.pc < 0 or info.pc >= args.cb.unlinked.instrCount:
+    return 0
+  let instr = instrAt(args.cb.unlinked, int(info.pc))
+  var ctxObj {.noinit.}: ExecContextObj
+  let ctx = cast[ExecContext](addr ctxObj)
+  initExecContext(ctx, exec.rt, args.cb, args.frame, info.pc, args.callee,
+    args.thisValue, args.argc, -1)
+  ctx.hooks = exec.hooks
+  ctx.hookCtx = exec.hookCtx
+  var outValue = emptyValue()
+  let ok = exec.hooks.execExtension(exec.hookCtx, exec.rt,
+    cast[pointer](ctx), unsafeAddr instr, addr outValue)
+  if ok == 0:
+    return 0
+  if info.outPtr != nil:
+    cast[ptr uint64](info.outPtr)[] = bitsOf(outValue)
+  cint(ok)
+
+proc jitOptStringConcatSlow*(execPtr, infoPtr: pointer): cint {.cdecl.} =
+  ## GC-safe string concatenation for the optimizing-tier slow path.
+  when defined(features.vancode.jitLog):
+    inc optConcatSlowCount
+  if execPtr == nil or infoPtr == nil:
+    return runError
+  let exec = cast[JitExec](execPtr)
+  if exec.rt == nil:
+    return runError
+  let info = cast[ptr OptSlowInfo](infoPtr)
+  if info.spills == nil or info.outPtr == nil:
+    return runError
+  let spills = cast[ptr UncheckedArray[uint64]](info.spills)
+  let a = fromBits(spills[int(info.a)])
+  let b = fromBits(spills[int(info.b)])
+  if not isCell(a) or kindOfCell(a) != cellString or
+      not isCell(b) or kindOfCell(b) != cellString:
+    return 0
+  let v = stringConcat(exec.rt, a, b)
+  if isEmpty(v):
+    return runError
+  cast[ptr uint64](info.outPtr)[] = bitsOf(v)
+  1
+
+proc jitOptResolveStringSlow*(execPtr, infoPtr: pointer): cint {.cdecl.} =
+  ## Flatten a rope string for the optimizing-tier slow path.
+  if execPtr == nil or infoPtr == nil:
+    return runError
+  let exec = cast[JitExec](execPtr)
+  if exec.rt == nil:
+    return runError
+  let info = cast[ptr OptSlowInfo](infoPtr)
+  if info.outPtr == nil:
+    return runError
+  let v = fromBits(info.a)
+  if not isCell(v) or kindOfCell(v) != cellString:
+    return 0
+  let flat = flattenString(exec.rt, v)
+  cast[ptr uint64](info.outPtr)[] = bitsOf(flat)
+  1
+
+proc jitOptStringIndexSlow*(execPtr, infoPtr: pointer): cint {.cdecl.} =
+  ## String indexing fallback: flatten, bounds-check, and return a cached
+  ## single-character string. Returns 0 for non-string/non-integral indices
+  ## so the caller can deopt to Baseline.
+  when defined(features.vancode.jitLog):
+    inc optStringIndexSlowCount
+  if execPtr == nil or infoPtr == nil:
+    return runError
+  let exec = cast[JitExec](execPtr)
+  if exec.rt == nil:
+    return runError
+  let info = cast[ptr OptSlowInfo](infoPtr)
+  if info.outPtr == nil:
+    return runError
+  let base = fromBits(info.a)
+  let index = fromBits(info.b)
+  if not isCell(base) or kindOfCell(base) != cellString:
+    return 0
+  let (idx, ok) = indexFromValue(index)
+  if not ok:
+    return 0
+  var outVal = undefinedValue()
+  if idx >= 0 and int(idx) < stringLength(base):
+    let flat = flattenString(exec.rt, base)
+    outVal = singleCharString(exec.rt, stringUnitAt(flat, int(idx)))
+  cast[ptr uint64](info.outPtr)[] = bitsOf(outVal)
+  1
+
+proc jitOptStringCharCodeAtSlow*(execPtr, infoPtr: pointer): cint {.cdecl.} =
+  when defined(features.vancode.jitLog):
+    inc optCharCodeSlowCount
+  if execPtr == nil or infoPtr == nil:
+    return runError
+  let exec = cast[JitExec](execPtr)
+  if exec.rt == nil:
+    return runError
+  let info = cast[ptr OptSlowInfo](infoPtr)
+  if info.outPtr == nil:
+    return runError
+  let base = fromBits(info.a)
+  let index = fromBits(info.b)
+  if not isCell(base) or kindOfCell(base) != cellString:
+    return 0
+  let (idx, ok) = indexFromValue(index)
+  if not ok:
+    return 0
+  var outVal: Value
+  if idx >= 0 and int(idx) < stringLength(base):
+    let flat = flattenString(exec.rt, base)
+    outVal = doubleValue(float64(stringUnitAt(flat, int(idx))))
+  else:
+    outVal = doubleValue(0.0 / 0.0)
+  cast[ptr uint64](info.outPtr)[] = bitsOf(outVal)
+  1
+
+proc jitOptBuilderNew*(execPtr, infoPtr: pointer): cint {.cdecl.} =
+  if execPtr == nil or infoPtr == nil:
+    return 0
+  let exec = cast[JitExec](execPtr)
+  if exec.rt == nil:
+    return 0
+  let info = cast[ptr OptSlowInfo](infoPtr)
+  if info.outPtr == nil:
+    return 0
+  let initial = fromBits(info.a)
+  if not isCell(initial) or kindOfCell(initial) != cellString:
+    return 0
+  let b = newBuilder(exec.rt, initial)
+  if isEmpty(b):
+    return 0
+  cast[ptr uint64](info.outPtr)[] = bitsOf(b)
+  1
+
+proc jitOptBuilderAppend*(execPtr, infoPtr: pointer): cint {.cdecl.} =
+  if execPtr == nil or infoPtr == nil:
+    return 0
+  let exec = cast[JitExec](execPtr)
+  if exec.rt == nil:
+    return 0
+  let info = cast[ptr OptSlowInfo](infoPtr)
+  let builder = fromBits(info.a)
+  let piece = fromBits(info.b)
+  if not isCell(builder) or kindOfCell(builder) != cellBuilder:
+    return 0
+  if not isCell(piece) or kindOfCell(piece) != cellString:
+    return 0
+  if not builderAppend(exec.rt, builder, piece):
+    return 0
+  1
+
+proc jitOptBuilderFreeze*(execPtr, infoPtr: pointer): cint {.cdecl.} =
+  if execPtr == nil or infoPtr == nil:
+    return 0
+  let exec = cast[JitExec](execPtr)
+  if exec.rt == nil:
+    return 0
+  let info = cast[ptr OptSlowInfo](infoPtr)
+  if info.outPtr == nil:
+    return 0
+  let builder = fromBits(info.a)
+  if not isCell(builder) or kindOfCell(builder) != cellBuilder:
+    return 0
+  let frozen = builderFreeze(exec.rt, builder)
+  if isEmpty(frozen):
+    return 0
+  cast[ptr uint64](info.outPtr)[] = bitsOf(frozen)
+  1
+
+proc jitOptCallHelper*(argsPtr, infoPtr: pointer): cint {.cdecl.} =
+  ## Generic compiled JS/function call from optimizing code. The callee
+  ## identity guard has already verified the target CodeBlock.
+  if argsPtr == nil or infoPtr == nil:
+    return runError
+  let args = cast[ptr JitEntryArgs](argsPtr)
+  let info = cast[ptr OptCallInfo](infoPtr)
+  let target = cast[CodeBlock](info.targetCb)
+  if args.exec == nil or target == nil:
+    return runError
+  let exec = cast[JitExec](args.exec)
+  var outValue = emptyValue()
+  var argArr: ptr UncheckedArray[Value] = nil
+  if info.argc > 0:
+    if info.args == nil:
+      return runError
+    argArr = cast[ptr UncheckedArray[Value]](info.args)
+  discard refreshOptimizingPolicy(target)
+  discard advanceOptBackoff(target)
+  let status = invokeCompiled(exec, target, info.callee, args.thisValue,
+    argArr, info.argc, addr outValue)
+  info.outValue = outValue
+  if status != runReturn:
+    if args.outResult != nil:
+      args.outResult[] = outValue
+  status
+
+
+proc jitOptCallDynamicHelper*(argsPtr, infoPtr: pointer): cint {.cdecl.} =
+  ## Polymorphic call fallback from optimizing code: resolve the callee at
+  ## runtime and invoke it without deoptimizing the caller.
+  if argsPtr == nil or infoPtr == nil:
+    return runError
+  let args = cast[ptr JitEntryArgs](argsPtr)
+  let info = cast[ptr OptCallInfo](infoPtr)
+  if args.exec == nil:
+    return runError
+  let exec = cast[JitExec](args.exec)
+  let callee = info.callee
+  var target = codeBlockOfFunction(exec.rt, callee)
+  if target == nil or target.unlinked == nil or
+      not codeBlockValid(target):
+    info.outValue = emptyValue()
+    return runUnhandledOp
+  if target.jitCode == nil:
+    if exec.hooks.jitCompile != nil:
+      discard exec.hooks.jitCompile(cast[pointer](exec), exec.rt, target)
+    elif exec.hooks.jitEnsureCompiled != nil:
+      discard exec.hooks.jitEnsureCompiled(cast[pointer](exec), exec.rt, target)
+  if target.jitCode == nil:
+    info.outValue = emptyValue()
+    return runUnhandledOp
+  var outValue = emptyValue()
+  var argArr: ptr UncheckedArray[Value] = nil
+  if info.argc > 0:
+    if info.args == nil:
+      return runError
+    argArr = cast[ptr UncheckedArray[Value]](info.args)
+  discard refreshOptimizingPolicy(target)
+  discard advanceOptBackoff(target)
+  let status = invokeCompiled(exec, target, callee, args.thisValue,
+    argArr, info.argc, addr outValue)
+  info.outValue = outValue
+  status
