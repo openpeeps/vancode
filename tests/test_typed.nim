@@ -75,7 +75,7 @@ proc collector(box: StringBox): proc (s: Script, m: Module) {.closure.} =
   result = proc (s: Script, m: Module) {.closure.} =
     discard s.addProc(m, "record",
       @[paramDef("s", ttyString)], ttyVoid,
-      proc (args: StackView, argc: int): Value {.closure.} =
+      proc (rt: Runtime, args: StackView, argc: int): Value {.closure.} =
         box.values.add(args[0].stringVal)
         emptyValue())
 
@@ -138,18 +138,18 @@ when not vancodeDynamic:
         setup = proc (s: Script, m: Module) {.closure.} =
           discard s.addProc(m, "twice",
             @[paramDef("x", ttyInt)], ttyInt,
-            proc (args: StackView, argc: int): Value {.closure.} =
+            proc (rt: Runtime, args: StackView, argc: int): Value {.closure.} =
               int32Value(asInt32(args[0]) * 2)))
 
     test "overloads resolve by argument type":
       var seen: seq[string] = @[]
       let setup = proc (s: Script, m: Module) {.closure.} =
         discard s.addProc(m, "show", @[paramDef("x", ttyInt)], ttyVoid,
-          proc (args: StackView, argc: int): Value {.closure.} =
+          proc (rt: Runtime, args: StackView, argc: int): Value {.closure.} =
             seen.add("int:" & $asInt32(args[0]))
             emptyValue())
         discard s.addProc(m, "show", @[paramDef("x", ttyString)], ttyVoid,
-          proc (args: StackView, argc: int): Value {.closure.} =
+          proc (rt: Runtime, args: StackView, argc: int): Value {.closure.} =
             seen.add("str:" & args[0].stringVal)
             emptyValue())
       discard runProg(@[

@@ -2,7 +2,7 @@
 ## frontends. This module uses Nim managed types and is compiled into the host
 ## process, not into the --mm:none backend library.
 
-import std/[math, tables, options, strutils, os, json]
+import std/[math, tables, options, strutils, os, json, macros]
 import pkg/voodoo/extensibles
 import ../abi/value
 import ../abi/instr
@@ -126,9 +126,10 @@ type
   StackView* = ptr UncheckedArray[Value]
     ## Friendly foreign-proc argument view (legacy shape).
 
-  ForeignProc* = proc (args: StackView, argc: int): Value {.closure.}
-    ## Friendly foreign proc shape: plain args + result value, no
-    ## runtime/out-value plumbing. See the `addProc` overload below.
+  ForeignProc* = proc (rt: Runtime, args: StackView, argc: int): Value {.closure.}
+    ## Friendly foreign proc shape: runtime handle + plain args +
+    ## result value, no out-value plumbing. See the `addProc`
+    ## overload below.
 
   ProcParam* = object
     ## One resolved parameter of a proc/coroutine symbol.
@@ -1096,11 +1097,33 @@ proc overloadScore(want: TypeKind, v: Value): int =
       return 2
   0
 
+proc foreignKindName*(v: Value): string =
+  ## JS-style kind name for binding/type-mismatch messages.
+  if isEmpty(v) or isUndefined(v):
+    "undefined"
+  elif isNull(v):
+    "null"
+  elif isBool(v):
+    "boolean"
+  elif isInt32(v) or isDouble(v):
+    "number"
+  elif isCell(v) and kindOfCell(v) == cellString:
+    "string"
+  elif isCell(v) and kindOfCell(v) == cellArray:
+    "array"
+  elif isCell(v) and kindOfCell(v) == cellObject:
+    "object"
+  elif isCell(v) and kindOfCell(v) == cellFunction:
+    "function"
+  else:
+    "value"
+
 proc addProc*(script: Script, module: Module, name: string,
     params: seq[TempParamDef] = @[], returnTy: TypeKind,
     impl: ForeignProc, exportSym: bool = true): Sym {.discardable.} =
-  ## Friendly overload: register a legacy-shaped foreign proc
-  ## (`proc (args: StackView, argc: int): Value`). Same-name
+  ## Friendly overload: register a foreign proc
+  ## (`proc (rt: Runtime, args: StackView, argc: int): Value`).
+  ## Same-name
   ## overloads (the legacy `echo(int)`/`echo(float)` pattern) are
   ## grouped by name+arity behind one dispatching trampoline that
   ## picks the candidate whose declared param kinds match the
@@ -1128,7 +1151,6 @@ proc addProc*(script: Script, module: Module, name: string,
   let trampoline: HostProcImpl =
     proc (rtPtr: pointer, args: ptr UncheckedArray[Value],
         argc: int32, outValue: ptr Value): cint {.closure.} =
-      discard rtPtr
       let group = scr.friendlyGroups[key]
       var best = -1
       var bestScore = -1
@@ -1143,7 +1165,8 @@ proc addProc*(script: Script, module: Module, name: string,
         outValue[] = emptyValue()
         return 0
       try:
-        outValue[] = group[best].impl(cast[StackView](args), int(argc))
+        outValue[] = group[best].impl(cast[Runtime](rtPtr),
+          cast[StackView](args), int(argc))
         1
       except CatchableError as e:
         # Convert to a catchable script throw carrying the message
@@ -1154,6 +1177,164 @@ proc addProc*(script: Script, module: Module, name: string,
         hostCallThrow
   script.friendlyGroups[groupKey][0].hostImpl = trampoline
   addProc(script, module, name, params, returnTy, trampoline, exportSym)
+
+macro bindFn*(script, module, nameLit: untyped; fn: untyped): untyped =
+  ## Bind a Nim proc literal to `module` on `script` as a
+  ## script-callable host function, inferring param/return kinds
+  ## from the Nim signature. Supported types: `string`, `int`,
+  ## `int64`, `float64`, `bool`, and raw `Value` params; no result
+  ## type (or `void`) maps to a void return. The generated foreign
+  ## proc enforces exact arity and strict argument kinds (mismatches
+  ## raise `CatchableError`, which the friendly trampoline converts
+  ## to a catchable script throw) and converts the result (`string`
+  ## results are built with the runtime, scalars via `initValue`).
+  ## Same-name bindings group as overloads (see the `addProc`
+  ## friendly overload), dispatching by runtime argument kinds.
+  ## Default parameter values are not supported yet.
+  if nameLit.kind != nnkStrLit:
+    error("bindFn expects a string literal name", nameLit)
+  let fname = nameLit.strVal
+  if fn.kind != nnkLambda:
+    error("bindFn expects a proc literal", fn)
+  var formal: NimNode = nil
+  for child in fn:
+    if child.kind == nnkFormalParams:
+      formal = child
+      break
+  if formal == nil:
+    error("bindFn: could not read proc signature", fn)
+
+  # Create the wrapper proc first so its (gensym'd) parameter idents
+  # can be reused in the manually built body below.
+  var fp = quote do:
+    proc (rt: Runtime, args: StackView, argc: int): Value {.closure.} =
+      discard
+  var fpFormal: NimNode = nil
+  for child in fp:
+    if child.kind == nnkFormalParams:
+      fpFormal = child
+      break
+  let rtIdent = fpFormal[1][0]
+  let argsIdent = fpFormal[2][0]
+  let argcIdent = fpFormal[3][0]
+
+  proc amp(a, b: NimNode): NimNode =
+    nnkInfix.newTree(newIdentNode("&"), a, b)
+
+  proc argsAt(i: int): NimNode =
+    newTree(nnkBracketExpr, argsIdent, newLit(i))
+
+  proc raiseBind(msg: NimNode): NimNode =
+    newTree(nnkRaiseStmt,
+      newCall("newException", newIdentNode("CatchableError"), msg))
+
+  proc ifNot(cond, stmt: NimNode): NimNode =
+    nnkIfStmt.newTree(nnkElifBranch.newTree(
+      nnkPrefix.newTree(newIdentNode("not"), cond), newStmtList(stmt)))
+
+  proc kindOfType(n: NimNode): tuple[tty: string, want: string] =
+    if n.kind == nnkEmpty:
+      return ("ttyVoid", "")
+    if n.kind != nnkIdent:
+      error("bindFn: unsupported type expression (plain type names only)", n)
+    case n.strVal
+    of "string": ("ttyString", "string")
+    of "int", "int64": ("ttyInt", "integer")
+    of "float64", "float": ("ttyFloat", "number")
+    of "bool": ("ttyBool", "boolean")
+    of "Value": ("ttyAny", "")
+    else: error("bindFn: unsupported type " & n.strVal, n)
+
+  let retType = formal[0]
+  let retInfo = kindOfType(retType)
+  let arity = formal.len - 1
+  let body = newStmtList()
+
+  # Exact-arity check (wrapper-identical message shape).
+  let arityMsg = amp(
+    newStrLitNode(fname & ": expected " & $arity & " argument(s), got "),
+    nnkPrefix.newTree(newIdentNode("$"), argcIdent))
+  body.add(ifNot(
+    nnkInfix.newTree(newIdentNode("=="), argcIdent, newLit(arity)),
+    raiseBind(arityMsg)))
+
+  var defs = newNimNode(nnkBracket)
+  var callArgs: seq[NimNode] = @[]
+  for i in 1 ..< formal.len:
+    let defsNode = formal[i]
+    if defsNode.kind != nnkIdentDefs or defsNode.len < 3 or
+        defsNode.len > 3 or defsNode[0].kind != nnkIdent:
+      error("bindFn: parameters must be single named params", defsNode)
+    if defsNode[2].kind != nnkEmpty:
+      error("bindFn: default parameter values are not supported yet",
+        defsNode)
+    let pname = defsNode[0].strVal
+    if pname in ["rt", "args", "argc", "f", "res"] or
+        pname.startsWith("chk"):
+      error("bindFn: reserved parameter name " & pname, defsNode)
+    let typeNode = defsNode[1]
+    let info = kindOfType(typeNode)
+    defs.add(newCall("paramDef", newStrLitNode(pname),
+      newIdentNode(info.tty)))
+    let pIdent = newIdentNode(pname)
+    let argExpr = argsAt(i - 1)
+    proc mismatch(want: string): NimNode =
+      let msg = amp(amp(
+        newStrLitNode(fname & ": type mismatch parameter: `" & pname &
+          "`. Got `"),
+        newCall("foreignKindName", argsAt(i - 1))),
+        newStrLitNode("`, expected `" & want & "`"))
+      raiseBind(msg)
+    case info.tty
+    of "ttyString":
+      let cond = nnkInfix.newTree(newIdentNode("and"),
+        newCall("isCell", argExpr),
+        nnkInfix.newTree(newIdentNode("=="),
+          newCall("kindOfCell", argsAt(i - 1)),
+          newIdentNode("cellString")))
+      body.add(ifNot(cond, mismatch(info.want)))
+      body.add(newLetStmt(pIdent, newCall("stringVal", argsAt(i - 1))))
+    of "ttyInt", "ttyFloat", "ttyBool":
+      let chkIdent = newIdentNode("chk" & $(i - 1))
+      let (helper, field) = case info.tty
+        of "ttyInt": ("tryIntVal", "i")
+        of "ttyFloat": ("tryFloatVal", "f")
+        else: ("tryBoolVal", "b")
+      body.add(newLetStmt(chkIdent, newCall(helper, argsAt(i - 1))))
+      body.add(ifNot(nnkDotExpr.newTree(chkIdent, newIdentNode("ok")),
+        mismatch(info.want)))
+      var valueExpr = nnkDotExpr.newTree(chkIdent, newIdentNode(field))
+      if typeNode.kind == nnkIdent and typeNode.strVal == "int":
+        valueExpr = newCall("int", valueExpr)
+      body.add(newLetStmt(pIdent, valueExpr))
+    else: # ttyAny: raw Value passthrough
+      body.add(newLetStmt(pIdent, argsAt(i - 1)))
+    callArgs.add(newIdentNode(pname))
+
+  let fIdent = genSym(nskLet, "f")
+  let callExpr = newCall(fIdent, callArgs)
+  case retInfo.tty
+  of "ttyVoid":
+    body.add(callExpr)
+    body.add(newCall("emptyValue"))
+  of "ttyString":
+    body.add(newLetStmt(newIdentNode("res"), callExpr))
+    body.add(newCall("hostStringValue", rtIdent,
+      newIdentNode("res")))
+  of "ttyInt", "ttyFloat", "ttyBool":
+    body.add(newLetStmt(newIdentNode("res"), callExpr))
+    body.add(newCall("initValue", newIdentNode("res")))
+  else: # ttyAny
+    body.add(newLetStmt(newIdentNode("res"), callExpr))
+    body.add(newIdentNode("res"))
+
+  fp[^1] = body
+
+  result = newStmtList()
+  result.add(newLetStmt(fIdent, fn))
+  let defsSeq = nnkPrefix.newTree(newIdentNode("@"), defs)
+  result.add(newCall("addProc", script, module, newStrLitNode(fname),
+    defsSeq, newIdentNode(retInfo.tty), fp))
 
 ## Declare a module global whose value the host supplies at runtime (no load-time initializer is queued).
 proc declareGlobal*(script: Script, module: Module, name: string,

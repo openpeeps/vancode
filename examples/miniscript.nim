@@ -249,19 +249,19 @@ proc runSource(src: string, fileName: string) =
 
   # Host builtins, exposed to scripts through FFI overloading.
   script.addProc(module, "print", @[paramDef("x", ttyInt)], ttyVoid,
-    proc (args: StackView, argc: int): Value =
+    proc (rt: Runtime, args: StackView, argc: int): Value =
       echo args[0].intVal)
   script.addProc(module, "print", @[paramDef("x", ttyFloat)], ttyVoid,
-    proc (args: StackView, argc: int): Value =
+    proc (rt: Runtime, args: StackView, argc: int): Value =
       echo args[0].floatVal)
   script.addProc(module, "print", @[paramDef("x", ttyString)], ttyVoid,
-    proc (args: StackView, argc: int): Value =
+    proc (rt: Runtime, args: StackView, argc: int): Value =
       echo args[0].stringVal)
   script.addProc(module, "print", @[paramDef("x", ttyBool)], ttyVoid,
-    proc (args: StackView, argc: int): Value =
+    proc (rt: Runtime, args: StackView, argc: int): Value =
       echo args[0].boolVal)
   script.addProc(module, "len", @[paramDef("s", ttyString)], ttyInt,
-    proc (args: StackView, argc: int): Value =
+    proc (rt: Runtime, args: StackView, argc: int): Value =
       initValue(args[0].stringVal.len.int64))
 
   let gen = initCompiler(script, module)

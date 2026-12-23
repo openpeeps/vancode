@@ -421,6 +421,14 @@ proc stringVal*(v: Value): string =
     result.add(toUTF8(Rune(cp)))
     inc i
 
+proc tryStringVal*(v: Value): tuple[ok: bool, s: string] =
+  ## Checked string projection: `ok` false for non-string cells
+  ## (`stringVal` yields "" in that case).
+  if isCell(v) and kindOfCell(v) == cellString:
+    (true, stringVal(v))
+  else:
+    (false, "")
+
 ## Raw frame slot array of an execution-context pointer (hook use; do not free).
 proc frameSlots*(ctx: pointer): ptr UncheckedArray[Value] =
   cast[ptr UncheckedArray[Value]](vancodeFrameSlots(ctx))

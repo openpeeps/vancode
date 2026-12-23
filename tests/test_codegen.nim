@@ -71,7 +71,7 @@ proc runRecorded(nodes: seq[Node]): seq[string] =
   module.initSystemTypes()
   discard script.addProc(module, "record",
     @[paramDef("s", ttyString)], ttyVoid,
-    proc (args: StackView, argc: int): Value =
+    proc (rt: Runtime, args: StackView, argc: int): Value =
       seen.add(args[0].stringVal)
       emptyValue())
   let gen = initCompiler(script, module)

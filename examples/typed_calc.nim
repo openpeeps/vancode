@@ -44,7 +44,7 @@ proc main() =
 
   discard script.addProc(module, "echoInt",
     @[paramDef("n", ttyInt)], ttyVoid,
-    proc (args: StackView, argc: int): Value =
+    proc (rt: Runtime, args: StackView, argc: int): Value =
       echo "score = ", int(asNumber(args[0]))
       emptyValue())
 

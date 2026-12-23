@@ -285,6 +285,30 @@ proc boolVal*(v: Value): bool {.inline.} =
   ## Friendly bool projection (false when not a bool).
   isBool(v) and asBool(v)
 
+proc tryIntVal*(v: Value): tuple[ok: bool, i: int64] {.inline.} =
+  ## Checked int projection: `ok` false when not numeric (`intVal`
+  ## yields 0 in that case, indistinguishable from a real 0).
+  if isInt32(v):
+    (true, int64(asInt32(v)))
+  elif isDouble(v):
+    (true, int64(asDouble(v)))
+  else:
+    (false, 0'i64)
+
+proc tryFloatVal*(v: Value): tuple[ok: bool, f: float64] {.inline.} =
+  ## Checked float projection: `ok` false when not numeric.
+  if isInt32(v) or isDouble(v):
+    (true, asNumber(v))
+  else:
+    (false, 0.0)
+
+proc tryBoolVal*(v: Value): tuple[ok: bool, b: bool] {.inline.} =
+  ## Checked bool projection: `ok` false when not a bool.
+  if isBool(v):
+    (true, asBool(v))
+  else:
+    (false, false)
+
 ## Host truthiness projection: false for empty/null/undefined/`false`/numeric zero/NaN, true otherwise. No coercion of cells.
 proc isTruthyValue*(v: Value): bool {.inline.} =
   if isEmpty(v) or isNull(v) or isUndefined(v):

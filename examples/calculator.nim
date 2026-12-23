@@ -2,7 +2,7 @@ import std/[options, strutils]
 
 import ../src/vancode/frontend/[ast, symbols, script]
 import ../src/vancode/abi/value
-import ../src/vancode/ffi/loader
+import ../src/vancode/ffi/[client, loader]
 
 when isMainModule:
   proc parseExpr(tokens: seq[string]): Node =
@@ -87,11 +87,11 @@ when isMainModule:
     # basically, this is a FFI for Native Nim functions, we can add any proc we want
     # so we can build our own standard library on top of it. Crazy!
     script.addProc(module, "echo", @[paramDef("x", ttyInt)], ttyVoid,
-      proc (args: StackView, argc: int): Value =
+      proc (rt: Runtime, args: StackView, argc: int): Value =
         echo args[0].intVal)
 
     script.addProc(module, "echo", @[paramDef("x", ttyFloat)], ttyVoid,
-      proc (args: StackView, argc: int): Value =
+      proc (rt: Runtime, args: StackView, argc: int): Value =
         echo args[0].floatVal)
 
     # Generate bytecode for the script

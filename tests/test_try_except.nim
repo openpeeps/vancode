@@ -21,12 +21,12 @@ proc runRecorded(nodes: seq[Node]; withBoom = false): seq[string] =
   module.initSystemTypes()
   discard script.addProc(module, "record",
     @[paramDef("s", ttyString)], ttyVoid,
-    proc (args: StackView, argc: int): Value =
+    proc (rt: Runtime, args: StackView, argc: int): Value =
       seen.add(args[0].stringVal)
       emptyValue())
   if withBoom:
     discard script.addProc(module, "boom", @[], ttyVoid,
-      proc (args: StackView, argc: int): Value =
+      proc (rt: Runtime, args: StackView, argc: int): Value =
         raise newException(CatchableError, "kaboom"))
   let gen = initCompiler(script, module)
   gen.genScript(Ast(sourcePath: "test", nodes: nodes))
