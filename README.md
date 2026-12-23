@@ -304,7 +304,7 @@ ship; unchecked items are ordered roughly by priority within each group.
 - [x] Array and property operations in the optimizing tier: guarded inline `opGetIndex`/`opSetIndex` and shape-IC `opGetProperty`/`opSetProperty`, plus generic helper fallbacks for unlearned sites and `opNewArray`/`opNewObject` allocation, so array/object literals no longer exclude a function from the tier
 - [x] Handler ops in the optimizing tier: native push/pop on the shared compiled handler stack, throws and in-try calls deopt to Baseline at the exact pc so catch blocks execute there, and return/call-throw exits pop the frame's handlers
 - [x] Closures in the optimizing tier (`opNewFunction`, capture load/store, env scopes) via runtime helpers with full prototype-chain capture semantics
-- [ ] Extension opcodes in the optimizing tier through a synthesized-context helper, so guard-lowered frontend ops can run inside optimized code
+- [x] Extension opcodes in the optimizing tier as deopt barriers: the conventional operand slots (a/b, plus an `imm`-encoded slot when in range) are recorded as uses, and Baseline executes the op at the exact pc
 - [x] CSE and LICM for pure arithmetic operations (dominator-ordered common-subexpression elimination; loop-invariant hoisting into the unique entry predecessor for dominated uses)
 - [ ] Bounds- and check-elimination and induction strength reduction in loops
 - [ ] Broader inlining: multi-block callees, callees with loops, and nesting depth above 1

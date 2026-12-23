@@ -892,6 +892,15 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           recordSiteExit(ctx.code, int(instr.site), exitBadType)
           ctx.status = runUnhandledOp
           break
+    of opIsNumber:
+      if not slotOk(ctx, instr.a):
+        ctx.status = runError
+        break
+      if not storeDest(ctx, instr,
+          boolValue(isNumber(slotValue(ctx, instr.a)))):
+        ctx.status = runError
+        break
+      inc ctx.pc
     of opBitNot:
       if not slotOk(ctx, instr.a):
         ctx.status = runError

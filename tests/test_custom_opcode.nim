@@ -111,12 +111,10 @@ suite "custom opcode via voodoo anchors":
     check asNumber(value) == 600.0
     check sum3Calls == 100
 
-  test "sum3 in a long hot loop (optimizing tier declines extension ops)":
-    # Functions containing extension opcodes decline the optimizing
-    # tier wholesale; Baseline executes the loop. The hook must run
-    # exactly once per iteration. (An optimizing-tier barrier for
-    # extension ops was tried and reverted: snapshot/OSR interactions
-    # corrupted nested JS loops, see the plan log.)
+  test "sum3 in a long hot loop (optimizing tier extension barrier)":
+    # The optimizing tier deopts before the extension opcode and
+    # Baseline executes it; the hook must run exactly once per
+    # iteration.
     sum3Calls = 0
     let body = newTree(nkBlock,
       newTree(nkInfix, newIdent("="), newIdent("s"),
@@ -138,7 +136,7 @@ suite "custom opcode via voodoo anchors":
     check asNumber(value) == 600000.0
     check sum3Calls == 100000
 
-  test "sum3 in nested loops (extension op declines optimizing tier)":
+  test "sum3 in nested loops (optimizing tier extension barrier)":
     sum3Calls = 0
     let innerBody = newTree(nkBlock,
       newTree(nkInfix, newIdent("="), newIdent("s"),

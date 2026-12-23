@@ -63,6 +63,7 @@ const
   opBitNot* = OpcodeId(40) ## `dst := bitnot int32(a)`.
   opNe* = OpcodeId(41)
     ## Negated equality (numbers by value, strings by content).
+  opIsNumber* = OpcodeId(42) ## `dst := isNumber(a)` (int32 or double immediate test).
 
   opExtension* = OpcodeId(1000) ## First host-extension opcode id; extension opcodes dispatch to the extension hook.
   opLoadGlobal* = OpcodeId(2100) ## `dst := moduleGlobals[imm]` of the executing code's module.

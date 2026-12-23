@@ -71,6 +71,7 @@ type
     ioLoadModuleGlobal
     ioStoreModuleGlobal
     ioGetLength
+    ioIsNumber
     ioStringConcat
     ioStringIndex
     ioStringCharCodeAt
@@ -658,6 +659,16 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     if ctx.inlined: fn.insts.data[int(idx)].flags = irFlagInlined
     slots[int(ins.dst)] = res
     return trOk
+  of opIsNumber:
+    if ins.dst < 0 or ins.a < 0:
+      return trUnsupported
+    let v = slots[int(ins.a)]
+    let res = newValue(fn, otBool, blk, snapPc)
+    let idx = makeInst(ioIsNumber, res, v, optNoValue, 0, syncDst,
+      snapPc, optNoValue, 0)
+    if ctx.inlined: fn.insts.data[int(idx)].flags = irFlagInlined
+    slots[int(ins.dst)] = res
+    return trOk
   of opGetIndex:
     if ins.dst < 0 or ins.a < 0 or ins.b < 0:
       return trUnsupported
@@ -996,7 +1007,34 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     slots[int(ins.dst)] = res
     return trOk
   else:
-    return trUnsupported
+    # Host extension opcode (id >= opExtension) with no core IR shape:
+    # deopt to Baseline before it executes, as with in-try calls. The
+    # conventional operand slots (a/b) are recorded as uses so their
+    # definitions stay live for the snapshot; the result slot (when
+    # the encoding has one) still needs a definition for rename.
+    if uint16(ins.op) < uint16(opExtension):
+      return trUnsupported
+    var res = optNoValue
+    if ins.dst >= 0:
+      res = newValue(fn, otTagged, blk, snapPc)
+    let argOff = fn.callArgs.len
+    var argc = 0
+    if ins.a >= 0:
+      fn.callArgs.add(slots[int(ins.a)])
+      inc argc
+    if ins.b >= 0:
+      fn.callArgs.add(slots[int(ins.b)])
+      inc argc
+    if ins.imm >= 0 and ins.imm < int64(fn.frameSize):
+      # Some extension encodings carry a third operand slot in `imm`;
+      # recording it is harmless when `imm` is really a literal.
+      fn.callArgs.add(slots[int(ins.imm)])
+      inc argc
+    discard makeInst(ioBarrierDeopt, res, optNoValue, optNoValue, 0,
+      syncDst, snapPc, int32(argOff), int32(argc))
+    if ins.dst >= 0:
+      slots[int(ins.dst)] = res
+    return trOk
 
 # --------------------------------------------------------------------------
 # CFG / dominators / SSA construction
@@ -1677,7 +1715,7 @@ proc materializeTypes(fn: var IrFunction): bool =
         ioBitXor, ioShl, ioShr, ioUShr, ioBitNot, ioIntrinsicFloor,
         ioIntrinsicCeil, ioIntrinsicAbs, ioIntrinsicSqrt:
       baseType[v] = uint8(otDouble)
-    of ioEqD, ioLtD, ioLeD, ioGtD, ioGeD:
+    of ioEqD, ioLtD, ioLeD, ioGtD, ioGeD, ioIsNumber:
       baseType[v] = uint8(otBool)
     of ioPhi:
       discard
@@ -1772,7 +1810,7 @@ proc materializeTypes(fn: var IrFunction): bool =
       of ioStoreGlobal, ioStoreModuleGlobal:
         inst.a = versionOf(mc, inst.a, otTagged)
         if inst.a < 0: ok = false
-      of ioGetLength:
+      of ioGetLength, ioIsNumber:
         inst.a = versionOf(mc, inst.a, otTagged)
         if inst.a < 0: ok = false
       of ioStringConcat, ioStringIndex, ioStringCharCodeAt, ioArrayGet:
@@ -2008,7 +2046,8 @@ proc pruneDeadCode(fn: var IrFunction) =
   for i in 0 ..< nInsts:
     let op = fn.insts.data[i].op
     case op
-    of ioStoreGlobal, ioStoreModuleGlobal, ioGetLength, ioStringConcat,
+    of ioStoreGlobal, ioStoreModuleGlobal, ioGetLength, ioIsNumber,
+        ioStringConcat,
         ioStringIndex, ioStringCharCodeAt, ioArrayGet, ioArraySet,
         ioPropGet, ioPropSet, ioNewArray, ioNewObject, ioNewFunction,
         ioNewEnvScope, ioLoadCapture, ioStoreCapture, ioBuilderNew,
@@ -2093,7 +2132,7 @@ proc isPureArithOp(op: IrOp): bool {.inline.} =
   of ioMove, ioAddD, ioSubD, ioMulD, ioDivD, ioModD, ioBitAnd, ioBitOr,
       ioBitXor, ioShl, ioShr, ioUShr, ioBitNot, ioEqD, ioLtD, ioLeD,
       ioGtD, ioGeD, ioIntrinsicFloor, ioIntrinsicCeil, ioIntrinsicAbs,
-      ioIntrinsicSqrt, ioToBool:
+      ioIntrinsicSqrt, ioToBool, ioIsNumber:
     true
   else:
     false

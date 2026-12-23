@@ -1055,6 +1055,48 @@ proc emitBitNot(a: var Assembler, instr: Instr, pc: int) =
     emitArithSlow(a, pc32)
     a.localLabel(doneLbl)
 
+proc emitIsNumber(a: var Assembler, instr: Instr, pc: int) =
+  let trueLbl = makeLabelName("isnT", pc)
+  let doneLbl = makeLabelName("isnD", pc)
+  let dA = int(instr.a) * 8
+  let dDst = int(instr.dst) * 8
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov rax, [rbx + dA]
+      movabs rcx, numberTagU
+      test rax, rcx
+      jnz fwd(trueLbl)
+      mov eax, falseBitsU
+      mov [rbx + dDst], rax
+      jmp fwd(doneLbl)
+    a.localLabel(trueLbl)
+    dynasm a:
+      arch x64
+      mov eax, trueBitsU
+      mov [rbx + dDst], rax
+    a.localLabel(doneLbl)
+  elif defined(arm64):
+    dynasm a:
+      arch aarch64
+      ldr x9, [x19, dA]
+    armLoadImm64X10(a, numberTagU)
+    dynasm a:
+      arch aarch64
+      tst x9, x10
+      b.ne fwd(trueLbl)
+    armLoadImm64X11(a, falseBitsU)
+    dynasm a:
+      arch aarch64
+      str x11, [x19, dDst]
+      b fwd(doneLbl)
+    a.localLabel(trueLbl)
+    armLoadImm64X11(a, trueBitsU)
+    dynasm a:
+      arch aarch64
+      str x11, [x19, dDst]
+    a.localLabel(doneLbl)
+
 proc emitNumberCmp(a: var Assembler, instr: Instr, pc: int) =
   let pc32 = int32(pc)
   let joinLbl = makeLabelName("cJoin", pc)
@@ -2071,6 +2113,11 @@ proc emitInstr(a: var Assembler, cb: CodeBlock, pc: int, instr: Instr,
       emitFallback(a, pc32)
     else:
       emitNumberCmp(a, instr, pc)
+  of opIsNumber:
+    if instr.dst < 0 or instr.a < 0:
+      emitFallback(a, pc32)
+    else:
+      emitIsNumber(a, instr, pc)
   of opJump:
     emitJmpToPc(a, int(instr.imm), pc)
   of opJumpIfFalse, opJumpIfTrue:

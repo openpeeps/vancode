@@ -2077,6 +2077,44 @@ proc emitCallArgsInfoRooted(ctx: var EmitCtx, idx: int32, fnAddr: int64) =
       arch aarch64
       ldr w0, [x24, statusOff]
 
+proc emitIsNumberOp(ctx: var EmitCtx, inst: IrInst) =
+  let srcOff = spillOff(inst.a)
+  let resOff = spillOff(inst.result)
+  let trueLbl = ctx.newLabel("isnT")
+  let doneLbl = ctx.newLabel("isnD")
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov rax, [rbp + srcOff]
+      movabs rcx, optNumberTagU
+      test rax, rcx
+      jnz fwd(trueLbl)
+      mov qword [rbp + resOff], 0
+      jmp fwd(doneLbl)
+    ctx.a.localLabel(trueLbl)
+    dynasm ctx.a:
+      arch x64
+      mov qword [rbp + resOff], 1
+    ctx.a.localLabel(doneLbl)
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      ldr x9, [x24, srcOff]
+    armLoadImm64X10(ctx.a, optNumberTagU)
+    dynasm ctx.a:
+      arch aarch64
+      tst x9, x10
+      b.ne fwd(trueLbl)
+      mov x9, 0
+      str x9, [x24, resOff]
+      b fwd(doneLbl)
+    ctx.a.localLabel(trueLbl)
+    dynasm ctx.a:
+      arch aarch64
+      mov x9, 1
+      str x9, [x24, resOff]
+    ctx.a.localLabel(doneLbl)
+
 proc emitGetLengthOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
   let baseOff = spillOff(inst.a)
   let resOff = spillOff(inst.result)
@@ -4244,6 +4282,8 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         str x11, [x9, x10, lsl, 3]
   of ioGetLength:
     emitGetLengthOp(ctx, idx, inst)
+  of ioIsNumber:
+    emitIsNumberOp(ctx, inst)
   of ioStringConcat:
     emitStringConcatOp(ctx, idx, inst)
   of ioStringIndex:
@@ -5650,7 +5690,8 @@ proc analyzeFastEntry(fn: ptr IrFunction, boxSrc: ptr UncheckedArray[int32],
       let idx = b.insts.data[ii]
       let inst = fn.insts.data[int(idx)]
       case inst.op
-      of ioGetLength, ioStringConcat, ioStringIndex, ioStringCharCodeAt,
+      of ioGetLength, ioIsNumber, ioStringConcat, ioStringIndex,
+          ioStringCharCodeAt,
           ioArrayGet, ioArraySet, ioPropGet, ioPropSet, ioNewArray,
           ioNewObject, ioNewFunction, ioNewEnvScope, ioLoadCapture,
           ioStoreCapture, ioPushHandler, ioPopHandler, ioThrow,
