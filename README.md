@@ -305,7 +305,8 @@ ship; unchecked items are ordered roughly by priority within each group.
 - [x] Handler ops in the optimizing tier: native push/pop on the shared compiled handler stack, throws and in-try calls deopt to Baseline at the exact pc so catch blocks execute there, and return/call-throw exits pop the frame's handlers
 - [x] Closures in the optimizing tier (`opNewFunction`, capture load/store, env scopes) via runtime helpers with full prototype-chain capture semantics
 - [ ] Extension opcodes in the optimizing tier through a synthesized-context helper, so guard-lowered frontend ops can run inside optimized code
-- [ ] Loop optimizations beyond constant hoisting: LICM, CSE, bounds- and check-elimination, induction strength reduction
+- [x] CSE and LICM for pure arithmetic operations (dominator-ordered common-subexpression elimination; loop-invariant hoisting into the unique entry predecessor for dominated uses)
+- [ ] Bounds- and check-elimination and induction strength reduction in loops
 - [ ] Broader inlining: multi-block callees, callees with loops, and nesting depth above 1
 - [ ] Polymorphic inline-cache stubs for multi-target call sites
 - [ ] More pure intrinsic classifications for common host builtins (rounding, string and array methods)

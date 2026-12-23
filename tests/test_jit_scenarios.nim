@@ -537,3 +537,21 @@ suite "jit scenarios (tier-up correctness)":
       newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(100_000)), loopBody),
       newIdent("s")])
     check asNumber(res) == 10_001_900_000.0
+
+  test "invariant duplicated computation in a hot loop stays exact":
+    # x = 3; y = 4; s = 0; i = 0
+    # while i < 100000 { s = s + (x * y) + (x * y); i = i + 1 } s
+    # (x*y is both CSE-duplicated and LICM-invariant)
+    let prod = proc(): Node =
+      binOp("*", newIdent("x"), newIdent("y"))
+    let body = blk(
+      assign("s", binOp("+", binOp("+", newIdent("s"), prod()), prod())),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let res = runProg(@[
+      declVar("x", newIntLit(3)),
+      declVar("y", newIntLit(4)),
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(100_000)), body),
+      newIdent("s")])
+    check asNumber(res) == 2400000.0

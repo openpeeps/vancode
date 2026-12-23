@@ -2085,6 +2085,369 @@ proc pruneDeadCode(fn: var IrFunction) =
   dealloc(cast[pointer](liveVal))
   dealloc(cast[pointer](defInst))
 
+proc isPureArithOp(op: IrOp): bool {.inline.} =
+  ## Side-effect-free typed ops whose result depends only on operands:
+  ## safe for CSE and (with invariant operands) LICM. Excludes guards
+  ## and conversions that can deopt, memory ops, and calls.
+  case op
+  of ioMove, ioAddD, ioSubD, ioMulD, ioDivD, ioModD, ioBitAnd, ioBitOr,
+      ioBitXor, ioShl, ioShr, ioUShr, ioBitNot, ioEqD, ioLtD, ioLeD,
+      ioGtD, ioGeD, ioIntrinsicFloor, ioIntrinsicCeil, ioIntrinsicAbs,
+      ioIntrinsicSqrt, ioToBool:
+    true
+  else:
+    false
+
+type
+  CseCtx = object
+    fn: ptr IrFunction
+    alias: ptr UncheckedArray[int32]
+    cseOp: ptr UncheckedArray[int32]
+    cseA: ptr UncheckedArray[int32]
+    cseB: ptr UncheckedArray[int32]
+    cseRes: ptr UncheckedArray[int32]
+    availCount: int
+    anyAlias: bool
+
+proc cseResolve(ctx: var CseCtx, v: int32): int32 {.inline.} =
+  var x = v
+  var steps = 0
+  while x >= 0 and ctx.alias[int(x)] != x and steps < 64:
+    x = ctx.alias[int(x)]
+  x
+
+proc cseVisit(ctx: var CseCtx, blk: int32) =
+  let fn = ctx.fn
+  let mark = ctx.availCount
+  let b = addr fn.blocks.data[int(blk)]
+  for ii in 0 ..< b.insts.len:
+    let inst = fn.insts.data[int(b.insts.data[ii])]
+    if not isPureArithOp(inst.op) or inst.result < 0:
+      continue
+    var hit = -1
+    for e in 0 ..< ctx.availCount:
+      if ctx.cseOp[e] == int32(inst.op) and ctx.cseA[e] == inst.a and
+          ctx.cseB[e] == inst.b and
+          fn.valType.data[int(ctx.cseRes[e])] ==
+            fn.valType.data[int(inst.result)]:
+        hit = e
+        break
+    if hit >= 0:
+      ctx.alias[int(inst.result)] = cseResolve(ctx, ctx.cseRes[hit])
+      ctx.anyAlias = true
+    else:
+      ctx.cseOp[ctx.availCount] = int32(inst.op)
+      ctx.cseA[ctx.availCount] = inst.a
+      ctx.cseB[ctx.availCount] = inst.b
+      ctx.cseRes[ctx.availCount] = inst.result
+      inc ctx.availCount
+  for child in 0 ..< fn.blocks.len:
+    if int32(child) != blk and fn.blocks.data[child].idom == blk:
+      cseVisit(ctx, int32(child))
+  ctx.availCount = mark
+
+proc eliminateCommonSubexpressions(fn: var IrFunction) =
+  ## Dominator-ordered CSE over pure arithmetic ops: a repeated
+  ## computation whose first occurrence dominates the use is replaced
+  ## by the first result (uses, call args, phi edges, conversion
+  ## sources, and snapshot slot maps are rewritten through the alias).
+  let nv = int(fn.numValues)
+  if nv <= 0 or fn.blocks.len == 0:
+    return
+  let alias = cast[ptr UncheckedArray[int32]](alloc0(max(nv, 1) * sizeof(int32)))
+  let cseOp = cast[ptr UncheckedArray[int32]](
+    alloc0(max(fn.insts.len, 1) * sizeof(int32)))
+  let cseA = cast[ptr UncheckedArray[int32]](
+    alloc0(max(fn.insts.len, 1) * sizeof(int32)))
+  let cseB = cast[ptr UncheckedArray[int32]](
+    alloc0(max(fn.insts.len, 1) * sizeof(int32)))
+  let cseRes = cast[ptr UncheckedArray[int32]](
+    alloc0(max(fn.insts.len, 1) * sizeof(int32)))
+  if alias == nil or cseOp == nil or cseA == nil or cseB == nil or
+      cseRes == nil:
+    if alias != nil: dealloc(cast[pointer](alias))
+    if cseOp != nil: dealloc(cast[pointer](cseOp))
+    if cseA != nil: dealloc(cast[pointer](cseA))
+    if cseB != nil: dealloc(cast[pointer](cseB))
+    if cseRes != nil: dealloc(cast[pointer](cseRes))
+    return
+  for v in 0 ..< nv:
+    alias[v] = int32(v)
+  var ctx = CseCtx(fn: addr fn, alias: alias, cseOp: cseOp, cseA: cseA,
+    cseB: cseB, cseRes: cseRes, availCount: 0, anyAlias: false)
+  cseVisit(ctx, fn.entryBlock)
+  if not ctx.anyAlias:
+    dealloc(cast[pointer](alias))
+    dealloc(cast[pointer](cseOp))
+    dealloc(cast[pointer](cseA))
+    dealloc(cast[pointer](cseB))
+    dealloc(cast[pointer](cseRes))
+    return
+  # Splice conversion chains of aliased-away values onto the surviving
+  # value so emitConversionChain at the survivor's definition still
+  # materializes every conversion its consumers reference.
+  for v in 0 ..< nv:
+    if alias[v] == v:
+      continue
+    let head = fn.valConvHead.data[v]
+    if head == optNoValue:
+      continue
+    let surv = alias[v]
+    let tail = fn.valConvTail.data[int(surv)]
+    if tail == optNoValue:
+      fn.valConvHead.data[int(surv)] = head
+    else:
+      fn.insts.data[int(tail)].nextConv = head
+    fn.valConvTail.data[int(surv)] = fn.valConvTail.data[v]
+    fn.valConvHead.data[v] = optNoValue
+    fn.valConvTail.data[v] = optNoValue
+  # Rewrite operands everywhere (instructions incl. conversions,
+  # call args, phi edges) and snapshot slot maps.
+  for i in 0 ..< fn.insts.len:
+    var inst = fn.insts.data[i]
+    if inst.op == ioPhi:
+      continue
+    if inst.a >= 0:
+      inst.a = cseResolve(ctx, inst.a)
+    if inst.b >= 0:
+      inst.b = cseResolve(ctx, inst.b)
+    if inst.op == ioArraySet and inst.aux >= 0:
+      inst.aux = cseResolve(ctx, inst.aux)
+    fn.insts.data[i] = inst
+  for i in 0 ..< fn.phiIns.len:
+    let v = fn.phiIns.data[i].value
+    if v >= 0:
+      fn.phiIns.data[i].value = cseResolve(ctx, v)
+  for i in 0 ..< fn.callArgs.len:
+    let v = fn.callArgs.data[i]
+    if v >= 0:
+      fn.callArgs.data[i] = cseResolve(ctx, v)
+  if fn.slotMap != nil:
+    let total = (int(fn.instrCount) + 1) * int(fn.frameSize)
+    for i in 0 ..< total:
+      let v = fn.slotMap[i]
+      if v >= 0:
+        fn.slotMap[i] = cseResolve(ctx, v)
+  # Drop the aliased-away definitions from block lists.
+  for bi in 0 ..< fn.blocks.len:
+    let b = addr fn.blocks.data[bi]
+    var write = 0
+    for i in 0 ..< b.insts.len:
+      let idx = b.insts.data[i]
+      let r = fn.insts.data[int(idx)].result
+      if r >= 0 and alias[int(r)] != r:
+        continue
+      b.insts.data[write] = idx
+      inc write
+    b.insts.len = write
+  dealloc(cast[pointer](alias))
+  dealloc(cast[pointer](cseOp))
+  dealloc(cast[pointer](cseA))
+  dealloc(cast[pointer](cseB))
+  dealloc(cast[pointer](cseRes))
+
+proc blockDominates(fn: ptr IrFunction, a, b: int32): bool
+
+proc hoistLoopInvariants(fn: var IrFunction) =
+  ## LICM for pure arithmetic ops: hoist loop-invariant computations
+  ## from loop bodies into the unique entry predecessor block, when
+  ## every operand is available there (defined in a block dominating
+  ## the entry pred, already hoisted in this pass, or a non-failing
+  ## conversion of such a value) and every use is dominated by the
+  ## entry pred. Memory ops, guards, and calls are never hoisted:
+  ## their results can change across iterations or deopt.
+  let nb = fn.blocks.len
+  if nb <= 1:
+    return
+  let nv = int(fn.numValues)
+
+  block:
+    # Collect loop headers, innermost (latest startPc) first so outer
+    # loops can hoist what inner loops moved into their bodies.
+    var headers = initRawVec[int32]()
+    for bi in 0 ..< nb:
+      if fn.blocks.data[bi].isLoopHeader:
+        headers.add(int32(bi))
+    # Insertion sort by startPc descending (header counts are small).
+    for i in 1 ..< headers.len:
+      var j = i
+      while j > 0 and
+          fn.blocks.data[int(headers.data[j - 1])].startPc <
+            fn.blocks.data[int(headers.data[j])].startPc:
+        let tmp = headers.data[j - 1]
+        headers.data[j - 1] = headers.data[j]
+        headers.data[j] = tmp
+        dec j
+
+    let inLoop = cast[ptr UncheckedArray[bool]](
+      alloc0(max(nb, 1) * sizeof(bool)))
+    let hoisted = cast[ptr UncheckedArray[bool]](
+      alloc0(max(nv, 1) * sizeof(bool)))
+    let removed = cast[ptr UncheckedArray[bool]](
+      alloc0(max(fn.insts.len, 1) * sizeof(bool)))
+    if inLoop == nil or hoisted == nil or removed == nil:
+      if inLoop != nil: dealloc(cast[pointer](inLoop))
+      if hoisted != nil: dealloc(cast[pointer](hoisted))
+      if removed != nil: dealloc(cast[pointer](removed))
+      freeRawVec(headers)
+      return
+
+    template availableAt(v: int32, entryPred: int32): bool =
+      block:
+        var ok = false
+        if v < 0:
+          ok = true
+        elif int(v) < nv and hoisted[int(v)]:
+          ok = true
+        elif int(v) < nv:
+          let db = fn.valDefBlock.data[int(v)]
+          if db >= 0 and not inLoop[int(db)] and
+              blockDominates(addr fn, db, entryPred):
+            ok = true
+          elif db < 0:
+            # Conversion result: available when its non-failing
+            # conversion's base is available in a dominating block.
+            let di = findDefInst(fn, v)
+            if di >= 0:
+              let defInst = fn.insts.data[int(di)]
+              if defInst.op in {ioToBool, ioBoxDouble, ioBoxBool} and
+                  defInst.a >= 0 and int(defInst.a) < nv and
+                  not hoisted[int(defInst.a)]:
+                let bdb = fn.valDefBlock.data[int(defInst.a)]
+                if bdb >= 0 and not inLoop[int(bdb)] and
+                    blockDominates(addr fn, bdb, entryPred):
+                  ok = true
+        ok
+
+    template usesDominatedBy(res: int32, entryPred: int32): bool =
+      block:
+        var ok = true
+        for bi in 0 ..< nb:
+          if not ok:
+            break
+          let b = addr fn.blocks.data[bi]
+          for ii in 0 ..< b.insts.len:
+            let uidx = b.insts.data[ii]
+            let uinst = fn.insts.data[int(uidx)]
+            var hit = uinst.a == res or uinst.b == res
+            if not hit and uinst.op in {ioCall, ioHostCall,
+                ioInlineGuard, ioNewArray, ioBarrierDeopt}:
+              let off = int(uinst.aux)
+              let cnt = int(uinst.aux2)
+              for k in 0 ..< cnt:
+                if fn.callArgs.data[off + k] == res:
+                  hit = true
+                  break
+            if hit and not blockDominates(addr fn, entryPred, int32(bi)):
+              ok = false
+              break
+        if ok:
+          for i in 0 ..< fn.phiIns.len:
+            if fn.phiIns.data[i].value == res and
+                not blockDominates(addr fn, entryPred,
+                  fn.phiIns.data[i].pred):
+              ok = false
+              break
+        ok
+
+    for hi in 0 ..< headers.len:
+      let header = headers.data[hi]
+      # Natural loop blocks via reverse reachability from backedges.
+      for i in 0 ..< nb:
+        inLoop[i] = false
+      inLoop[int(header)] = true
+      block:
+        var work = initRawVec[int32]()
+        let hb = addr fn.blocks.data[int(header)]
+        for pi in 0 ..< hb.preds.len:
+          let p = hb.preds.data[pi]
+          if fn.blocks.data[int(p)].startPc > hb.startPc:
+            work.add(p)
+        while work.len > 0:
+          let x = work.data[work.len - 1]
+          work.len -= 1
+          if x == header or inLoop[int(x)]:
+            continue
+          inLoop[int(x)] = true
+          let xb = addr fn.blocks.data[int(x)]
+          for pi in 0 ..< xb.preds.len:
+            work.add(xb.preds.data[pi])
+        freeRawVec(work)
+      # Unique entry predecessor outside the loop, dominating header.
+      var entryPred = -1'i32
+      var entryCount = 0
+      block:
+        let hb = addr fn.blocks.data[int(header)]
+        for pi in 0 ..< hb.preds.len:
+          let p = hb.preds.data[pi]
+          if not inLoop[int(p)]:
+            entryPred = p
+            inc entryCount
+      if entryCount != 1 or entryPred == header or
+          not blockDominates(addr fn, entryPred, header):
+        continue
+      # Fixpoint scan: hoist newly-eligible insts in discovery order.
+      var movedAny = true
+      while movedAny:
+        movedAny = false
+        for bi in 0 ..< nb:
+          if not inLoop[bi]:
+            continue
+          let b = addr fn.blocks.data[bi]
+          for ii in 0 ..< b.insts.len:
+            let idx = b.insts.data[ii]
+            let inst = fn.insts.data[int(idx)]
+            if inst.result >= 0 and
+                fn.valDefBlock.data[int(inst.result)] == entryPred:
+              continue
+            if inst.op == ioPhi or not isPureArithOp(inst.op) or
+                inst.result < 0:
+              continue
+            if not availableAt(inst.a, entryPred):
+              continue
+            if not availableAt(inst.b, entryPred):
+              continue
+            if not usesDominatedBy(inst.result, entryPred):
+              continue
+            removed[int(idx)] = true
+            hoisted[int(inst.result)] = true
+            fn.valDefBlock.data[int(inst.result)] = entryPred
+            # Insert before the entry pred's terminator (or at end).
+            let eb = addr fn.blocks.data[int(entryPred)]
+            var at = eb.insts.len
+            if at > 0 and isTerminatorOp(
+                fn.insts.data[int(eb.insts.data[at - 1])].op):
+              dec at
+            eb.insts.ensureCap(eb.insts.len + 1)
+            if at < eb.insts.len:
+              # Shift terminator right by one slot.
+              let tail = eb.insts.data[at]
+              eb.insts.add(tail)
+              eb.insts.data[at] = idx
+            else:
+              eb.insts.add(idx)
+            movedAny = true
+      if movedAny:
+        # Filter hoisted insts out of their original blocks. (The
+        # entry pred block also gained entries above; filtering by
+        # the removed set uniformly rebuilds every loop block.)
+        for bi in 0 ..< nb:
+          if not inLoop[bi]:
+            continue
+          let b = addr fn.blocks.data[bi]
+          var write = 0
+          for i in 0 ..< b.insts.len:
+            let idx = b.insts.data[i]
+            if removed[int(idx)] and int32(bi) != entryPred:
+              continue
+            b.insts.data[write] = idx
+            inc write
+          b.insts.len = write
+    dealloc(cast[pointer](inLoop))
+    dealloc(cast[pointer](hoisted))
+    dealloc(cast[pointer](removed))
+    freeRawVec(headers)
+
 proc hoistConstants(fn: var IrFunction) =
   ## Constants have no operands; materialize them once in the entry block so
   ## loop bodies do not re-store the same immediate spill every iteration.
@@ -2712,6 +3075,10 @@ proc buildOptimizedIr*(cb: CodeBlock, exec: JitExec = nil):
   eliminateMoves(fn)
   pruneDeadCode(fn)
   lowerStringBuilders(fn)
+  pruneDeadCode(fn)
+  eliminateCommonSubexpressions(fn)
+  pruneDeadCode(fn)
+  hoistLoopInvariants(fn)
   pruneDeadCode(fn)
   hoistConstants(fn)
   result.ok = true
