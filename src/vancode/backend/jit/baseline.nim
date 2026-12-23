@@ -8,6 +8,7 @@
 import dynasm
 import ../../abi/value, ../../abi/types, ../heap, ../code, ../vm
 import ./layout, ./helpers
+import ./opt/deopt
 import ./opt/tier
 
 const

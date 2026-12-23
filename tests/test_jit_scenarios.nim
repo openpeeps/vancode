@@ -322,3 +322,190 @@ suite "jit scenarios (tier-up correctness)":
       newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(100_000)), body),
       newIdent("s")])
     check asNumber(res) == 5_050_050_000.0
+
+  test "hot loop inside try stays exact":
+    # s = 0; i = 0; try { while i < 100000 { s = s + 1; i = i + 1 } }
+    # catch e { s = -1 } s
+    let loopBody = blk(
+      assign("s", binOp("+", newIdent("s"), newIntLit(1))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let tryNode = newTree(nkTry,
+      blk(newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(100_000)),
+        loopBody)),
+      newIdent("e"),
+      blk(assign("s", newIntLit(-1))),
+      newEmpty())
+    let res = runProg(@[
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      tryNode,
+      newIdent("s")])
+    check asNumber(res) == 100000.0
+
+  test "throw after hot loop inside try lands in catch":
+    # s = 0; i = 0
+    # try { while i < 50000 { s = s + 2; i = i + 1 } throw 7 }
+    # catch e { s = s + e } s
+    let loopBody = blk(
+      assign("s", binOp("+", newIdent("s"), newIntLit(2))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let tryNode = newTree(nkTry,
+      blk(newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(50_000)),
+        loopBody),
+        newTree(nkThrow, newIntLit(7))),
+      newIdent("e"),
+      blk(assign("s", binOp("+", newIdent("s"), newIdent("e")))),
+      newEmpty())
+    let res = runProg(@[
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      tryNode,
+      newIdent("s")])
+    check asNumber(res) == 100007.0
+
+  test "return inside try pops the handler":
+    # proc f(n) { s = 0
+    #   try { while s < n { s = s + 1 } return s } catch e { return -1 } }
+    # r = f(100000); try { throw 5 } catch e { r = r + e } r
+    # (a leaked handler from f's frame would hijack the later throw)
+    let fBody = blk(
+      declVar("s", newIntLit(0)),
+      newTree(nkTry,
+        blk(newTree(nkWhile, binOp("<", newIdent("s"), newIdent("n")),
+              blk(assign("s", binOp("+", newIdent("s"), newIntLit(1))))),
+            newTree(nkReturn, newIdent("s"))),
+        newIdent("e"),
+        blk(newTree(nkReturn, newIntLit(-1))),
+        newEmpty()))
+    let res = runProg(@[
+      newTree(nkProc,
+        newIdent("f"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("n")], newEmpty())),
+        fBody),
+      declVar("r", newCall(newIdent("f"), newIntLit(100_000))),
+      newTree(nkTry,
+        blk(newTree(nkThrow, newIntLit(5))),
+        newIdent("e"),
+        blk(assign("r", binOp("+", newIdent("r"), newIdent("e")))),
+        newEmpty()),
+      newIdent("r")])
+    check asNumber(res) == 100005.0
+
+  test "call inside try stays exact":
+    # proc inc(x) { return x + 1 }
+    # s = 0; i = 0
+    # try { while i < 100000 { s = inc(s); i = i + 1 } } catch e { s = -1 } s
+    let loopBody = blk(
+      assign("s", newCall(newIdent("inc"), newIdent("s"))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let tryNode = newTree(nkTry,
+      blk(newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(100_000)),
+        loopBody)),
+      newIdent("e"),
+      blk(assign("s", newIntLit(-1))),
+      newEmpty())
+    let res = runProg(@[
+      newTree(nkProc,
+        newIdent("inc"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())),
+        blk(newTree(nkReturn,
+          binOp("+", newIdent("x"), newIntLit(1))))),
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      tryNode,
+      newIdent("s")])
+    check asNumber(res) == 100000.0
+
+  test "finally rethrow through outer catch stays exact":
+    # s = 0
+    # try { try { throw 3 } finally { s = s + 10 } }
+    # catch e { s = s + e } s
+    let inner = newTree(nkTry,
+      blk(newTree(nkThrow, newIntLit(3))),
+      newEmpty(),
+      newEmpty(),
+      blk(assign("s", binOp("+", newIdent("s"), newIntLit(10)))))
+    let outer = newTree(nkTry,
+      blk(inner),
+      newIdent("e"),
+      blk(assign("s", binOp("+", newIdent("s"), newIdent("e")))),
+      newEmpty())
+    let res = runProg(@[
+      declVar("s", newIntLit(0)),
+      outer,
+      newIdent("s")])
+    check asNumber(res) == 13.0
+
+  test "throwing callee inside try in a hot loop stays exact":
+    # proc risky(x) { if x > 0 { throw x + 1 } return 7 }
+    # s = 0; i = 0
+    # while i < 2000 { try { s = s + risky(1) } catch e { s = s + e * 2 }
+    #                  i = i + 1 } s
+    let riskyBody = blk(
+      newTree(nkIf, binOp(">", newIdent("x"), newIntLit(0)),
+        blk(newTree(nkThrow, binOp("+", newIdent("x"), newIntLit(1))))),
+      newTree(nkReturn, newIntLit(7)))
+    let loopBody = blk(
+      newTree(nkTry,
+        blk(assign("s", binOp("+", newIdent("s"),
+          newCall(newIdent("risky"), newIntLit(1))))),
+        newIdent("e"),
+        blk(assign("s", binOp("+", newIdent("s"),
+          binOp("*", newIdent("e"), newIntLit(2))))),
+        newEmpty()),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let res = runProg(@[
+      newTree(nkProc,
+        newIdent("risky"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())),
+        riskyBody),
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(2000)), loopBody),
+      newIdent("s")])
+    check asNumber(res) == 8000.0
+
+  test "throwing callee through mid and try-return stays exact":
+    # proc risky(x) { if x > 0 { throw x + 1 } return 7 }
+    # proc mid(x) { return risky(x) }
+    # proc top(x) { try { return mid(x) } catch e { return e * 2 } }
+    # s = 0; i = 0; while i < 2000 { s = s + top(1); i = i + 1 } s
+    let riskyBody = blk(
+      newTree(nkIf, binOp(">", newIdent("x"), newIntLit(0)),
+        blk(newTree(nkThrow, binOp("+", newIdent("x"), newIntLit(1))))),
+      newTree(nkReturn, newIntLit(7)))
+    let topBody = blk(
+      newTree(nkTry,
+        blk(newTree(nkReturn, newCall(newIdent("mid"), newIdent("x")))),
+        newIdent("e"),
+        blk(newTree(nkReturn, binOp("*", newIdent("e"), newIntLit(2)))),
+        newEmpty()))
+    let loopBody = blk(
+      assign("s", binOp("+", newIdent("s"),
+        newCall(newIdent("top"), newIntLit(1)))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let res = runProg(@[
+      newTree(nkProc,
+        newIdent("risky"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())),
+        riskyBody),
+      newTree(nkProc,
+        newIdent("mid"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())),
+        blk(newTree(nkReturn,
+          newCall(newIdent("risky"), newIdent("x"))))),
+      newTree(nkProc,
+        newIdent("top"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())),
+        topBody),
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(2000)), loopBody),
+      newIdent("s")])
+    check asNumber(res) == 8000.0

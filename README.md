@@ -302,7 +302,7 @@ ship; unchecked items are ordered roughly by priority within each group.
 - [x] Generic string-builder lowering for concat loops, with escape freezing and deopt materialization
 - [x] Feedback-guided policy: per-site profiles, per-pc exit profiling, exponential backoff (up to 32x), and feedback-versioned invalidation with reoptimization when observed facts change
 - [x] Array and property operations in the optimizing tier: guarded inline `opGetIndex`/`opSetIndex` and shape-IC `opGetProperty`/`opSetProperty`, plus generic helper fallbacks for unlearned sites and `opNewArray`/`opNewObject` allocation, so array/object literals no longer exclude a function from the tier
-- [ ] Handler ops in the optimizing tier, so try/catch bodies optimize their non-throwing hot path instead of declining to Baseline
+- [x] Handler ops in the optimizing tier: native push/pop on the shared compiled handler stack, throws and in-try calls deopt to Baseline at the exact pc so catch blocks execute there, and return/call-throw exits pop the frame's handlers
 - [ ] Closures in the optimizing tier (`opNewFunction`, capture load/store, env scopes)
 - [ ] Extension opcodes in the optimizing tier through a synthesized-context helper, so guard-lowered frontend ops can run inside optimized code
 - [ ] Loop optimizations beyond constant hoisting: LICM, CSE, bounds- and check-elimination, induction strength reduction

@@ -80,6 +80,10 @@ type
     ioPropSet
     ioNewArray
     ioNewObject
+    ioPushHandler
+    ioPopHandler
+    ioThrow
+    ioBarrierDeopt
     ioBuilderNew
     ioBuilderAppend
     ioBuilderLength
@@ -264,7 +268,8 @@ proc writesDstSlot(op: OpcodeId): bool {.inline.} =
 
 proc isTerminatorOp(op: IrOp): bool {.inline.} =
   op == ioReturn or op == ioReturnEmpty or op == ioJump or
-    op == ioBranchFalse or op == ioBranchTrue or op == ioHalt
+    op == ioBranchFalse or op == ioBranchTrue or op == ioHalt or
+    op == ioThrow or op == ioBarrierDeopt
 
 # --------------------------------------------------------------------------
 # Translation
@@ -290,6 +295,7 @@ type
     callPc: int32
     depth: int32
     returnValue: int32
+    handlerDepth: int32
 
 proc findDefInst(fn: var IrFunction, v: int32): int32 =
   if v < 0 or v >= fn.numValues:
@@ -475,7 +481,8 @@ proc tryInlineCall(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     snapPc: callPc,
     callPc: callPc,
     depth: ctx.depth + 1,
-    returnValue: optNoValue)
+    returnValue: optNoValue,
+    handlerDepth: ctx.handlerDepth)
   var retVal = emptyVal
   var calleePc: int32 = 0
   while calleePc <= endPc:
@@ -823,12 +830,51 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     discard makeInst(ioHalt, optNoValue, optNoValue, optNoValue, 0, -1,
       snapPc, optNoValue, 0)
     return trOk
+  of opPushHandler:
+    if ctx.inlined:
+      return trUnsupported
+    if ins.imm < 0 or ins.imm >= int64(fn.instrCount):
+      return trUnsupported
+    discard makeInst(ioPushHandler, optNoValue, optNoValue, optNoValue,
+      uint64(uint32(ins.imm)), -1, snapPc, ins.a, 0)
+    return trOk
+  of opPopHandler:
+    if ctx.inlined:
+      return trUnsupported
+    discard makeInst(ioPopHandler, optNoValue, optNoValue, optNoValue, 0,
+      -1, snapPc, optNoValue, 0)
+    return trOk
+  of opThrow:
+    if ctx.inlined or ins.a < 0:
+      return trUnsupported
+    let v = slots[int(ins.a)]
+    discard makeInst(ioThrow, optNoValue, v, optNoValue, 0, -1,
+      snapPc, optNoValue, 0)
+    return trOk
   of opCall:
     if (ins.flags and instrFlagThisBeforeArgs) != 0:
       # Receiver-`this` calls are not modelled by the optimizing
       # tier's inlining/fallback shapes; deopt to baseline (whose
       # call helper honors the flag) or the interpreter.
       return trUnsupported
+    if ctx.handlerDepth > 0 and not ctx.inlined:
+      # A throw escaping this call must enter the catch block, which
+      # only Baseline implements: deopt before the call instead.
+      if ins.a < 0 or ins.imm < 0:
+        return trUnsupported
+      let argc = int(ins.imm)
+      if argc > 0 and (ins.b < 0 or int(ins.b) + argc > fn.frameSize):
+        return trUnsupported
+      let calleeVal = slots[int(ins.a)]
+      let argOff = fn.callArgs.len
+      for i in 0 ..< argc:
+        fn.callArgs.add(slots[int(ins.b) + int32(i)])
+      let res = newValue(fn, otTagged, blk, snapPc)
+      discard makeInst(ioBarrierDeopt, res, calleeVal, optNoValue, 0,
+        syncDst, snapPc, int32(argOff), int32(argc))
+      if ins.dst >= 0:
+        slots[int(ins.dst)] = res
+      return trOk
     var outcome = trUnsupported
     let savedInsts = fn.insts.len
     let savedBlockInsts = fn.blocks.data[int(blk)].insts.len
@@ -858,6 +904,15 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     if argc > 0:
       if ins.b < 0 or int(ins.b) + argc > fn.frameSize:
         return trUnsupported
+    if ctx.handlerDepth > 0 and not ctx.inlined:
+      let argOff = fn.callArgs.len
+      for i in 0 ..< argc:
+        fn.callArgs.add(slots[int(ins.b) + int32(i)])
+      let res = newValue(fn, otTagged, blk, snapPc)
+      discard makeInst(ioBarrierDeopt, res, slots[int(ins.a)],
+        optNoValue, 0, syncDst, snapPc, int32(argOff), int32(argc))
+      slots[int(ins.dst)] = res
+      return trOk
     let calleeVal = slots[int(ins.a)]
     var calleeBits: uint64 = 0
     if not constValueOf(fn, calleeVal, calleeBits):
@@ -1230,6 +1285,7 @@ type
     slotMap: ptr UncheckedArray[int32]
     exec: JitExec
     failed: bool
+    handlerDepthAt: ptr UncheckedArray[int32]
 
 proc renameBlock(rc: var RenameCtx, blk: int32) =
   let fn = cast[ptr IrFunction](rc.fn)
@@ -1264,7 +1320,9 @@ proc renameBlock(rc: var RenameCtx, blk: int32) =
       snapPc: pc + 1,
       callPc: pc,
       depth: 0,
-      returnValue: optNoValue)
+      returnValue: optNoValue,
+      handlerDepth: (if rc.handlerDepthAt != nil:
+        rc.handlerDepthAt[int(pc)] else: 0'i32))
     let st = translateBytecode(fn[], ctx, pc, ins, rc.currentDef)
     if st == trUnsupported:
       when defined(features.vancode.jitLog):
@@ -1571,8 +1629,8 @@ proc materializeTypes(fn: var IrFunction): bool =
         baseType[v] = uint8(otTagged)
     of ioEntrySlot, ioLoadGlobal, ioLoadModuleGlobal, ioGetLength,
         ioStringConcat, ioStringIndex, ioStringCharCodeAt, ioArrayGet,
-        ioPropGet, ioNewArray, ioNewObject, ioBuilderLength,
-        ioBuilderFreeze, ioHostCall, ioCall:
+        ioPropGet, ioNewArray, ioNewObject, ioBarrierDeopt,
+        ioBuilderLength, ioBuilderFreeze, ioHostCall, ioCall:
       baseType[v] = uint8(otTagged)
     of ioBuilderNew:
       baseType[v] = uint8(otBuilder)
@@ -1712,8 +1770,8 @@ proc materializeTypes(fn: var IrFunction): bool =
       of ioBuilderLength, ioBuilderFreeze:
         inst.a = versionOf(mc, inst.a, otBuilder)
         if inst.a < 0: ok = false
-      of ioHostCall, ioCall:
-        if inst.op == ioCall and inst.a >= 0:
+      of ioHostCall, ioCall, ioBarrierDeopt:
+        if inst.op in {ioCall, ioBarrierDeopt} and inst.a >= 0:
           inst.a = versionOf(mc, inst.a, otTagged)
           if inst.a < 0: ok = false
         let off = int(inst.aux)
@@ -1723,9 +1781,10 @@ proc materializeTypes(fn: var IrFunction): bool =
           let nv2 = versionOf(mc, v, otTagged)
           if nv2 < 0: ok = false
           else: fn.callArgs.data[off + k] = nv2
-      of ioReturn:
-        inst.a = versionOf(mc, inst.a, otTagged)
-        if inst.a < 0: ok = false
+      of ioReturn, ioThrow:
+        if inst.a >= 0:
+          inst.a = versionOf(mc, inst.a, otTagged)
+          if inst.a < 0: ok = false
       else:
         discard
       fn.insts.data[idx] = inst
@@ -1828,8 +1887,9 @@ proc eliminateMoves(fn: var IrFunction) =
         if v >= 0:
           fn.phiIns.data[off + k].value = resolveAlias(alias, v)
     elif inst.op == ioHostCall or inst.op == ioCall or
-        inst.op == ioInlineGuard or inst.op == ioNewArray:
-      if inst.op == ioCall and inst.a >= 0:
+        inst.op == ioInlineGuard or inst.op == ioNewArray or
+        inst.op == ioBarrierDeopt:
+      if inst.op in {ioCall, ioBarrierDeopt} and inst.a >= 0:
         inst.a = resolveAlias(alias, inst.a)
         fn.insts.data[i] = inst
       elif inst.op == ioInlineGuard:
@@ -1907,7 +1967,7 @@ proc pruneDeadCode(fn: var IrFunction) =
         ioBuilderAppend,
         ioBuilderFreeze, ioHostCall, ioCall, ioGuardValue, ioInlineGuard,
         ioReturn, ioReturnEmpty, ioJump, ioBranchFalse, ioBranchTrue,
-        ioHalt:
+        ioHalt, ioPushHandler, ioPopHandler, ioThrow, ioBarrierDeopt:
       markInst(int32(i))
     else:
       discard
@@ -1922,8 +1982,9 @@ proc pruneDeadCode(fn: var IrFunction) =
       let cnt = int(inst.aux2)
       for k in 0 ..< cnt:
         markVal(fn.phiIns.data[off + k].value)
-    of ioHostCall, ioCall, ioInlineGuard, ioNewArray:
-      if inst.op in {ioCall, ioInlineGuard} and inst.a >= 0:
+    of ioHostCall, ioCall, ioInlineGuard, ioNewArray, ioBarrierDeopt:
+      if inst.op in {ioCall, ioInlineGuard, ioBarrierDeopt} and
+          inst.a >= 0:
         markVal(inst.a)
       let off = int(inst.aux)
       let cnt = int(inst.aux2)
@@ -2493,10 +2554,25 @@ proc buildOptimizedIr*(cb: CodeBlock, exec: JitExec = nil):
     return
   fn.instrCount = int32(instrCount)
   fn.frameSize = int32(frameSize)
-  for i in 0 ..< instrCount:
-    let op = cb.unlinked.instrs[i].op
-    if op == opPushHandler or op == opPopHandler or op == opThrow:
-      return
+  # Lexical handler depth per pc (structured push/pop pairs in program
+  # order). Calls at depth > 0 become deopt barriers: a throw escaping a
+  # callee must land in the catch block, which only Baseline implements.
+  let handlerDepthAt = cast[ptr UncheckedArray[int32]](
+    alloc0(max(instrCount, 1) * sizeof(int32)))
+  if handlerDepthAt == nil:
+    return
+  block:
+    var depth = 0'i32
+    for i in 0 ..< instrCount:
+      handlerDepthAt[i] = depth
+      case cb.unlinked.instrs[i].op
+      of opPushHandler:
+        inc depth
+      of opPopHandler:
+        if depth > 0:
+          dec depth
+      else:
+        discard
 
   let blockAtPc = cast[ptr UncheckedArray[int32]](
     alloc0(instrCount * sizeof(int32)))
@@ -2561,9 +2637,11 @@ proc buildOptimizedIr*(cb: CodeBlock, exec: JitExec = nil):
     slotMap[i] = optNoValue
   var rc = RenameCtx(fn: addr fn, currentDef: currentDef,
     changes: initRawVec[tuple[slot: int32, old: int32]](),
-    blockAtPc: blockAtPc, slotMap: slotMap, exec: exec, failed: false)
+    blockAtPc: blockAtPc, slotMap: slotMap, exec: exec, failed: false,
+    handlerDepthAt: handlerDepthAt)
   renameBlock(rc, fn.entryBlock)
   let failed = rc.failed
+  dealloc(cast[pointer](handlerDepthAt))
   freeRawVec(rc.changes)
   dealloc(cast[pointer](currentDef))
   dealloc(cast[pointer](blockAtPc))

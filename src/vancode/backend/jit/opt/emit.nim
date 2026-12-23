@@ -62,6 +62,7 @@ type
     boxSrc: ptr UncheckedArray[int32]
     tailCall: ptr UncheckedArray[bool]
     hasFastEntry: bool
+    hasHandlers: bool
     fastModeOff: int
     fastBodyLbl: LabelName
     fastRestartLbl: LabelName
@@ -378,22 +379,48 @@ proc prepareBlockRegs(ctx: var EmitCtx, blkId: int32) =
     if v >= 0 and v < nv:
       ctx.defPos[int(v)] = pos
 
+  template markOperandUses(v: int32) =
+    # A converted operand also keeps its conversion sources live until
+    # this position: deopt snapshots read the original value's spill,
+    # which is only written while the value holds a register (or is
+    # spilled at definition). Without this, a short-lived double whose
+    # only use is a conversion feeding a deopting op (ioThrow, guards)
+    # loses its register before the snapshot reads it.
+    markUseVal(v)
+    var cur = v
+    var steps = 0
+    while cur >= 0 and steps < 64:
+      inc steps
+      var di = -1
+      for i in 0 ..< fn.insts.len:
+        if fn.insts.data[i].result == cur:
+          di = i
+          break
+      if di < 0:
+        break
+      let defInst = fn.insts.data[di]
+      if defInst.op notin {ioGuardNumber, ioGuardBool, ioToBool,
+          ioBoxDouble, ioBoxBool}:
+        break
+      markUseVal(defInst.a)
+      cur = defInst.a
+
   template markEventUses(idx: int32) =
     block:
       let evInst = fn.insts.data[int(idx)]
-      markUseVal(evInst.a)
-      if evInst.op == ioInlineGuard:
+      markOperandUses(evInst.a)
+      if evInst.op == ioInlineGuard or evInst.op == ioBarrierDeopt:
         let evOff = int(evInst.aux)
         let evCnt = int(evInst.aux2)
         for evK in 0 ..< evCnt:
-          markUseVal(fn.callArgs.data[evOff + evK])
+          markOperandUses(fn.callArgs.data[evOff + evK])
       else:
-        markUseVal(evInst.b)
-        if evInst.op == ioHostCall:
+        markOperandUses(evInst.b)
+        if evInst.op == ioHostCall or evInst.op == ioNewArray:
           let evOff = int(evInst.aux)
           let evCnt = int(evInst.aux2)
           for evK in 0 ..< evCnt:
-            markUseVal(fn.callArgs.data[evOff + evK])
+            markOperandUses(fn.callArgs.data[evOff + evK])
 
   var convStack = initRawVec[int32]()
   template processConvEvents(rootValue: int32) =
@@ -528,6 +555,7 @@ proc isSafepointOp(op: IrOp): bool =
   case op
   of ioGetLength, ioStringConcat, ioStringIndex, ioStringCharCodeAt,
       ioPropGet, ioPropSet, ioNewArray, ioNewObject,
+      ioPushHandler, ioPopHandler,
       ioBuilderNew, ioBuilderAppend, ioBuilderFreeze,
       ioHostCall, ioCall, ioInlineGuard:
     true
@@ -541,8 +569,9 @@ proc addInstUsesToSet(fn: ptr IrFunction, inst: IrInst, b: int,
       let wi = b * words + (int(v) shr 6)
       useSet[wi] = useSet[wi] or (1'u64 shl (int(v) and 63))
   if inst.op == ioHostCall or inst.op == ioCall or
-      inst.op == ioInlineGuard or inst.op == ioNewArray:
-    if inst.op in {ioCall, ioInlineGuard}:
+      inst.op == ioInlineGuard or inst.op == ioNewArray or
+      inst.op == ioBarrierDeopt:
+    if inst.op in {ioCall, ioInlineGuard, ioBarrierDeopt}:
       setBit(inst.a)
     let off = int(inst.aux)
     let cnt = int(inst.aux2)
@@ -560,8 +589,9 @@ proc addInstUsesToList(fn: ptr IrFunction, inst: IrInst,
     if v >= 0 and int(v) < int(fn.numValues):
       outList.add(v)
   if inst.op == ioHostCall or inst.op == ioCall or
-      inst.op == ioInlineGuard or inst.op == ioNewArray:
-    if inst.op in {ioCall, ioInlineGuard}:
+      inst.op == ioInlineGuard or inst.op == ioNewArray or
+      inst.op == ioBarrierDeopt:
+    if inst.op in {ioCall, ioInlineGuard, ioBarrierDeopt}:
       addVal(inst.a)
     let off = int(inst.aux)
     let cnt = int(inst.aux2)
@@ -1778,6 +1808,8 @@ proc emitBitwiseDoubleOp(ctx: var EmitCtx, inst: IrInst) =
     emitDeopt(ctx, inst.pc, exitOverflow)
     ctx.a.localLabel(doneLbl)
 
+proc emitPopFrameHandlersCall(ctx: var EmitCtx)
+
 proc emitDynamicCall(ctx: var EmitCtx, inst: IrInst, finishLbl: LabelName,
     idx: int32) =
   let fn = ctx.fn
@@ -1850,6 +1882,12 @@ proc emitDynamicCall(ctx: var EmitCtx, inst: IrInst, finishLbl: LabelName,
       mov rdx, [rbp + offOut]
       mov rcx, [r15 + offEntryOut]
       mov [rcx], rdx
+      mov dword [rbp + statusOff], eax
+    if ctx.hasHandlers:
+      emitPopFrameHandlersCall(ctx)
+    dynasm ctx.a:
+      arch x64
+      mov eax, dword [rbp + statusOff]
       jmp fwd("optEpi")
   elif defined(arm64):
     for j in 0 ..< argc:
@@ -1903,6 +1941,12 @@ proc emitDynamicCall(ctx: var EmitCtx, inst: IrInst, finishLbl: LabelName,
       ldr x9, [x24, offOut]
       ldr x10, [x23, offEntryOut]
       str x9, [x10]
+      str w0, [x24, statusOff]
+    if ctx.hasHandlers:
+      emitPopFrameHandlersCall(ctx)
+    dynasm ctx.a:
+      arch aarch64
+      ldr w0, [x24, statusOff]
       b fwd("optEpi")
 
 proc emitSlowInfoOutPc(ctx: var EmitCtx, pc: int32, outOff: int) =
@@ -2888,6 +2932,116 @@ proc emitArraySetOp(ctx: var EmitCtx, inst: IrInst) =
   emitDeopt(ctx, inst.pc, exitBadIndexing)
   ctx.a.localLabel(doneLbl)
 
+proc emitPopFrameHandlersCall(ctx: var EmitCtx) =
+  ## Drop this frame's compiled-code handlers (shared stack with Baseline).
+  let fnAddr = cast[int64](cast[pointer](jitPopFrameHandlersHelper))
+  when defined(amd64):
+    when defined(windows):
+      dynasm ctx.a:
+        arch x64
+        mov rcx, r13
+        mov rdx, r12
+        mov r8, r14
+        `xor` r9d, r9d
+        movabs rax, fnAddr
+        call rax
+    else:
+      dynasm ctx.a:
+        arch x64
+        mov rdi, r13
+        mov rsi, r12
+        mov rdx, r14
+        `xor` ecx, ecx
+        movabs rax, fnAddr
+        call rax
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      mov x0, x21
+      mov x1, x20
+      mov x2, x22
+      mov w3, 0
+    armLoadImm64X16(ctx.a, cast[uint64](fnAddr))
+    dynasm ctx.a:
+      arch aarch64
+      blr x16
+
+proc emitPushHandlerOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
+  let catchSlot = int32(inst.aux)
+  let catchPc = int32(inst.imm)
+  let fnAddr = cast[int64](cast[pointer](jitPushHandlerHelper))
+  emitPushRoots(ctx, idx)
+  when defined(amd64):
+    when defined(windows):
+      dynasm ctx.a:
+        arch x64
+        mov rcx, r13
+        mov rdx, r12
+        mov r8, r14
+        mov r9d, catchSlot
+        mov dword [rsp + 32], catchPc
+        movabs rax, fnAddr
+        call rax
+    else:
+      dynasm ctx.a:
+        arch x64
+        mov rdi, r13
+        mov rsi, r12
+        mov rdx, r14
+        mov ecx, catchSlot
+        mov r8d, catchPc
+        movabs rax, fnAddr
+        call rax
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      mov x0, x21
+      mov x1, x20
+      mov x2, x22
+      mov w3, catchSlot
+      mov w4, catchPc
+    armLoadImm64X16(ctx.a, cast[uint64](fnAddr))
+    dynasm ctx.a:
+      arch aarch64
+      blr x16
+  emitPopRoots(ctx, idx)
+
+proc emitPopHandlerOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
+  discard inst
+  let fnAddr = cast[int64](cast[pointer](jitPopHandlerHelper))
+  emitPushRoots(ctx, idx)
+  when defined(amd64):
+    when defined(windows):
+      dynasm ctx.a:
+        arch x64
+        mov rcx, r13
+        mov rdx, r12
+        mov r8, r14
+        `xor` r9d, r9d
+        movabs rax, fnAddr
+        call rax
+    else:
+      dynasm ctx.a:
+        arch x64
+        mov rdi, r13
+        mov rsi, r12
+        mov rdx, r14
+        `xor` ecx, ecx
+        movabs rax, fnAddr
+        call rax
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      mov x0, x21
+      mov x1, x20
+      mov x2, x22
+      mov w3, 0
+    armLoadImm64X16(ctx.a, cast[uint64](fnAddr))
+    dynasm ctx.a:
+      arch aarch64
+      blr x16
+  emitPopRoots(ctx, idx)
+
 proc emitNewArrayOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
   let resOff = spillOff(inst.result)
   let argBase = ctx.hostArgBase
@@ -3843,6 +3997,12 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
     emitNewArrayOp(ctx, idx, inst)
   of ioNewObject:
     emitNewObjectOp(ctx, idx, inst)
+  of ioPushHandler:
+    emitPushHandlerOp(ctx, idx, inst)
+  of ioPopHandler:
+    emitPopHandlerOp(ctx, idx, inst)
+  of ioThrow, ioBarrierDeopt:
+    emitDeopt(ctx, inst.pc, exitOther)
   of ioBuilderNew:
     emitBuilderNewOp(ctx, idx, inst)
   of ioBuilderAppend:
@@ -4226,6 +4386,12 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         mov rdx, [rbp + outOff]
         mov rcx, [r15 + offEntryOut]
         mov [rcx], rdx
+        mov dword [rbp + infoBase + offEntryPc], eax
+      if ctx.hasHandlers:
+        emitPopFrameHandlersCall(ctx)
+      dynasm ctx.a:
+        arch x64
+        mov eax, dword [rbp + infoBase + offEntryPc]
         jmp fwd("optEpi")
       ctx.a.localLabel(doneLbl)
     elif defined(arm64):
@@ -4344,6 +4510,12 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         ldr x9, [x24, outOff]
         ldr x10, [x23, offEntryOut]
         str x9, [x10]
+        str w0, [x24, infoBase + offEntryPc]
+      if ctx.hasHandlers:
+        emitPopFrameHandlersCall(ctx)
+      dynasm ctx.a:
+        arch aarch64
+        ldr w0, [x24, infoBase + offEntryPc]
         b fwd("optEpi")
       ctx.a.localLabel(doneLbl)
     if hasGuard:
@@ -4524,6 +4696,10 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         mov rax, [rbp + inOff]
         mov rcx, [r15 + offEntryOut]
         mov [rcx], rax
+      if ctx.hasHandlers:
+        emitPopFrameHandlersCall(ctx)
+      dynasm ctx.a:
+        arch x64
         mov eax, runReturn
         jmp fwd("optEpi")
     elif defined(arm64):
@@ -4532,6 +4708,10 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         ldr x9, [x24, inOff]
         ldr x10, [x23, offEntryOut]
         str x9, [x10]
+      if ctx.hasHandlers:
+        emitPopFrameHandlersCall(ctx)
+      dynasm ctx.a:
+        arch aarch64
         mov w0, runReturn
         b fwd("optEpi")
   of ioReturnEmpty:
@@ -4540,6 +4720,10 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         arch x64
         mov rcx, [r15 + offEntryOut]
         mov qword [rcx], 0
+      if ctx.hasHandlers:
+        emitPopFrameHandlersCall(ctx)
+      dynasm ctx.a:
+        arch x64
         mov eax, runReturn
         jmp fwd("optEpi")
     elif defined(arm64):
@@ -4548,6 +4732,10 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         ldr x10, [x23, offEntryOut]
         mov x9, 0
         str x9, [x10]
+      if ctx.hasHandlers:
+        emitPopFrameHandlersCall(ctx)
+      dynasm ctx.a:
+        arch aarch64
         mov w0, runReturn
         b fwd("optEpi")
   of ioHalt:
@@ -5189,7 +5377,8 @@ proc analyzeFastEntry(fn: ptr IrFunction, boxSrc: ptr UncheckedArray[int32],
       case inst.op
       of ioGetLength, ioStringConcat, ioStringIndex, ioStringCharCodeAt,
           ioArrayGet, ioArraySet, ioPropGet, ioPropSet, ioNewArray,
-          ioNewObject, ioBuilderNew, ioBuilderAppend, ioBuilderLength,
+          ioNewObject, ioPushHandler, ioPopHandler, ioThrow,
+          ioBarrierDeopt, ioBuilderNew, ioBuilderAppend, ioBuilderLength,
           ioBuilderFreeze,
           ioHostCall, ioStoreGlobal, ioReturnEmpty, ioHalt, ioInlineGuard:
         return false
@@ -5379,6 +5568,10 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
   ctx.boxSrc = boxSrcArr
   ctx.tailCall = tailCallArr
   ctx.hasFastEntry = analyzeFastEntry(addr fn, boxSrcArr, tailCallArr)
+  for i in 0 ..< fn.insts.len:
+    if fn.insts.data[i].op == ioPushHandler:
+      ctx.hasHandlers = true
+      break
   when defined(features.vancode.jitLog):
     stderr.writeLine("opt fastEntry cb=" & $fn.cb.id & " enabled=" &
       $ctx.hasFastEntry)
@@ -5456,7 +5649,8 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
         used[int(inst.pc)] = true
       if inst.op in {ioGetLength, ioStringConcat, ioStringIndex,
           ioStringCharCodeAt, ioArrayGet, ioArraySet, ioPropGet, ioPropSet,
-          ioNewArray, ioNewObject, ioBuilderNew, ioBuilderAppend,
+          ioNewArray, ioNewObject, ioThrow, ioBarrierDeopt,
+          ioBuilderNew, ioBuilderAppend,
           ioBuilderFreeze} and inst.pc >= 0 and inst.pc <= instrCountI:
         used[int(inst.pc)] = true
       if inst.op in {ioBitAnd, ioBitOr, ioBitXor, ioShl, ioShr, ioUShr,

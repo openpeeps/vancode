@@ -430,6 +430,8 @@ proc callTargetId(v: Value): uint32 {.inline.} =
 proc chargeTier(ctx: ExecContext, amount: int32): bool {.inline.} =
   addExecution(ctx.code.tier, amount)
 
+proc raiseThrown(ctx: ExecContext, thrown: Value): bool
+
 proc jitEnterIfCompiled(ctx: ExecContext, pc: int32): bool =
   ## Enter the compiled Baseline tier on the current canonical frame.
   ## Returns false when no compiled entry is available.
@@ -443,6 +445,14 @@ proc jitEnterIfCompiled(ctx: ExecContext, pc: int32): bool =
   ctx.result = outValue
   ctx.status = status
   ctx.pc = pc
+  if status == runUncaughtThrow:
+    # The compiled handler stack had no entry for this frame (for
+    # example, the push executed in the interpreter before OSR entry).
+    # Unwind through the interpreter handler stack instead: when it
+    # catches, resume interpreting at the catch pc.
+    if raiseThrown(ctx, outValue):
+      ctx.status = runRunning
+      return false
   true
 
 proc tierUpAtBoundary(ctx: ExecContext): bool =

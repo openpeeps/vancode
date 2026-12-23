@@ -395,6 +395,58 @@ proc jitOptPropSet*(rt: Runtime, base: Value, key: KeyId,
   discard objectAddProperty(rt, base, key, value)
   1
 
+proc ensureJitHandlerCap(exec: JitExec) {.inline.} =
+  if exec.handlerLen < exec.handlerCap:
+    return
+  let newCap = if exec.handlerCap == 0: 16'i32 else: exec.handlerCap * 2'i32
+  let bytes = int(newCap) * sizeof(JitHandler)
+  let mem = if exec.handlers == nil:
+    alloc0(bytes)
+  else:
+    realloc(cast[pointer](exec.handlers), bytes)
+  if mem == nil:
+    quit(1)
+  exec.handlers = cast[ptr UncheckedArray[JitHandler]](mem)
+  exec.handlerCap = newCap
+
+## Install an exception handler from compiled code.
+proc jitPushHandlerHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    catchSlot: int32, catchPc: int32): cint {.cdecl.} =
+  discard cb
+  if execPtr == nil or frame == nil:
+    return runError
+  let exec = cast[JitExec](execPtr)
+  ensureJitHandlerCap(exec)
+  exec.handlers[exec.handlerLen] = JitHandler(frame: frame,
+    catchPc: catchPc, catchSlot: catchSlot, reserved: 0)
+  inc exec.handlerLen
+  0
+
+## Pop the innermost handler from compiled code.
+proc jitPopHandlerHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    unused: int32): cint {.cdecl.} =
+  discard cb
+  discard unused
+  if execPtr == nil or frame == nil:
+    return 0
+  let exec = cast[JitExec](execPtr)
+  if exec.handlerLen > 0 and exec.handlers[exec.handlerLen - 1].frame == frame:
+    dec exec.handlerLen
+  0
+
+## Drop all handlers of a frame (return/throw unwinding).
+proc jitPopFrameHandlersHelper*(execPtr: pointer, cb: CodeBlock,
+    frame: Frame, unused: int32): cint {.cdecl.} =
+  discard cb
+  discard unused
+  if execPtr == nil or frame == nil:
+    return 0
+  let exec = cast[JitExec](execPtr)
+  while exec.handlerLen > 0 and
+      exec.handlers[exec.handlerLen - 1].frame == frame:
+    dec exec.handlerLen
+  0
+
 proc jitOptCallHelper*(argsPtr, infoPtr: pointer): cint {.cdecl.} =
   ## Generic compiled JS/function call from optimizing code. The callee
   ## identity guard has already verified the target CodeBlock.
