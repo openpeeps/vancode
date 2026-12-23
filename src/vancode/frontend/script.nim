@@ -1,5 +1,5 @@
-# Host-side Script compilation: module graph, imports, and CompiledScript
-# construction. No backend implementation is imported here.
+## Host-side Script compilation: module graph, imports, and CompiledScript
+## construction. No backend implementation is imported here.
 
 import std/[options, tables, strutils, os]
 import ./ast
@@ -8,6 +8,7 @@ import ./symbols
 import ./codegen
 import ./resolver
 
+## Compile one module (see the definition below for the full contract).
 proc compileModule*(script: Script, module: Module,
     program: Ast): CompiledModuleUnit
 
@@ -60,6 +61,7 @@ proc expandIncludes(script: Script, importer: Module, program: Ast,
     else:
       result.nodes.add(node)
 
+## Default `import`/`include` resolution: `std/<name>` via the script stdlib table/loader, `pkg/...` via the package resolver, otherwise a file path (with `.timl` fallback), compiled on first use.
 proc defaultImportResolver*(script: Script, importer: Module, path: string,
     alias: string, isInclude: bool): Module =
   discard alias
@@ -106,6 +108,7 @@ proc defaultImportResolver*(script: Script, importer: Module, path: string,
   discard registerModule(script, result)
   discard compileModule(script, result, program)
 
+## Compile one module (and, via the import resolver, its imports) into the script; returns the module unit. Modules compile once; re-compiling returns the cached unit.
 proc compileModule*(script: Script, module: Module,
     program: Ast): CompiledModuleUnit =
   ## Compile one module's AST into script-wide functions and module-local

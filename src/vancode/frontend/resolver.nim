@@ -1,14 +1,14 @@
-# VanCode - A fast, extensible bytecode generator and VM for building
-# Domain-Specific Languages (DSLs), or general-purpose programming language
-#
-# Powered by Nim.
-#
-# (c) iLiquid, 2019-2020
-#     https://github.com/liquidev/
-#
-# (c) 2025 George Lemon | MIT License
-#          Made by Humans from OpenPeeps
-#          https://github.com/openpeeps/vancode
+## VanCode - A fast, extensible bytecode generator and VM for building
+## Domain-Specific Languages (DSLs), or general-purpose programming language
+##
+## Powered by Nim.
+##
+## (c) iLiquid, 2019-2020
+##     https://github.com/liquidev/
+##
+## (c) 2025 George Lemon | MIT License
+##          Made by Humans from OpenPeeps
+##          https://github.com/openpeeps/vancode
 
 ## This module defines a file resolver for managing file imports and includes. It tracks
 ## which files have been resolve (imported/included) by which other files, and provides 
@@ -22,8 +22,11 @@ import std/[os, tables, sequtils, sets, strutils]
 type
   ResolvedFiles = Table[string, seq[string]]
   VirtualFileSystem* = ref object
+    ## Pluggable filesystem surface for the resolver (disk or memory).
     existsProc*: proc(path: string): bool
+      ## True when `path` exists in this filesystem.
     readProc*: proc(path: string): string
+      ## Read `path`'s contents (only called when it exists).
 
   FileResolver* = object
     ## Manages file resolution for imports/includes
@@ -73,16 +76,18 @@ proc initResolver*(): FileResolver =
   result.resolvedFiles = ResolvedFiles()
   result.fs = newDiskFS()
 
+## True when `filePath` exists in the resolver's filesystem.
 proc fileExists*(resolver: FileResolver, filePath: string): bool =
-  # Checks if the file exists using the configured FS
-  return resolver.fs.existsProc(filePath)
+  resolver.fs.existsProc(filePath)
 
+## Read a file's contents through the resolver's filesystem; raises `ResolverError` when missing.
 proc readFile*(resolver: FileResolver, filePath: string): string =
   # Read file using the configured FS; raise ResolverError if missing
   if not resolver.fs.existsProc(filePath):
     raise newException(ResolverError, "File does not exist: " & filePath)
   return resolver.fs.readProc(filePath)
 
+## True when `filePath` has been resolved (imported/included) by some file.
 proc isResolved*(resolver: FileResolver, filePath: string): bool =
   # Checks if the file has already been resolved (included/imported)
   result = resolver.resolvedFiles.hasKey(filePath)
@@ -91,6 +96,7 @@ proc ensureNode(resolver: var FileResolver, filePath: string) =
   if not resolver.resolvedFiles.hasKey(filePath):
     resolver.resolvedFiles[filePath] = @[]
 
+## Files that `filePath` directly depends on (empty when unresolved).
 proc dependencies*(resolver: FileResolver, filePath: string): seq[string] =
   resolver.resolvedFiles.getOrDefault(filePath, @[])
 

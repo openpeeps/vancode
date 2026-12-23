@@ -1,6 +1,6 @@
-# Host-side symbols, modules, and script definitions for vancode/vancode
-# frontends. This module uses Nim managed types and is compiled into the host
-# process, not into the --mm:none backend library.
+## Host-side symbols, modules, and script definitions for vancode/vancode
+## frontends. This module uses Nim managed types and is compiled into the host
+## process, not into the --mm:none backend library.
 
 import std/[math, tables, options, strutils, os, json]
 import pkg/voodoo/extensibles
@@ -70,6 +70,7 @@ proc nextStampOrdinal(): uint32 =
 
 type
   SymKind* = enum
+    ## Declaration kind of a `Sym`.
     skVar = "var"
     skConst = "const"
     skLet = "let"
@@ -100,16 +101,27 @@ type
     ttyCustom = "custom"
 
   TempParamDef* = object
+    ## Declarative parameter description for `addProc` (built by
+    ## `paramDef`/`p`): name + declared type kind + optional default.
     pName*: string
+      ## Parameter name.
     pKind*: TypeKind
+      ## Declared parameter type kind.
     pKindIdent*: string
+      ## Raw type identifier spelling when the frontend has one (diagnostics).
     isMut*: bool
+      ## Mutable (`var`) parameter.
     isOpt*: bool
+      ## Optional parameter (may be omitted by callers).
     val*: Value
+      ## Default value (when `hasVal`).
     hasVal*: bool
+      ## Whether a default value was supplied.
 
   HostProcImpl* = proc (rt: pointer, args: ptr UncheckedArray[Value],
-    argc: int32, outValue: ptr Value): cint {.closure.}
+      argc: int32, outValue: ptr Value): cint {.closure.}
+    ## Raw host-proc entry: returns nonzero on success with `*outValue`
+    ## written (see the `VANCODE_HOST_*` codes in the C header).
 
   StackView* = ptr UncheckedArray[Value]
     ## Friendly foreign-proc argument view (legacy shape).
@@ -119,21 +131,40 @@ type
     ## runtime/out-value plumbing. See the `addProc` overload below.
 
   ProcParam* = object
+    ## One resolved parameter of a proc/coroutine symbol.
     name*: string
+      ## Parameter name.
     ty*: Sym
+      ## Declared parameter type (resolved type symbol).
     isMut*: bool
+      ## Mutable (`var`) parameter.
     isOpt*: bool
+      ## Optional parameter (callers may omit it).
     hasDefault*: bool
+      ## Whether `defaultVal` carries a declared default.
     defaultVal*: Value
+      ## Declared default value for host procs.
 
   Sym* = ref SymObj
+    ## A declared symbol (variable, type, proc, generic param, or an
+    ## overload choice). See `SymObj`.
   Module* = ref ModuleObj
+    ## A module scope: symbol tables plus global-slot allocation. See
+    ## `ModuleObj`.
   Script* = ref ScriptObj
+    ## The whole compilation: module graph, host registrations, and
+    ## resolver/policy configuration. See `ScriptObj`.
 
   ImportedTypes* = object
+    ## One import's exported type symbols, kept as a separate layer so
+    ## same-named types from different modules stay distinguishable
+    ## (local declarations always win over imported layers).
     alias*: string
+      ## `import "x" as alias` binding (canonical form), empty if none.
     path*: string
+      ## Imported module's source path (diagnostics, layer identity).
     types*: Table[string, Sym]
+      ## Exported types keyed by canonical name.
 
   ObjectField* = object
     ## One declared field of an object type (`ttyObject`).
@@ -147,26 +178,43 @@ type
       ## optional default-value symbol a frontend may attach (nil)
 
   SymObj* = object
+    ## The single symbol record for every declaration kind. Fields are
+    ## grouped by role: identity (`kind`/`name`/`owner`/`stamp`),
+    ## variables (`var*`), types (`tyKind` + kind-specific payloads),
+    ## and callables (`params`/`returnTy`/`procId`/`hostId`).
     kind*: SymKind
+      ## Declaration kind.
     name*: string
+      ## Declared spelling.
     owner*: Module
+      ## Owning module (nil for unregistered/builtin-free symbols).
     src*: string
+      ## Source path the frontend recorded (diagnostics).
     exported*: bool
+      ## Whether other modules may import this symbol.
     stamp*: Stamp
       ## declaration site (types; see `Stamp`)
     varTy*: Sym
+      ## Declared/inferred variable type (variables).
     varSlot*: int32
+      ## Module-global slot (variables and module procs; -1 = none).
     varMutable*: bool
+      ## Whether assignment is allowed (`var` vs `let`/`const`).
     varSet*: bool
       ## a variable that has been assigned at least once (strict
       ## mode rejects reads of never-set declared variables)
     varConstValue*: Value
+      ## Compile-time-known value for host variables (when present).
     varHasConstValue*: bool
+      ## Whether `varConstValue` is valid.
     tyKind*: TypeKind
+      ## Type kind (type symbols).
     isMutable*: bool
       ## primitive type mutability marker (legacy parity)
     arrayElemTy*: Sym
+      ## Element type (`ttyArray`); the generic parameter on bases.
     arrayMutable*: bool
+      ## Whether array elements may be reassigned (`ttyArray`).
     objectId*: int32
       ## declared-object identity (0 = builtin `object` top type)
     objectFields*: OrderedTable[string, ObjectField]
@@ -192,68 +240,127 @@ type
     genericInstCache*: Table[string, Sym]
       ## instantiation cache keyed by argument identity string
     params*: seq[ProcParam]
+      ## Parameters (procs/coroutines).
     returnTy*: Sym
+      ## Declared return type (procs/coroutines).
     procId*: uint32
+      ## Compiled code id (script procs; 0 = not yet compiled).
     hostId*: int32
+      ## Host-proc registry index (host procs; -1 = none).
     choices*: seq[Sym]
+      ## Overload candidates (`skChoice`).
 
   ModuleObj* = object
+    ## A module (global) scope. Tables are keyed by canonical
+    ## (`normName`) names; exports mirror the same tables filtered to
+    ## exported symbols.
     syms*: Table[string, Sym]
+      ## Every symbol by canonical name (fast path for lookups).
     variables*: Table[string, Sym]
+      ## Variables/constants declared here or merged in.
     functions*: Table[string, Sym]
+      ## Procs/iterators/coroutines (overloads as `skChoice`).
     typeDefs*: Table[string, Sym]
+      ## Types declared in this scope.
     exportVariables*: Table[string, Sym]
+      ## Exported variables.
     exportFunctions*: Table[string, Sym]
+      ## Exported callables.
     exportTypeDefs*: Table[string, Sym]
+      ## Exported types.
     importedTypes*: seq[ImportedTypes]
+      ## Imported type layers, in import order (local wins on lookup).
     id*: uint32
+      ## Script-wide module id (0 until registered).
     name*: string
+      ## Module name.
     src*: Option[string]
+      ## Source path, when the module comes from a file.
     modules*: Table[string, Module]
+      ## Imported modules by path key and alias.
     globalNames*: Table[string, int32]
+      ## Global slot allocation by canonical name.
     globalCount*: int32
+      ## Global slots allocated so far.
     registered*: bool
+      ## Whether `registerModule` has assigned an id.
     compiling*: bool
+      ## Reentrancy/cycle guard while compiling this module.
     compiled*: bool
+      ## Whether the module has been compiled successfully.
     compiledUnit*: CompiledModuleUnit
+      ## Cached load descriptor after compilation.
     initId*: uint32
+      ## Code id of the module init function.
     initFrameSize*: int
+      ## Frame size of the init function.
 
   Scope* = Module
+    ## Alias: in the new frontend the module object is the (only)
+    ## scope; hosts written against the legacy `Scope` shape keep working.
 
   HostProcDef* = object
+    ## One registered host proc (its index is the `hostId` callers use).
     moduleId*: uint32
+      ## Owning module id.
     name*: string
+      ## Declared proc name.
     paramCount*: int
+      ## Declared arity.
     impl*: HostProcImpl
+      ## Raw entry point.
 
   HostVarInit* = object
+    ## One host variable initializer to apply when the script loads.
     moduleId*: uint32
+      ## Owning module id.
     slot*: int32
+      ## Global slot receiving the value.
     value*: ConstDesc
+      ## Initial value payload.
 
   ScriptObj* = object
+    ## Whole-script compilation state: the compiler context, module
+    ## graph, host registrations, and the frontend hooks (parser,
+    ## import resolution, stdlib/package loaders) a host may replace.
     ctx*: CompilerContext
+      ## Shared compiler context (key table, code ids, accumulators).
     modules*: Table[string, Module]
+      ## Registered modules by normalized path/name key.
     moduleList*: seq[Module]
+      ## Modules in registration order.
     nextModuleId*: uint32
+      ## Next module id to allocate.
     hostProcs*: seq[HostProcDef]
+      ## Host proc registry (index = `hostId`).
     hostVars*: seq[HostVarInit]
+      ## Host variable initializers queued for load time.
     resolver*: FileResolver
+      ## File/import resolver state.
     policy*: CompilationPolicy
+      ## Compilation policy restrictions for this script.
     parserCallback*: proc (program: var Ast, path: string,
-      resolver: FileResolver)
+        resolver: FileResolver)
+      ## Host parser hook: fill `program` from `path` (imports/includes).
     importResolver*: proc (script: Script, importer: Module, path: string,
-      alias: string, isInclude: bool): Module
+        alias: string, isInclude: bool): Module
+      ## Host import hook (defaults to `defaultImportResolver`).
     stdlibs*: Table[string, proc (script: Script,
-      systemModule: Module): Module]
+        systemModule: Module): Module]
+      ## Registered `std/<name>` module factories.
     stdlibLoader*: proc (name: string): proc (script: Script,
-      systemModule: Module): Module
+        systemModule: Module): Module
+      ## Lazy stdlib factory provider consulted on a `std/` miss.
     pkgResolver*: Option[proc (pkgImport: string): Option[string]]
+      ## Optional `pkg/...` import path resolver.
     compiled*: CompiledScript
+      ## Last assembled script (valid when `hasCompiled`).
     hasCompiled*: bool
+      ## Whether `compiled` holds a completed compilation.
     entryModule*: Module
+      ## Entry module of the last compilation.
     initOrder*: seq[Module]
+      ## Modules in dependency (init) order.
     friendlyGroups*: Table[string, seq[FriendlyOverload]]
       ## Friendly foreign-proc overload groups by `name/argc`; the
       ## first registration installs a kind-dispatching trampoline.
@@ -261,7 +368,9 @@ type
   FriendlyOverload* = object
     ## One friendly foreign-proc candidate in an overload group.
     kinds*: seq[TypeKind]
+      ## Declared parameter kinds (runtime dispatch scoring).
     impl*: ForeignProc
+      ## The host implementation.
     hostImpl*: HostProcImpl
       ## the shared dispatching trampoline (set on the first entry;
       ## later candidates register with it so every overload symbol
@@ -269,10 +378,15 @@ type
 
 const
   tyPrimitives* = {ttyVoid, ttyAny, ttyBool, ttyInt, ttyFloat, ttyString}
+    ## Primitive type kinds every `int`/`string`/… shares globally.
   skVars* = {skVar, skLet, skConst}
+    ## Variable-like symbol kinds.
   skCallable* = {skProc, skIterator, skCoroutine}
+    ## Callable symbol kinds.
   skDecl* = {skType} + skCallable + skVars
+    ## All declaration kinds.
 
+## Create a bare symbol of `kind` with `name` (hostId/varSlot unset).
 proc newSym*(kind: SymKind, name: string): Sym =
   Sym(kind: kind, name: name, hostId: -1, varSlot: -1)
 
@@ -306,6 +420,7 @@ proc newGenericParam*(name: string, constraint: Sym = nil): Sym =
   result.constraint = constraint
   result.stamp = Stamp(path: "", ordinal: nextStampOrdinal())
 
+## Create an unregistered module named `name` from optional source `src`.
 proc newModule*(name: string, src: Option[string] = none(string),
     id: uint32 = 0): Module =
   result = Module(
@@ -317,6 +432,7 @@ proc newModule*(name: string, src: Option[string] = none(string),
     initId: 0,
     initFrameSize: 0)
 
+## Create an empty script: fresh compiler context, resolver, and default policy.
 proc newScript*(): Script =
   result = Script(
     ctx: newCompilerContext(),
@@ -324,6 +440,7 @@ proc newScript*(): Script =
     resolver: initResolver(),
     policy: CompilationPolicy())
 
+## Record (or replace, by path) one import layer of exported types on `scope`.
 proc addImportedTypes*(scope: Scope, alias, path: string,
     types: Table[string, Sym]) =
   for i, layer in scope.importedTypes:
@@ -334,28 +451,33 @@ proc addImportedTypes*(scope: Scope, alias, path: string,
   scope.importedTypes.add(ImportedTypes(alias: normName(alias),
     path: path, types: types))
 
+## Import layers that export a type named `id` (canonical-name matching).
 proc importedTypesCandidates*(scope: Module, id: string): seq[ImportedTypes] =
   let key = normName(id)
   for layer in scope.importedTypes:
     if key in layer.types:
       result.add(layer)
 
+## The type named `id` exported under import alias `alias`, or nil.
 proc importedTypeByAlias*(scope: Module, alias, id: string): Sym =
   let key = normName(id)
   for layer in scope.importedTypes:
     if layer.alias == normName(alias) and key in layer.types:
       return layer.types[key]
 
+## True when an import layer exists for `alias`.
 proc importAlias*(scope: Module, alias: string): bool =
   for layer in scope.importedTypes:
     if layer.alias == normName(alias):
       return true
 
+## All import aliases registered on `scope`, in layer order.
 proc importAliases*(scope: Module): seq[string] =
   for layer in scope.importedTypes:
     if layer.alias.len > 0:
       result.add(layer.alias)
 
+## The `system` module imported by `scope`, if any.
 proc systemModule*(scope: Module): Module =
   for key, m in scope.modules:
     if m.name == "system":
@@ -365,6 +487,7 @@ proc systemModule*(scope: Module): Module =
     if m.src.isSome and m.src.get().extractFilename == "system.timl":
       return m
 
+## Register a variable symbol under `name` (default: its own name); returns false when the name is taken. Exported symbols also land in `exportVariables`.
 proc addVariable*(scope: Scope, sym: Sym, name: string = "",
     fromOtherModule: bool = false): bool {.discardable.} =
   let key = normName(if name.len > 0: name else: sym.name)
@@ -376,6 +499,7 @@ proc addVariable*(scope: Scope, sym: Sym, name: string = "",
     scope.exportVariables[key] = sym
   true
 
+## Register a callable; same-name callables merge into an `skChoice` overload set. Returns false only for exact duplicates.
 proc addCallable*(scope: Scope, sym: Sym, name: string = "",
     fromOtherModule: bool = false): bool {.discardable.} =
   let key = normName(if name.len > 0: name else: sym.name)
@@ -416,6 +540,7 @@ proc addCallable*(scope: Scope, sym: Sym, name: string = "",
         scope.exportFunctions[key] = exportedChoice
   true
 
+## Register a type symbol under `name`; returns false when the name is taken.
 proc addType*(scope: Scope, sym: Sym, name: string = "",
     fromOtherModule: bool = false): bool {.discardable.} =
   let key = normName(if name.len > 0: name else: sym.name)
@@ -427,6 +552,7 @@ proc addType*(scope: Scope, sym: Sym, name: string = "",
     scope.exportTypeDefs[key] = sym
   true
 
+## Dispatch registration by symbol kind (`addVariable`/`addCallable`/`addType`/generic-param handling).
 proc add*(scope: Scope, sym: Sym, name: string = "",
     fromOtherModule: bool = false): bool {.discardable.} =
   case sym.kind
@@ -447,11 +573,13 @@ proc add*(scope: Scope, sym: Sym, name: string = "",
   else:
     false
 
+## Look up any symbol by canonical name in `module` (nil when absent).
 proc sym*(module: Module, name: string): Sym =
   if module == nil:
     return nil
   module.syms.getOrDefault(normName(name), nil)
 
+## Merge `other`'s exports into `module` (types via an import layer, variables/callables by registration); returns false on nil inputs.
 proc mergeModule*(module: Module, other: Module, fromOtherModule: bool,
     alias, key: string): bool =
   if module == nil or other == nil:
@@ -471,6 +599,7 @@ proc mergeModule*(module: Module, other: Module, fromOtherModule: bool,
     module.modules[normName(alias)] = other
   true
 
+## Merge `other` into `module` once (deduped by source path), honoring `fromOtherModule` export filtering.
 proc load*(module: Module, other: Module,
     fromOtherModule: bool = false, alias: string = ""): bool {.discardable.} =
   if module == nil or other == nil:
@@ -480,6 +609,7 @@ proc load*(module: Module, other: Module,
     return false
   module.mergeModule(other, fromOtherModule, alias, otherPath)
 
+## Merge `other` into `module` under `alias` (or its name), always keeping exports visible.
 proc importModule*(module: Module, other: Module,
     alias: string = ""): bool {.discardable.} =
   if module == nil or other == nil:
@@ -534,6 +664,7 @@ proc nextObjectId(): int32 =
   inc globalObjectOrdinal
   int32(globalObjectOrdinal)
 
+## Declare a nominal object type with ordered fields on `module` (fresh stamp + object id; same-named types elsewhere never match).
 proc newObjectType*(module: Module, name: string,
     fields: seq[tuple[name: string, ty: Sym]] = @[],
     exported: bool = true): Sym {.discardable.} =
@@ -583,6 +714,7 @@ proc instKey(args: seq[Sym]): string =
     result.add($cast[uint](cast[pointer](a)))
     result.add(",")
 
+## Monomorphize generic `base` with `args`, cached on the base (same base+args return the identical symbol); non-generic bases return themselves.
 proc instantiateType*(base: Sym, args: seq[Sym]): Sym {.discardable.}
 
 proc substituteType(ty: Sym, subst: Table[string, Sym]): Sym =
@@ -685,6 +817,7 @@ proc typeKindOf*(ty: Sym): TypeKind =
     return ttyProc
   ttyAny
 
+## True when `ty` unwraps (variables/aliases) to the `any` type.
 proc isAnyType*(ty: Sym): bool =
   typeKindOf(ty) == ttyAny
 
@@ -849,6 +982,7 @@ proc globalSlotOf*(module: Module, name: string): int32 =
     return -1
   module.globalNames[key]
 
+## Assign `module` its script id on first registration and index it by normalized source key; returns the id.
 proc registerModule*(script: Script, module: Module): uint32 =
   if script == nil or module == nil:
     return 0
@@ -876,6 +1010,7 @@ proc resolveTypeSym(module: Module, kind: TypeKind,
   result.owner = module
   discard module.addType(result, $kind)
 
+## Build a declarative parameter definition for `addProc` from name + type kind (+ optional default value).
 proc paramDef*(name: string, kind: TypeKind, val: Value = emptyValue(),
     sym: Sym = nil, mut: bool = false, isOpt: bool = false,
     kindStr: string = ""): TempParamDef =
@@ -889,11 +1024,13 @@ proc paramDef*(name: string, kind: TypeKind, val: Value = emptyValue(),
     val: val,
     hasVal: not isEmpty(val))
 
+## Short alias for `paramDef`.
 proc p*(name: string, kind: TypeKind, val: Value = emptyValue(),
     sym: Sym = nil, mut: bool = false, isOpt: bool = false,
     kindStr: string = ""): TempParamDef =
   paramDef(name, kind, val, sym, mut, isOpt, kindStr)
 
+## Register a host proc with the raw `HostProcImpl` entry point (typed params/return recorded for overload resolution).
 proc addProc*(script: Script, module: Module, name: string,
     params: seq[TempParamDef] = @[], returnTy: TypeKind,
     impl: HostProcImpl = nil, exportSym: bool = true,
@@ -1018,6 +1155,7 @@ proc addProc*(script: Script, module: Module, name: string,
   script.friendlyGroups[groupKey][0].hostImpl = trampoline
   addProc(script, module, name, params, returnTy, trampoline, exportSym)
 
+## Declare a module global whose value the host supplies at runtime (no load-time initializer is queued).
 proc declareGlobal*(script: Script, module: Module, name: string,
     ty: TypeKind = ttyAny, varKind: SymKind = skVar,
     exportSym: bool = false): Sym {.discardable.} =
@@ -1037,6 +1175,7 @@ proc declareGlobal*(script: Script, module: Module, name: string,
   result.varSet = true # host supplies the value before module init runs
   discard module.addVariable(result, name)
 
+## Register a host variable with a `ConstDesc` initial value (applied before module init); `varKind` defaults to immutable `skConst`.
 proc addVar*(script: Script, module: Module, name: string,
     ty: TypeKind, val: ConstDesc, varKind: SymKind = skConst,
     exportSym: bool = true): Sym {.discardable.} =
@@ -1058,6 +1197,7 @@ proc addVar*(script: Script, module: Module, name: string,
     slot: slot,
     value: val))
 
+## Register a host variable with a primitive `Value` initial value (see the `ConstDesc` overload).
 proc addVar*(script: Script, module: Module, name: string,
     ty: TypeKind, val: Value, varKind: SymKind = skConst,
     exportSym: bool = true): Sym {.discardable.} =

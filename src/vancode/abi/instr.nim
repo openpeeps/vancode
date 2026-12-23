@@ -1,91 +1,97 @@
-# Shared bytecode instruction and status ABI. No Nim managed types.
+## Shared bytecode instruction and status ABI.
+##
+## This module contains no Nim managed types and is safe to build
+## standalone with `--mm:none`.
 
 import ./types
 
 type
   OpcodeId* = distinct uint16
+    ## Bytecode opcode identity. Core ids are < 1000; host-extension
+    ## ids start at `opExtension` (1000). Custom frontend opcodes
+    ## are allocated by the host above that range.
 
 const
-  instrFlagHasKey* = 1'u32 shl 0
-  instrFlagIsCall* = 1'u32 shl 1
-  instrFlagIsLoopHint* = 1'u32 shl 2
+  instrFlagHasKey* = 1'u32 shl 0 ## Instruction carries a valid `key` (property/global name id).
+  instrFlagIsCall* = 1'u32 shl 1 ## Instruction is a call (feedback/JIT may specialize call sites).
+  instrFlagIsLoopHint* = 1'u32 shl 2 ## Instruction is a loop hint (tier/OSR charge point).
   instrFlagThisBeforeArgs* = 1'u32 shl 3
     ## `opCall` only: the receiver (`this`) sits in the frame slot
     ## immediately before the argument block (`instr.b - 1`); the
     ## callee's `thisValue` comes from there instead of the caller's.
 
-  opNop* = OpcodeId(0)
-  opLoadEmpty* = OpcodeId(1)
-  opMove* = OpcodeId(2)
-  opLoadInt32* = OpcodeId(3)
-  opLoadConst* = OpcodeId(4)
-  opAddInt32* = OpcodeId(5)
-  opSubInt32* = OpcodeId(6)
-  opMulInt32* = OpcodeId(7)
-  opDivInt32* = OpcodeId(8)
-  opModInt32* = OpcodeId(9)
-  opAddNumber* = OpcodeId(10)
-  opSubNumber* = OpcodeId(11)
-  opMulNumber* = OpcodeId(12)
-  opDivNumber* = OpcodeId(13)
-  opModNumber* = OpcodeId(14)
-  opEq* = OpcodeId(15)
-  opLt* = OpcodeId(16)
-  opLe* = OpcodeId(17)
-  opGt* = OpcodeId(18)
-  opGe* = OpcodeId(19)
-  opJump* = OpcodeId(20)
-  opJumpIfFalse* = OpcodeId(21)
-  opJumpIfTrue* = OpcodeId(22)
-  opReturn* = OpcodeId(23)
-  opThrow* = OpcodeId(24)
-  opLoopHint* = OpcodeId(25)
-  opHalt* = OpcodeId(26)
-  opCallHost* = OpcodeId(27)
-  opGetLength* = OpcodeId(28)
-  opGetIndex* = OpcodeId(29)
-  opSetIndex* = OpcodeId(30)
-  opGetProperty* = OpcodeId(31)
-  opSetProperty* = OpcodeId(32)
-  opCall* = OpcodeId(33)
-  opBitAnd* = OpcodeId(34)
-  opBitOr* = OpcodeId(35)
-  opBitXor* = OpcodeId(36)
-  opShl* = OpcodeId(37)
-  opShr* = OpcodeId(38)
-  opUShr* = OpcodeId(39)
-  opBitNot* = OpcodeId(40)
+  opNop* = OpcodeId(0) ## No operation.
+  opLoadEmpty* = OpcodeId(1) ## `dst := empty` (uninitialized slot fills).
+  opMove* = OpcodeId(2) ## `dst := a` (frame slot copy).
+  opLoadInt32* = OpcodeId(3) ## `dst := imm` as int32 immediate.
+  opLoadConst* = OpcodeId(4) ## `dst := constants[imm]`.
+  opAddInt32* = OpcodeId(5) ## `dst := int32(a) + int32(b)`, double on overflow.
+  opSubInt32* = OpcodeId(6) ## `dst := int32(a) - int32(b)`, double on overflow.
+  opMulInt32* = OpcodeId(7) ## `dst := int32(a) * int32(b)`, double on overflow.
+  opDivInt32* = OpcodeId(8) ## `dst := int32(a) / int32(b)` truncated; x/0 = NaN.
+  opModInt32* = OpcodeId(9) ## `dst := int32(a) mod int32(b)`; x mod 0 = NaN.
+  opAddNumber* = OpcodeId(10) ## `dst := number(a) + number(b)` (int32 fast path, else double; extension may coerce).
+  opSubNumber* = OpcodeId(11) ## `dst := number(a) - number(b)`.
+  opMulNumber* = OpcodeId(12) ## `dst := number(a) * number(b)`.
+  opDivNumber* = OpcodeId(13) ## `dst := number(a) / number(b)` (IEEE double division).
+  opModNumber* = OpcodeId(14) ## `dst := number(a) mod number(b)` (JS-style remainder).
+  opEq* = OpcodeId(15) ## `dst := (a == b)` (numeric value, string content, else identity; extension may coerce).
+  opLt* = OpcodeId(16) ## `dst := number(a) < number(b)`.
+  opLe* = OpcodeId(17) ## `dst := number(a) <= number(b)`.
+  opGt* = OpcodeId(18) ## `dst := number(a) > number(b)`.
+  opGe* = OpcodeId(19) ## `dst := number(a) >= number(b)`.
+  opJump* = OpcodeId(20) ## Unconditional jump to pc `imm`.
+  opJumpIfFalse* = OpcodeId(21) ## Jump to pc `imm` when slot `a` is falsy.
+  opJumpIfTrue* = OpcodeId(22) ## Jump to pc `imm` when slot `a` is truthy.
+  opReturn* = OpcodeId(23) ## Return slot `a` from the current function.
+  opThrow* = OpcodeId(24) ## Throw slot `a` through the handler stack.
+  opLoopHint* = OpcodeId(25) ## Tier/OSR charge point at loop heads (`imm` = charge amount).
+  opHalt* = OpcodeId(26) ## Stop execution (top-level halt, no result).
+  opCallHost* = OpcodeId(27) ## Host hook call: callee slot `a` holds the host id constant, args at `b`.
+  opGetLength* = OpcodeId(28) ## `dst := length(a)` (string/array/buffer length).
+  opGetIndex* = OpcodeId(29) ## `dst := a[b]` (index read; undefined when out of range).
+  opSetIndex* = OpcodeId(30) ## `a[b] := dst` (index write; `dst` is the value slot).
+  opGetProperty* = OpcodeId(31) ## `dst := a.key` (property read by interned `key`).
+  opSetProperty* = OpcodeId(32) ## `a.key := dst` (property write by interned `key`).
+  opCall* = OpcodeId(33) ## Script call: callee in `a`, args at `b`, `imm` = argc.
+  opBitAnd* = OpcodeId(34) ## `dst := int32(a) bitand int32(b)` (extension may handle string concat).
+  opBitOr* = OpcodeId(35) ## `dst := int32(a) bitor int32(b)`.
+  opBitXor* = OpcodeId(36) ## `dst := int32(a) bitxor int32(b)`.
+  opShl* = OpcodeId(37) ## `dst := int32(a) shl int32(b)`.
+  opShr* = OpcodeId(38) ## `dst := int32(a) shr int32(b)` (arithmetic).
+  opUShr* = OpcodeId(39) ## `dst := uint32(a) shr uint32(b)` (logical).
+  opBitNot* = OpcodeId(40) ## `dst := bitnot int32(a)`.
   opNe* = OpcodeId(41)
     ## Negated equality (numbers by value, strings by content).
 
-  opExtension* = OpcodeId(1000)
-  opLoadGlobal* = OpcodeId(2100)
-  opStoreGlobal* = OpcodeId(2101)
-  opNewArray* = OpcodeId(2102)
-  opNewObject* = OpcodeId(2103)
-  opPushHandler* = OpcodeId(2104)
-  opPopHandler* = OpcodeId(2105)
-  opNewFunction* = OpcodeId(2106)
-  opLoadCapture* = OpcodeId(2107)
-  opStoreCapture* = OpcodeId(2108)
-  opNewEnvScope* = OpcodeId(2109)
-  opLoadModuleGlobal* = OpcodeId(2110)
-  opStoreModuleGlobal* = OpcodeId(2111)
+  opExtension* = OpcodeId(1000) ## First host-extension opcode id; extension opcodes dispatch to the extension hook.
+  opLoadGlobal* = OpcodeId(2100) ## `dst := moduleGlobals[imm]` of the executing code's module.
+  opStoreGlobal* = OpcodeId(2101) ## `moduleGlobals[imm] := a` (source slot in `a`).
+  opNewArray* = OpcodeId(2102) ## `dst := new array of `imm` elements copied from slot block `a`.
+  opNewObject* = OpcodeId(2103) ## `dst := new empty object`.
+  opPushHandler* = OpcodeId(2104) ## Push an exception handler (catch slot `a`, handler pc in `imm`).
+  opPopHandler* = OpcodeId(2105) ## Pop the innermost exception handler.
+  opNewFunction* = OpcodeId(2106) ## `dst := new function value for code id `imm`, capturing env slot `a`.
+  opLoadCapture* = OpcodeId(2107) ## `dst := env[a].key` (closure capture read by interned `key`).
+  opStoreCapture* = OpcodeId(2108) ## `env[a].key := dst` (closure capture write; `dst` is the value slot).
+  opNewEnvScope* = OpcodeId(2109) ## `dst := new empty capture-environment object`.
+  opLoadModuleGlobal* = OpcodeId(2110) ## `dst := module[imm].globals[a]` (cross-module global read; module id in `imm`).
+  opStoreModuleGlobal* = OpcodeId(2111) ## `module[imm].globals[a] := dst` (cross-module global write; `dst` is the value slot).
 
-  runRunning* = 0'i32
-  runDone* = 1'i32
-  runReturn* = 2'i32
-  runUncaughtThrow* = 3'i32
-  runError* = 4'i32
-  runTierCheck* = 5'i32
-  runUnhandledOp* = 6'i32
+  runRunning* = 0'i32 ## Execution in progress.
+  runDone* = 1'i32 ## Halted without a result value.
+  runReturn* = 2'i32 ## Returned normally; the result slot/out value holds the value.
+  runUncaughtThrow* = 3'i32 ## Throw escaped all handlers; the result slot/out value holds the thrown value.
+  runError* = 4'i32 ## Hard runtime error (invalid operands, step exhaustion, ...).
+  runTierCheck* = 5'i32 ## Step budget spent at a tier boundary; re-running resumes.
+  runUnhandledOp* = 6'i32 ## An extension opcode was declined by every hook.
   runSuspended* = 7'i32
     ## An async/coroutine root stopped at an await point. The exec
     ## context tree stays alive (heap state) for later resumption via
     ## `resumeSuspended`; distinct from every terminal status.
 
-  hostCallUnhandled* = 0'i32
-  hostCallHandled* = 1'i32
+  hostCallUnhandled* = 0'i32 ## Host hook declined the operation.
+  hostCallHandled* = 1'i32 ## Host hook handled the operation; `outValue` written.
   hostCallThrow* = 2'i32
     ## Host hooks may signal a language-level throw with the thrown value
     ## in `outValue`; the VM routes it through normal exception handling.
@@ -105,14 +111,25 @@ proc isRunOkOrThrow*(s: int32): bool {.inline.} =
 
 type
   Instr* = object
+    ## One bytecode instruction (40 bytes; the C ABI asserts this layout).
     op*: OpcodeId
+      ## Opcode id (`op*` constants).
     dst*: int32
+      ## Destination frame slot, or -1 when the instruction stores nowhere.
     a*: int32
+      ## First source slot (or argument-block base for calls).
     b*: int32
+      ## Second source slot.
     imm*: int64
+      ## Immediate operand: literal, jump target pc, argument count, or
+      ## constant-pool index, depending on the opcode.
     key*: KeyId
+      ## Interned key id for property/global/capture operations.
     site*: int32
+      ## Feedback site id (normally the instruction's own pc).
     flags*: uint32
+      ## Modifier flags (`instrFlag*` constants).
 
+## `==` for opcode ids (raw comparison).
 proc `==`*(a, b: OpcodeId): bool {.inline.} =
   uint16(a) == uint16(b)

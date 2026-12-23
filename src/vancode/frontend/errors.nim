@@ -1,14 +1,14 @@
-# VanCode - A fast, extensible bytecode generator and VM for building
-# Domain-Specific Languages (DSLs), or general-purpose programming language
-#
-# Powered by Nim.
-#
-# (c) iLiquid, 2019-2020
-#     https://github.com/liquidev/
-#
-# (c) 2025 George Lemon | MIT License
-#          Made by Humans from OpenPeeps
-#          https://github.com/openpeeps/vancode
+## VanCode - A fast, extensible bytecode generator and VM for building
+## Domain-Specific Languages (DSLs), or general-purpose programming language
+##
+## Powered by Nim.
+##
+## (c) iLiquid, 2019-2020
+##     https://github.com/liquidev/
+##
+## (c) 2025 George Lemon | MIT License
+##          Made by Humans from OpenPeeps
+##          https://github.com/openpeeps/vancode
 
 ## This module defines the various error messages used by the interpreter. These
 ## are used for error reporting throughout the interpreter, and are formatted
@@ -18,6 +18,7 @@
 
 const
   ErrorFmt* = "$1($2:$3): $4"
+    ## `file(line:col): message` envelope used when reporting with a source position (empty file allowed).
 
   # lex errors
   ErrUnknownOperator* = "unknown operator: '$1'"

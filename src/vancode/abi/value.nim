@@ -23,25 +23,29 @@ type
     ## runtime allocation list, and after sweep it links the block into a
     ## size-class free list.
     next*: ptr CellHeader
+      ## While allocated: next block in the runtime allocation list.
+      ## After sweep: next free block in the size-class free list.
     size*: uint32
       ## Rounded allocation size in bytes, including this header.
     kind*: CellKind
+      ## Cell kind tag (`cellString`, `cellArray`, ...).
     marked*: bool
       ## GC mark bit. Cleared for every live cell after each collection.
     reserved*: uint16
+      ## Reserved (zero); keeps the header at its asserted size.
     shapeId*: uint32
       ## Shape identity for objects. Zero is reserved for non-objects and
       ## for the initial shape-free slice.
 
 const
-  cellInvalid*: CellKind = CellKind(0'u8)
-  cellString*: CellKind = CellKind(1'u8)
-  cellArray*: CellKind = CellKind(2'u8)
-  cellObject*: CellKind = CellKind(3'u8)
-  cellFunction*: CellKind = CellKind(4'u8)
-  cellCodeBlock*: CellKind = CellKind(5'u8)
-  cellBuilder*: CellKind = CellKind(6'u8)
-  cellArrayBuffer*: CellKind = CellKind(7'u8)
+  cellInvalid*: CellKind = CellKind(0'u8) ## Invalid/absent cell kind.
+  cellString*: CellKind = CellKind(1'u8) ## Rope/flat byte string cell.
+  cellArray*: CellKind = CellKind(2'u8) ## Array cell.
+  cellObject*: CellKind = CellKind(3'u8) ## Shaped object cell.
+  cellFunction*: CellKind = CellKind(4'u8) ## Function value (code block or host-function cell).
+  cellCodeBlock*: CellKind = CellKind(5'u8) ## Linked code block cell.
+  cellBuilder*: CellKind = CellKind(6'u8) ## Rope string-builder cell (optimizing-tier concat accumulator).
+  cellArrayBuffer*: CellKind = CellKind(7'u8) ## ArrayBuffer cell (inline byte storage).
     ## Inline byte storage backing typed array views.
   cellUint8Array*: CellKind = CellKind(8'u8)
     ## Typed array view (buffer + byte offset + length); the view
@@ -55,22 +59,22 @@ const
   numberTag*: uint64 = 0xfffe000000000000'u64
     ## If all mask bits are set the value is int32. If any high bit is set
     ## but not all, the value is a double.
-  doubleEncodeOffset*: uint64 = 1'u64 shl 49
-  otherTag*: uint64 = 0x2'u64
-  boolTag*: uint64 = 0x4'u64
-  undefinedTag*: uint64 = 0x8'u64
-  notCellMask*: uint64 = numberTag or otherTag
+  doubleEncodeOffset*: uint64 = 1'u64 shl 49 ## Offset added to a double's raw bits to encode it as a value word.
+  otherTag*: uint64 = 0x2'u64 ## Tag bit marking the small immediates (null/bool/undefined).
+  boolTag*: uint64 = 0x4'u64 ## Tag sub-bit for bool immediates under `otherTag`.
+  undefinedTag*: uint64 = 0x8'u64 ## Tag sub-bit distinguishing `undefined` from `null`.
+  notCellMask*: uint64 = numberTag or otherTag ## Mask of bits that rule out a heap-cell pointer (number tag + other tag).
 
   emptyBits*: uint64 = 0x0'u64
     ## Array hole and uninitialized slot marker. Never visible as a value.
   deletedBits*: uint64 = 0x4'u64
     ## Hash table deleted marker. Never visible as a value.
-  nullBits*: uint64 = otherTag
-  undefinedBits*: uint64 = otherTag or undefinedTag
-  falseBits*: uint64 = otherTag or boolTag
-  trueBits*: uint64 = otherTag or boolTag or 0x1'u64
+  nullBits*: uint64 = otherTag ## Bits of the `null` immediate.
+  undefinedBits*: uint64 = otherTag or undefinedTag ## Bits of the `undefined` immediate.
+  falseBits*: uint64 = otherTag or boolTag ## Bits of the `false` immediate.
+  trueBits*: uint64 = otherTag or boolTag or 0x1'u64 ## Bits of the `true` immediate.
 
-  pureNaNBits*: uint64 = 0x7ff8000000000000'u64
+  pureNaNBits*: uint64 = 0x7ff8000000000000'u64 ## Canonical quiet-NaN bit pattern every NaN is purified to on encode.
 
 static:
   assert sizeof(Value) == 8
@@ -79,39 +83,51 @@ static:
   assert ((pureNaNBits + doubleEncodeOffset) and numberTag) != numberTag
   assert sizeof(CellHeader) <= 32
 
+## `==` for cell kinds (raw byte comparison).
 proc `==`*(a, b: CellKind): bool {.inline.} =
   uint8(a) == uint8(b)
 
+## `==` for values (bit-wise identity; NaNs are purified on encode, so this is value equality for all representable doubles).
 proc `==`*(a, b: Value): bool {.inline.} =
   uint64(a) == uint64(b)
 
+## Raw word bits of a value.
 proc bitsOf*(v: Value): uint64 {.inline.} =
   uint64(v)
 
+## Reinterpret raw bits as a value (unchecked inverse of `bitsOf`).
 proc fromBits*(bits: uint64): Value {.inline.} =
   Value(bits)
 
+## The empty sentinel (array holes, uninitialized slots). Never a usable program value.
 proc emptyValue*(): Value {.inline.} =
   Value(emptyBits)
 
+## The deleted sentinel (hash-table tombstones). Never a usable program value.
 proc deletedValue*(): Value {.inline.} =
   Value(deletedBits)
 
+## The `null` immediate.
 proc nullValue*(): Value {.inline.} =
   Value(nullBits)
 
+## The `undefined` immediate (missing arguments, missing properties).
 proc undefinedValue*(): Value {.inline.} =
   Value(undefinedBits)
 
+## Box a Nim bool as a bool immediate.
 proc boolValue*(b: bool): Value {.inline.} =
   if b: Value(trueBits) else: Value(falseBits)
 
+## The `true` immediate.
 proc trueValue*(): Value {.inline.} =
   Value(trueBits)
 
+## The `false` immediate.
 proc falseValue*(): Value {.inline.} =
   Value(falseBits)
 
+## Box an int32 immediate.
 proc int32Value*(v: int32): Value {.inline.} =
   Value(numberTag or uint64(uint32(v)))
 
@@ -139,60 +155,77 @@ proc pointerEncodable*(p: pointer): bool {.inline.} =
   let u = cast[uint64](p)
   (u and notCellMask) == 0 and (u and 0xffff000000000000'u64) == 0
 
+## Box a heap cell pointer as a value. The pointer must satisfy `pointerEncodable` (aligned, top bits clear) and point at a runtime-owned cell.
 proc cellValue*(p: pointer): Value {.inline.} =
   assert pointerEncodable(p)
   Value(cast[uint64](p))
 
+## Raw cell pointer of a heap value (unchecked; callers must know `v` is a cell).
 proc asCell*(v: Value): pointer {.inline.} =
   cast[pointer](uint64(v))
 
+## Header pointer of a cell value (unchecked).
 proc cellHeader*(v: Value): ptr CellHeader {.inline.} =
   cast[ptr CellHeader](asCell(v))
 
+## True when `v` is a heap cell pointer (not an immediate, not empty).
 proc isCell*(v: Value): bool {.inline.} =
   (uint64(v) and notCellMask) == 0 and uint64(v) != 0
 
+## True when `v` is an int32 immediate.
 proc isInt32*(v: Value): bool {.inline.} =
   (uint64(v) and numberTag) == numberTag
 
+## True when `v` is numeric (int32 or double immediate).
 proc isNumber*(v: Value): bool {.inline.} =
   (uint64(v) and numberTag) != 0
 
+## True when `v` is a double immediate.
 proc isDouble*(v: Value): bool {.inline.} =
   isNumber(v) and not isInt32(v)
 
+## True when `v` is a bool immediate.
 proc isBool*(v: Value): bool {.inline.} =
   (uint64(v) and not 1'u64) == falseBits
 
+## Read a bool immediate (asserts `isBool(v)`).
 proc asBool*(v: Value): bool {.inline.} =
   assert isBool(v)
   uint64(v) == trueBits
 
+## True when `v` is the `null` immediate.
 proc isNull*(v: Value): bool {.inline.} =
   uint64(v) == nullBits
 
+## True when `v` is the `undefined` immediate.
 proc isUndefined*(v: Value): bool {.inline.} =
   uint64(v) == undefinedBits
 
+## True when `v` is `null` or `undefined` (both count as absent in host projections).
 proc isNullOrUndefined*(v: Value): bool {.inline.} =
   (uint64(v) and not undefinedTag) == nullBits
 
+## True when `v` is the empty sentinel.
 proc isEmpty*(v: Value): bool {.inline.} =
   uint64(v) == emptyBits
 
+## True when `v` is the deleted sentinel.
 proc isDeleted*(v: Value): bool {.inline.} =
   uint64(v) == deletedBits
 
+## Kind tag of a cell value, or `cellInvalid` for immediates.
 proc kindOfCell*(v: Value): CellKind {.inline.} =
   if isCell(v):
     cellHeader(v).kind
   else:
     cellInvalid
 
+## Read an int32 immediate (asserts `isInt32(v)`).
 proc asInt32*(v: Value): int32 {.inline.} =
   assert isInt32(v)
   cast[int32](uint32(uint64(v)))
 
+## Read a double immediate (asserts `isDouble(v)`).
 proc asDouble*(v: Value): float64 {.inline.} =
   assert isDouble(v)
   cast[float64](uint64(v) - doubleEncodeOffset)
@@ -204,6 +237,7 @@ proc asNumber*(v: Value): float64 {.inline.} =
   else:
     asDouble(v)
 
+## Bit-wise value equality (alias of `==` for tables/sets).
 proc valueEquals*(a, b: Value): bool {.inline.} =
   uint64(a) == uint64(b)
 
@@ -223,9 +257,11 @@ proc initValue*(v: int64): Value {.inline.} =
   else:
     doubleValue(float64(v))
 
+## Friendly constructor for `int`: int32 when in int32 range, double otherwise.
 proc initValue*(v: int): Value {.inline.} =
   initValue(int64(v))
 
+## Friendly constructor for `float64`: a double immediate.
 proc initValue*(v: float64): Value {.inline.} =
   doubleValue(v)
 
@@ -249,6 +285,7 @@ proc boolVal*(v: Value): bool {.inline.} =
   ## Friendly bool projection (false when not a bool).
   isBool(v) and asBool(v)
 
+## Host truthiness projection: false for empty/null/undefined/`false`/numeric zero/NaN, true otherwise. No coercion of cells.
 proc isTruthyValue*(v: Value): bool {.inline.} =
   if isEmpty(v) or isNull(v) or isUndefined(v):
     return false

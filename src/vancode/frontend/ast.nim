@@ -1,14 +1,14 @@
-# VanCode - A fast, extensible bytecode generator and VM for building
-# Domain-Specific Languages (DSLs), or general-purpose programming language
-#
-# Powered by Nim.
-#
-# (c) iLiquid, 2019-2020
-#     https://github.com/liquidev/
-#
-# (c) 2025 George Lemon | MIT License
-#          Made by Humans from OpenPeeps
-#          https://github.com/openpeeps/vancode
+## VanCode - A fast, extensible bytecode generator and VM for building
+## Domain-Specific Languages (DSLs), or general-purpose programming language
+##
+## Powered by Nim.
+##
+## (c) iLiquid, 2019-2020
+##     https://github.com/liquidev/
+##
+## (c) 2025 George Lemon | MIT License
+##          Made by Humans from OpenPeeps
+##          https://github.com/openpeeps/vancode
 
 ## This module defines the AST (Abstract Syntax Tree) data structures used by the
 ## VanCode interpreter. The AST is fully extensible, allowing for easy addition
@@ -124,6 +124,7 @@ type
     # `arrTail`, `objRest`, `objSpread`. Appended last (FBE ordinals).
     nkPatOp
 
+  ## Kind of HTML attribute in template-style ASTs (`class`, `id`, generic ident, or raw).
   HtmlAttributeType* = enum
     htmlAttrClass, htmlAttrId, htmlAttrIdent, htmlAttr
 
@@ -181,18 +182,23 @@ when not defined release:
     {.gcsafe.}:
       echo pretty(toJson(nodes).fromJson)
 
+## Number of children of `node`.
 proc len*(node: Node): int =
   result = node.children.len
 
+## Child access: `node[i]` / `node[a..b]` over the children sequence.
 proc `[]`*(node: Node, index: int | BackwardsIndex): Node =
   result = node.children[index]
 
+## Child access: `node[i]` / `node[a..b]` over the children sequence.
 proc `[]`*(node: Node, slice: HSlice): seq[Node] =
   result = node.children[slice]
 
+## Replace child `index` of `node`.
 proc `[]=`*(node: Node, index: int | BackwardsIndex, child: Node) =
   node.children[index] = child
 
+## Iterate the node's children (HTML element nodes yield their child elements when that extension is compiled in).
 iterator items*(node: Node): Node =
   when compiles(NodeKind.nkHtmlElement):
     if node.kind == nkHtmlElement:
@@ -205,18 +211,22 @@ iterator items*(node: Node): Node =
     for child in node.children:
       yield child
 
+## Iterate `(index, child)` pairs over the node's children.
 iterator pairs*(node: Node): tuple[i: int, n: Node] =
   for i, child in node.children:
     yield (i, child)
 
+## Append child(ren) to `node` and return `node` (discardable, for tree building).
 proc add*(node, child: Node): Node {.discardable.} =
   node.children.add(child)
   result = node
 
+## Append child(ren) to `node` and return `node` (discardable, for tree building).
 proc add*(node: Node, children: openArray[Node]): Node {.discardable.} =
   node.children.add(children)
   result = node
 
+## Structural hash of the node (kind + leaf payload, or kind + child count + recursive child hashes).
 proc hash*(node: Node): Hash =
   var h = Hash(0)
   h = h !& hash(node.kind)

@@ -1,23 +1,23 @@
-# Generic AST lowering for the vancode runtime.
-#
-# `VanCodeCodeGen` walks the extensible vancode AST and emits vancode
-# `Instr` programs into `CodeBlock`s, with the slot allocator, constant
-# pool, closure capture analysis, and control-flow lowering shared by
-# every language frontend. Language-specific lowering plugs in at
-# compile time through Voodoo guard anchors (`vancodeExprGuard`,
-# `vancodeStmtGuard`, `vancodeCallGuard`, `vancodeBinaryGuard`,
-# `vancodeUnaryGuard`); frontends register branches with
-# `extendCaseStmt` and inject helper procs with
-# `extendModule "vancode/codegen.nim"`, exactly like old VanCode wires
-# inject into the stack/register backends. When no branch is
-# registered for a guard, the generic lowering below applies.
-#
-# Static typing (typed builds only): `compileExpr` leaves the
-# expression's static type in `gen.exprType` (nil = unknown/`any`).
-# Guard branches that lower an expression should set `gen.exprType`
-# to the result type when they know it; otherwise strict-mode
-# checks downstream see the last child type compiled. Dynamic
-# builds (`features.vancode.dynamic`) skip all checks.
+## Generic AST lowering for the vancode runtime.
+##
+## `VanCodeCodeGen` walks the extensible vancode AST and emits vancode
+## `Instr` programs into `CodeBlock`s, with the slot allocator, constant
+## pool, closure capture analysis, and control-flow lowering shared by
+## every language frontend. Language-specific lowering plugs in at
+## compile time through Voodoo guard anchors (`vancodeExprGuard`,
+## `vancodeStmtGuard`, `vancodeCallGuard`, `vancodeBinaryGuard`,
+## `vancodeUnaryGuard`); frontends register branches with
+## `extendCaseStmt` and inject helper procs with
+## `extendModule "vancode/codegen.nim"`, exactly like old VanCode wires
+## inject into the stack/register backends. When no branch is
+## registered for a guard, the generic lowering below applies.
+##
+## Static typing (typed builds only): `compileExpr` leaves the
+## expression's static type in `gen.exprType` (nil = unknown/`any`).
+## Guard branches that lower an expression should set `gen.exprType`
+## to the result type when they know it; otherwise strict-mode
+## checks downstream see the last child type compiled. Dynamic
+## builds (`features.vancode.dynamic`) skip all checks.
 
 import std/[options, strutils, tables]
 import pkg/voodoo/extensibles
@@ -34,45 +34,38 @@ type
     breaks: seq[int]
 
   VanCodeCodeGen* = ref object
-    ctx: CompilerContext
-    module: Module
-    script: Script
-    instrs: seq[Instr]
-    consts: seq[ConstDesc]
+    ## Per-function code generator state: slot allocator, constant pool,
+    ## local environment (slots + static types), capture analysis, and
+    ## control-flow patch lists. Fields are module-private; language
+    ## guards injected into this module may read/write them.
+    ctx: CompilerContext # shared compiler context (keys, code ids)
+    module: Module # owning module, nil for the bare frontend
+    script: Script # owning script, nil for the bare frontend
+    instrs: seq[Instr] # instructions emitted for this function
+    consts: seq[ConstDesc] # constant pool for this function
     env: Table[string, int]
       ## local name (canonical `envKey` form) -> frame slot
-    envTypes: Table[string, Sym]
-      ## local name -> declared/inferred static type (strict mode)
-    envSet: Table[string, bool]
-      ## local name -> assigned at least once (strict read checks)
-    envMutable: Table[string, bool]
-      ## local name -> reassignable (`var` vs `let`/`const`)
-    exprType: Sym
-      ## static type of the most recently compiled expression
+    envTypes: Table[string, Sym] # local name -> declared/inferred static type (strict mode)
+    envSet: Table[string, bool] # local name -> assigned at least once (strict read checks)
+    envMutable: Table[string, bool] # local name -> reassignable (`var` vs `let`/`const`)
+    exprType: Sym # static type of the most recently compiled expression
       ## (nil = unknown). Guard branches must set this when they
       ## lower an expression with a known type; otherwise strict
       ## checks downstream see the last child type / `any`.
-    returnTy: Sym
-      ## declared return type of the enclosing proc (nil = unchecked)
-    selfName: string
-      ## enclosing proc's own name (self tail-call lowering); empty
-      ## for top-level code and coroutines
-    selfStartPc: int
-      ## jump target for self tail-calls (prologue start, so capture
-      ## stores re-run with the new parameter values)
+    returnTy: Sym # declared return type of the enclosing proc (nil = unchecked)
+    selfName: string # enclosing proc's own name (self tail-call lowering); empty for top-level code and coroutines
+    selfStartPc: int # jump target for self tail-calls (prologue start, so capture stores re-run)
     paramCount: int
-    tryDepth: int
-      ## >0 inside try/catch/finally bodies (tail-calls disabled:
-      ## a finally must run before the return completes)
+    tryDepth: int # >0 inside try/catch/finally bodies (tail-calls disabled)
     fallbackAny: Sym
-    nextSlot: int
-    maxSlot: int
-    freeSlots: seq[int]
-    resultSlot: int
-    capturedNames: seq[string]
-    envSlot: int
-    loops: seq[LoopFrame]
-    exprTargets: seq[int]
+    nextSlot: int # next never-allocated frame slot
+    maxSlot: int # high-water frame size
+    freeSlots: seq[int] # reusable temp slots
+    resultSlot: int # implicit-result slot (statement/expression target)
+    capturedNames: seq[string] # names arriving via the capture environment
+    envSlot: int # slot holding the capture env object (-1 = none)
+    loops: seq[LoopFrame] # break/continue patch stack
+    exprTargets: seq[int] # if-expression result slots being filled
     varNames: seq[string]
       ## Names declared with `var` in this function scope: JS `var`
       ## hoists past blocks, so block-scope env restore keeps them.
@@ -1930,6 +1923,8 @@ proc scriptCapturesOf(program: Ast, topNames: seq[string]): seq[string] =
     if name in nestedRefs and name notin topNames:
       addName(result, name)
 
+## Compile a whole program (module-less bare frontend) into `ctx`'s
+## module accumulator, returning the `CompiledModule`.
 proc compileVanCodeScript*(ctx: CompilerContext, program: Ast): CompiledModule =
   let topNames = collectTopNames(program)
   let scriptCaptures = scriptCapturesOf(program, topNames)
@@ -1961,5 +1956,6 @@ proc compileModuleProgram*(script: Script, module: Module,
   let topId = gen.finishCompiler(0)
   result = (topId, gen.maxSlot)
 
+## Compile a whole program with a fresh compiler context (bare frontend).
 proc compileVanCodeScript*(program: Ast): CompiledModule =
   compileVanCodeScript(newCompilerContext(), program)
