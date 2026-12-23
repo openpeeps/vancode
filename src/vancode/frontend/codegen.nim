@@ -148,6 +148,7 @@ proc targetSlot(gen: VancodeCodeGen): int =
   if gen.exprTargets.len > 0: gen.exprTargets[^1] else: gen.resultSlot
 
 proc compileExpr(gen: VancodeCodeGen, node: Node): int
+proc isExprStatement(node: Node): bool
 proc compileStmt(gen: VancodeCodeGen, node: Node, scriptLevel: bool = false)
 proc compileStmtList(gen: VancodeCodeGen, stmts: seq[Node], scriptLevel: bool = false)
 proc keyNameOf(node: Node): string
@@ -919,13 +920,28 @@ proc compileExpr(gen: VancodeCodeGen, node: Node): int =
     let falsePatch = gen.emit(opJumpIfFalse, -1, int32(cond), -1, -1)
     gen.freeSlot(cond)
     gen.exprTargets.add(result)
-    gen.compileStmt(node[1], false)
+    # Bare expression branches must land in the result slot (the
+    # compileStmt else-arm frees expr slots without storing);
+    # block branches already store via compileStmtList targets.
+    if isExprStatement(node[1]):
+      let slot = gen.compileExpr(node[1])
+      if slot != result:
+        gen.emit(opMove, int32(result), int32(slot), -1)
+        gen.freeSlot(slot)
+    else:
+      gen.compileStmt(node[1], false)
     discard gen.exprTargets.pop()
     let endPatch = gen.emit(opJump, -1, -1, -1, -1)
     gen.patchJump(falsePatch, gen.instrs.len)
     if node.len > 2:
       gen.exprTargets.add(result)
-      gen.compileStmt(node[2], false)
+      if isExprStatement(node[2]):
+        let slot = gen.compileExpr(node[2])
+        if slot != result:
+          gen.emit(opMove, int32(result), int32(slot), -1)
+          gen.freeSlot(slot)
+      else:
+        gen.compileStmt(node[2], false)
       discard gen.exprTargets.pop()
     gen.patchJump(endPatch, gen.instrs.len)
   of nkProc, nkCoroutine:
