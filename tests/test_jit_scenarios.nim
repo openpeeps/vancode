@@ -5,7 +5,7 @@
 # loops far past the tier-up thresholds so OSR/deopt paths run;
 # results must stay exact across kind flips and shape changes.
 
-import std/[options, unittest]
+import std/[options, strutils, unittest]
 
 import vancode/abi/value
 import vancode/frontend/[ast, script, symbols]
@@ -100,10 +100,8 @@ suite "jit scenarios (tier-up correctness)":
     check asNumber(res) == 6765.0
 
   test "tail-recursive countdown stays exact (deep)":
-    # NOTE: very deep self-recursion (100k) currently overflows the
-    # host C stack through nested interpreter calls before tier-up
-    # can convert it; 10k pins depth far beyond the old suite's
-    # cases without depending on that limitation.
+    # Self tail-calls lower to arg moves + jump (constant stack),
+    # so depth is unbounded: 100k iterations of the loop form.
     let cdBody = blk(
       newTree(nkIf, binOp("==", newIdent("n"), newIntLit(0)),
         blk(newTree(nkReturn, newIntLit(0)))),
@@ -115,8 +113,44 @@ suite "jit scenarios (tier-up correctness)":
         newTree(nkFormalParams, newEmpty(),
           newIdentDefs(@[newIdent("n")], newEmpty())),
         cdBody),
-      newCall(newIdent("cd"), newIntLit(10_000))])
+      newCall(newIdent("cd"), newIntLit(100_000))])
     check asNumber(res) == 0.0
+
+  test "deep cold call chain overflows catchably, not by crashing":
+    # f0 -> f1 -> ... -> fN, each called once (never tiers up, so
+    # nesting stays on the interpreted path the depth guard covers).
+    proc chainProg(n: int): Ast =
+      var nodes: seq[Node] = @[]
+      for i in 0 ..< n:
+        let body = if i == n - 1:
+          blk(newTree(nkReturn, newIntLit(0)))
+        else:
+          blk(newTree(nkReturn,
+            newCall(newIdent("f" & $(i + 1)))))
+        nodes.add(newTree(nkProc, newIdent("f" & $i), newEmpty(),
+          newTree(nkFormalParams, newEmpty()),
+          body))
+      nodes.add(newCall(newIdent("f0")))
+      Ast(sourcePath: "test", nodes: nodes)
+    block:
+      let script = newScript()
+      let module = newModule("test", some("test"))
+      module.initSystemTypes()
+      let gen = initCompiler(script, module)
+      gen.genScript(chainProg(2000))
+      check asNumber(interpret(script)) == 0.0
+    block:
+      var msg = ""
+      try:
+        let script = newScript()
+        let module = newModule("test", some("test"))
+        module.initSystemTypes()
+        let gen = initCompiler(script, module)
+        gen.genScript(chainProg(6000))
+        discard interpret(script)
+      except CatchableError as e:
+        msg = e.msg
+      check "call stack overflow" in msg
 
   test "string builder loop stays exact":
     # s = ""; i = 0; while i < 5000 { s = s & "ab"; i = i + 1 }

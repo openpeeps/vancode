@@ -295,6 +295,22 @@ var currentCtxThread {.threadvar.}: ExecContext
   ## Maintained by `runInterpreter`; lets host hooks reenter the VM
   ## via `callFunctionValue` without a signature change.
 
+const maxInterpreterDepth* = 4096
+  ## Maximum nested `runInterpreter` activations on one thread.
+  ## Script-to-script calls run as nested interpreter activations
+  ## (parent ctx drives `ctx.child`), so unbounded cold recursion
+  ## (many distinct functions, each called once, never tiering up)
+  ## would exhaust the C stack and crash the host process. Past
+  ## this depth the innermost run refuses to start and unwinds as
+  ## a catchable "call stack overflow" throw instead. Hot code
+  ## compiles to native calls and is bound by the OS stack as in
+  ## any engine; self tail-calls never nest at all (frontend
+  ## lowering turns them into jumps).
+
+var interpreterDepthThread {.threadvar.}: int32
+  ## Live `runInterpreter` nesting depth on this thread (includes
+  ## host-hook reentrancy via `callFunctionValue`).
+
 proc currentExecContext*(rt: Runtime): ExecContext =
   ## The exec context currently executing on this thread for `rt`,
   ## or nil when no run is active on this thread. Host hooks called
@@ -1214,17 +1230,30 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
 
 proc runInterpreter*(ctx: ExecContext, maxSteps: int = 1000000): int32 =
   ## `runInterpreterInner` plus current-context tracking for host
-  ## reentrancy (`currentExecContext` / `callFunctionValue`). Nested
-  ## runs (child contexts and host callbacks) save/restore the outer
-  ## context, so hooks always observe their own caller.
+  ## reentrancy (`currentExecContext` / `callFunctionValue`) and the
+  ## nesting-depth guard (`maxInterpreterDepth`). Nested runs (child
+  ## contexts and host callbacks) save/restore the outer context, so
+  ## hooks always observe their own caller.
   if ctx == nil:
     return runError
+  if interpreterDepthThread >= maxInterpreterDepth:
+    # Refuse to nest further: unwind as a catchable throw carrying
+    # the overflow message (script handlers see the string; hosts
+    # without handlers observe `runUncaughtThrow`).
+    ctx.result = if ctx.rt != nil:
+      newStringValueZ(ctx.rt, "call stack overflow")
+    else:
+      emptyValue()
+    ctx.status = runUncaughtThrow
+    return runUncaughtThrow
+  inc interpreterDepthThread
   let prev = currentCtxThread
   currentCtxThread = ctx
   try:
     result = runInterpreterInner(ctx, maxSteps)
   finally:
     currentCtxThread = prev
+    dec interpreterDepthThread
 
 proc callFunctionValue*(parent: ExecContext, fn: Value,
     args: openArray[Value], thisValue: Value = emptyValue(),

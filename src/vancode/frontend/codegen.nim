@@ -54,6 +54,16 @@ type
       ## checks downstream see the last child type / `any`.
     returnTy: Sym
       ## declared return type of the enclosing proc (nil = unchecked)
+    selfName: string
+      ## enclosing proc's own name (self tail-call lowering); empty
+      ## for top-level code and coroutines
+    selfStartPc: int
+      ## jump target for self tail-calls (prologue start, so capture
+      ## stores re-run with the new parameter values)
+    paramCount: int
+    tryDepth: int
+      ## >0 inside try/catch/finally bodies (tail-calls disabled:
+      ## a finally must run before the return completes)
     fallbackAny: Sym
     nextSlot: int
     maxSlot: int
@@ -149,6 +159,7 @@ proc newVancodeCodeGen(ctx: CompilerContext, params: seq[string] = @[],
     nextSlot: 0, maxSlot: 0, freeSlots: @[], resultSlot: -1,
     capturedNames: capturedNames, envSlot: -1,
     loops: @[], exprTargets: @[], varNames: @[])
+  result.paramCount = params.len
   for i, name in params:
     let key = envKey(name)
     result.env[key] = i
@@ -618,6 +629,13 @@ proc compileFunctionCode(gen: VancodeCodeGen, node: Node): uint32 =
   let cc = newVancodeCodeGen(gen.ctx, params, calleeCaptured, gen.module,
     gen.script, sig.paramTys)
   cc.returnTy = sig.retTy
+  if node.kind == nkProc:
+    # Self tail-calls (`return f(args)` in f's own body) lower to
+    # arg moves + jump to the prologue start in compileStmt's
+    # nkReturn arm; coroutines keep ordinary calls (yield/resume
+    # state makes frame reuse unsound).
+    cc.selfName = procNameOf(node)
+    cc.selfStartPc = cc.instrs.len
   if cc.envSlot >= 0:
     cc.emit(opNewEnvScope, int32(cc.envSlot), -1, -1)
     for name in params:
@@ -748,16 +766,26 @@ proc compileProcDecl(gen: VancodeCodeGen, node: Node, scriptLevel: bool) =
   if scriptLevel and gen.module != nil:
     let key = gen.internName(name)
     let slot = int(moduleGlobalSlot(gen.module, name))
-    let sym = newSym(skProc, name)
-    sym.owner = gen.module
-    sym.exported = node.len > 0 and exportedIdent(node[0])
-    sym.varSlot = int32(slot)
-    let sig = gen.resolveProcSig(node)
-    for i, pname in sig.paramNames:
-      sym.params.add(ProcParam(name: pname, ty: sig.paramTys[i],
-        isMut: true, isOpt: sig.paramOpts[i], hasDefault: sig.paramOpts[i]))
-    sym.returnTy = sig.retTy
-    discard gen.module.addCallable(sym, name)
+    var sym: Sym = nil
+    let existing = gen.module.sym(name)
+    if existing != nil and existing.kind == skProc and
+        int(existing.varSlot) == slot and existing.procId == 0:
+      # Pre-registered by `preRegisterProc` (forward-reference pass
+      # in compileStmtList): adopt it, keeping its signature.
+      sym = existing
+      sym.exported = node.len > 0 and exportedIdent(node[0])
+    else:
+      sym = newSym(skProc, name)
+      sym.owner = gen.module
+      sym.exported = node.len > 0 and exportedIdent(node[0])
+      sym.varSlot = int32(slot)
+      let sig = gen.resolveProcSig(node)
+      for i, pname in sig.paramNames:
+        sym.params.add(ProcParam(name: pname, ty: sig.paramTys[i],
+          isMut: true, isOpt: sig.paramOpts[i],
+          hasDefault: sig.paramOpts[i]))
+      sym.returnTy = sig.retTy
+      discard gen.module.addCallable(sym, name)
     var fnId: uint32 = 0
     let tmp = gen.emitNewFunction(node, addr fnId)
     sym.procId = fnId
@@ -1591,6 +1619,7 @@ proc compileTry(gen: VancodeCodeGen, node: Node) =
   let hasFinally = finBody != nil
   if not hasCatch and not hasFinally:
     unsupported(node, "try without catch/finally")
+  inc gen.tryDepth
   var catchSlot: int32 = -1
   if hasCatch and param != nil and param.kind == nkIdent:
     catchSlot = int32(gen.allocLocal(param.ident))
@@ -1631,6 +1660,7 @@ proc compileTry(gen: VancodeCodeGen, node: Node) =
     gen.patchJump(pushPc, gen.instrs.len)
     gen.compileStmt(catchBody, false)
     gen.patchJump(endJump, gen.instrs.len)
+  dec gen.tryDepth
 
 proc compileWhile(gen: VancodeCodeGen, node: Node) =
   if node.len < 2:
@@ -1656,7 +1686,47 @@ proc isExprStatement(node: Node): bool =
     nkCall, nkIf, nkAssign, nkDynOp, nkPatOp, nkTuple, nkArray,
     nkObjectStorage, nkAwait}
 
+proc preRegisterProc(gen: VancodeCodeGen, node: Node,
+    scriptLevel: bool) =
+  ## Forward-reference pass: register every proc's name/signature
+  ## (module symbol or local env slot) before any body compiles, so
+  ## mutual recursion and calls to later-declared procs resolve in
+  ## strict mode. `compileProcDecl` adopts these registrations.
+  let name = procNameOf(node)
+  if name.len == 0:
+    return
+  if scriptLevel and gen.module != nil:
+    if gen.module.sym(name) != nil:
+      return
+    let slot = int(moduleGlobalSlot(gen.module, name))
+    let sym = newSym(skProc, name)
+    sym.owner = gen.module
+    sym.exported = node.len > 0 and exportedIdent(node[0])
+    sym.varSlot = int32(slot)
+    let sig = gen.resolveProcSig(node)
+    for i, pname in sig.paramNames:
+      sym.params.add(ProcParam(name: pname, ty: sig.paramTys[i],
+        isMut: true, isOpt: sig.paramOpts[i],
+        hasDefault: sig.paramOpts[i]))
+    sym.returnTy = sig.retTy
+    discard gen.module.addCallable(sym, name)
+  elif not scriptLevel:
+    let key = envKey(name)
+    if key in gen.env:
+      return
+    let slot = gen.nextSlot
+    inc gen.nextSlot
+    if gen.nextSlot > gen.maxSlot:
+      gen.maxSlot = gen.nextSlot
+    gen.env[key] = slot
+    gen.envTypes[key] = gen.typeSym(ttyProc)
+    gen.envSet[key] = true
+    gen.envMutable[key] = true
+
 proc compileStmtList(gen: VancodeCodeGen, stmts: seq[Node], scriptLevel: bool = false) =
+  for stmt in stmts:
+    if stmt.kind in {nkProc, nkCoroutine}:
+      gen.preRegisterProc(stmt, scriptLevel)
   for stmt in stmts:
     if stmt.kind in {nkProc, nkCoroutine}:
       gen.compileProcDecl(stmt, scriptLevel)
@@ -1671,6 +1741,44 @@ proc compileStmtList(gen: VancodeCodeGen, stmts: seq[Node], scriptLevel: bool = 
         gen.freeSlot(slot)
     else:
       gen.compileStmt(stmt, scriptLevel)
+
+proc tryCompileSelfTailCall(gen: VancodeCodeGen, node: Node): bool =
+  ## Lower `return <self>(args)` to argument moves + a jump to the
+  ## prologue start, keeping self tail-recursion in constant stack
+  ## in every tier. Only for direct self-calls with matching arity,
+  ## outside try bodies (finally must run first), and when the name
+  ## still resolves to the enclosing proc (not shadowed by a
+  ## param/local/capture/module variable).
+  if gen.selfName.len == 0 or gen.tryDepth > 0:
+    return false
+  if node.len < 1 or node[0].kind != nkCall:
+    return false
+  let call = node[0]
+  if call.len < 1:
+    return false
+  let calleeName = identOf(call[0])
+  if calleeName.len == 0 or calleeName != gen.selfName:
+    return false
+  if call.len - 1 != gen.paramCount:
+    return false
+  if envKey(calleeName) in gen.env:
+    return false
+  if calleeName in gen.capturedNames:
+    return false
+  if gen.module != nil:
+    let vs = selectVarSym(gen.module, calleeName)
+    if vs != nil and vs.kind in skVars:
+      return false
+  let argc = gen.paramCount
+  let argBase = if argc > 0: gen.allocBlock(argc) else: -1
+  for i in 0 ..< argc:
+    let slot = gen.compileExpr(call[i + 1])
+    gen.emit(opMove, int32(argBase + i), int32(slot), -1)
+    gen.freeSlot(slot)
+  for i in 0 ..< argc:
+    gen.emit(opMove, int32(i), int32(argBase + i), -1)
+  gen.emit(opJump, -1, -1, -1, int64(gen.selfStartPc))
+  true
 
 proc compileStmt(gen: VancodeCodeGen, node: Node, scriptLevel: bool = false) =
   var handled = false
@@ -1726,7 +1834,16 @@ proc compileStmt(gen: VancodeCodeGen, node: Node, scriptLevel: bool = false) =
     gen.freeSlot(slot)
   of nkReturn:
     var slot = -1
-    if node.len > 0 and node[0].kind != nkEmpty:
+    var tailDone = false
+    when not vancodeDynamic:
+      # Typed builds only: dynamic frontends (JS) keep ordinary
+      # calls — frame reuse would break `arguments` aliasing and
+      # similar surface semantics they own.
+      if node.len > 0 and node[0].kind != nkEmpty:
+        tailDone = gen.tryCompileSelfTailCall(node)
+    if tailDone:
+      discard
+    elif node.len > 0 and node[0].kind != nkEmpty:
       slot = gen.compileExpr(node[0])
       gen.checkAssignable(gen.returnTy, gen.exprType, "return value")
       gen.emit(opReturn, -1, int32(slot), -1)
