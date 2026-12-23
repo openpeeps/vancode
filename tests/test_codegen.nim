@@ -55,7 +55,7 @@ suite "vancode generic codegen backend":
 # prefix `!`/`-` in the bare frontend) are not ported.
 
 proc declVar(name: string, init: Node): Node =
-  newTree(nkLet, newTree(nkBlock,
+  newTree(nkVar, newTree(nkBlock,
     newIdentDefs([newIdent(name)], newEmpty(), init)))
 
 proc assign(name: string, expr: Node): Node =
@@ -212,6 +212,7 @@ suite "codegen semantics (ported)":
     expect ValueError:
       discard compileVancodeScript(Ast(nodes: @[newTree(nkBreak)]))
 
-  test "undeclared identifier is a compile error (typed mode)":
-    expect ValueError:
-      discard runRecorded(@[newIdent("nope")])
+  when not vancodeDynamic:
+    test "undeclared identifier is a compile error (typed mode)":
+      expect ValueError:
+        discard runRecorded(@[newIdent("nope")])

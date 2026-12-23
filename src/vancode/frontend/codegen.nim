@@ -11,8 +11,15 @@
 # `extendModule "vancode/codegen.nim"`, exactly like old VanCode wires
 # inject into the stack/register backends. When no branch is
 # registered for a guard, the generic lowering below applies.
+#
+# Static typing (typed builds only): `compileExpr` leaves the
+# expression's static type in `gen.exprType` (nil = unknown/`any`).
+# Guard branches that lower an expression should set `gen.exprType`
+# to the result type when they know it; otherwise strict-mode
+# checks downstream see the last child type compiled. Dynamic
+# builds (`features.vancode.dynamic`) skip all checks.
 
-import std/[tables]
+import std/[options, strutils, tables]
 import pkg/voodoo/extensibles
 import ../abi/value
 import ../abi/types
@@ -33,6 +40,21 @@ type
     instrs: seq[Instr]
     consts: seq[ConstDesc]
     env: Table[string, int]
+      ## local name (canonical `envKey` form) -> frame slot
+    envTypes: Table[string, Sym]
+      ## local name -> declared/inferred static type (strict mode)
+    envSet: Table[string, bool]
+      ## local name -> assigned at least once (strict read checks)
+    envMutable: Table[string, bool]
+      ## local name -> reassignable (`var` vs `let`/`const`)
+    exprType: Sym
+      ## static type of the most recently compiled expression
+      ## (nil = unknown). Guard branches must set this when they
+      ## lower an expression with a known type; otherwise strict
+      ## checks downstream see the last child type / `any`.
+    returnTy: Sym
+      ## declared return type of the enclosing proc (nil = unchecked)
+    fallbackAny: Sym
     nextSlot: int
     maxSlot: int
     freeSlots: seq[int]
@@ -113,16 +135,27 @@ proc exportedIdent(node: Node): bool =
 proc procNameOf(node: Node): string =
   if node != nil and node.len > 0: identOf(node[0]) else: ""
 
+proc envKey(name: string): string {.inline.} =
+  ## Canonical local-environment key (case rules come from symbols).
+  normName(name)
+
 proc newVancodeCodeGen(ctx: CompilerContext, params: seq[string] = @[],
     capturedNames: seq[string] = @[], module: Module = nil,
-    script: Script = nil): VancodeCodeGen =
+    script: Script = nil, paramTypes: seq[Sym] = @[]): VancodeCodeGen =
   result = VancodeCodeGen(ctx: ctx, module: module, script: script,
     instrs: @[], consts: @[], env: initTable[string, int](),
+    envTypes: initTable[string, Sym](), envSet: initTable[string, bool](),
+    envMutable: initTable[string, bool](),
     nextSlot: 0, maxSlot: 0, freeSlots: @[], resultSlot: -1,
     capturedNames: capturedNames, envSlot: -1,
     loops: @[], exprTargets: @[], varNames: @[])
   for i, name in params:
-    result.env[name] = i
+    let key = envKey(name)
+    result.env[key] = i
+    result.envSet[key] = true
+    result.envMutable[key] = true
+    if i < paramTypes.len and paramTypes[i] != nil:
+      result.envTypes[key] = paramTypes[i]
   result.nextSlot = params.len
   result.maxSlot = params.len
   result.resultSlot = result.allocSlot()
@@ -153,7 +186,7 @@ proc compileStmt(gen: VancodeCodeGen, node: Node, scriptLevel: bool = false)
 proc compileStmtList(gen: VancodeCodeGen, stmts: seq[Node], scriptLevel: bool = false)
 proc keyNameOf(node: Node): string
 proc resolveQualifiedVar(gen: VancodeCodeGen, node: Node): Sym
-proc resolveQualifiedProc(gen: VancodeCodeGen, node: Node, argc: int): Sym
+proc resolveQualifiedProcSym(gen: VancodeCodeGen, node: Node): Sym
 proc emitLoadConst(gen: VancodeCodeGen, dst: int, v: Value)
 proc emitLoadStringConst(gen: VancodeCodeGen, dst: int, s: string)
 
@@ -173,6 +206,214 @@ proc emitLoadStringConst(gen: VancodeCodeGen, dst: int, s: string) =
   let idx = gen.addConstant(ConstDesc(kind: ckString, str: s))
   gen.emit(opLoadConst, int32(dst), -1, -1, int64(idx))
 
+# --- Static typing helpers (strict mode; see symbols.vancodeStrict) ---
+# Everything here is nil-safe and permissive in dynamic builds: failed
+# resolution degrades to `any`, and every raise sits behind
+# `when vancodeStrict`, so dynamic frontends (Carne) pay nothing and
+# see no behavior change. Bare-frontend compiles (module == nil) are
+# likewise permissive: checks need a module symbol table.
+
+proc anyType(gen: VancodeCodeGen): Sym =
+  if gen.fallbackAny != nil:
+    return gen.fallbackAny
+  if gen.module != nil:
+    let s = gen.module.sym("any")
+    if s != nil:
+      gen.fallbackAny = s
+      return s
+  result = genType(ttyAny, "any", true)
+  gen.fallbackAny = result
+
+proc typeSym(gen: VancodeCodeGen, kind: TypeKind): Sym =
+  ## Canonical builtin type symbol for `kind` in this module.
+  if gen.module != nil:
+    let s = gen.module.sym($kind)
+    if s != nil:
+      return s
+  genType(kind, $kind, true)
+
+proc orAny(gen: VancodeCodeGen, ty: Sym): Sym =
+  if ty == nil: gen.anyType() else: ty
+
+proc moduleByAlias(gen: VancodeCodeGen, alias: string): Module =
+  if gen.module == nil or alias.len == 0:
+    return nil
+  if alias in gen.module.modules:
+    return gen.module.modules[alias]
+  let key = normName(alias)
+  if key in gen.module.modules:
+    return gen.module.modules[key]
+  nil
+
+proc resolveAnnotation(gen: VancodeCodeGen,
+    node: Node): tuple[ty: Sym, resolved: bool] =
+  ## AST type expression -> type symbol. `(nil, true)` means "no
+  ## annotation"; `(nil, false)` means present but unknown.
+  if node == nil or node.kind == nkEmpty:
+    return (nil, true)
+  case node.kind
+  of nkIdent:
+    let name = identOf(node)
+    if name.len == 0:
+      return (nil, false)
+    if gen.module != nil:
+      let s = gen.module.sym(name)
+      if s != nil and s.kind in {skType, skGenericParam}:
+        return (s, true)
+    (nil, false)
+  of nkBracket:
+    if node.len < 1:
+      return (nil, false)
+    let (base, ok) = gen.resolveAnnotation(node[0])
+    if not ok or base == nil:
+      return (nil, false)
+    var args: seq[Sym] = @[]
+    for i in 1 ..< node.len:
+      let (a, ok2) = gen.resolveAnnotation(node[i])
+      if not ok2 or a == nil:
+        return (nil, false)
+      args.add(a)
+    (instantiateType(base, args), true)
+  of nkDot:
+    if node.len < 2:
+      return (nil, false)
+    let m = gen.moduleByAlias(identOf(node[0]))
+    if m == nil:
+      return (nil, false)
+    let s = m.sym(keyNameOf(node[1]))
+    if s != nil and s.kind in {skType, skGenericParam}:
+      return (s, true)
+    (nil, false)
+  else:
+    (nil, false)
+
+proc checkAnnotation(gen: VancodeCodeGen, node: Node, resolved: bool) =
+  when vancodeStrict:
+    if gen.module != nil and node != nil and node.kind != nkEmpty and
+        not resolved:
+      let what = identOf(node)
+      raise newException(ValueError, "undeclared type: " &
+        (if what.len > 0: what else: $node.kind))
+  else:
+    discard resolved
+
+proc typeMismatchError(want, got: Sym, what: string = ""): void =
+  var msg = "type mismatch: got <" & $got & ">, but expected <" & $want & ">"
+  if what.len > 0:
+    msg.add(" (" & what & ")")
+  raise newException(ValueError, msg)
+
+proc checkAssignable(gen: VancodeCodeGen, want, got: Sym,
+    what: string = "") =
+  when vancodeStrict:
+    if gen.module != nil and not isAssignableTo(want, got):
+      typeMismatchError(want, got, what)
+  else:
+    discard what
+
+proc checkBoolType(gen: VancodeCodeGen, ty: Sym, what: string) =
+  when vancodeStrict:
+    if gen.module != nil and ty != nil:
+      let k = typeKindOf(ty)
+      if k notin {ttyBool, ttyAny}:
+        typeMismatchError(gen.typeSym(ttyBool), ty, what)
+  else:
+    discard what
+
+proc joinTypes(gen: VancodeCodeGen, a, b: Sym): Sym =
+  ## Least upper bound for if-branches; `any` when irreconcilable.
+  if a == nil:
+    return b
+  if b == nil:
+    return a
+  if isAssignableTo(a, b) and isAssignableTo(b, a):
+    return a
+  let ka = typeKindOf(a)
+  let kb = typeKindOf(b)
+  if ka == ttyAny:
+    return b
+  if kb == ttyAny:
+    return a
+  if ka in {ttyInt, ttyFloat} and kb in {ttyInt, ttyFloat}:
+    return gen.typeSym(ttyFloat)
+  if ka in {ttyVoid, ttyNil}:
+    return b
+  if kb in {ttyVoid, ttyNil}:
+    return a
+  gen.anyType()
+
+proc fieldTypeOf(gen: VancodeCodeGen, baseTy: Sym, field: string):
+    tuple[ty: Sym, found: bool, declared: bool] =
+  ## Declared-object field lookup. `declared` means the base has a
+  ## concrete known shape (strict mode errors on missing fields);
+  ## `any`/top-object bases stay permissive.
+  let t = unwrapAlias(baseTy)
+  if t == nil or typeKindOf(t) == ttyAny:
+    return (nil, false, false)
+  if t.kind == skType and t.tyKind == ttyObject:
+    if t.objectId == 0:
+      return (nil, false, false)
+    let f = t.objectFields.getOrDefault(normName(field))
+    if f.ty != nil:
+      return (f.ty, true, true)
+    return (nil, false, true)
+  (nil, false, true)
+
+proc checkField(gen: VancodeCodeGen, baseTy: Sym, field: string,
+    context: string = ""): Sym =
+  ## Strict field check; returns the field type (nil = `any`).
+  let (ty, found, declared) = gen.fieldTypeOf(baseTy, field)
+  when vancodeStrict:
+    if gen.module != nil and declared and not found:
+      var msg = "type mismatch: '" & field & "' is not a valid field"
+      if context.len > 0:
+        msg.add(" (" & context & ")")
+      raise newException(ValueError, msg)
+  else:
+    discard context
+  ty
+
+type
+  ProcSig = object
+    paramNames: seq[string]
+    paramTys: seq[Sym]
+    paramOpts: seq[bool]
+    retTy: Sym
+
+proc resolveProcSig(gen: VancodeCodeGen, node: Node): ProcSig =
+  ## Declared signature of an `nkProc`/`nkCoroutine` node: param
+  ## types (default `any`) and return type from the formal-params
+  ## slot (children are `returnTy, paramDefs...`; each param def is
+  ## `nkIdentDefs(name, type, default?)`).
+  result.retTy = gen.anyType()
+  if node == nil or node.len < 3:
+    return
+  let formal = node[2]
+  if formal == nil or formal.len == 0:
+    return
+  let (rt, okR) = gen.resolveAnnotation(formal[0])
+  gen.checkAnnotation(formal[0], okR)
+  if rt != nil:
+    result.retTy = rt
+  for i in 1 ..< formal.len:
+    let defs = formal[i]
+    if defs == nil or defs.len == 0:
+      continue
+    let pname = identOf(defs[0])
+    if pname.len == 0:
+      continue
+    var tyNode: Node = nil
+    var hasDefault = false
+    if defs.len > 1:
+      tyNode = defs[1]
+    if defs.len > 2 and defs[^1].kind != nkEmpty:
+      hasDefault = true
+    let (pty, ok) = gen.resolveAnnotation(tyNode)
+    gen.checkAnnotation(tyNode, ok)
+    result.paramNames.add(pname)
+    result.paramTys.add(if pty == nil: gen.anyType() else: pty)
+    result.paramOpts.add(hasDefault)
+
 proc addName(list: var seq[string], name: string) =
   if name notin list:
     list.add(name)
@@ -186,6 +427,29 @@ proc procParamsOf(node: Node): seq[string] =
     let defs = formal[i]
     if defs.len > 0 and identOf(defs[0]).len > 0:
       result.add(identOf(defs[0]))
+
+proc identDefsParts(node: Node): tuple[count: int, tyNode: Node,
+    initNode: Node] =
+  ## Split `nkIdentDefs(names..., type, init?)`. The init slot may
+  ## be an `nkEmpty` placeholder or absent entirely (2-child parser
+  ## shapes); the type slot likewise (`nkEmpty` = unannotated).
+  result.count = 0
+  if node == nil or node.len == 0:
+    return
+  if node.len >= 3:
+    if node[^1].kind != nkEmpty:
+      result.initNode = node[^1]
+      if node[^2].kind != nkEmpty:
+        result.tyNode = node[^2]
+    elif node[^2].kind != nkEmpty:
+      result.tyNode = node[^2]
+    result.count = node.len - 2
+  elif node.len == 2:
+    if node[^1].kind != nkEmpty:
+      result.tyNode = node[^1]
+    result.count = 1
+  else:
+    result.count = 1
 
 proc procBodyOf(node: Node): Node =
   if node.len > 3: node[3] else: ast.newEmpty()
@@ -207,13 +471,11 @@ proc walkDeclared(n: Node, acc: var seq[string]) =
     if name.len > 0:
       addName(acc, name)
   of nkIdentDefs:
-    if n.len >= 3 and n[^1].kind != nkEmpty:
-      for i in 0 ..< n.len - 2:
-        let name = identOf(n[i])
-        if name.len > 0:
-          addName(acc, name)
-    elif n.len >= 1 and identOf(n[0]).len > 0:
-      addName(acc, identOf(n[0]))
+    let parts = identDefsParts(n)
+    for i in 0 ..< parts.count:
+      let name = identOf(n[i])
+      if name.len > 0:
+        addName(acc, name)
   of nkTry:
     for ch in childNodesOf(n):
       walkDeclared(ch, acc)
@@ -242,8 +504,9 @@ proc walkFree(n: Node, bound: Table[string, bool], acc: var seq[string]) =
       inner[n[0].ident] = true
     walkFree(procBodyOf(n), inner, acc)
   of nkIdentDefs:
-    if n.len >= 3 and n[^1].kind != nkEmpty:
-      walkFree(n[^1], bound, acc)
+    let initNode = identDefsParts(n).initNode
+    if initNode != nil:
+      walkFree(initNode, bound, acc)
   of nkDot:
     if n.len > 0:
       walkFree(n[0], bound, acc)
@@ -295,8 +558,9 @@ proc walkNestedFree(n: Node, bound: Table[string, bool], acc: var seq[string]) =
     if n.len > 3:
       walkNestedFree(n[3], bound, acc)
   of nkIdentDefs:
-    if n.len >= 3 and n[^1].kind != nkEmpty:
-      walkNestedFree(n[^1], bound, acc)
+    let initNode = identDefsParts(n).initNode
+    if initNode != nil:
+      walkNestedFree(initNode, bound, acc)
   of nkDot:
     if n.len > 0:
       walkNestedFree(n[0], bound, acc)
@@ -324,7 +588,8 @@ proc nestedFreeRefs(nodes: seq[Node], params: seq[string]): seq[string] =
 
 proc compileFunctionCode(gen: VancodeCodeGen, node: Node): uint32 =
   # nkProc(name, generic=empty, formal, body)
-  let params = procParamsOf(node)
+  let sig = gen.resolveProcSig(node)
+  let params = sig.paramNames
   let body = procBodyOf(node)
   let bodyNodes = bodyNodesOf(body)
   let declaredInner = declaredInScope(bodyNodes)
@@ -338,7 +603,7 @@ proc compileFunctionCode(gen: VancodeCodeGen, node: Node): uint32 =
   let freeInner = referencedFree(body, boundInner)
   var capturesCreation: seq[string] = @[]
   for name in freeInner:
-    if name in gen.env or name in gen.capturedNames:
+    if envKey(name) in gen.env or name in gen.capturedNames:
       addName(capturesCreation, name)
   let nestedRefs = nestedFreeRefs(bodyNodes, params)
   var calleeCaptured: seq[string] = @[]
@@ -351,12 +616,13 @@ proc compileFunctionCode(gen: VancodeCodeGen, node: Node): uint32 =
   for name in capturesCreation:
     addName(calleeCaptured, name)
   let cc = newVancodeCodeGen(gen.ctx, params, calleeCaptured, gen.module,
-    gen.script)
+    gen.script, sig.paramTys)
+  cc.returnTy = sig.retTy
   if cc.envSlot >= 0:
     cc.emit(opNewEnvScope, int32(cc.envSlot), -1, -1)
     for name in params:
       if name in calleeCaptured:
-        cc.emit(opStoreCapture, int32(cc.env[name]),
+        cc.emit(opStoreCapture, int32(cc.env[envKey(name)]),
           int32(cc.envSlot), -1, 0, cc.internName(name))
   if body.kind == nkBlock:
     cc.compileStmtList(body.children, false)
@@ -376,81 +642,106 @@ proc emitNewFunction(gen: VancodeCodeGen, node: Node,
   gen.emit(opNewFunction, int32(result), envArg, -1, int64(fnId))
 
 proc declareVar(gen: VancodeCodeGen, name: string, init: Node,
-    scriptLevel: bool, exported: bool = false) =
+    scriptLevel: bool, exported: bool = false, tyNode: Node = nil,
+    declKind: SymKind = skVar) =
+  let (annTy, annOk) = gen.resolveAnnotation(tyNode)
+  gen.checkAnnotation(tyNode, annOk)
+  let key = envKey(name)
   if scriptLevel:
-    let key = gen.internName(name)
+    let gkey = gen.internName(name)
     var slot: int
+    var sym: Sym = nil
+    var created = false
     if gen.module != nil:
       slot = int(moduleGlobalSlot(gen.module, name))
-      let existing = gen.module.sym(name)
-      if existing == nil or existing.kind notin skVars:
-        let sym = newSym(skVar, name)
+      sym = gen.module.sym(name)
+      if sym == nil or sym.kind notin skVars:
+        sym = newSym(declKind, name)
         sym.owner = gen.module
         sym.exported = exported
         sym.varSlot = int32(slot)
-        sym.varMutable = true
+        sym.varMutable = declKind == skVar
+        sym.varTy = annTy
+        created = true
         discard gen.module.addVariable(sym, name)
     else:
-      slot = globalSlotFor(gen, name)
+      slot = gen.globalSlotFor(name)
     var valueSlot: int
+    var initTy: Sym = nil
     if init != nil:
       valueSlot = gen.compileExpr(init)
+      initTy = gen.exprType
     else:
       valueSlot = gen.allocSlot()
       gen.emit(opLoadEmpty, int32(valueSlot), -1, -1)
-    gen.emit(opStoreGlobal, int32(valueSlot), int32(slot), -1, 0, key)
+    gen.checkAssignable(annTy, initTy, "variable " & name)
+    if sym != nil:
+      if created and annTy == nil:
+        sym.varTy = initTy
+      elif sym.varTy == nil:
+        sym.varTy = annTy
+      if init != nil:
+        sym.varSet = true
+    gen.emit(opStoreGlobal, int32(valueSlot), int32(slot), -1, 0, gkey)
     gen.freeSlot(valueSlot)
     # A script-level declaration shadows any block-local of the same
     # name from here on (ident reads check `env` before globals).
-    if name in gen.env:
-      gen.env.del(name)
+    if key in gen.env:
+      gen.env.del(key)
+      gen.envTypes.del(key)
+      gen.envSet.del(key)
+      gen.envMutable.del(key)
   elif name in gen.capturedNames:
     var valueSlot: int
+    var initTy: Sym = nil
     if init != nil:
       valueSlot = gen.compileExpr(init)
+      initTy = gen.exprType
     else:
       valueSlot = gen.allocSlot()
       gen.emit(opLoadEmpty, int32(valueSlot), -1, -1)
+    gen.checkAssignable(annTy, initTy, "variable " & name)
     gen.emit(opStoreCapture, int32(valueSlot), int32(gen.envSlot), -1, 0,
       gen.internName(name))
     gen.freeSlot(valueSlot)
   else:
     var slot: int
-    if name in gen.env:
-      slot = gen.env[name]
+    if key in gen.env:
+      slot = gen.env[key]
     else:
       slot = gen.nextSlot
       inc gen.nextSlot
       if gen.nextSlot > gen.maxSlot:
         gen.maxSlot = gen.nextSlot
-      gen.env[name] = slot
+      gen.env[key] = slot
+    var initTy: Sym = nil
     if init != nil:
       let valueSlot = gen.compileExpr(init)
+      initTy = gen.exprType
       gen.emit(opMove, int32(slot), int32(valueSlot), -1)
       gen.freeSlot(valueSlot)
     else:
       gen.emit(opLoadEmpty, int32(slot), -1, -1)
+    gen.checkAssignable(annTy, initTy, "variable " & name)
+    gen.envTypes[key] = if annTy != nil: annTy else: initTy
+    gen.envSet[key] = init != nil
+    gen.envMutable[key] = declKind == skVar
 
 proc compileIdentDefs(gen: VancodeCodeGen, node: Node, scriptLevel: bool,
-    isVar = false) =
+    isVar = false, declKind: SymKind = skVar) =
   if node.len < 2:
     unsupported(node, "identdefs")
-  var initNode: Node = nil
-  if node.len >= 3 and node[^1].kind != nkEmpty:
-    initNode = node[^1]
-  # Bare declarators arrive as (name, Empty, Empty): the type slot
-  # is empty and there is no initializer, so exactly one name.
-  let nameCount =
-    if initNode != nil: node.len - 2
-    elif node.len >= 2 and node[1].kind == nkEmpty: 1
-    else: node.len - 1
-  for i in 0 ..< nameCount:
+  let parts = identDefsParts(node)
+  let initNode = parts.initNode
+  let tyNode = parts.tyNode
+  for i in 0 ..< parts.count:
     let name = identOf(node[i])
     if name.len == 0:
       unsupported(node, "identdefs name")
-    if isVar and name notin gen.varNames:
-      gen.varNames.add(name)
-    gen.declareVar(name, initNode, scriptLevel, exportedIdent(node[i]))
+    if isVar and envKey(name) notin gen.varNames:
+      gen.varNames.add(envKey(name))
+    gen.declareVar(name, initNode, scriptLevel, exportedIdent(node[i]),
+      tyNode, declKind)
 
 proc compileProcDecl(gen: VancodeCodeGen, node: Node, scriptLevel: bool) =
   let name = procNameOf(node)
@@ -461,6 +752,11 @@ proc compileProcDecl(gen: VancodeCodeGen, node: Node, scriptLevel: bool) =
     sym.owner = gen.module
     sym.exported = node.len > 0 and exportedIdent(node[0])
     sym.varSlot = int32(slot)
+    let sig = gen.resolveProcSig(node)
+    for i, pname in sig.paramNames:
+      sym.params.add(ProcParam(name: pname, ty: sig.paramTys[i],
+        isMut: true, isOpt: sig.paramOpts[i], hasDefault: sig.paramOpts[i]))
+    sym.returnTy = sig.retTy
     discard gen.module.addCallable(sym, name)
     var fnId: uint32 = 0
     let tmp = gen.emitNewFunction(node, addr fnId)
@@ -479,14 +775,18 @@ proc compileProcDecl(gen: VancodeCodeGen, node: Node, scriptLevel: bool) =
       gen.internName(name))
   else:
     var slot: int
-    if name in gen.env:
-      slot = gen.env[name]
+    let pkey = envKey(name)
+    if pkey in gen.env:
+      slot = gen.env[pkey]
     else:
       slot = gen.nextSlot
       inc gen.nextSlot
       if gen.nextSlot > gen.maxSlot:
         gen.maxSlot = gen.nextSlot
-      gen.env[name] = slot
+      gen.env[pkey] = slot
+    gen.envTypes[pkey] = gen.typeSym(ttyProc)
+    gen.envSet[pkey] = true
+    gen.envMutable[pkey] = true
     gen.emit(opMove, int32(slot), int32(tmp), -1)
   gen.freeSlot(tmp)
 
@@ -506,29 +806,61 @@ proc selectVarSym(module: Module, name: string): Sym =
         return ch
   nil
 
-proc selectProcSym(module: Module, name: string, argc: int): Sym =
+proc procCandidate(module: Module, name: string): Sym =
+  ## The callable symbol (or overload choice) registered under
+  ## `name` in `module`, without arity/type filtering.
   if module == nil:
     return nil
   let s = module.sym(name)
   if s == nil:
     return nil
-  if s.kind in skCallable:
-    if s.params.len == argc or s.params.len >= argc:
-      return s
-    return nil
-  if s.kind == skChoice:
-    var fallback: Sym = nil
-    for ch in s.choices:
-      if ch.kind in skCallable:
-        if fallback == nil:
-          fallback = ch
-        if ch.params.len == argc:
-          return ch
-    when vancodeDynamic:
-      return fallback
-    else:
-      return nil
+  if s.kind in skCallable or s.kind == skChoice:
+    return s
   nil
+
+proc pickOverload(cand: Sym, argTys: seq[Sym],
+    argc: int): tuple[sym: Sym, ambiguous: bool] =
+  ## Resolve an overload candidate. Strict mode scores by static
+  ## argument types (exact > widening > `any`); dynamic mode keeps
+  ## the legacy arity-only behavior (exact arity, else first
+  ## candidate as fallback).
+  if cand == nil:
+    return (nil, false)
+  when vancodeStrict:
+    if cand.kind == skChoice:
+      var best: Sym = nil
+      var bestScore = -1
+      var tied = false
+      for ch in cand.choices:
+        if ch.kind notin skCallable:
+          continue
+        let sc = overloadScore(ch, argTys)
+        if sc > bestScore:
+          best = ch
+          bestScore = sc
+          tied = false
+        elif sc == bestScore and sc >= 0:
+          tied = true
+      if bestScore < 0:
+        return (nil, false)
+      return (best, tied)
+    if overloadScore(cand, argTys) >= 0:
+      return (cand, false)
+    (nil, false)
+  else:
+    discard argTys
+    if cand.kind == skChoice:
+      var fallback: Sym = nil
+      for ch in cand.choices:
+        if ch.kind in skCallable:
+          if fallback == nil:
+            fallback = ch
+          if ch.params.len == argc:
+            return (ch, false)
+      return (fallback, false)
+    if cand.params.len >= argc:
+      return (cand, false)
+    (nil, false)
 
 proc emitLoadSym(gen: VancodeCodeGen, sym: Sym, dest: int) =
   if sym == nil:
@@ -572,40 +904,154 @@ proc emitStoreNamed(gen: VancodeCodeGen, name: string, valueSlot: int) =
   gen.emit(opStoreGlobal, int32(valueSlot), int32(slot), -1, 0,
     gen.internName(name))
 
+proc checkVarAssignable(gen: VancodeCodeGen, sym: Sym, valueTy: Sym,
+    name: string) =
+  when vancodeStrict:
+    if gen.module != nil and sym != nil and sym.kind in skVars:
+      if not sym.varMutable:
+        raise newException(ValueError,
+          "immutable variable '" & name & "' cannot be reassigned")
+      gen.checkAssignable(sym.varTy, valueTy, "variable " & name)
+  else:
+    discard sym
+    discard valueTy
+    discard name
+
 proc compileAssignment(gen: VancodeCodeGen, target: Node, valueNode: Node): int =
   let valueSlot = gen.compileExpr(valueNode)
+  let valueTy = gen.exprType
+  gen.exprType = valueTy
   let targetName = identOf(target)
   if targetName.len > 0:
     if targetName in gen.capturedNames:
       gen.emit(opStoreCapture, int32(valueSlot), int32(gen.envSlot), -1, 0,
         gen.internName(targetName))
-    elif targetName in gen.env:
-      gen.emit(opMove, int32(gen.env[targetName]), int32(valueSlot), -1)
+    elif envKey(targetName) in gen.env:
+      let key = envKey(targetName)
+      when vancodeStrict:
+        if gen.module != nil and key in gen.envMutable and
+            not gen.envMutable[key]:
+          raise newException(ValueError,
+            "immutable variable '" & targetName & "' cannot be reassigned")
+        gen.checkAssignable(gen.envTypes.getOrDefault(key), valueTy,
+          "variable " & targetName)
+      gen.emit(opMove, int32(gen.env[key]), int32(valueSlot), -1)
+      gen.envSet[key] = true
     else:
-      when not vancodeDynamic:
-        if gen.module != nil and selectVarSym(gen.module, targetName) == nil:
-          raise newException(ValueError, "undeclared identifier: " &
-            targetName)
+      var sym: Sym = nil
+      when vancodeStrict:
+        if gen.module != nil:
+          sym = selectVarSym(gen.module, targetName)
+          if sym == nil:
+            raise newException(ValueError, "undeclared identifier: " &
+              targetName)
+      gen.checkVarAssignable(sym, valueTy, targetName)
+      if sym != nil and sym.kind in skVars:
+        sym.varSet = true
       gen.emitStoreNamed(targetName, valueSlot)
     return valueSlot
   if target.kind == nkDot and target.len == 2:
     let qualified = resolveQualifiedVar(gen, target)
     if qualified != nil:
+      gen.checkVarAssignable(qualified, valueTy, keyNameOf(target[1]))
+      if qualified.kind in skVars:
+        qualified.varSet = true
       gen.emitStoreSym(qualified, valueSlot)
+      gen.exprType = valueTy
       return valueSlot
     let base = gen.compileExpr(target[0])
+    let baseTy = gen.exprType
+    let fieldName = keyNameOf(target[1])
+    let fieldTy = gen.checkField(baseTy, fieldName, "assignment")
+    gen.checkAssignable(fieldTy, valueTy, "field " & fieldName)
     let key = gen.internName(target[1].ident)
     gen.emit(opSetProperty, int32(valueSlot), int32(base), -1, 0, key)
     gen.freeSlot(base)
+    gen.exprType = valueTy
     return valueSlot
   if target.kind == nkBracket and target.len == 2:
     let base = gen.compileExpr(target[0])
+    let baseTy = gen.exprType
     let index = gen.compileExpr(target[1])
+    let indexTy = gen.exprType
+    when vancodeStrict:
+      if gen.module != nil and indexTy != nil and
+          typeKindOf(indexTy) notin {ttyInt, ttyAny}:
+        typeMismatchError(gen.typeSym(ttyInt), indexTy, "index")
+    let elemTy = arrayElemOf(baseTy)
+    gen.checkAssignable(elemTy, valueTy, "array element")
     gen.emit(opSetIndex, int32(valueSlot), int32(base), int32(index))
     gen.freeSlot(index)
     gen.freeSlot(base)
+    gen.exprType = valueTy
     return valueSlot
   unsupported(target, "assignment target")
+
+proc binaryResultType(gen: VancodeCodeGen, op: string,
+    aTy, bTy: Sym): Sym =
+  ## Result type of a binary operation (strict checks inline).
+  let ka = typeKindOf(aTy)
+  let kb = typeKindOf(bTy)
+  let aAny = aTy == nil or ka == ttyAny
+  let bAny = bTy == nil or kb == ttyAny
+  template checkNum(ty: Sym, k: TypeKind, anySide: bool) =
+    when vancodeStrict:
+      if gen.module != nil and not anySide and
+          k notin {ttyInt, ttyFloat}:
+        typeMismatchError(gen.typeSym(ttyFloat), ty,
+          "operand of '" & op & "'")
+  template checkInt(ty: Sym, k: TypeKind, anySide: bool) =
+    when vancodeStrict:
+      if gen.module != nil and not anySide and k != ttyInt:
+        typeMismatchError(gen.typeSym(ttyInt), ty,
+          "operand of '" & op & "'")
+  case op
+  of "<", "<=", ">", ">=":
+    when vancodeStrict:
+      if gen.module != nil:
+        let okPair = (aAny or ka in {ttyInt, ttyFloat, ttyString}) and
+          (bAny or kb in {ttyInt, ttyFloat, ttyString}) and
+          not (ka == ttyString xor kb == ttyString)
+        if not okPair:
+          let bad = if not aAny and ka notin {ttyInt, ttyFloat, ttyString}:
+            aTy else: bTy
+          typeMismatchError(gen.typeSym(ttyFloat), bad,
+            "operand of '" & op & "'")
+    gen.typeSym(ttyBool)
+  of "==", "!=":
+    gen.typeSym(ttyBool)
+  of "+", "-", "*", "/", "%":
+    checkNum(aTy, ka, aAny)
+    checkNum(bTy, kb, bAny)
+    if ka == ttyFloat or kb == ttyFloat:
+      gen.typeSym(ttyFloat)
+    elif ka == ttyInt and kb == ttyInt:
+      gen.typeSym(ttyInt)
+    else:
+      gen.anyType()
+  of "&":
+    if ka == ttyString or kb == ttyString:
+      when vancodeStrict:
+        if gen.module != nil:
+          if not aAny and ka != ttyString:
+            typeMismatchError(gen.typeSym(ttyString), aTy, "operand of '&'")
+          if not bAny and kb != ttyString:
+            typeMismatchError(gen.typeSym(ttyString), bTy, "operand of '&'")
+      gen.typeSym(ttyString)
+    elif ka == ttyInt and kb == ttyInt:
+      gen.typeSym(ttyInt)
+    elif aAny or bAny:
+      gen.anyType()
+    else:
+      checkInt(aTy, ka, aAny)
+      checkInt(bTy, kb, bAny)
+      gen.anyType()
+  of "|", "^", "<<", ">>", ">>>":
+    checkInt(aTy, ka, aAny)
+    checkInt(bTy, kb, bAny)
+    gen.typeSym(ttyInt)
+  else:
+    gen.anyType()
 
 proc compileBinary(gen: VancodeCodeGen, op: string, left: Node, right: Node): int =
   var handled = false
@@ -637,7 +1083,10 @@ proc compileBinary(gen: VancodeCodeGen, op: string, left: Node, right: Node): in
       unsupported(left, "binary operator " & op)
       OpcodeId(0)
   let a = gen.compileExpr(left)
+  let aTy = gen.exprType
   let b = gen.compileExpr(right)
+  let bTy = gen.exprType
+  gen.exprType = gen.binaryResultType(op, aTy, bTy)
   let dst = gen.allocSlot()
   gen.emit(core, int32(dst), int32(a), int32(b))
   gen.freeSlot(b)
@@ -654,6 +1103,12 @@ proc compileUnary(gen: VancodeCodeGen, op: string, operand: Node): int =
     return result
   if op == "~":
     let a = gen.compileExpr(operand)
+    let aTy = gen.exprType
+    when vancodeStrict:
+      if gen.module != nil and aTy != nil and
+          typeKindOf(aTy) notin {ttyInt, ttyAny}:
+        typeMismatchError(gen.typeSym(ttyInt), aTy, "operand of '~'")
+    gen.exprType = gen.typeSym(ttyInt)
     let dst = gen.allocSlot()
     gen.emit(opBitNot, int32(dst), int32(a), -1)
     gen.freeSlot(a)
@@ -676,29 +1131,39 @@ proc resolveQualifiedVar(gen: VancodeCodeGen, node: Node): Sym =
   let member = keyNameOf(node[1])
   if alias.len == 0 or member.len == 0:
     return nil
-  if alias in gen.module.modules:
-    return selectVarSym(gen.module.modules[alias], member)
+  let owner = gen.moduleByAlias(alias)
+  if owner != nil:
+    return selectVarSym(owner, member)
   nil
 
-proc resolveQualifiedProc(gen: VancodeCodeGen, node: Node, argc: int): Sym =
+proc resolveQualifiedProcSym(gen: VancodeCodeGen, node: Node): Sym =
+  ## Overload candidate for a qualified call `alias.member(...)`.
   if gen.module == nil or node == nil or node.kind != nkDot or
       node.len < 2:
     return nil
-  let alias = identOf(node[0])
-  let member = keyNameOf(node[1])
-  if alias.len == 0 or member.len == 0:
+  let m = gen.moduleByAlias(identOf(node[0]))
+  if m == nil:
     return nil
-  if alias in gen.module.modules:
-    return selectProcSym(gen.module.modules[alias], member, argc)
-  nil
+  let member = keyNameOf(node[1])
+  if member.len == 0:
+    return nil
+  procCandidate(m, member)
 
-proc emitHostProcCall(gen: VancodeCodeGen, procSym: Sym, node: Node,
-    argc: int): int =
+proc compileArgList(gen: VancodeCodeGen, node: Node,
+    argc: int): tuple[base: int, tys: seq[Sym]] =
+  ## Compile call arguments into a contiguous block, collecting
+  ## their static types for overload resolution.
   let argBase = if argc > 0: gen.allocBlock(argc) else: gen.allocSlot()
+  var tys: seq[Sym] = @[]
   for i in 0 ..< argc:
     let argSlot = gen.compileExpr(node[i + 1])
+    tys.add(gen.exprType)
     gen.emit(opMove, int32(argBase + i), int32(argSlot), -1)
     gen.freeSlot(argSlot)
+  (argBase, tys)
+
+proc emitHostCallArgs(gen: VancodeCodeGen, procSym: Sym, argc: int,
+    argBase: int): int =
   let callee = gen.allocSlot()
   let idx = gen.addConstant(ConstDesc(kind: ckBits,
     bits: bitsOf(int32Value(procSym.hostId))))
@@ -706,11 +1171,13 @@ proc emitHostProcCall(gen: VancodeCodeGen, procSym: Sym, node: Node,
   result = gen.allocSlot()
   gen.emit(opCallHost, int32(result), int32(callee), int32(argBase),
     int64(argc))
-  if argc > 0:
-    gen.freeBlock(argBase, argc)
-  else:
-    gen.freeSlot(argBase)
   gen.freeSlot(callee)
+
+proc argTypeList(gen: VancodeCodeGen, tys: seq[Sym]): string =
+  var parts: seq[string] = @[]
+  for t in tys:
+    parts.add(if t == nil: "any" else: $t)
+  parts.join(", ")
 
 proc compileCallExpr(gen: VancodeCodeGen, node: Node): int =
   if node.len < 1:
@@ -724,33 +1191,77 @@ proc compileCallExpr(gen: VancodeCodeGen, node: Node): int =
     return result
   let argc = node.len - 1
   let calleeName = identOf(node[0])
+  var cand: Sym = nil
   if gen.module != nil:
-    var procSym: Sym = nil
     if calleeName.len > 0:
-      procSym = selectProcSym(gen.module, calleeName, argc)
+      cand = procCandidate(gen.module, calleeName)
     elif node[0].kind == nkDot:
-      procSym = resolveQualifiedProc(gen, node[0], argc)
-    if procSym != nil and procSym.hostId >= 0:
-      return gen.emitHostProcCall(procSym, node, argc)
-    when not vancodeDynamic:
-      if procSym == nil and calleeName.len > 0 and
-          calleeName notin gen.env and calleeName notin gen.capturedNames and
-          selectVarSym(gen.module, calleeName) == nil:
-        raise newException(ValueError, "undeclared callable: " & calleeName)
+      cand = gen.resolveQualifiedProcSym(node[0])
+  if cand != nil:
+    # Named/qualified callee with a known candidate: resolve the
+    # overload from the arguments' static types first (loading the
+    # callee name is pure, so argument evaluation order is safe).
+    let (argBase, argTys) = gen.compileArgList(node, argc)
+    let (best, ambiguous) = pickOverload(cand, argTys, argc)
+    when vancodeStrict:
+      if gen.module != nil and best == nil:
+        let disp = if calleeName.len > 0: calleeName
+          else: keyNameOf(node[0][1])
+        raise newException(ValueError, "type mismatch: no overload of '" &
+          disp & "' accepts (" & gen.argTypeList(argTys) & ")")
+      if gen.module != nil and ambiguous:
+        raise newException(ValueError,
+          "type mismatch: ambiguous call to '" & calleeName & "'")
+    if best != nil:
+      if best.hostId >= 0:
+        result = gen.emitHostCallArgs(best, argc, argBase)
+      else:
+        let callee = gen.allocSlot()
+        gen.emitLoadSym(best, callee)
+        result = gen.allocSlot()
+        gen.emit(opCall, int32(result), int32(callee), int32(argBase),
+          int64(argc))
+        gen.freeSlot(callee)
+      if argc > 0:
+        gen.freeBlock(argBase, argc)
+      else:
+        gen.freeSlot(argBase)
+      gen.exprType = gen.orAny(best.returnTy)
+      return result
+    # Dynamic fallback: generic indirect call over the
+    # already-compiled arguments.
+    let callee = gen.compileExpr(node[0])
+    result = gen.allocSlot()
+    gen.emit(opCall, int32(result), int32(callee), int32(argBase),
+      int64(argc))
+    if argc > 0:
+      gen.freeBlock(argBase, argc)
+    else:
+      gen.freeSlot(argBase)
+    gen.freeSlot(callee)
+    gen.exprType = gen.anyType()
+    return result
+  when not vancodeDynamic:
+    if gen.module != nil and calleeName.len > 0 and
+        envKey(calleeName) notin gen.env and
+        calleeName notin gen.capturedNames and
+        selectVarSym(gen.module, calleeName) == nil:
+      raise newException(ValueError, "undeclared callable: " & calleeName)
   let callee = gen.compileExpr(node[0])
-  let argBase = if argc > 0: gen.allocBlock(argc) else: callee
-  for i in 0 ..< argc:
-    let argSlot = gen.compileExpr(node[i + 1])
-    gen.emit(opMove, int32(argBase + i), int32(argSlot), -1)
-    gen.freeSlot(argSlot)
+  let (argBase, _) = gen.compileArgList(node, argc)
   result = gen.allocSlot()
   gen.emit(opCall, int32(result), int32(callee), int32(argBase), int64(argc))
   if argc > 0:
     gen.freeBlock(argBase, argc)
+  else:
+    gen.freeSlot(argBase)
   gen.freeSlot(callee)
+  gen.exprType = gen.anyType()
 
 proc compileLogical(gen: VancodeCodeGen, left: Node, right: Node, isAnd: bool): int =
   let a = gen.compileExpr(left)
+  let aTy = gen.exprType
+  gen.checkBoolType(aTy, "operand of '" & (if isAnd: "and" else: "or") & "'")
   result = gen.allocSlot()
   gen.emit(opMove, int32(result), int32(a), -1)
   let patch = if isAnd:
@@ -758,6 +1269,13 @@ proc compileLogical(gen: VancodeCodeGen, left: Node, right: Node, isAnd: bool): 
   else:
     gen.emit(opJumpIfTrue, -1, int32(a), -1, -1)
   let b = gen.compileExpr(right)
+  let bTy = gen.exprType
+  gen.checkBoolType(bTy, "operand of '" & (if isAnd: "and" else: "or") & "'")
+  gen.exprType = if typeKindOf(aTy) == ttyBool and
+      typeKindOf(bTy) == ttyBool:
+    gen.typeSym(ttyBool)
+  else:
+    gen.joinTypes(aTy, bTy)
   gen.emit(opMove, int32(result), int32(b), -1)
   gen.freeSlot(b)
   gen.freeSlot(a)
@@ -775,37 +1293,68 @@ proc compileExpr(gen: VancodeCodeGen, node: Node): int =
   of nkEmpty:
     result = gen.allocSlot()
     gen.emit(opLoadEmpty, int32(result), -1, -1)
+    gen.exprType = gen.typeSym(ttyVoid)
   of nkNil:
     result = gen.allocSlot()
     gen.emitLoadConst(result, nullValue())
+    gen.exprType = gen.typeSym(ttyNil)
   of nkBool:
     result = gen.allocSlot()
     gen.emitLoadConst(result, boolValue(node.boolVal))
+    gen.exprType = gen.typeSym(ttyBool)
   of nkInt:
     result = gen.allocSlot()
     if node.intVal >= int64(low(int32)) and node.intVal <= int64(high(int32)):
       gen.emit(opLoadInt32, int32(result), -1, -1, node.intVal)
     else:
       gen.emitLoadConst(result, doubleValue(float64(node.intVal)))
+    gen.exprType = gen.typeSym(ttyInt)
   of nkFloat:
     result = gen.allocSlot()
     gen.emitLoadConst(result, doubleValue(node.floatVal))
+    gen.exprType = gen.typeSym(ttyFloat)
   of nkString:
     result = gen.allocSlot()
     gen.emitLoadStringConst(result, node.stringVal)
+    gen.exprType = gen.typeSym(ttyString)
   of nkIdent:
     result = gen.allocSlot()
+    let nameKey = envKey(node.ident)
     if node.ident in gen.capturedNames:
       gen.emit(opLoadCapture, int32(result), int32(gen.envSlot), -1, 0,
         gen.internName(node.ident))
-    elif node.ident in gen.env:
-      gen.emit(opMove, int32(result), int32(gen.env[node.ident]), -1)
+      gen.exprType = gen.anyType()
+    elif nameKey in gen.env:
+      when vancodeStrict:
+        if gen.module != nil and nameKey in gen.envSet and
+            not gen.envSet[nameKey]:
+          raise newException(ValueError, "variable '" & node.ident &
+            "' is used before being assigned")
+      gen.emit(opMove, int32(result), int32(gen.env[nameKey]), -1)
+      gen.exprType = gen.envTypes.getOrDefault(nameKey)
     else:
+      var sym: Sym = nil
       when not vancodeDynamic:
-        if gen.module != nil and selectVarSym(gen.module, node.ident) == nil:
-          raise newException(ValueError, "undeclared identifier: " &
-            node.ident)
+        if gen.module != nil:
+          sym = selectVarSym(gen.module, node.ident)
+          if sym == nil:
+            raise newException(ValueError, "undeclared identifier: " &
+              node.ident)
+      if sym == nil and gen.module != nil:
+        sym = gen.module.sym(node.ident)
+      when vancodeStrict:
+        if gen.module != nil and sym != nil and sym.kind in skVars and
+            not sym.varSet and sym.varTy != nil and
+            sym.owner == gen.module:
+          raise newException(ValueError, "variable '" & node.ident &
+            "' is used before being assigned")
       gen.emitLoadNamed(node.ident, result)
+      if sym != nil and sym.kind in skVars:
+        gen.exprType = sym.varTy
+      elif sym != nil and sym.kind == skProc:
+        gen.exprType = sym
+      else:
+        gen.exprType = gen.anyType()
   of nkPrefix:
     if node.len < 2 or node[0].kind != nkIdent:
       unsupported(node, "prefix")
@@ -820,6 +1369,7 @@ proc compileExpr(gen: VancodeCodeGen, node: Node): int =
       else: discard
     if not handled:
       unsupported(node, "postfix operator " & node[0].ident)
+    gen.exprType = gen.anyType()
   of nkDynOp:
     when not vancodeDynamic:
       unsupported(node,
@@ -838,6 +1388,7 @@ proc compileExpr(gen: VancodeCodeGen, node: Node): int =
         gen.compileBinary(op, node[1], node[2])
     else:
       unsupported(node, "dynamic operator arity")
+    gen.exprType = gen.anyType()
   of nkInfix:
     if node.len < 3 or node[0].kind != nkIdent:
       unsupported(node, "infix")
@@ -862,13 +1413,19 @@ proc compileExpr(gen: VancodeCodeGen, node: Node): int =
     if qualified != nil:
       result = gen.allocSlot()
       gen.emitLoadSym(qualified, result)
+      gen.exprType = if qualified.kind in skVars: qualified.varTy
+        else: gen.anyType()
       return
     let base = gen.compileExpr(node[0])
+    let baseTy = gen.exprType
     result = gen.allocSlot()
     let keyName = keyNameOf(node[1])
     if keyName == "length":
       gen.emit(opGetLength, int32(result), int32(base), -1)
+      gen.exprType = gen.typeSym(ttyInt)
     else:
+      let fieldTy = gen.checkField(baseTy, keyName, "field access")
+      gen.exprType = gen.orAny(fieldTy)
       let key = gen.internName(keyName)
       gen.emit(opGetProperty, int32(result), int32(base), -1, 0, key)
     gen.freeSlot(base)
@@ -876,22 +1433,51 @@ proc compileExpr(gen: VancodeCodeGen, node: Node): int =
     if node.len < 2:
       unsupported(node, "bracket")
     let base = gen.compileExpr(node[0])
+    let baseTy = gen.exprType
     let index = gen.compileExpr(node[1])
+    let indexTy = gen.exprType
+    when vancodeStrict:
+      if gen.module != nil and indexTy != nil and
+          typeKindOf(indexTy) notin {ttyInt, ttyAny}:
+        typeMismatchError(gen.typeSym(ttyInt), indexTy, "index")
     result = gen.allocSlot()
     gen.emit(opGetIndex, int32(result), int32(base), int32(index))
     gen.freeSlot(index)
     gen.freeSlot(base)
+    if typeKindOf(baseTy) == ttyString:
+      gen.exprType = gen.typeSym(ttyString)
+    else:
+      gen.exprType = gen.orAny(arrayElemOf(baseTy))
   of nkArray:
     let count = node.len
     let base = if count > 0: gen.allocBlock(count) else: 0
+    var elemTy: Sym = nil
     for i in 0 ..< count:
       let elem = gen.compileExpr(node[i])
+      let t = gen.exprType
+      if t != nil:
+        if elemTy == nil:
+          elemTy = t
+        else:
+          when vancodeStrict:
+            if gen.module != nil and not isAssignableTo(elemTy, t) and
+                not isAssignableTo(t, elemTy):
+              typeMismatchError(elemTy, t, "array element")
+          elemTy = gen.joinTypes(elemTy, t)
       gen.emit(opMove, int32(base + i), int32(elem), -1)
       gen.freeSlot(elem)
     result = gen.allocSlot()
     gen.emit(opNewArray, int32(result), int32(base), -1, int64(count))
     if count > 0:
       gen.freeBlock(base, count)
+    let arrBase = gen.typeSym(ttyArray)
+    if arrBase != nil and arrBase.genericParams.isSome and
+        arrBase.genericParams.get.len > 0:
+      gen.exprType = instantiateType(arrBase, @[gen.orAny(elemTy)])
+    elif arrBase != nil:
+      gen.exprType = arrBase
+    else:
+      gen.exprType = gen.anyType()
   of nkObjectStorage:
     result = gen.allocSlot()
     gen.emit(opNewObject, int32(result), -1, -1)
@@ -902,12 +1488,15 @@ proc compileExpr(gen: VancodeCodeGen, node: Node): int =
       let key = gen.internName(keyNameOf(child[0]))
       gen.emit(opSetProperty, int32(valueSlot), int32(result), -1, 0, key)
       gen.freeSlot(valueSlot)
+    gen.exprType = gen.typeSym(ttyObject)
   of nkTuple:
     if node.len == 0:
       result = gen.allocSlot()
       gen.emit(opLoadEmpty, int32(result), -1, -1)
+      gen.exprType = gen.typeSym(ttyVoid)
     else:
       result = -1
+      gen.exprType = nil
       for child in node.children:
         if result >= 0:
           gen.freeSlot(result)
@@ -917,14 +1506,17 @@ proc compileExpr(gen: VancodeCodeGen, node: Node): int =
       unsupported(node, "if expression")
     result = gen.allocSlot()
     let cond = gen.compileExpr(node[0])
+    gen.checkBoolType(gen.exprType, "if condition")
     let falsePatch = gen.emit(opJumpIfFalse, -1, int32(cond), -1, -1)
     gen.freeSlot(cond)
     gen.exprTargets.add(result)
     # Bare expression branches must land in the result slot (the
     # compileStmt else-arm frees expr slots without storing);
     # block branches already store via compileStmtList targets.
+    var thenTy: Sym = nil
     if isExprStatement(node[1]):
       let slot = gen.compileExpr(node[1])
+      thenTy = gen.exprType
       if slot != result:
         gen.emit(opMove, int32(result), int32(slot), -1)
         gen.freeSlot(slot)
@@ -933,32 +1525,54 @@ proc compileExpr(gen: VancodeCodeGen, node: Node): int =
     discard gen.exprTargets.pop()
     let endPatch = gen.emit(opJump, -1, -1, -1, -1)
     gen.patchJump(falsePatch, gen.instrs.len)
+    var elseTy: Sym = nil
     if node.len > 2:
       gen.exprTargets.add(result)
       if isExprStatement(node[2]):
         let slot = gen.compileExpr(node[2])
+        elseTy = gen.exprType
         if slot != result:
           gen.emit(opMove, int32(result), int32(slot), -1)
           gen.freeSlot(slot)
       else:
         gen.compileStmt(node[2], false)
       discard gen.exprTargets.pop()
+    else:
+      elseTy = gen.typeSym(ttyVoid)
     gen.patchJump(endPatch, gen.instrs.len)
+    when vancodeStrict:
+      if gen.module != nil and thenTy != nil and elseTy != nil:
+        let ka = typeKindOf(thenTy)
+        let kb = typeKindOf(elseTy)
+        let joined = gen.joinTypes(thenTy, elseTy)
+        if joined == gen.anyType() and ka != ttyAny and kb != ttyAny and
+            ka notin {ttyVoid, ttyNil} and kb notin {ttyVoid, ttyNil} and
+            not (ka in {ttyInt, ttyFloat} and kb in {ttyInt, ttyFloat}) and
+            not isAssignableTo(thenTy, elseTy) and
+            not isAssignableTo(elseTy, thenTy):
+          typeMismatchError(thenTy, elseTy, "if branches")
+    gen.exprType = gen.joinTypes(thenTy, elseTy)
   of nkProc, nkCoroutine:
     result = gen.emitNewFunction(node)
+    gen.exprType = gen.typeSym(ttyProc)
   of nkAwait:
     unsupported(node, "await (no language guard lowered it)")
   else:
     unsupported(node, "expression")
 
 proc allocLocal(gen: VancodeCodeGen, name: string): int =
-  if name in gen.env:
-    return gen.env[name]
+  let key = envKey(name)
+  if key in gen.env:
+    return gen.env[key]
   result = gen.nextSlot
   inc gen.nextSlot
   if gen.nextSlot > gen.maxSlot:
     gen.maxSlot = gen.nextSlot
-  gen.env[name] = result
+  gen.env[key] = result
+  if key notin gen.envTypes:
+    gen.envTypes[key] = gen.anyType()
+  gen.envSet[key] = true
+  gen.envMutable[key] = true
 
 proc allocPermanentTemp(gen: VancodeCodeGen): int =
   result = gen.nextSlot
@@ -1024,6 +1638,7 @@ proc compileWhile(gen: VancodeCodeGen, node: Node) =
   let startPc = gen.instrs.len
   gen.emit(opLoopHint, -1, -1, -1, 1)
   let cond = gen.compileExpr(node[0])
+  gen.checkBoolType(gen.exprType, "while condition")
   let exitPatch = gen.emit(opJumpIfFalse, -1, int32(cond), -1, -1)
   gen.freeSlot(cond)
   gen.loops.add(LoopFrame(continuePc: startPc, breaks: @[]))
@@ -1080,18 +1695,24 @@ proc compileStmt(gen: VancodeCodeGen, node: Node, scriptLevel: bool = false) =
         drop.add(name)
     for name in drop:
       gen.env.del(name)
+      gen.envTypes.del(name)
+      gen.envSet.del(name)
+      gen.envMutable.del(name)
   of nkVar, nkLet, nkConst:
     if node.len < 1:
       unsupported(node, "declaration")
     let inner = node[0]
+    let declKind = if node.kind == nkVar: skVar
+      elif node.kind == nkLet: skLet else: skConst
     if inner.kind == nkBlock:
       for child in inner.children:
         if child.kind == nkIdentDefs:
-          gen.compileIdentDefs(child, scriptLevel, node.kind == nkVar)
+          gen.compileIdentDefs(child, scriptLevel, node.kind == nkVar,
+            declKind)
         else:
           gen.compileStmt(child, scriptLevel)
     elif inner.kind == nkIdentDefs:
-      gen.compileIdentDefs(inner, scriptLevel, node.kind == nkVar)
+      gen.compileIdentDefs(inner, scriptLevel, node.kind == nkVar, declKind)
     else:
       unsupported(node, "declaration shape")
   of nkIdentDefs:
@@ -1107,9 +1728,15 @@ proc compileStmt(gen: VancodeCodeGen, node: Node, scriptLevel: bool = false) =
     var slot = -1
     if node.len > 0 and node[0].kind != nkEmpty:
       slot = gen.compileExpr(node[0])
+      gen.checkAssignable(gen.returnTy, gen.exprType, "return value")
       gen.emit(opReturn, -1, int32(slot), -1)
       gen.freeSlot(slot)
     else:
+      when vancodeStrict:
+        if gen.module != nil and gen.returnTy != nil and
+            typeKindOf(gen.returnTy) notin {ttyVoid, ttyAny, ttyNil}:
+          typeMismatchError(gen.returnTy, gen.typeSym(ttyVoid),
+            "return value")
       gen.emit(opLoadEmpty, int32(gen.resultSlot), -1, -1)
       gen.emit(opReturn, -1, int32(gen.resultSlot), -1)
   of nkDiscard:

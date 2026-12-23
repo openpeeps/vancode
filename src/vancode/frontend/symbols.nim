@@ -2,7 +2,7 @@
 # frontends. This module uses Nim managed types and is compiled into the host
 # process, not into the --mm:none backend library.
 
-import std/[math, tables, options, strutils, os]
+import std/[math, tables, options, strutils, os, json]
 import pkg/voodoo/extensibles
 import ../abi/value
 import ../abi/instr
@@ -15,7 +15,58 @@ import ./policy
 const
   vancodeDynamic* = defined(features.vancode.dynamic)
     ## Compile-time mode switch. When defined, frontend type checking is
-    ## relaxed to dynamic/gradual `any` semantics. Typed mode is the default.
+    ## relaxed to dynamic/gradual `any` semantics. Typed mode is the
+    ## default (flag absent): the frontend checks declared types at
+    ## compile time. Hosts pick a mode per build in their own
+    ## `.nims`/nimble (`--define:features.vancode.dynamic`).
+  vancodeCaseSensitive* = defined(features.vancode.caseSensitive)
+    ## When defined, symbol names keep their spelling. Otherwise
+    ## names canonicalize Nim-style (`lowerName`: first letter kept,
+    ## the rest lowered), so `myVar` and `myVAR` are one symbol.
+  vancodeStrict* = not vancodeDynamic
+    ## Alias used as the `when` gate for static checks: in dynamic
+    ## builds every check folds away at compile time.
+
+proc lowerName*(s: string): string {.inline.} =
+  ## Canonical first-letter-case symbol form (Nim-like languages).
+  if s.len > 1: s[0] & s[1..^1].toLowerAscii() else: s
+
+when vancodeCaseSensitive:
+  template normName*(s: string): string = s
+else:
+  template normName*(s: string): string = lowerName(s)
+
+var globalTypeOrdinal* {.global.}: int = 0
+  ## Per-declaration counter backing `Sym.stamp`. Exposed so frontends
+  ## that build type symbols outside the constructors below can stamp
+  ## them the same way.
+
+var globalObjectOrdinal* {.global.}: int = 0
+  ## Object-type id allocator. 0 is reserved for the builtin `object`
+  ## top type; declared objects get fresh nonzero ids.
+
+type
+  Stamp* = object
+    ## Where a symbol was declared. Two symbols are the same
+    ## *declared* symbol when their stamps match, which keeps a type
+    ## named `Veg` in one file from being satisfied by a different
+    ## `Veg` declared elsewhere.
+    path*: string
+      ## the declaring file/module, empty for generated (builtin) symbols
+    ordinal*: uint32
+      ## the declaration's index (0 = unstamped)
+
+proc sameStamp*(a, b: Stamp): bool =
+  ## Whether two declaration sites are the same. Two unstamped
+  ## symbols count as equal (degrades to name-based behaviour for
+  ## symbols a frontend built without stamping).
+  if a.ordinal == 0 and b.ordinal == 0:
+    return true
+  a.ordinal == b.ordinal and a.path == b.path
+
+proc nextStampOrdinal(): uint32 =
+  inc globalTypeOrdinal
+  uint32(globalTypeOrdinal)
 
 type
   SymKind* = enum
@@ -84,19 +135,62 @@ type
     path*: string
     types*: Table[string, Sym]
 
+  ObjectField* = object
+    ## One declared field of an object type (`ttyObject`).
+    id*: int
+      ## field index in declaration order
+    name*: string
+      ## declared spelling
+    ty*: Sym
+      ## the field's type
+    implVal*: Sym
+      ## optional default-value symbol a frontend may attach (nil)
+
   SymObj* = object
     kind*: SymKind
     name*: string
     owner*: Module
     src*: string
     exported*: bool
+    stamp*: Stamp
+      ## declaration site (types; see `Stamp`)
     varTy*: Sym
     varSlot*: int32
     varMutable*: bool
+    varSet*: bool
+      ## a variable that has been assigned at least once (strict
+      ## mode rejects reads of never-set declared variables)
     varConstValue*: Value
     varHasConstValue*: bool
     tyKind*: TypeKind
+    isMutable*: bool
+      ## primitive type mutability marker (legacy parity)
     arrayElemTy*: Sym
+    arrayMutable*: bool
+    objectId*: int32
+      ## declared-object identity (0 = builtin `object` top type)
+    objectFields*: OrderedTable[string, ObjectField]
+      ## declared fields keyed by canonical (`normName`) field name
+    aliasTy*: Sym
+      ## `ttyAlias` target type
+    pointerTarget*: Sym
+      ## `ttyPointer` pointee type (type info only)
+    jsonTy*: JsonNodeKind
+      ## `ttyJson` value kind
+    coroResultTy*: Sym
+      ## `ttyCoroutine` resume() result type
+    coroYieldTy*: Sym
+      ## `ttyCoroutine` yield type
+    constraint*: Sym
+      ## `skGenericParam` constraint type
+    genericParams*: Option[seq[Sym]]
+      ## some if this type symbol is generic
+    genericBase*: Option[Sym]
+      ## base generic type, for instantiations
+    genericInstArgs*: Option[seq[Sym]]
+      ## type arguments, for instantiations
+    genericInstCache*: Table[string, Sym]
+      ## instantiation cache keyed by argument identity string
     params*: seq[ProcParam]
     returnTy*: Sym
     procId*: uint32
@@ -168,6 +262,10 @@ type
     ## One friendly foreign-proc candidate in an overload group.
     kinds*: seq[TypeKind]
     impl*: ForeignProc
+    hostImpl*: HostProcImpl
+      ## the shared dispatching trampoline (set on the first entry;
+      ## later candidates register with it so every overload symbol
+      ## carries a valid host id)
 
 const
   tyPrimitives* = {ttyVoid, ttyAny, ttyBool, ttyInt, ttyFloat, ttyString}
@@ -178,10 +276,35 @@ const
 proc newSym*(kind: SymKind, name: string): Sym =
   Sym(kind: kind, name: name, hostId: -1, varSlot: -1)
 
-proc genType*(kind: TypeKind, name: string, exported: bool = true): Sym =
+proc modulePath(module: Module): string =
+  if module == nil:
+    return ""
+  if module.src.isSome and module.src.get().len > 0:
+    module.src.get()
+  else:
+    module.name
+
+proc genType*(kind: TypeKind, name: string, exported: bool = true,
+    genericParams: Option[seq[Sym]] = none(seq[Sym])): Sym =
+  ## Generate a new (builtin-style) type symbol from a string name.
+  ## Stamps the symbol with a fresh ordinal; the path stays empty
+  ## (generated), so identity for class-like kinds also needs the
+  ## constructors below (`newObjectType` etc.) for module scoping.
   result = newSym(skType, name)
   result.tyKind = kind
   result.exported = exported
+  result.genericParams = genericParams
+  result.stamp = Stamp(path: "", ordinal: nextStampOrdinal())
+  if kind == ttyObject:
+    result.objectId = 0 # builtin `object` top type
+  if kind in tyPrimitives:
+    result.isMutable = true
+
+proc newGenericParam*(name: string, constraint: Sym = nil): Sym =
+  ## A generic type parameter (`T`), optionally constrained.
+  result = newSym(skGenericParam, name)
+  result.constraint = constraint
+  result.stamp = Stamp(path: "", ordinal: nextStampOrdinal())
 
 proc newModule*(name: string, src: Option[string] = none(string),
     id: uint32 = 0): Module =
@@ -205,25 +328,27 @@ proc addImportedTypes*(scope: Scope, alias, path: string,
     types: Table[string, Sym]) =
   for i, layer in scope.importedTypes:
     if layer.path == path:
-      scope.importedTypes[i] = ImportedTypes(alias: alias, path: path,
-        types: types)
+      scope.importedTypes[i] = ImportedTypes(alias: normName(alias),
+        path: path, types: types)
       return
-  scope.importedTypes.add(ImportedTypes(alias: alias, path: path,
-    types: types))
+  scope.importedTypes.add(ImportedTypes(alias: normName(alias),
+    path: path, types: types))
 
 proc importedTypesCandidates*(scope: Module, id: string): seq[ImportedTypes] =
+  let key = normName(id)
   for layer in scope.importedTypes:
-    if id in layer.types:
+    if key in layer.types:
       result.add(layer)
 
 proc importedTypeByAlias*(scope: Module, alias, id: string): Sym =
+  let key = normName(id)
   for layer in scope.importedTypes:
-    if layer.alias == alias and id in layer.types:
-      return layer.types[id]
+    if layer.alias == normName(alias) and key in layer.types:
+      return layer.types[key]
 
 proc importAlias*(scope: Module, alias: string): bool =
   for layer in scope.importedTypes:
-    if layer.alias == alias:
+    if layer.alias == normName(alias):
       return true
 
 proc importAliases*(scope: Module): seq[string] =
@@ -242,7 +367,7 @@ proc systemModule*(scope: Module): Module =
 
 proc addVariable*(scope: Scope, sym: Sym, name: string = "",
     fromOtherModule: bool = false): bool {.discardable.} =
-  let key = if name.len > 0: name else: sym.name
+  let key = normName(if name.len > 0: name else: sym.name)
   if key in scope.variables:
     return false
   scope.variables[key] = sym
@@ -253,7 +378,7 @@ proc addVariable*(scope: Scope, sym: Sym, name: string = "",
 
 proc addCallable*(scope: Scope, sym: Sym, name: string = "",
     fromOtherModule: bool = false): bool {.discardable.} =
-  let key = if name.len > 0: name else: sym.name
+  let key = normName(if name.len > 0: name else: sym.name)
   if sym.kind == skChoice:
     for ch in sym.choices:
       discard scope.addCallable(ch, key, fromOtherModule)
@@ -293,7 +418,7 @@ proc addCallable*(scope: Scope, sym: Sym, name: string = "",
 
 proc addType*(scope: Scope, sym: Sym, name: string = "",
     fromOtherModule: bool = false): bool {.discardable.} =
-  let key = if name.len > 0: name else: sym.name
+  let key = normName(if name.len > 0: name else: sym.name)
   if key in scope.typeDefs:
     return false
   scope.typeDefs[key] = sym
@@ -312,7 +437,7 @@ proc add*(scope: Scope, sym: Sym, name: string = "",
   of skType:
     scope.addType(sym, name, fromOtherModule)
   of skGenericParam:
-    let key = if name.len > 0: name else: sym.name
+    let key = normName(if name.len > 0: name else: sym.name)
     if key notin scope.variables:
       scope.variables[key] = sym
       scope.syms[key] = sym
@@ -325,7 +450,7 @@ proc add*(scope: Scope, sym: Sym, name: string = "",
 proc sym*(module: Module, name: string): Sym =
   if module == nil:
     return nil
-  module.syms.getOrDefault(name, nil)
+  module.syms.getOrDefault(normName(name), nil)
 
 proc mergeModule*(module: Module, other: Module, fromOtherModule: bool,
     alias, key: string): bool =
@@ -340,8 +465,10 @@ proc mergeModule*(module: Module, other: Module, fromOtherModule: bool,
   for k, sy in other.exportFunctions:
     discard module.addCallable(sy, k, fromOtherModule)
   module.modules[key] = other
+  module.modules[normName(key)] = other
   if alias.len > 0:
     module.modules[alias] = other
+    module.modules[normName(alias)] = other
   true
 
 proc load*(module: Module, other: Module,
@@ -361,30 +488,366 @@ proc importModule*(module: Module, other: Module,
   module.mergeModule(other, false, alias, key)
 
 proc initSystemTypes*(module: Module) =
+  ## Register the builtin type universe on `module` (the `system`
+  ## module in a script): primitives, the `object` top type, and
+  ## the generic `array[T]` / `coroutine[T]` shapes. Idempotent.
+  if module == nil:
+    return
+  var anySym: Sym = nil
   for kind in [ttyVoid, ttyBool, ttyInt, ttyFloat, ttyString, ttyNil,
-      ttyAny, ttyJson, ttyObject, ttyPointer, ttyProc, ttyArray,
-      ttyCoroutine]:
+      ttyAny, ttyJson, ttyObject, ttyPointer, ttyProc]:
     let name = $kind
     if module.sym(name) == nil:
       let s = genType(kind, name, true)
       s.owner = module
       discard module.addType(s, name)
+      if kind == ttyAny:
+        anySym = s
+  if anySym == nil:
+    anySym = module.sym("any")
+  if anySym == nil:
+    anySym = genType(ttyAny, "any", true)
+    anySym.owner = module
+    discard module.addType(anySym, "any")
+  # `stmt` is the legacy alias name for `any`.
+  if module.sym("stmt") == nil:
+    let stmt = genType(ttyAlias, "stmt", true)
+    stmt.owner = module
+    stmt.aliasTy = anySym
+    discard module.addType(stmt, "stmt")
+  if module.sym("array") == nil:
+    let t = newGenericParam("T", anySym)
+    let s = genType(ttyArray, "array", true, some(@[t]))
+    s.owner = module
+    s.arrayElemTy = t
+    s.arrayMutable = true
+    discard module.addType(s, "array")
+  if module.sym("coroutine") == nil:
+    let t = newGenericParam("T", anySym)
+    let s = genType(ttyCoroutine, "coroutine", true, some(@[t]))
+    s.owner = module
+    s.coroResultTy = t
+    s.coroYieldTy = anySym
+    discard module.addType(s, "coroutine")
+
+proc nextObjectId(): int32 =
+  inc globalObjectOrdinal
+  int32(globalObjectOrdinal)
+
+proc newObjectType*(module: Module, name: string,
+    fields: seq[tuple[name: string, ty: Sym]] = @[],
+    exported: bool = true): Sym {.discardable.} =
+  ## Declare a structured object type on `module` with fresh identity:
+  ## two `newObjectType` calls never produce compatible types, even
+  ## with the same name/shape in different modules (stamp + object id).
+  result = genType(ttyObject, name, exported)
+  result.owner = module
+  result.objectId = nextObjectId()
+  result.stamp = Stamp(path: modulePath(module),
+    ordinal: nextStampOrdinal())
+  result.objectFields = initOrderedTable[string, ObjectField]()
+  for i, f in fields:
+    result.objectFields[normName(f.name)] = ObjectField(
+      id: i, name: f.name, ty: f.ty)
+  if module != nil:
+    discard module.addType(result, name)
+
+proc newAliasType*(module: Module, name: string, target: Sym,
+    exported: bool = true): Sym {.discardable.} =
+  ## Declare a type alias (`aliasTy` unwraps for compatibility).
+  result = genType(ttyAlias, name, exported)
+  result.owner = module
+  result.aliasTy = target
+  result.stamp = Stamp(path: modulePath(module),
+    ordinal: nextStampOrdinal())
+  if module != nil:
+    discard module.addType(result, name)
+
+proc newPointerType*(module: Module, name: string, target: Sym,
+    exported: bool = true): Sym {.discardable.} =
+  ## Declare a pointer type over `target` (type info only).
+  result = genType(ttyPointer, name, exported)
+  result.owner = module
+  result.pointerTarget = target
+  result.stamp = Stamp(path: modulePath(module),
+    ordinal: nextStampOrdinal())
+  if module != nil:
+    discard module.addType(result, name)
+
+proc genPtr*(module: Module, name: string, target: Sym): Sym {.discardable.} =
+  ## Legacy-shaped alias for `newPointerType`.
+  newPointerType(module, name, target, true)
+
+proc instKey(args: seq[Sym]): string =
+  for a in args:
+    result.add($cast[uint](cast[pointer](a)))
+    result.add(",")
+
+proc instantiateType*(base: Sym, args: seq[Sym]): Sym {.discardable.}
+
+proc substituteType(ty: Sym, subst: Table[string, Sym]): Sym =
+  if ty == nil:
+    return nil
+  if ty.kind == skGenericParam:
+    return subst.getOrDefault(normName(ty.name), ty)
+  if ty.kind == skType and ty.genericBase.isSome:
+    var args: seq[Sym] = @[]
+    for a in ty.genericInstArgs.get:
+      args.add(substituteType(a, subst))
+    return instantiateType(ty.genericBase.get, args)
+  if ty.kind == skType and ty.genericParams.isSome and
+      ty.genericParams.get.len > 0 and subst.len > 0:
+    var args: seq[Sym] = @[]
+    for p in ty.genericParams.get:
+      args.add(subst.getOrDefault(normName(p.name), p))
+    return instantiateType(ty, args)
+  ty
+
+proc instantiateType*(base: Sym, args: seq[Sym]): Sym {.discardable.} =
+  ## Monomorphize generic type `base` with `args` (cached on the
+  ## base: the same base+args always return the identical symbol).
+  ## Non-generic bases return themselves.
+  if base == nil or base.genericParams.isNone or
+      base.genericParams.get.len == 0:
+    return base
+  let key = instKey(args)
+  if base.genericInstCache.hasKey(key):
+    return base.genericInstCache[key]
+  var subst = initTable[string, Sym]()
+  for i, p in base.genericParams.get:
+    if i < args.len:
+      subst[normName(p.name)] = args[i]
+  result = newSym(skType, base.name)
+  result.tyKind = base.tyKind
+  result.exported = base.exported
+  result.owner = base.owner
+  result.stamp = base.stamp
+  result.objectId = base.objectId
+  result.isMutable = base.isMutable
+  result.arrayMutable = base.arrayMutable
+  result.genericParams = base.genericParams
+  result.genericBase = some(base)
+  result.genericInstArgs = some(args)
+  result.arrayElemTy = substituteType(base.arrayElemTy, subst)
+  result.aliasTy = substituteType(base.aliasTy, subst)
+  result.pointerTarget = substituteType(base.pointerTarget, subst)
+  result.coroResultTy = substituteType(base.coroResultTy, subst)
+  result.coroYieldTy = substituteType(base.coroYieldTy, subst)
+  result.jsonTy = base.jsonTy
+  if base.objectFields.len > 0:
+    result.objectFields = initOrderedTable[string, ObjectField]()
+    for k, f in base.objectFields:
+      result.objectFields[k] = ObjectField(id: f.id, name: f.name,
+        ty: substituteType(f.ty, subst), implVal: f.implVal)
+  if base.params.len > 0:
+    for p in base.params:
+      result.params.add(ProcParam(name: p.name,
+        ty: substituteType(p.ty, subst), isMut: p.isMut,
+        isOpt: p.isOpt, hasDefault: p.hasDefault,
+        defaultVal: p.defaultVal))
+  result.returnTy = substituteType(base.returnTy, subst)
+  base.genericInstCache[key] = result
+
+proc `$`*(sym: Sym): string =
+  ## Display name for diagnostics: variables show their declared
+  ## type when known, types show their name.
+  if sym == nil:
+    return "?"
+  if sym.kind in skVars and sym.varTy != nil:
+    return $sym.varTy
+  if sym.kind == skGenericParam and sym.constraint != nil:
+    return sym.name & ": " & $(sym.constraint)
+  sym.name
+
+proc unwrapType*(ty: Sym): Sym =
+  ## Unwrap a variable/let/const symbol to its declared type.
+  if ty == nil:
+    return nil
+  if ty.kind in skVars:
+    return ty.varTy
+  ty
+
+proc unwrapAlias*(ty: Sym): Sym =
+  ## Unwrap variables and alias chains to the underlying type.
+  result = unwrapType(ty)
+  while result != nil and result.kind == skType and
+      result.tyKind == ttyAlias and result.aliasTy != nil:
+    result = unwrapType(result.aliasTy)
+
+proc typeKindOf*(ty: Sym): TypeKind =
+  ## Nil-safe `TypeKind` of a type-ish symbol (`ttyAny` if unknown).
+  let t = unwrapAlias(ty)
+  if t == nil:
+    return ttyAny
+  if t.kind == skType:
+    return t.tyKind
+  if t.kind == skProc:
+    return ttyProc
+  ttyAny
+
+proc isAnyType*(ty: Sym): bool =
+  typeKindOf(ty) == ttyAny
+
+proc arrayElemOf*(ty: Sym): Sym =
+  ## Element type of an array (base or instantiation), else nil.
+  let t = unwrapAlias(ty)
+  if t == nil or t.kind != skType or t.tyKind != ttyArray:
+    return nil
+  if t.arrayElemTy != nil:
+    return t.arrayElemTy
+  if t.genericInstArgs.isSome and t.genericInstArgs.get.len > 0:
+    return t.genericInstArgs.get[0]
+  nil
+
+proc sameType*(a, b: Sym): bool =
+  ## Whether `a` and `b` are the same type (exact compatibility;
+  ## numeric widening lives in `isAssignableTo`). `any` matches
+  ## everything; primitives are global; declared objects match by
+  ## identity (`objectId`, 0 = the `object` top type); other
+  ## declared kinds match by declaration stamp; generic params
+  ## compare through their constraints.
+  if a == nil or b == nil:
+    return false
+  var a = unwrapType(a)
+  var b = unwrapType(b)
+  if a == nil or b == nil:
+    return false
+  if a.kind == skGenericParam:
+    if a.constraint == nil:
+      return true
+    a = unwrapType(a.constraint)
+  if b.kind == skGenericParam:
+    if b.constraint == nil:
+      return true
+    b = unwrapType(b.constraint)
+  if a == nil or b == nil:
+    return false
+  if a.kind == skType and a.tyKind == ttyAny:
+    return true
+  if b.kind == skType and b.tyKind == ttyAny:
+    return true
+  # Generic instantiations compare base + arguments.
+  let aInst = a.kind == skType and a.genericBase.isSome
+  let bInst = b.kind == skType and b.genericBase.isSome
+  if aInst or bInst:
+    let aBase = if aInst: a.genericBase.get else: a
+    let bBase = if bInst: b.genericBase.get else: b
+    if not sameType(aBase, bBase):
+      return false
+    if aInst and bInst:
+      let aArgs = a.genericInstArgs.get
+      let bArgs = b.genericInstArgs.get
+      if aArgs.len != bArgs.len:
+        return false
+      for i in 0 ..< aArgs.len:
+        if not sameType(aArgs[i], bArgs[i]):
+          return false
+    return true
+  if a.kind == skType and b.kind == skType:
+    if a.tyKind != b.tyKind:
+      return false
+    case a.tyKind
+    of ttyArray:
+      let ae = arrayElemOf(a)
+      let be = arrayElemOf(b)
+      if ae != nil and be != nil:
+        return sameType(ae, be)
+      return true
+    of ttyObject:
+      if a.objectId == 0 or b.objectId == 0:
+        return true
+      return a.objectId == b.objectId
+    of ttyAlias, ttyCustom:
+      return a == b
+    of ttyVoid..ttyString:
+      return true
+    else:
+      if a == b:
+        return true
+      if a.stamp.ordinal == 0 or b.stamp.ordinal == 0:
+        return false
+      return sameStamp(a.stamp, b.stamp)
+  if (a.kind == skProc and b.kind == skType and b.tyKind == ttyProc) or
+      (b.kind == skProc and a.kind == skType and a.tyKind == ttyProc):
+    return true
+  a.kind == b.kind and a == b
+
+proc isAssignableTo*(want, got: Sym): bool =
+  ## Whether a `got` value may be stored/passed where `want` is
+  ## expected: `sameType`, alias unwrapping both sides, and the one
+  ## implicit widening, int -> float. Unknown (nil) types are
+  ## permissive so partial frontends degrade gradually.
+  if want == nil or got == nil:
+    return true
+  let w = unwrapAlias(want)
+  let g = unwrapAlias(got)
+  if w == nil or g == nil:
+    return true
+  if w.kind == skGenericParam:
+    return w.constraint == nil or isAssignableTo(w.constraint, g)
+  if g.kind == skGenericParam:
+    return g.constraint == nil or isAssignableTo(w, g.constraint)
+  if typeKindOf(w) == ttyAny or typeKindOf(g) == ttyAny:
+    return true
+  if typeKindOf(w) == ttyFloat and typeKindOf(g) == ttyInt:
+    return true
+  sameType(w, g)
+
+proc sameParams*(sym: Sym, args: seq[Sym]): bool =
+  ## Whether `sym` can be called with argument types `args`
+  ## (optionals may be omitted; defaults are a call-site concern).
+  if sym == nil or sym.kind notin skCallable:
+    return false
+  if args.len > sym.params.len:
+    return false
+  for i in 0 ..< sym.params.len:
+    if i < args.len:
+      if not isAssignableTo(sym.params[i].ty, args[i]):
+        return false
+    elif not sym.params[i].isOpt:
+      return false
+  true
+
+proc overloadScore*(sym: Sym, args: seq[Sym]): int =
+  ## Overload candidate score for typed resolution: -1 = reject,
+  ## otherwise exact matches (2) beat widenings/`any` (1); omitted
+  ## optionals score 0. Higher wins; ties are ambiguous.
+  if sym == nil or sym.kind notin skCallable:
+    return -1
+  if args.len > sym.params.len:
+    return -1
+  result = 0
+  for i in 0 ..< sym.params.len:
+    if i >= args.len:
+      if not sym.params[i].isOpt:
+        return -1
+      continue
+    let want = sym.params[i].ty
+    let got = args[i]
+    if not isAssignableTo(want, got):
+      return -1
+    if sameType(want, got) and typeKindOf(want) == typeKindOf(got):
+      result += 2
+    else:
+      result += 1
 
 proc moduleGlobalSlot*(module: Module, name: string): int32 =
   ## Allocate or return a module-local global slot for `name`.
   if module == nil:
     return -1
-  if name in module.globalNames:
-    return module.globalNames[name]
+  let key = normName(name)
+  if key in module.globalNames:
+    return module.globalNames[key]
   result = module.globalCount
   module.globalCount = int32(int(module.globalCount) + 1)
-  module.globalNames[name] = result
+  module.globalNames[key] = result
 
 proc globalSlotOf*(module: Module, name: string): int32 =
   ## Return an already-declared module-local global slot, or -1.
-  if module == nil or name notin module.globalNames:
+  let key = normName(name)
+  if module == nil or key notin module.globalNames:
     return -1
-  module.globalNames[name]
+  module.globalNames[key]
 
 proc registerModule*(script: Script, module: Module): uint32 =
   if script == nil or module == nil:
@@ -513,10 +976,13 @@ proc addProc*(script: Script, module: Module, name: string,
   var kinds: seq[TypeKind] = @[]
   for p in params:
     kinds.add(p.pKind)
-  let groupKey = name & "/" & $params.len
+  let groupKey = normName(name) & "/" & $params.len
   if script.friendlyGroups.hasKey(groupKey):
     script.friendlyGroups[groupKey].add(
       FriendlyOverload(kinds: kinds, impl: impl))
+    let tramp = script.friendlyGroups[groupKey][0].hostImpl
+    if tramp != nil:
+      return addProc(script, module, name, params, returnTy, tramp, exportSym)
     let noImpl: HostProcImpl = nil
     return addProc(script, module, name, params, returnTy, noImpl, exportSym)
   script.friendlyGroups[groupKey] = @[FriendlyOverload(kinds: kinds, impl: impl)]
@@ -549,6 +1015,7 @@ proc addProc*(script: Script, module: Module, name: string,
         # are not caught here and propagate as-is.
         outValue[] = hostStringValue(cast[Runtime](rtPtr), e.msg)
         hostCallThrow
+  script.friendlyGroups[groupKey][0].hostImpl = trampoline
   addProc(script, module, name, params, returnTy, trampoline, exportSym)
 
 proc declareGlobal*(script: Script, module: Module, name: string,
@@ -567,6 +1034,7 @@ proc declareGlobal*(script: Script, module: Module, name: string,
   result.varTy = resolveTypeSym(module, ty)
   result.varSlot = slot
   result.varMutable = varKind == skVar
+  result.varSet = true # host supplies the value before module init runs
   discard module.addVariable(result, name)
 
 proc addVar*(script: Script, module: Module, name: string,
@@ -580,6 +1048,7 @@ proc addVar*(script: Script, module: Module, name: string,
   result.varTy = resolveTypeSym(module, ty)
   result.varSlot = slot
   result.varMutable = varKind == skVar
+  result.varSet = true # host initializer is applied before module init
   if val.kind == ckBits:
     result.varConstValue = fromBits(val.bits)
     result.varHasConstValue = true

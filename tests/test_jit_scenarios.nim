@@ -21,7 +21,7 @@ proc runProg(nodes: seq[Node]): Value =
   interpret(script)
 
 proc declVar(name: string, init: Node): Node =
-  newTree(nkLet, newTree(nkBlock,
+  newTree(nkVar, newTree(nkBlock,
     newIdentDefs([newIdent(name)], newEmpty(), init)))
 
 proc assign(name: string, expr: Node): Node =
@@ -74,7 +74,10 @@ suite "jit scenarios (tier-up correctness)":
         blk(assign("s", binOp("+", newIdent("s"), newFloatLit(0.5))))),
       assign("i", binOp("+", newIdent("i"), newIntLit(1))))
     let res = runProg(@[
-      declVar("s", newIntLit(0)),
+      # Annotated float: branches assign int and float expressions
+      # (widening), while runtime kinds still flip between tiers.
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("s")], newIdent("float"), newIntLit(0)))),
       declVar("i", newIntLit(0)),
       newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(100_000)), body),
       newIdent("s")])

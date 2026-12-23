@@ -97,9 +97,9 @@ suite "custom opcode via voodoo anchors":
           sum3Node(newIntLit(1), newIntLit(2), newIntLit(3)))),
       newTree(nkInfix, newIdent("="), newIdent("i"),
         newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))
-    let sDecl = newTree(nkLet, newTree(nkBlock,
+    let sDecl = newTree(nkVar, newTree(nkBlock,
       newIdentDefs([newIdent("s")], newEmpty(), newIntLit(0))))
-    let iDecl = newTree(nkLet, newTree(nkBlock,
+    let iDecl = newTree(nkVar, newTree(nkBlock,
       newIdentDefs([newIdent("i")], newEmpty(), newIntLit(0))))
     let (value, status) = runWithExt(@[
       sDecl, iDecl,
