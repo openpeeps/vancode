@@ -205,7 +205,13 @@ code block as it heats up:
 
 Cold code never pays for compilation; hot loops — including loops that are
 already running when they get promoted (OSR) — speed up in place. Both JIT
-tiers run on macOS/Linux x86_64 and ARM64.
+tiers run on macOS/Linux x86_64 and ARM64. Two stack-safety measures keep
+deep recursion from taking the host down: typed-mode frontends get self
+tail-call lowering (`return f(args)` inside `f` compiles to argument moves
+plus a jump, so tail recursion runs in constant stack in every tier), and
+the interpreter refuses to nest past `maxInterpreterDepth` activations,
+unwinding as a catchable `call stack overflow` throw instead of
+exhausting the C stack on cold call chains.
 
 Tests: `clue test test_vancode`, `clue test test_jit`, `clue test
 test_codegen`, `clue test test_modules`, `clue test test_typed`
