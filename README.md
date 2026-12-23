@@ -278,6 +278,66 @@ primitive types exist), compile, and run. Hosts that need the full
 `HostProcImpl` contract (runtime pointer, out-value, error channels) can
 use the lower-level `addProc` overload directly.
 
+## Roadmap
+
+What has landed and what is planned next. Items are checked off as they
+ship; unchecked items are ordered roughly by priority within each group.
+
+### Execution tiers and JIT
+
+- [x] Interpreter tier as the exact reference semantics, with per-pc fallback from every compiled tier
+- [x] Baseline JIT for x86_64 and ARM64: slot-direct code, inline fast paths for arithmetic, comparisons, branches, globals and loop hints
+- [x] Baseline inline caches: property shape/offset, array and string length/index (including integral double indices), monomorphic call IC, and host-call IC through the resolver hook
+- [x] Baseline try/catch/finally support (compiled handler stack with cross-tier unwinding)
+- [x] Baseline OSR entry at any pc through the pc-to-native table
+- [x] Optimizing SSA tier: CFG construction, dominators, phi placement, and demand-driven double/bool specialization with explicit guards
+- [x] Optimizing tier passes: move elimination, dead-code elimination, and constant hoisting
+- [x] Leaf inlining for small straight-line callees (bounded instr/frame budget, depth 1)
+- [x] Monomorphic direct calls in optimized code, with polymorphic sites staying compiled via a dynamic-call fallback
+- [x] Pure intrinsic inlining via the host classifier hook (`floor`, `ceil`, `abs`, `sqrt`, string `charCodeAt`/`charAt`)
+- [x] Loop OSR for the optimizing tier, including nested loops and live-in materialization from the canonical frame
+- [x] Unboxed fast entry for self-recursive numeric functions, plus tail calls as jumps to a shared restart path
+- [x] String operations in the optimizing tier: concat, index, `charCodeAt`, with inline rope allocation and safepoint root sync
+- [x] Generic string-builder lowering for concat loops, with escape freezing and deopt materialization
+- [x] Feedback-guided policy: per-site profiles, per-pc exit profiling, exponential backoff (up to 32x), and feedback-versioned invalidation with reoptimization when observed facts change
+- [ ] Array and property operations in the optimizing tier (`opSetIndex`, `opGetProperty`/`opSetProperty`, array `opGetIndex`); functions using them currently stay in Baseline
+- [ ] Handler ops in the optimizing tier, so try/catch bodies optimize their non-throwing hot path instead of declining to Baseline
+- [ ] Closures and allocation ops in the optimizing tier (`opNewFunction`, capture load/store, env scopes, `opNewArray`, `opNewObject`)
+- [ ] Extension opcodes in the optimizing tier through a synthesized-context helper, so guard-lowered frontend ops can run inside optimized code
+- [ ] Loop optimizations beyond constant hoisting: LICM, CSE, bounds- and check-elimination, induction strength reduction
+- [ ] Broader inlining: multi-block callees, callees with loops, and nesting depth above 1
+- [ ] Polymorphic inline-cache stubs for multi-target call sites
+- [ ] More pure intrinsic classifications for common host builtins (rounding, string and array methods)
+- [ ] Full cross-block register allocation (currently stack spills plus block-local double allocation)
+- [ ] Background (off-thread) compilation instead of synchronous tier-up on the hot path
+- [ ] Dictionary-mode shapes for very large objects (layout reserved, not yet implemented)
+
+### Frontend
+
+- [x] AST contract shared by all frontends, with Voodoo guards for custom nodes and operators
+- [x] Typed mode (default): static checks on annotations, assignments, returns, calls and overloads, immutable `let`/`const`, and read-before-assignment
+- [x] Dynamic mode (`features.vancode.dynamic`) and exact-name mode (`features.vancode.caseSensitive`), selectable per host build
+- [x] Nominal object types, aliases, pointers, generics with constraints and cached instantiation, arrays, JSON-shaped values, and coroutines in the type system
+- [x] Script/module system with imports, includes, exports, and host proc/variable registration
+- [x] Self tail-call lowering in typed builds (`return f(args)` inside `f` compiles to argument moves plus a jump)
+- [ ] Proc-type signatures, so calls through proc-typed variables are type-checked instead of returning `any`
+- [ ] Declared default arguments filled at script call sites (currently filled with undefined at runtime)
+- [ ] Uniform function call syntax (UFCS) in the frontend
+
+### Runtime, embedding and safety
+
+- [x] Mark-and-sweep GC over an owned heap: explicit roots, GC-scanned frames, and registered root ranges for code-block constants and IC roots
+- [x] Rope strings with lazy, cached flattening and Latin-1 to UTF-16 promotion
+- [x] Module-isolated runtime namespaces with a GC-traced namespace object per module
+- [x] Persistent runtime sessions for incremental module loading with warm globals, GC state and JIT code
+- [x] Async functions with suspended contexts that hosts can resume or settle
+- [x] Catchable host throws routed through the normal handler stack in every tier
+- [x] Interpreter nesting-depth guard, so deep cold call chains unwind as a catchable `call stack overflow` instead of exhausting the host stack
+- [x] Embeddable C ABI (`libvancode`, static or shared, built `--mm:none`) with a friendly C header
+- [x] Native addon support: host-function cells exportable from `.addon` shared libraries
+- [ ] Generational or incremental collection for large long-lived heaps
+- [ ] An FTL-style third optimizing tier, only if future profiles justify it
+
 ## What's included
 
 ### Codegen prebuilt operations
