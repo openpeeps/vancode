@@ -1,0 +1,209 @@
+# Fresh JIT-tier scenario coverage, mined from the legacy
+# test_jit_comprehensive / test_jit_register / test_jit_items
+# scenario lists and re-pinned by execution outcome on the new
+# tiers (interpreter -> Baseline -> optimizing). Every program
+# loops far past the tier-up thresholds so OSR/deopt paths run;
+# results must stay exact across kind flips and shape changes.
+
+import std/[options, unittest]
+
+import vancode/abi/value
+import vancode/frontend/[ast, script, symbols]
+import vancode/ffi/[client, loader]
+
+proc runProg(nodes: seq[Node]): Value =
+  ## Friendly pipeline; returns the (immediate) completion value.
+  let script = newScript()
+  let module = newModule("test", some("test"))
+  module.initSystemTypes()
+  let gen = initCompiler(script, module)
+  gen.genScript(Ast(sourcePath: "test", nodes: nodes))
+  interpret(script)
+
+proc declVar(name: string, init: Node): Node =
+  newTree(nkLet, newTree(nkBlock,
+    newIdentDefs([newIdent(name)], newEmpty(), init)))
+
+proc assign(name: string, expr: Node): Node =
+  newTree(nkInfix, newIdent("="), newIdent(name), expr)
+
+proc binOp(op: string, a, b: Node): Node =
+  newTree(nkInfix, newIdent(op), a, b)
+
+proc blk(stmts: varargs[Node]): Node =
+  newTree(nkBlock, stmts)
+
+proc assign2(lhs, expr: Node): Node =
+  newTree(nkInfix, newIdent("="), lhs, expr)
+
+suite "jit scenarios (tier-up correctness)":
+  test "float accumulation stays exact across tier-up":
+    # s = 0.0; i = 0; while i < 100000 { s = s + 0.5; i = i + 1 } s
+    let body = blk(
+      assign("s", binOp("+", newIdent("s"), newFloatLit(0.5))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let res = runProg(@[
+      declVar("s", newFloatLit(0.0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(100_000)), body),
+      newIdent("s")])
+    check isNumber(res)
+    check asNumber(res) == 50000.0
+
+  test "nested loops stay exact":
+    # s = 0; i = 0; while i < 200 { j = 0; while j < 200 { s = s + 1; j = j + 1 } i = i + 1 } s
+    let inner = blk(
+      assign("s", binOp("+", newIdent("s"), newIntLit(1))),
+      assign("j", binOp("+", newIdent("j"), newIntLit(1))))
+    let outer = blk(
+      declVar("j", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("j"), newIntLit(200)), inner),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let res = runProg(@[
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(200)), outer),
+      newIdent("s")])
+    check asNumber(res) == 40000.0
+
+  test "kind flip mid-run (int/float accumulation) stays exact":
+    # s = 0; i = 0; while i < 100000 { if i % 2 == 0 { s = s + 1 } else { s = s + 0.5 } i = i + 1 } s
+    let body = blk(
+      newTree(nkIf, binOp("==", binOp("%", newIdent("i"), newIntLit(2)), newIntLit(0)),
+        blk(assign("s", binOp("+", newIdent("s"), newIntLit(1)))),
+        blk(assign("s", binOp("+", newIdent("s"), newFloatLit(0.5))))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let res = runProg(@[
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(100_000)), body),
+      newIdent("s")])
+    check asNumber(res) == 75000.0
+
+  test "recursive fib stays exact under tier-up":
+    let fibBody = blk(
+      newTree(nkIf, binOp("<", newIdent("n"), newIntLit(2)),
+        blk(newTree(nkReturn, newIdent("n")))),
+      newTree(nkReturn, binOp("+",
+        newCall(newIdent("fib"), binOp("-", newIdent("n"), newIntLit(1))),
+        newCall(newIdent("fib"), binOp("-", newIdent("n"), newIntLit(2))))))
+    let res = runProg(@[
+      newTree(nkProc,
+        newIdent("fib"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("n")], newEmpty())),
+        fibBody),
+      newCall(newIdent("fib"), newIntLit(20))])
+    check asNumber(res) == 6765.0
+
+  test "tail-recursive countdown stays exact (deep)":
+    # NOTE: very deep self-recursion (100k) currently overflows the
+    # host C stack through nested interpreter calls before tier-up
+    # can convert it; 10k pins depth far beyond the old suite's
+    # cases without depending on that limitation.
+    let cdBody = blk(
+      newTree(nkIf, binOp("==", newIdent("n"), newIntLit(0)),
+        blk(newTree(nkReturn, newIntLit(0)))),
+      newTree(nkReturn,
+        newCall(newIdent("cd"), binOp("-", newIdent("n"), newIntLit(1)))))
+    let res = runProg(@[
+      newTree(nkProc,
+        newIdent("cd"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("n")], newEmpty())),
+        cdBody),
+      newCall(newIdent("cd"), newIntLit(10_000))])
+    check asNumber(res) == 0.0
+
+  test "string builder loop stays exact":
+    # s = ""; i = 0; while i < 5000 { s = s & "ab"; i = i + 1 }
+    # then host-record the built string and compare byte-exact.
+    var seen: seq[string] = @[]
+    let script = newScript()
+    let module = newModule("test", some("test"))
+    module.initSystemTypes()
+    discard script.addProc(module, "record",
+      @[paramDef("s", ttyString)], ttyVoid,
+      proc (args: StackView, argc: int): Value =
+        seen.add(args[0].stringVal)
+        emptyValue())
+    let body = blk(
+      assign("s", binOp("&", newIdent("s"), newStringLit("ab"))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let gen = initCompiler(script, module)
+    gen.genScript(Ast(sourcePath: "test", nodes: @[
+      declVar("s", newStringLit("")),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(5000)), body),
+      newCall(newIdent("record"), newIdent("s"))]))
+    discard interpret(script)
+    var expect = ""
+    for i in 0 ..< 5000:
+      expect.add("ab")
+    check seen == @[expect]
+
+  test "polymorphic indirect calls stay exact":
+    # var f = inc; var g = dbl; s = 0; i = 0;
+    # while i < 10000 { s = s + f(1) + g(2); i = i + 1 } s  == 50000
+    let incBody = blk(newTree(nkReturn,
+      binOp("+", newIdent("x"), newIntLit(1))))
+    let dblBody = blk(newTree(nkReturn,
+      binOp("*", newIdent("x"), newIntLit(2))))
+    let body = blk(
+      assign("s", binOp("+", newIdent("s"),
+        binOp("+",
+          newCall(newIdent("f"), newIntLit(1)),
+          newCall(newIdent("g"), newIntLit(2))))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let res = runProg(@[
+      newTree(nkProc, newIdent("inc"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())), incBody),
+      newTree(nkProc, newIdent("dbl"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())), dblBody),
+      declVar("f", newIdent("inc")),
+      declVar("g", newIdent("dbl")),
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(10_000)), body),
+      newIdent("s")])
+    check asNumber(res) == 60000.0
+
+  test "array mutation loop stays exact":
+    # a = [0,0,0,0]; i = 0; while i < 4 { a[i] = i * 10; i = i + 1 }
+    # a[0] + a[1] + a[2] + a[3] == 60
+    let body = blk(
+      assign2(newTree(nkBracket, newIdent("a"), newIdent("i")),
+        binOp("*", newIdent("i"), newIntLit(10))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let res = runProg(@[
+      declVar("a", newTree(nkArray,
+        newIntLit(0), newIntLit(0), newIntLit(0), newIntLit(0))),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(4)), body),
+      binOp("+",
+        binOp("+",
+          newTree(nkBracket, newIdent("a"), newIntLit(0)),
+          newTree(nkBracket, newIdent("a"), newIntLit(1))),
+        binOp("+",
+          newTree(nkBracket, newIdent("a"), newIntLit(2)),
+          newTree(nkBracket, newIdent("a"), newIntLit(3))))])
+    check asNumber(res) == 60.0
+
+  test "try/catch inside a hot loop stays exact":
+    # n = 0; i = 0; while i < 20000 { try { throw 1 } catch e { n = n + e } i = i + 1 } n
+    let tryNode = newTree(nkTry,
+      blk(newTree(nkThrow, newIntLit(1))),
+      newIdent("e"),
+      blk(assign("n", binOp("+", newIdent("n"), newIdent("e")))),
+      newEmpty())
+    let body = blk(
+      tryNode,
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let res = runProg(@[
+      declVar("n", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(20_000)), body),
+      newIdent("n")])
+    check asNumber(res) == 20000.0

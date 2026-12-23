@@ -299,6 +299,19 @@ proc jitArithSlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
   let instr = instrAt(cb.unlinked, int(pc))
   let res = execExtensionOp(exec, cb, frame, pc, instr)
   if not res.ok:
+    # Bare-frontend `&` on two strings concatenates (mirrors the
+    # interpreter fallback); host frontends handle it in their
+    # extension hook above and never reach here for string pairs.
+    if instr.op == opBitAnd and validSlot(frame, instr.a) and
+        validSlot(frame, instr.b) and instr.dst >= 0:
+      let a = frame.slots[int(instr.a)]
+      let b = frame.slots[int(instr.b)]
+      if isCell(a) and kindOfCell(a) == cellString and
+          isCell(b) and kindOfCell(b) == cellString:
+        let v = stringConcat(exec.rt, a, b)
+        if isEmpty(v):
+          return runError
+        return storeHelperResult(cb, frame, instr, v)
     return runUnhandledOp
   if instr.dst >= 0:
     let st = storeHelperResult(cb, frame, instr, res.value)
