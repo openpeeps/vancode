@@ -47,6 +47,8 @@ type
     script: Script
     externalHost: HostCallProc
     externalExt: ExtensionProc
+    externalResolve: HostResolveProc
+    externalResolve2: HostResolveProc2
     externalIntrinsic: HostIntrinsicProc
     externalCtx: pointer
 
@@ -134,6 +136,37 @@ proc sessionHostCall(ctx: pointer, rt: Runtime, callee: Value,
   if hc.externalHost != nil:
     return hc.externalHost(hc.externalCtx, rt, callee, args, argc, outValue)
   hostCallUnhandled
+
+proc hostFast2TrampolineLoader(ctx: pointer, rt: Runtime,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## Adapter from a legacy context-free fast entry (carried in `ctx`)
+  ## to the ctx-carrying `HostFastProc2` signature.
+  if ctx == nil:
+    return 0
+  cast[HostFastProc](ctx)(rt, args, argc, outValue)
+
+proc sessionResolve2Call(ctx: pointer, rt: Runtime, callee: Value,
+    argc: int32, outCtx: ptr pointer): HostFastProc2 {.cdecl.} =
+  ## Ctx-carrying fast-entry resolver for a runtime session: unwraps
+  ## the session context to the caller's external context (mirroring
+  ## `sessionHostCall`), preferring the ctx-carrying resolver and
+  ## falling back to the legacy resolver via the trampoline.
+  if outCtx != nil:
+    outCtx[] = nil
+  if ctx == nil:
+    return nil
+  let hc = cast[SessionHostCtx](ctx)
+  if hc.externalResolve2 != nil:
+    let r = hc.externalResolve2(hc.externalCtx, rt, callee, argc, outCtx)
+    return r
+  if hc.externalResolve != nil:
+    let oldFn = hc.externalResolve(hc.externalCtx, rt, callee, argc)
+    if oldFn != nil:
+      if outCtx != nil:
+        outCtx[] = cast[pointer](oldFn)
+      return cast[HostFastProc2](cast[pointer](hostFast2TrampolineLoader))
+  nil
 
 proc sessionIntrinsicCall(ctx: pointer, rt: Runtime, callee: Value,
     argc: int32): HostIntrinsic {.cdecl.} =
@@ -251,6 +284,7 @@ proc loadCompiledModule(session: RuntimeSession, module: Module,
 proc newRuntimeSession*(script: Script, ext: ExtensionProc = nil,
     host: HostCallProc = nil, resolve: HostResolveProc = nil,
     intrinsic: pointer = nil, stringAddConcat: bool = false,
+    resolve2: HostResolveProc2 = nil,
     externalHookCtx: pointer = nil,
     asyncMint: AsyncMintProc = nil,
     asyncSettle: AsyncSettleProc = nil,
@@ -280,13 +314,16 @@ proc newRuntimeSession*(script: Script, ext: ExtensionProc = nil,
     return nil
   if intrinsic != nil:
     setHostIntrinsic(result.state, cast[pointer](sessionIntrinsicCall))
+  if resolve != nil or resolve2 != nil:
+    setHostResolve2(result.state, cast[pointer](sessionResolve2Call))
   if stringAddConcat:
     setStringAddConcat(result.state, true)
   if asyncMint != nil:
     discard setAsyncHooks(result.state, externalHookCtx, asyncMint,
       asyncSettle, asyncSuspended)
   result.hookCtx = SessionHostCtx(script: script, externalHost: host,
-    externalExt: ext,
+    externalExt: ext, externalResolve: resolve,
+    externalResolve2: resolve2,
     externalIntrinsic: (if intrinsic != nil:
       cast[HostIntrinsicProc](intrinsic) else: nil),
     externalCtx: externalHookCtx)
@@ -420,7 +457,8 @@ proc runCompiledScript*(module: CompiledScript,
     resolve: HostResolveProc = nil,
     intrinsic: pointer = nil,
     stringAddConcat: bool = false,
-    script: Script = nil): LoadedModule =
+    script: Script = nil,
+    resolve2: HostResolveProc2 = nil): LoadedModule =
   result = LoadedModule(
     rt: newRuntime(),
     state: nil,
@@ -438,6 +476,8 @@ proc runCompiledScript*(module: CompiledScript,
     return nil
   if intrinsic != nil:
     setHostIntrinsic(result.state, intrinsic)
+  if resolve2 != nil:
+    setHostResolve2(result.state, cast[pointer](resolve2))
   if stringAddConcat:
     setStringAddConcat(result.state, true)
   let usingScriptHost = script != nil and host != nil and

@@ -42,6 +42,18 @@ type
     ## Resolve a host builtin value to a fast entry. Returns nil when no
     ## fast entry exists; callers fall back to `callHost`.
 
+  HostFastProc2* = proc (ctx: pointer, rt: Runtime,
+      args: ptr UncheckedArray[Value], argc: int32,
+      outValue: ptr Value): cint {.cdecl.}
+    ## Fast host entry with an opaque context pointer (the resolver's
+    ## `outCtx`, stored in the call site's inline cache).
+
+  HostResolveProc2* = proc (ctx: pointer, rt: Runtime, callee: Value,
+      argc: int32, outCtx: ptr pointer): HostFastProc2 {.cdecl.}
+    ## Resolve a host-callable value to a ctx-carrying fast entry.
+    ## On success `*outCtx` receives the context for the entry (may be
+    ## nil). Returns nil when no fast entry exists.
+
   HostIntrinsic* = distinct int32
     ## Language-neutral pure numeric intrinsics the optimizing tier can
     ## lower inline after the host adapter maps a builtin to one.
@@ -115,6 +127,9 @@ type
       ## Throw-value interception/normalization hook (nil = core semantics).
     resolveHostCall*: HostResolveProc
       ## Resolve fast host entries for JIT inline caches.
+    resolveHostCall2*: HostResolveProc2
+      ## Resolve ctx-carrying fast entries (preferred over
+      ## `resolveHostCall` when both are installed).
     resolveHostIntrinsic*: HostIntrinsicProc
       ## Classify callee values as pure intrinsics for the optimizing tier.
     jitThread*: pointer

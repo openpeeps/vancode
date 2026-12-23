@@ -572,7 +572,7 @@ proc addInstUsesToSet(fn: ptr IrFunction, inst: IrInst, b: int,
   if inst.op == ioHostCall or inst.op == ioCall or
       inst.op == ioInlineGuard or inst.op == ioNewArray or
       inst.op == ioBarrierDeopt:
-    if inst.op in {ioCall, ioInlineGuard, ioBarrierDeopt}:
+    if inst.op in {ioCall, ioInlineGuard, ioBarrierDeopt, ioHostCall}:
       setBit(inst.a)
     let off = int(inst.aux)
     let cnt = int(inst.aux2)
@@ -592,7 +592,7 @@ proc addInstUsesToList(fn: ptr IrFunction, inst: IrInst,
   if inst.op == ioHostCall or inst.op == ioCall or
       inst.op == ioInlineGuard or inst.op == ioNewArray or
       inst.op == ioBarrierDeopt:
-    if inst.op in {ioCall, ioInlineGuard, ioBarrierDeopt}:
+    if inst.op in {ioCall, ioInlineGuard, ioBarrierDeopt, ioHostCall}:
       addVal(inst.a)
     let off = int(inst.aux)
     let cnt = int(inst.aux2)
@@ -4329,31 +4329,52 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
     let argOff = int(inst.aux)
     let argBase = ctx.hostArgBase
     let outScratch = ctx.hostOutBase
+    let calleeOff = spillOff(inst.a)
+    let siteOff = int32(int(inst.site) * siteFeedbackSize)
+    let siteId = int32(inst.site)
     for j in 0 ..< argc:
       let v = fn.callArgs.data[argOff + j]
       emitBoxValueToScratch(ctx, v, argBase + j * 8)
-    let fnAddr = cast[int64](cast[int](inst.imm))
+    let dynHelper = cast[int64](cast[pointer](jitOptHostCallDynamic))
+    let dynLbl = ctx.newLabel("hcDyn")
+    let failLbl = ctx.newLabel("hcF")
+    let doneLbl = ctx.newLabel("hcD")
+    let statusOff = ctx.callOutOff
     emitPushRoots(ctx, idx)
     when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov r8, [r12 + offCodeFeedback]
+        mov r9d, siteOff
+        add r8, r9
+        mov rax, [rbp + calleeOff]
+        cmp rax, [r8 + offSiteFeedbackHostIcCallee]
+        jne fwd(dynLbl)
+        mov r10, [r8 + offSiteFeedbackHostIcFn]
+        test r10, r10
+        jz fwd(dynLbl)
+        mov r11, [r8 + offSiteFeedbackHostIcCtx]
+        mov rax, r10
       when defined(windows):
         dynasm ctx.a:
           arch x64
-          mov rcx, [r13 + offExecRt]
-          lea rdx, [rbp + argBase]
-          mov r8d, argc
-          lea r9, [rbp + outScratch]
-          movabs rax, fnAddr
+          mov rcx, r11
+          mov rdx, [r13 + offExecRt]
+          lea r8, [rbp + argBase]
+          mov r9d, argc
+          lea rax, [rbp + outScratch]
+          mov [rsp + 32], rax
+          mov rax, r10
           call rax
       else:
         dynasm ctx.a:
           arch x64
-          mov rdi, [r13 + offExecRt]
-          lea rsi, [rbp + argBase]
-          mov edx, argc
-          lea rcx, [rbp + outScratch]
-          movabs rax, fnAddr
+          mov rdi, r11
+          mov rsi, [r13 + offExecRt]
+          lea rdx, [rbp + argBase]
+          mov ecx, argc
+          lea r8, [rbp + outScratch]
           call rax
-      let statusOff = ctx.callOutOff
       dynasm ctx.a:
         arch x64
         mov dword [rbp + statusOff], eax
@@ -4361,30 +4382,44 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
       dynasm ctx.a:
         arch x64
         mov eax, dword [rbp + statusOff]
-    elif defined(arm64):
-      dynasm ctx.a:
-        arch aarch64
-        ldr x0, [x21, offExecRt]
-        add x1, x24, argBase
-        mov w2, argc
-        add x3, x24, outScratch
-      armLoadImm64X16(ctx.a, cast[uint64](fnAddr))
-      dynasm ctx.a:
-        arch aarch64
-        blr x16
-      let statusOff = ctx.callOutOff
-      dynasm ctx.a:
-        arch aarch64
-        str w0, [x24, statusOff]
-      emitPopRoots(ctx, idx)
-      dynasm ctx.a:
-        arch aarch64
-        ldr w0, [x24, statusOff]
-    let failLbl = ctx.newLabel("hcF")
-    let doneLbl = ctx.newLabel("hcD")
-    when defined(amd64):
+        test eax, eax
+        jz fwd(failLbl)
+        mov rax, [rbp + outScratch]
+        mov [rbp + resOff], rax
+        jmp fwd(doneLbl)
+      ctx.a.localLabel(dynLbl)
+      when defined(windows):
+        dynasm ctx.a:
+          arch x64
+          mov rcx, r13
+          mov rdx, r12
+          mov r8, [rbp + calleeOff]
+          lea r9, [rbp + argBase]
+          mov dword [rsp + 32], argc
+          lea rax, [rbp + outScratch]
+          mov [rsp + 40], rax
+          mov dword [rsp + 48], siteId
+          movabs rax, dynHelper
+          call rax
+      else:
+        dynasm ctx.a:
+          arch x64
+          mov rdi, r13
+          mov rsi, r12
+          mov rdx, [rbp + calleeOff]
+          lea rcx, [rbp + argBase]
+          mov r8d, argc
+          lea r9, [rbp + outScratch]
+          mov dword [rsp], siteId
+          movabs rax, dynHelper
+          call rax
       dynasm ctx.a:
         arch x64
+        mov dword [rbp + statusOff], eax
+      emitPopRoots(ctx, idx)
+      dynasm ctx.a:
+        arch x64
+        mov eax, dword [rbp + statusOff]
         test eax, eax
         jz fwd(failLbl)
         mov rax, [rbp + outScratch]
@@ -4393,6 +4428,49 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
     elif defined(arm64):
       dynasm ctx.a:
         arch aarch64
+        ldr x10, [x20, offCodeFeedback]
+        mov x11, siteOff
+        add x10, x10, x11
+        ldr x12, [x24, calleeOff]
+        ldr x13, [x10, offSiteFeedbackHostIcCallee]
+        cmp x12, x13
+        b.ne fwd(dynLbl)
+        ldr x16, [x10, offSiteFeedbackHostIcFn]
+        cbz x16, fwd(dynLbl)
+        ldr x0, [x10, offSiteFeedbackHostIcCtx]
+        ldr x1, [x21, offExecRt]
+        add x2, x24, argBase
+        mov w3, argc
+        add x4, x24, outScratch
+        blr x16
+        str w0, [x24, statusOff]
+      emitPopRoots(ctx, idx)
+      dynasm ctx.a:
+        arch aarch64
+        ldr w0, [x24, statusOff]
+        cbz w0, fwd(failLbl)
+        ldr x9, [x24, outScratch]
+        str x9, [x24, resOff]
+        b fwd(doneLbl)
+      ctx.a.localLabel(dynLbl)
+      dynasm ctx.a:
+        arch aarch64
+        mov x0, x21
+        mov x1, x20
+        ldr x2, [x24, calleeOff]
+        add x3, x24, argBase
+        mov w4, argc
+        add x5, x24, outScratch
+        mov w6, siteId
+      armLoadImm64X16(ctx.a, cast[uint64](dynHelper))
+      dynasm ctx.a:
+        arch aarch64
+        blr x16
+        str w0, [x24, statusOff]
+      emitPopRoots(ctx, idx)
+      dynasm ctx.a:
+        arch aarch64
+        ldr w0, [x24, statusOff]
         cbz w0, fwd(failLbl)
         ldr x9, [x24, outScratch]
         str x9, [x24, resOff]
@@ -5304,7 +5382,7 @@ proc computeOsrLiveIn(fn: ptr IrFunction, header: int32,
       if inst.op == ioHostCall or inst.op == ioCall or
           inst.op == ioInlineGuard or inst.op == ioNewArray or
           inst.op == ioBarrierDeopt:
-        if inst.op in {ioCall, ioInlineGuard, ioBarrierDeopt} and
+        if inst.op in {ioCall, ioInlineGuard, ioBarrierDeopt, ioHostCall} and
             inst.a >= 0 and int(inst.a) < nv:
           setBit(useSet, bi, int(inst.a))
         let off = int(inst.aux)

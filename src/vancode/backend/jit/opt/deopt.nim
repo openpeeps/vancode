@@ -473,6 +473,58 @@ proc jitOptStoreCapture*(rt: Runtime, env: Value, key: KeyId,
   discard objectAddProperty(rt, env, key, value)
   1
 
+proc hostFast2Trampoline*(ctx: pointer, rt: Runtime,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## Adapter from a legacy context-free fast entry (carried in `ctx`)
+  ## to the ctx-carrying `HostFastProc2` signature.
+  if ctx == nil:
+    return 0
+  cast[HostFastProc](ctx)(rt, args, argc, outValue)
+
+proc jitOptHostCallDynamic*(execPtr, cbPtr: pointer, calleeBits: uint64,
+    argsPtr: pointer, argc: int32, outPtr: ptr Value,
+    site: int32): cint {.cdecl.} =
+  ## Resolve-or-reuse the host IC for an optimizing-tier host call:
+  ## learned entries are read straight from feedback; unlearned sites
+  ## resolve through the hooks (preferring the ctx-carrying resolver,
+  ## falling back to the legacy one via the trampoline) and learn
+  ## into feedback (bumping the feedback version, which retires this
+  ## optimized code for recompilation on the next tier check).
+  ## Returns the fast entry's status, or 0 to deopt to Baseline (which
+  ## re-executes the call through its slow helper exactly once).
+  if execPtr == nil or cbPtr == nil or outPtr == nil:
+    return 0
+  let exec = cast[JitExec](execPtr)
+  let cb = cast[CodeBlock](cbPtr)
+  if exec.rt == nil or cb.unlinked == nil or site < 0 or
+      int(site) >= cb.feedbackCount:
+    return 0
+  let callee = fromBits(calleeBits)
+  let fb = feedbackAt(cb, int(site))
+  if fb.hostIcFn == nil or bitsOf(fb.hostIcCallee) != calleeBits:
+    var resolvedFn: HostFastProc2 = nil
+    var resolvedCtx: pointer = nil
+    if exec.hooks.resolveHostCall2 != nil:
+      resolvedFn = exec.hooks.resolveHostCall2(exec.hookCtx, exec.rt,
+        callee, argc, addr resolvedCtx)
+    elif exec.hooks.resolveHostCall != nil:
+      let oldFn = exec.hooks.resolveHostCall(exec.hookCtx, exec.rt,
+        callee, argc)
+      if oldFn != nil:
+        resolvedFn = cast[HostFastProc2](cast[pointer](hostFast2Trampoline))
+        resolvedCtx = cast[pointer](oldFn)
+    if resolvedFn == nil:
+      return 0
+    fb.hostIcFn = cast[pointer](resolvedFn)
+    fb.hostIcCtx = resolvedCtx
+    fb.hostIcCallee = callee
+    inc cb.feedbackVersion
+  let r = cast[HostFastProc2](fb.hostIcFn)(
+    fb.hostIcCtx, exec.rt,
+    cast[ptr UncheckedArray[Value]](argsPtr), argc, outPtr)
+  r
+
 proc ensureJitHandlerCap(exec: JitExec) {.inline.} =
   if exec.handlerLen < exec.handlerCap:
     return

@@ -63,7 +63,10 @@ type
     callIcMisses*: uint32
       ## Call IC miss count.
     hostIcFn*: pointer
-      ## Host IC: resolved fast-entry proc pointer.
+      ## Host IC: resolved fast-entry proc pointer (`HostFastProc2`).
+    hostIcCtx*: pointer
+      ## Host IC: context pointer handed to the fast entry (nil for
+      ## context-free entries).
     hostIcCallee*: Value
       ## Host IC: callee value the fast entry was resolved for.
     hostIcHits*: uint32

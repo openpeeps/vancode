@@ -638,21 +638,30 @@ proc jitCallHostOpHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
   var outValue = emptyValue()
   var ok: cint = 0
   let fb = feedbackAt(cb, int(instr.site))
-  var fastFn: HostFastProc = nil
+  var fastFn: HostFastProc2 = nil
   if fb.hostIcFn != nil and fb.hostIcCallee == callee:
-    fastFn = cast[HostFastProc](fb.hostIcFn)
+    fastFn = cast[HostFastProc2](fb.hostIcFn)
     inc fb.hostIcHits
-  elif exec.hooks.resolveHostCall != nil:
-    let resolved = exec.hooks.resolveHostCall(exec.hookCtx, exec.rt,
-      callee, argc)
-    if resolved != nil:
-      fb.hostIcFn = cast[pointer](resolved)
+  else:
+    var learnCtx: pointer = nil
+    if exec.hooks.resolveHostCall2 != nil:
+      fastFn = exec.hooks.resolveHostCall2(exec.hookCtx, exec.rt,
+        callee, argc, addr learnCtx)
+      if fastFn != nil:
+        fb.hostIcCtx = learnCtx
+    elif exec.hooks.resolveHostCall != nil:
+      let oldFn = exec.hooks.resolveHostCall(exec.hookCtx, exec.rt,
+        callee, argc)
+      if oldFn != nil:
+        fastFn = cast[HostFastProc2](cast[pointer](hostFast2Trampoline))
+        fb.hostIcCtx = cast[pointer](oldFn)
+    if fastFn != nil:
+      fb.hostIcFn = cast[pointer](fastFn)
       fb.hostIcCallee = callee
-      fastFn = resolved
       inc fb.hostIcMisses
       inc cb.feedbackVersion
   if fastFn != nil:
-    ok = fastFn(exec.rt, args, argc, addr outValue)
+    ok = fastFn(fb.hostIcCtx, exec.rt, args, argc, addr outValue)
   if ok == 0:
     if exec.hooks.callHost == nil:
       return runError

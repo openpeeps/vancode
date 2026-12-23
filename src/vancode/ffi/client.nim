@@ -36,6 +36,15 @@ type
   HostResolveProc* = proc(ctx: pointer, rt: Runtime, callee: Value,
       argc: int32): HostFastProc {.cdecl.}
     ## Resolve a host-callable value to a fast entry (nil = generic path).
+  HostFastProc2* = proc(ctx: pointer, rt: Runtime,
+      args: ptr UncheckedArray[Value], argc: int32,
+      outValue: ptr Value): cint {.cdecl.}
+    ## Fast host entry with an opaque context pointer (stored in the
+    ## call site's inline cache alongside the entry pointer).
+  HostResolveProc2* = proc(ctx: pointer, rt: Runtime, callee: Value,
+      argc: int32, outCtx: ptr pointer): HostFastProc2 {.cdecl.}
+    ## Resolve a host-callable value to a ctx-carrying fast entry.
+    ## On success `*outCtx` receives the entry's context (may be nil).
   HostIntrinsic* = distinct int32
     ## Pure-intrinsic classification of a callee (`hi*` constants).
   HostIntrinsicProc* = proc(ctx: pointer, rt: Runtime, callee: Value,
@@ -80,6 +89,8 @@ proc vancodeDestroyRuntime(rt: pointer) {.importc: "vancode_destroy_runtime",
 proc vancodeCreateRunState(rt: pointer): pointer {.importc: "vancode_create_run_state",
   cdecl, dynlib: vancodeLibPath, raises: [].}
 proc vancodeSetHostIntrinsic(state: pointer, fn: pointer) {.importc: "vancode_set_host_intrinsic",
+  cdecl, dynlib: vancodeLibPath, raises: [].}
+proc vancodeSetHostResolve2(state: pointer, fn: pointer) {.importc: "vancode_set_host_resolve2",
   cdecl, dynlib: vancodeLibPath, raises: [].}
 proc vancodeSetStringAddConcat(state: pointer, enabled: cint) {.importc: "vancode_set_string_add_concat",
   cdecl, dynlib: vancodeLibPath, raises: [].}
@@ -731,6 +742,11 @@ proc createRunState*(rt: Runtime): pointer =
 proc setHostIntrinsic*(state: pointer, fn: pointer) =
   if state != nil:
     vancodeSetHostIntrinsic(state, fn)
+
+## Install the ctx-carrying fast-entry resolver hook on a run state.
+proc setHostResolve2*(state: pointer, fn: pointer) =
+  if state != nil:
+    vancodeSetHostResolve2(state, fn)
 
 ## Enable/disable the string-add concat fast path on a run state.
 proc setStringAddConcat*(state: pointer, enabled: bool) =

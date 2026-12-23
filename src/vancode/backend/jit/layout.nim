@@ -229,6 +229,7 @@ const
   offSiteFeedbackCallIcHits* = offsetof(SiteFeedback, callIcHits)
   offSiteFeedbackCallIcMisses* = offsetof(SiteFeedback, callIcMisses)
   offSiteFeedbackHostIcFn* = offsetof(SiteFeedback, hostIcFn)
+  offSiteFeedbackHostIcCtx* = offsetof(SiteFeedback, hostIcCtx)
   offSiteFeedbackHostIcCallee* = offsetof(SiteFeedback, hostIcCallee)
   offSiteFeedbackExitTotal* = offsetof(SiteFeedback, exitTotal)
 

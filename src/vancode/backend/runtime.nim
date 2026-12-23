@@ -22,6 +22,8 @@ type
       ## JIT thread state (code caches).
     resolveHostIntrinsic*: HostIntrinsicProc
       ## Intrinsic classifier hook (nil = no intrinsics).
+    resolveHostCall2*: HostResolveProc2
+      ## Ctx-carrying fast-entry resolver hook (nil = none).
     stringAddConcat*: bool
       ## Enable the string-add concat fast path for this state.
     asyncMint*: AsyncMintProc
@@ -56,6 +58,11 @@ proc newVanCodeRunState*(rt: Runtime): VanCodeRunState =
 proc setHostIntrinsic*(state: VanCodeRunState, fn: HostIntrinsicProc) =
   if state != nil:
     state.resolveHostIntrinsic = fn
+
+## Install the ctx-carrying fast-entry resolver hook on a run state (nil clears it).
+proc setHostResolve2*(state: VanCodeRunState, fn: HostResolveProc2) =
+  if state != nil:
+    state.resolveHostCall2 = fn
 
 ## Enable/disable the string-add concat fast path on a run state.
 proc setStringAddConcat*(state: VanCodeRunState, enabled: bool) =
@@ -205,6 +212,19 @@ proc genericExtensionHook(state: VanCodeRunState, ctx: ExecContext,
   else:
     return 0
 
+proc combinedHostResolve2Hook(ctx: pointer, rt: Runtime, callee: Value,
+    argc: int32, outCtx: ptr pointer): HostFastProc2 {.cdecl.} =
+  ## Unwrap the runtime hook context to the caller's external context
+  ## before invoking the run state's ctx-carrying fast-entry resolver.
+  if outCtx != nil:
+    outCtx[] = nil
+  if ctx == nil:
+    return nil
+  let hc = cast[ptr VanCodeHookCtx](ctx)
+  if hc.state == nil or hc.state.resolveHostCall2 == nil:
+    return nil
+  hc.state.resolveHostCall2(hc.externalHookCtx, rt, callee, argc, outCtx)
+
 proc combinedIntrinsicHook(ctx: pointer, rt: Runtime, callee: Value,
     argc: int32): HostIntrinsic {.cdecl.} =
   ## Unwrap the runtime hook context to the caller's external context
@@ -212,7 +232,7 @@ proc combinedIntrinsicHook(ctx: pointer, rt: Runtime, callee: Value,
   ## the run state's intrinsic classifier.
   if ctx == nil:
     return hiNone
-  let hc = cast[VanCodeHookCtx](ctx)
+  let hc = cast[ptr VanCodeHookCtx](ctx)
   if hc.state == nil or hc.state.resolveHostIntrinsic == nil:
     return hiNone
   hc.state.resolveHostIntrinsic(hc.externalHookCtx, rt, callee, argc)
@@ -303,6 +323,7 @@ proc installSegmentHooks(state: VanCodeRunState, ctx: ExecContext,
   if languageHostResolve != nil:
     ctx.hooks.resolveHostCall = combinedHostResolveHook
   ctx.hooks.resolveHostIntrinsic = combinedIntrinsicHook
+  ctx.hooks.resolveHostCall2 = combinedHostResolve2Hook
   ctx.hooks.stringAddConcat = state.stringAddConcat
   ctx.hooks.asyncMint = combinedAsyncMintHook
   ctx.hooks.asyncSettle = combinedAsyncSettleHook

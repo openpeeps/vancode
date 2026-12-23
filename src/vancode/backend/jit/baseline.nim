@@ -508,44 +508,49 @@ proc emitCallHostFast(a: var Assembler, instr: Instr, pc: int) =
       mov r10, [r8 + offSiteFeedbackHostIcFn]
       test r10, r10
       jz fwd(slowLbl)
+      mov r11, [r8 + offSiteFeedbackHostIcCtx]
       mov rax, r10
     when defined(windows):
       dynasm a:
         arch x64
-        mov rcx, [r13 + offExecRt]
+        mov rcx, r11
+        mov rdx, [r13 + offExecRt]
     else:
       dynasm a:
         arch x64
-        mov rdi, [r13 + offExecRt]
+        mov rdi, r11
+        mov rsi, [r13 + offExecRt]
     if hasArgs:
       when defined(windows):
         dynasm a:
           arch x64
-          lea rdx, [rbx + dArgs]
+          lea r8, [rbx + dArgs]
       else:
         dynasm a:
           arch x64
-          lea rsi, [rbx + dArgs]
+          lea rdx, [rbx + dArgs]
     else:
       when defined(windows):
         dynasm a:
           arch x64
-          `xor` edx, edx
+          `xor` r8d, r8d
       else:
         dynasm a:
           arch x64
-          `xor` esi, esi
+          `xor` edx, edx
     when defined(windows):
       dynasm a:
         arch x64
-        mov r8d, argc
-        lea r9, [rbx + dDst]
+        mov r9d, argc
+        lea rax, [rbx + dDst]
+        mov [rsp + 32], rax
+        mov rax, r10
         call rax
     else:
       dynasm a:
         arch x64
-        mov edx, argc
-        lea rcx, [rbx + dDst]
+        mov ecx, argc
+        lea r8, [rbx + dDst]
         call rax
     dynasm a:
       arch x64
@@ -567,21 +572,22 @@ proc emitCallHostFast(a: var Assembler, instr: Instr, pc: int) =
       b.ne fwd(slowLbl)
       ldr x16, [x10, offSiteFeedbackHostIcFn]
       cbz x16, fwd(slowLbl)
-      ldr x0, [x21, offExecRt]
+      ldr x0, [x10, offSiteFeedbackHostIcCtx]
+      ldr x1, [x21, offExecRt]
     if hasArgs:
       dynasm a:
         arch aarch64
         mov x12, dArgs
-        add x1, x19, x12
+        add x2, x19, x12
     else:
       dynasm a:
         arch aarch64
-        mov x1, 0
+        mov x2, 0
     dynasm a:
       arch aarch64
-      mov w2, argc
+      mov w3, argc
       mov x12, dDst
-      add x3, x19, x12
+      add x4, x19, x12
       blr x16
       cbz w0, fwd(slowLbl)
       b fwd(doneLbl)

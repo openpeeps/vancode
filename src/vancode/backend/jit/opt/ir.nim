@@ -994,16 +994,15 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
           return trOk
     if int(ins.site) < 0 or int(ins.site) >= ctx.srcCb.feedbackCount:
       return trUnsupported
-    let fb = feedbackAt(ctx.srcCb, int(ins.site))
-    if fb.hostIcFn == nil or bitsOf(fb.hostIcCallee) != calleeBits:
-      return trUnsupported
+    # Fast-entry resolution is deferred to runtime: the emitter loads
+    # the feedback IC directly and falls back to a dynamic-resolve
+    # helper on miss, so unlearned sites no longer decline the tier.
     let argOff = fn.callArgs.len
     for i in 0 ..< argc:
       fn.callArgs.add(slots[int(ins.b) + i])
     let res = newValue(fn, otTagged, blk, snapPc)
-    discard makeInst(ioHostCall, res, optNoValue, optNoValue,
-      cast[uint64](cast[int](fb.hostIcFn)), syncDst, snapPc, int32(argOff),
-      int32(argc))
+    discard makeInst(ioHostCall, res, calleeVal, optNoValue, 0,
+      syncDst, snapPc, int32(argOff), int32(argc))
     slots[int(ins.dst)] = res
     return trOk
   else:
@@ -1856,7 +1855,7 @@ proc materializeTypes(fn: var IrFunction): bool =
         inst.a = versionOf(mc, inst.a, otBuilder)
         if inst.a < 0: ok = false
       of ioHostCall, ioCall, ioBarrierDeopt:
-        if inst.op in {ioCall, ioBarrierDeopt} and inst.a >= 0:
+        if inst.a >= 0:
           inst.a = versionOf(mc, inst.a, otTagged)
           if inst.a < 0: ok = false
         let off = int(inst.aux)
@@ -1974,7 +1973,7 @@ proc eliminateMoves(fn: var IrFunction) =
     elif inst.op == ioHostCall or inst.op == ioCall or
         inst.op == ioInlineGuard or inst.op == ioNewArray or
         inst.op == ioBarrierDeopt:
-      if inst.op in {ioCall, ioBarrierDeopt} and inst.a >= 0:
+      if inst.op in {ioCall, ioBarrierDeopt, ioHostCall} and inst.a >= 0:
         inst.a = resolveAlias(alias, inst.a)
         fn.insts.data[i] = inst
       elif inst.op == ioInlineGuard:
@@ -2070,7 +2069,7 @@ proc pruneDeadCode(fn: var IrFunction) =
       for k in 0 ..< cnt:
         markVal(fn.phiIns.data[off + k].value)
     of ioHostCall, ioCall, ioInlineGuard, ioNewArray, ioBarrierDeopt:
-      if inst.op in {ioCall, ioInlineGuard, ioBarrierDeopt} and
+      if inst.op in {ioCall, ioInlineGuard, ioBarrierDeopt, ioHostCall} and
           inst.a >= 0:
         markVal(inst.a)
       let off = int(inst.aux)

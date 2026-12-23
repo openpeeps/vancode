@@ -623,6 +623,17 @@ proc vancodeSetHostIntrinsic*(state: pointer,
   except CatchableError:
     discard
 
+## C ABI: install the ctx-carrying fast-entry resolver hook on a run state.
+proc vancodeSetHostResolve2*(state: pointer,
+    fn: HostResolveProc2) {.cdecl, exportc: "vancode_set_host_resolve2",
+    dynlib, raises: [].} =
+  if state == nil:
+    return
+  try:
+    setHostResolve2(cast[VanCodeRunState](state), fn)
+  except CatchableError:
+    discard
+
 proc vancodeSetStringAddConcat*(state: pointer, enabled: cint) {.cdecl, exportc: "vancode_set_string_add_concat", dynlib, raises: [].} =
   ## Language policy: treat opAddNumber on two string cells as concatenation.
   if state == nil:
