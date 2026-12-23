@@ -13,7 +13,7 @@ import ./vm
 import ./jit
 
 type
-  VancodeRunStateObj* = object
+  VanCodeRunStateObj* = object
     rt*: Runtime
     jit*: JitRuntime
     resolveHostIntrinsic*: HostIntrinsicProc
@@ -27,32 +27,32 @@ type
       ## Opaque context handed to the async hooks above (the host's
       ## per-session state, e.g. a process/run record).
 
-  VancodeRunState* = ptr VancodeRunStateObj
+  VanCodeRunState* = ptr VanCodeRunStateObj
 
-  VancodeHookCtx = object
-    state: VancodeRunState
+  VanCodeHookCtx = object
+    state: VanCodeRunState
     languageExt: ExtensionProc
     languageHost: HostCallProc
     languageResolve: HostResolveProc
     externalHookCtx: pointer
 
-proc newVancodeRunState*(rt: Runtime): VancodeRunState =
-  let mem = alloc0(sizeof(VancodeRunStateObj))
+proc newVanCodeRunState*(rt: Runtime): VanCodeRunState =
+  let mem = alloc0(sizeof(VanCodeRunStateObj))
   if mem == nil:
     return nil
-  result = cast[VancodeRunState](mem)
+  result = cast[VanCodeRunState](mem)
   result.rt = rt
   result.jit = newJitRuntime()
 
-proc setHostIntrinsic*(state: VancodeRunState, fn: HostIntrinsicProc) =
+proc setHostIntrinsic*(state: VanCodeRunState, fn: HostIntrinsicProc) =
   if state != nil:
     state.resolveHostIntrinsic = fn
 
-proc setStringAddConcat*(state: VancodeRunState, enabled: bool) =
+proc setStringAddConcat*(state: VanCodeRunState, enabled: bool) =
   if state != nil:
     state.stringAddConcat = enabled
 
-proc setAsyncHooks*(state: VancodeRunState, hookCtx: pointer,
+proc setAsyncHooks*(state: VanCodeRunState, hookCtx: pointer,
     mint: AsyncMintProc, settle: AsyncSettleProc,
     suspended: SuspendedProc) =
   ## Register the async-function hooks for every run on this state.
@@ -64,7 +64,7 @@ proc setAsyncHooks*(state: VancodeRunState, hookCtx: pointer,
     state.asyncSettle = settle
     state.asyncSuspended = suspended
 
-proc destroyVancodeRunState*(state: VancodeRunState) =
+proc destroyVanCodeRunState*(state: VanCodeRunState) =
   ## Destroy execution state and JIT code buffers. Code blocks and unlinked
   ## programs are owned by the caller/loader and must be destroyed separately.
   if state == nil:
@@ -87,7 +87,7 @@ proc currentModule(ctx: ExecContext): RuntimeModule {.inline.} =
     return findRuntimeModule(ctx.rt, 0'u32)
   nil
 
-proc genericExtensionHook(state: VancodeRunState, ctx: ExecContext,
+proc genericExtensionHook(state: VanCodeRunState, ctx: ExecContext,
     instr: Instr, outValue: ptr Value): cint =
   ## Standard vancode-backend ops. Returns nonzero when handled.
   let runtime = ctx.rt
@@ -200,7 +200,7 @@ proc combinedExtensionHook(hookCtx: pointer, rt: Runtime,
     outValue: ptr Value): cint {.cdecl.} =
   if hookCtx == nil or execCtxPtr == nil or instrPtr == nil:
     return 0
-  let hc = cast[ptr VancodeHookCtx](hookCtx)
+  let hc = cast[ptr VanCodeHookCtx](hookCtx)
   let ctx = cast[ExecContext](execCtxPtr)
   let instr = instrPtr[]
   if hc.state != nil:
@@ -217,7 +217,7 @@ proc combinedHostHook(hookCtx: pointer, rt: Runtime, callee: Value,
     outValue: ptr Value): cint {.cdecl.} =
   if hookCtx == nil:
     return 0
-  let hc = cast[ptr VancodeHookCtx](hookCtx)
+  let hc = cast[ptr VanCodeHookCtx](hookCtx)
   if hc.languageHost == nil:
     return 0
   hc.languageHost(hc.externalHookCtx, rt, callee, args, argc, outValue)
@@ -226,7 +226,7 @@ proc combinedHostResolveHook(hookCtx: pointer, rt: Runtime, callee: Value,
     argc: int32): HostFastProc {.cdecl.} =
   if hookCtx == nil:
     return nil
-  let hc = cast[ptr VancodeHookCtx](hookCtx)
+  let hc = cast[ptr VanCodeHookCtx](hookCtx)
   if hc.languageResolve == nil:
     return nil
   hc.languageResolve(hc.externalHookCtx, rt, callee, argc)
@@ -235,7 +235,7 @@ proc combinedAsyncMintHook(hookCtx: pointer, rt: Runtime,
     outValue: ptr Value): cint {.cdecl.} =
   if hookCtx == nil:
     return 0
-  let hc = cast[ptr VancodeHookCtx](hookCtx)
+  let hc = cast[ptr VanCodeHookCtx](hookCtx)
   if hc.state == nil or hc.state.asyncMint == nil:
     return 0
   hc.state.asyncMint(hc.state.asyncHookCtx, rt, outValue)
@@ -244,7 +244,7 @@ proc combinedAsyncSettleHook(hookCtx: pointer, rt: Runtime,
     promise: Value, rejected: int32, val: Value): cint {.cdecl.} =
   if hookCtx == nil:
     return 0
-  let hc = cast[ptr VancodeHookCtx](hookCtx)
+  let hc = cast[ptr VanCodeHookCtx](hookCtx)
   if hc.state == nil or hc.state.asyncSettle == nil:
     return 0
   hc.state.asyncSettle(hc.state.asyncHookCtx, rt, promise, rejected, val)
@@ -253,13 +253,13 @@ proc combinedSuspendedHook(hookCtx: pointer, rt: Runtime,
     suspended: ExecContext): cint {.cdecl.} =
   if hookCtx == nil:
     return 0
-  let hc = cast[ptr VancodeHookCtx](hookCtx)
+  let hc = cast[ptr VanCodeHookCtx](hookCtx)
   if hc.state == nil or hc.state.asyncSuspended == nil:
     return 0
   hc.state.asyncSuspended(hc.state.asyncHookCtx, rt, suspended)
 
-proc installSegmentHooks(state: VancodeRunState, ctx: ExecContext,
-    hc: ptr VancodeHookCtx, languageExt: ExtensionProc,
+proc installSegmentHooks(state: VanCodeRunState, ctx: ExecContext,
+    hc: ptr VanCodeHookCtx, languageExt: ExtensionProc,
     languageHost: HostCallProc, languageHostResolve: HostResolveProc,
     externalHookCtx: pointer): auto =
   ## Point `ctx` at a fresh combined-hooks + JIT segment rooted at
@@ -289,7 +289,7 @@ proc installSegmentHooks(state: VancodeRunState, ctx: ExecContext,
   ctx.hooks = installJitHooks(jitExec)
   jitExec
 
-proc runTopLevelEx(state: VancodeRunState, cb: CodeBlock, frame: Frame,
+proc runTopLevelEx(state: VanCodeRunState, cb: CodeBlock, frame: Frame,
     callee: Value, thisValue: Value, argc: int32,
     languageExt: ExtensionProc, languageHost: HostCallProc,
     languageHostResolve: HostResolveProc,
@@ -305,7 +305,7 @@ proc runTopLevelEx(state: VancodeRunState, cb: CodeBlock, frame: Frame,
   let rt = state.rt
   let ctx = newExecContext(rt, cb, frame, 0, callee, thisValue, argc, -1)
   ctx.asyncPromise = asyncPromise
-  var hookCtx = VancodeHookCtx()
+  var hookCtx = VanCodeHookCtx()
   let jitExec = installSegmentHooks(state, ctx, addr hookCtx,
     languageExt, languageHost, languageHostResolve, externalHookCtx)
   let budget = if maxSteps > 0: maxSteps else: 100_000_000
@@ -326,7 +326,7 @@ proc runTopLevelEx(state: VancodeRunState, cb: CodeBlock, frame: Frame,
   destroyJitExec(jitExec)
   (res, status, 0'u64)
 
-proc runTopLevel(state: VancodeRunState, cb: CodeBlock, frame: Frame,
+proc runTopLevel(state: VanCodeRunState, cb: CodeBlock, frame: Frame,
     callee: Value, thisValue: Value, argc: int32,
     languageExt: ExtensionProc, languageHost: HostCallProc,
     languageHostResolve: HostResolveProc,
@@ -335,13 +335,13 @@ proc runTopLevel(state: VancodeRunState, cb: CodeBlock, frame: Frame,
   ## Shared top-level run (legacy shape): discards any suspended
   ## handle. The `onSuspended` hook still fired, so a host that
   ## registered async hooks owns the parked tree; callers that
-  ## drive scripts should use the Ex path via `executeVancode`.
+  ## drive scripts should use the Ex path via `executeVanCode`.
   let r = runTopLevelEx(state, cb, frame, callee, thisValue, argc,
     languageExt, languageHost, languageHostResolve, externalHookCtx,
     maxSteps, emptyValue())
   (r.result, r.status)
 
-proc executeVancode*(state: VancodeRunState, cb: CodeBlock, frameSize: int,
+proc executeVanCode*(state: VanCodeRunState, cb: CodeBlock, frameSize: int,
     languageExt: ExtensionProc = nil,
     languageHost: HostCallProc = nil,
     languageHostResolve: HostResolveProc = nil,
@@ -358,7 +358,7 @@ proc executeVancode*(state: VancodeRunState, cb: CodeBlock, frameSize: int,
     freeFrame(state.rt, frame)
   (r.result, r.status)
 
-proc executeFunctionSuspended*(state: VancodeRunState, fn: Value,
+proc executeFunctionSuspended*(state: VanCodeRunState, fn: Value,
     args: openArray[Value], thisValue: Value = emptyValue(),
     languageExt: ExtensionProc = nil,
     languageHost: HostCallProc = nil,
@@ -399,7 +399,7 @@ proc executeFunctionSuspended*(state: VancodeRunState, fn: Value,
   if result.handle == 0:
     freeFrame(state.rt, frame)
 
-proc executeFunctionValue*(state: VancodeRunState, fn: Value,
+proc executeFunctionValue*(state: VanCodeRunState, fn: Value,
     args: openArray[Value], thisValue: Value = emptyValue(),
     languageExt: ExtensionProc = nil,
     languageHost: HostCallProc = nil,
@@ -408,7 +408,7 @@ proc executeFunctionValue*(state: VancodeRunState, fn: Value,
     maxSteps: int = 0): tuple[result: Value, status: int32] =
   ## Invoke a function value out-of-VM (event loops, embedded drivers)
   ## on a fresh top-level context with the caller's hooks. Mirrors
-  ## `executeVancode` (same combined hooks + JIT setup); arguments
+  ## `executeVanCode` (same combined hooks + JIT setup); arguments
   ## fill `min(argc, paramCount)` frame slots like a normal call.
   ## On `runUncaughtThrow` the result holds the thrown value. Async
   ## functions report their promise as the result (status
@@ -419,7 +419,7 @@ proc executeFunctionValue*(state: VancodeRunState, fn: Value,
     maxSteps)
   (r.result, r.status)
 
-proc resumeSuspended*(state: VancodeRunState, handle: uint64,
+proc resumeSuspended*(state: VanCodeRunState, handle: uint64,
     mode: int32, v: Value,
     languageExt: ExtensionProc, languageHost: HostCallProc,
     languageHostResolve: HostResolveProc,
@@ -440,7 +440,7 @@ proc resumeSuspended*(state: VancodeRunState, handle: uint64,
   if ctx == nil or ctx.rt != state.rt:
     return (emptyValue(), runError, 0'u64)
   let rt = state.rt
-  var hookCtx = VancodeHookCtx()
+  var hookCtx = VanCodeHookCtx()
   let jitExec = installSegmentHooks(state, ctx, addr hookCtx,
     languageExt, languageHost, languageHostResolve, externalHookCtx)
   var status: int32

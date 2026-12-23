@@ -1,6 +1,6 @@
 # Generic AST lowering for the vancode runtime.
 #
-# `VancodeCodeGen` walks the extensible vancode AST and emits vancode
+# `VanCodeCodeGen` walks the extensible vancode AST and emits vancode
 # `Instr` programs into `CodeBlock`s, with the slot allocator, constant
 # pool, closure capture analysis, and control-flow lowering shared by
 # every language frontend. Language-specific lowering plugs in at
@@ -33,7 +33,7 @@ type
     continuePc: int
     breaks: seq[int]
 
-  VancodeCodeGen* = ref object
+  VanCodeCodeGen* = ref object
     ctx: CompilerContext
     module: Module
     script: Script
@@ -81,7 +81,7 @@ proc unsupported(node: Node, what: string) =
   raise newException(ValueError, "vancode codegen: unsupported " & what &
     " (node kind " & $node.kind & ")")
 
-proc allocSlot(gen: VancodeCodeGen): int =
+proc allocSlot(gen: VanCodeCodeGen): int =
   if gen.freeSlots.len > 0:
     result = gen.freeSlots.pop()
   else:
@@ -90,38 +90,38 @@ proc allocSlot(gen: VancodeCodeGen): int =
   if result + 1 > gen.maxSlot:
     gen.maxSlot = result + 1
 
-proc allocBlock(gen: VancodeCodeGen, n: int): int =
+proc allocBlock(gen: VanCodeCodeGen, n: int): int =
   result = gen.nextSlot
   gen.nextSlot += n
   if gen.nextSlot > gen.maxSlot:
     gen.maxSlot = gen.nextSlot
 
-proc freeSlot(gen: VancodeCodeGen, slot: int) =
+proc freeSlot(gen: VanCodeCodeGen, slot: int) =
   if slot >= 0:
     gen.freeSlots.add(slot)
 
-proc freeBlock(gen: VancodeCodeGen, base: int, n: int) =
+proc freeBlock(gen: VanCodeCodeGen, base: int, n: int) =
   for i in 0 ..< n:
     gen.freeSlots.add(base + i)
 
-proc emit(gen: VancodeCodeGen, op: OpcodeId, dst: int32, a: int32, b: int32,
+proc emit(gen: VanCodeCodeGen, op: OpcodeId, dst: int32, a: int32, b: int32,
     imm: int64 = 0, key: KeyId = KeyId(0),
     flags: uint32 = 0): int {.discardable.} =
   result = gen.instrs.len
   gen.instrs.add(Instr(op: op, dst: dst, a: a, b: b, imm: imm, key: key,
     site: int32(result), flags: flags))
 
-proc patchJump(gen: VancodeCodeGen, pc: int, target: int) =
+proc patchJump(gen: VanCodeCodeGen, pc: int, target: int) =
   gen.instrs[pc].imm = int64(target)
 
-proc addConstant(gen: VancodeCodeGen, desc: ConstDesc): int =
+proc addConstant(gen: VanCodeCodeGen, desc: ConstDesc): int =
   result = gen.consts.len
   gen.consts.add(desc)
 
-proc internName(gen: VancodeCodeGen, name: string): KeyId =
+proc internName(gen: VanCodeCodeGen, name: string): KeyId =
   internKey(gen.ctx, name)
 
-proc globalSlotFor(gen: VancodeCodeGen, name: string): int =
+proc globalSlotFor(gen: VanCodeCodeGen, name: string): int =
   if gen.module != nil:
     int(moduleGlobalSlot(gen.module, name))
   else:
@@ -149,10 +149,10 @@ proc envKey(name: string): string {.inline.} =
   ## Canonical local-environment key (case rules come from symbols).
   normName(name)
 
-proc newVancodeCodeGen(ctx: CompilerContext, params: seq[string] = @[],
+proc newVanCodeCodeGen(ctx: CompilerContext, params: seq[string] = @[],
     capturedNames: seq[string] = @[], module: Module = nil,
-    script: Script = nil, paramTypes: seq[Sym] = @[]): VancodeCodeGen =
-  result = VancodeCodeGen(ctx: ctx, module: module, script: script,
+    script: Script = nil, paramTypes: seq[Sym] = @[]): VanCodeCodeGen =
+  result = VanCodeCodeGen(ctx: ctx, module: module, script: script,
     instrs: @[], consts: @[], env: initTable[string, int](),
     envTypes: initTable[string, Sym](), envSet: initTable[string, bool](),
     envMutable: initTable[string, bool](),
@@ -173,7 +173,7 @@ proc newVancodeCodeGen(ctx: CompilerContext, params: seq[string] = @[],
   if capturedNames.len > 0:
     result.envSlot = result.allocSlot()
 
-proc finishCompiler(gen: VancodeCodeGen, paramCount: int,
+proc finishCompiler(gen: VanCodeCodeGen, paramCount: int,
     isAsync: bool = false): uint32 =
   let id = allocateCodeId(gen.ctx)
   let moduleId = if gen.module != nil: gen.module.id else: 0'u32
@@ -188,32 +188,32 @@ proc finishCompiler(gen: VancodeCodeGen, paramCount: int,
   addFunction(gen.ctx, fn)
   result = id
 
-proc targetSlot(gen: VancodeCodeGen): int =
+proc targetSlot(gen: VanCodeCodeGen): int =
   if gen.exprTargets.len > 0: gen.exprTargets[^1] else: gen.resultSlot
 
-proc compileExpr(gen: VancodeCodeGen, node: Node): int
+proc compileExpr(gen: VanCodeCodeGen, node: Node): int
 proc isExprStatement(node: Node): bool
-proc compileStmt(gen: VancodeCodeGen, node: Node, scriptLevel: bool = false)
-proc compileStmtList(gen: VancodeCodeGen, stmts: seq[Node], scriptLevel: bool = false)
+proc compileStmt(gen: VanCodeCodeGen, node: Node, scriptLevel: bool = false)
+proc compileStmtList(gen: VanCodeCodeGen, stmts: seq[Node], scriptLevel: bool = false)
 proc keyNameOf(node: Node): string
-proc resolveQualifiedVar(gen: VancodeCodeGen, node: Node): Sym
-proc resolveQualifiedProcSym(gen: VancodeCodeGen, node: Node): Sym
-proc emitLoadConst(gen: VancodeCodeGen, dst: int, v: Value)
-proc emitLoadStringConst(gen: VancodeCodeGen, dst: int, s: string)
+proc resolveQualifiedVar(gen: VanCodeCodeGen, node: Node): Sym
+proc resolveQualifiedProcSym(gen: VanCodeCodeGen, node: Node): Sym
+proc emitLoadConst(gen: VanCodeCodeGen, dst: int, v: Value)
+proc emitLoadStringConst(gen: VanCodeCodeGen, dst: int, s: string)
 
 # Frontend injection points (Voodoo): language modules register
-# declarations at "VancodeCodeGenForwardDecl" and helper procs/consts
+# declarations at "VanCodeCodeGenForwardDecl" and helper procs/consts
 # through `extendModule "vancode/codegen.nim"`, expanded here so the
 # generic lowering below can call them and guards can intercept
 # language-specific shapes.
-injectCodeAt("VancodeCodeGenForwardDecl")
+injectCodeAt("VanCodeCodeGenForwardDecl")
 injectExtendedModule()
 
-proc emitLoadConst(gen: VancodeCodeGen, dst: int, v: Value) =
+proc emitLoadConst(gen: VanCodeCodeGen, dst: int, v: Value) =
   let idx = gen.addConstant(ConstDesc(kind: ckBits, bits: bitsOf(v)))
   gen.emit(opLoadConst, int32(dst), -1, -1, int64(idx))
 
-proc emitLoadStringConst(gen: VancodeCodeGen, dst: int, s: string) =
+proc emitLoadStringConst(gen: VanCodeCodeGen, dst: int, s: string) =
   let idx = gen.addConstant(ConstDesc(kind: ckString, str: s))
   gen.emit(opLoadConst, int32(dst), -1, -1, int64(idx))
 
@@ -224,7 +224,7 @@ proc emitLoadStringConst(gen: VancodeCodeGen, dst: int, s: string) =
 # see no behavior change. Bare-frontend compiles (module == nil) are
 # likewise permissive: checks need a module symbol table.
 
-proc anyType(gen: VancodeCodeGen): Sym =
+proc anyType(gen: VanCodeCodeGen): Sym =
   if gen.fallbackAny != nil:
     return gen.fallbackAny
   if gen.module != nil:
@@ -235,7 +235,7 @@ proc anyType(gen: VancodeCodeGen): Sym =
   result = genType(ttyAny, "any", true)
   gen.fallbackAny = result
 
-proc typeSym(gen: VancodeCodeGen, kind: TypeKind): Sym =
+proc typeSym(gen: VanCodeCodeGen, kind: TypeKind): Sym =
   ## Canonical builtin type symbol for `kind` in this module.
   if gen.module != nil:
     let s = gen.module.sym($kind)
@@ -243,10 +243,10 @@ proc typeSym(gen: VancodeCodeGen, kind: TypeKind): Sym =
       return s
   genType(kind, $kind, true)
 
-proc orAny(gen: VancodeCodeGen, ty: Sym): Sym =
+proc orAny(gen: VanCodeCodeGen, ty: Sym): Sym =
   if ty == nil: gen.anyType() else: ty
 
-proc moduleByAlias(gen: VancodeCodeGen, alias: string): Module =
+proc moduleByAlias(gen: VanCodeCodeGen, alias: string): Module =
   if gen.module == nil or alias.len == 0:
     return nil
   if alias in gen.module.modules:
@@ -256,7 +256,7 @@ proc moduleByAlias(gen: VancodeCodeGen, alias: string): Module =
     return gen.module.modules[key]
   nil
 
-proc resolveAnnotation(gen: VancodeCodeGen,
+proc resolveAnnotation(gen: VanCodeCodeGen,
     node: Node): tuple[ty: Sym, resolved: bool] =
   ## AST type expression -> type symbol. `(nil, true)` means "no
   ## annotation"; `(nil, false)` means present but unknown.
@@ -298,7 +298,7 @@ proc resolveAnnotation(gen: VancodeCodeGen,
   else:
     (nil, false)
 
-proc checkAnnotation(gen: VancodeCodeGen, node: Node, resolved: bool) =
+proc checkAnnotation(gen: VanCodeCodeGen, node: Node, resolved: bool) =
   when vancodeStrict:
     if gen.module != nil and node != nil and node.kind != nkEmpty and
         not resolved:
@@ -314,7 +314,7 @@ proc typeMismatchError(want, got: Sym, what: string = ""): void =
     msg.add(" (" & what & ")")
   raise newException(ValueError, msg)
 
-proc checkAssignable(gen: VancodeCodeGen, want, got: Sym,
+proc checkAssignable(gen: VanCodeCodeGen, want, got: Sym,
     what: string = "") =
   when vancodeStrict:
     if gen.module != nil and not isAssignableTo(want, got):
@@ -322,7 +322,7 @@ proc checkAssignable(gen: VancodeCodeGen, want, got: Sym,
   else:
     discard what
 
-proc checkBoolType(gen: VancodeCodeGen, ty: Sym, what: string) =
+proc checkBoolType(gen: VanCodeCodeGen, ty: Sym, what: string) =
   when vancodeStrict:
     if gen.module != nil and ty != nil:
       let k = typeKindOf(ty)
@@ -331,7 +331,7 @@ proc checkBoolType(gen: VancodeCodeGen, ty: Sym, what: string) =
   else:
     discard what
 
-proc joinTypes(gen: VancodeCodeGen, a, b: Sym): Sym =
+proc joinTypes(gen: VanCodeCodeGen, a, b: Sym): Sym =
   ## Least upper bound for if-branches; `any` when irreconcilable.
   if a == nil:
     return b
@@ -353,7 +353,7 @@ proc joinTypes(gen: VancodeCodeGen, a, b: Sym): Sym =
     return a
   gen.anyType()
 
-proc fieldTypeOf(gen: VancodeCodeGen, baseTy: Sym, field: string):
+proc fieldTypeOf(gen: VanCodeCodeGen, baseTy: Sym, field: string):
     tuple[ty: Sym, found: bool, declared: bool] =
   ## Declared-object field lookup. `declared` means the base has a
   ## concrete known shape (strict mode errors on missing fields);
@@ -370,7 +370,7 @@ proc fieldTypeOf(gen: VancodeCodeGen, baseTy: Sym, field: string):
     return (nil, false, true)
   (nil, false, true)
 
-proc checkField(gen: VancodeCodeGen, baseTy: Sym, field: string,
+proc checkField(gen: VanCodeCodeGen, baseTy: Sym, field: string,
     context: string = ""): Sym =
   ## Strict field check; returns the field type (nil = `any`).
   let (ty, found, declared) = gen.fieldTypeOf(baseTy, field)
@@ -391,7 +391,7 @@ type
     paramOpts: seq[bool]
     retTy: Sym
 
-proc resolveProcSig(gen: VancodeCodeGen, node: Node): ProcSig =
+proc resolveProcSig(gen: VanCodeCodeGen, node: Node): ProcSig =
   ## Declared signature of an `nkProc`/`nkCoroutine` node: param
   ## types (default `any`) and return type from the formal-params
   ## slot (children are `returnTy, paramDefs...`; each param def is
@@ -597,7 +597,7 @@ proc nestedFreeRefs(nodes: seq[Node], params: seq[string]): seq[string] =
   for n in nodes:
     walkNestedFree(n, bound, result)
 
-proc compileFunctionCode(gen: VancodeCodeGen, node: Node): uint32 =
+proc compileFunctionCode(gen: VanCodeCodeGen, node: Node): uint32 =
   # nkProc(name, generic=empty, formal, body)
   let sig = gen.resolveProcSig(node)
   let params = sig.paramNames
@@ -626,7 +626,7 @@ proc compileFunctionCode(gen: VancodeCodeGen, node: Node): uint32 =
       addName(calleeCaptured, name)
   for name in capturesCreation:
     addName(calleeCaptured, name)
-  let cc = newVancodeCodeGen(gen.ctx, params, calleeCaptured, gen.module,
+  let cc = newVanCodeCodeGen(gen.ctx, params, calleeCaptured, gen.module,
     gen.script, sig.paramTys)
   cc.returnTy = sig.retTy
   if node.kind == nkProc:
@@ -650,7 +650,7 @@ proc compileFunctionCode(gen: VancodeCodeGen, node: Node): uint32 =
   cc.emit(opReturn, -1, int32(cc.resultSlot), -1)
   result = cc.finishCompiler(params.len, node.kind == nkCoroutine)
 
-proc emitNewFunction(gen: VancodeCodeGen, node: Node,
+proc emitNewFunction(gen: VanCodeCodeGen, node: Node,
     fnIdOut: ptr uint32 = nil): int =
   let fnId = gen.compileFunctionCode(node)
   if fnIdOut != nil:
@@ -659,7 +659,7 @@ proc emitNewFunction(gen: VancodeCodeGen, node: Node,
   let envArg = if gen.envSlot >= 0: int32(gen.envSlot) else: -1'i32
   gen.emit(opNewFunction, int32(result), envArg, -1, int64(fnId))
 
-proc declareVar(gen: VancodeCodeGen, name: string, init: Node,
+proc declareVar(gen: VanCodeCodeGen, name: string, init: Node,
     scriptLevel: bool, exported: bool = false, tyNode: Node = nil,
     declKind: SymKind = skVar) =
   let (annTy, annOk) = gen.resolveAnnotation(tyNode)
@@ -745,7 +745,7 @@ proc declareVar(gen: VancodeCodeGen, name: string, init: Node,
     gen.envSet[key] = init != nil
     gen.envMutable[key] = declKind == skVar
 
-proc compileIdentDefs(gen: VancodeCodeGen, node: Node, scriptLevel: bool,
+proc compileIdentDefs(gen: VanCodeCodeGen, node: Node, scriptLevel: bool,
     isVar = false, declKind: SymKind = skVar) =
   if node.len < 2:
     unsupported(node, "identdefs")
@@ -761,7 +761,7 @@ proc compileIdentDefs(gen: VancodeCodeGen, node: Node, scriptLevel: bool,
     gen.declareVar(name, initNode, scriptLevel, exportedIdent(node[i]),
       tyNode, declKind)
 
-proc compileProcDecl(gen: VancodeCodeGen, node: Node, scriptLevel: bool) =
+proc compileProcDecl(gen: VanCodeCodeGen, node: Node, scriptLevel: bool) =
   let name = procNameOf(node)
   if scriptLevel and gen.module != nil:
     let key = gen.internName(name)
@@ -890,7 +890,7 @@ proc pickOverload(cand: Sym, argTys: seq[Sym],
       return (cand, false)
     (nil, false)
 
-proc emitLoadSym(gen: VancodeCodeGen, sym: Sym, dest: int) =
+proc emitLoadSym(gen: VanCodeCodeGen, sym: Sym, dest: int) =
   if sym == nil:
     return
   if sym.owner != nil and sym.owner != gen.module:
@@ -902,7 +902,7 @@ proc emitLoadSym(gen: VancodeCodeGen, sym: Sym, dest: int) =
   gen.emit(opLoadGlobal, int32(dest), int32(slot), -1, 0,
     gen.internName(sym.name))
 
-proc emitStoreSym(gen: VancodeCodeGen, sym: Sym, valueSlot: int) =
+proc emitStoreSym(gen: VanCodeCodeGen, sym: Sym, valueSlot: int) =
   if sym == nil:
     return
   if sym.owner != nil and sym.owner != gen.module:
@@ -914,7 +914,7 @@ proc emitStoreSym(gen: VancodeCodeGen, sym: Sym, valueSlot: int) =
   gen.emit(opStoreGlobal, int32(valueSlot), int32(slot), -1, 0,
     gen.internName(sym.name))
 
-proc emitLoadNamed(gen: VancodeCodeGen, name: string, dest: int) =
+proc emitLoadNamed(gen: VanCodeCodeGen, name: string, dest: int) =
   let sym = selectVarSym(gen.module, name)
   if sym != nil:
     gen.emitLoadSym(sym, dest)
@@ -923,7 +923,7 @@ proc emitLoadNamed(gen: VancodeCodeGen, name: string, dest: int) =
   gen.emit(opLoadGlobal, int32(dest), int32(slot), -1, 0,
     gen.internName(name))
 
-proc emitStoreNamed(gen: VancodeCodeGen, name: string, valueSlot: int) =
+proc emitStoreNamed(gen: VanCodeCodeGen, name: string, valueSlot: int) =
   let sym = selectVarSym(gen.module, name)
   if sym != nil:
     gen.emitStoreSym(sym, valueSlot)
@@ -932,7 +932,7 @@ proc emitStoreNamed(gen: VancodeCodeGen, name: string, valueSlot: int) =
   gen.emit(opStoreGlobal, int32(valueSlot), int32(slot), -1, 0,
     gen.internName(name))
 
-proc checkVarAssignable(gen: VancodeCodeGen, sym: Sym, valueTy: Sym,
+proc checkVarAssignable(gen: VanCodeCodeGen, sym: Sym, valueTy: Sym,
     name: string) =
   when vancodeStrict:
     if gen.module != nil and sym != nil and sym.kind in skVars:
@@ -945,7 +945,7 @@ proc checkVarAssignable(gen: VancodeCodeGen, sym: Sym, valueTy: Sym,
     discard valueTy
     discard name
 
-proc compileAssignment(gen: VancodeCodeGen, target: Node, valueNode: Node): int =
+proc compileAssignment(gen: VanCodeCodeGen, target: Node, valueNode: Node): int =
   let valueSlot = gen.compileExpr(valueNode)
   let valueTy = gen.exprType
   gen.exprType = valueTy
@@ -1015,7 +1015,7 @@ proc compileAssignment(gen: VancodeCodeGen, target: Node, valueNode: Node): int 
     return valueSlot
   unsupported(target, "assignment target")
 
-proc binaryResultType(gen: VancodeCodeGen, op: string,
+proc binaryResultType(gen: VanCodeCodeGen, op: string,
     aTy, bTy: Sym): Sym =
   ## Result type of a binary operation (strict checks inline).
   let ka = typeKindOf(aTy)
@@ -1081,7 +1081,7 @@ proc binaryResultType(gen: VancodeCodeGen, op: string,
   else:
     gen.anyType()
 
-proc compileBinary(gen: VancodeCodeGen, op: string, left: Node, right: Node): int =
+proc compileBinary(gen: VanCodeCodeGen, op: string, left: Node, right: Node): int =
   var handled = false
   extendableCase "vancodeBinaryGuard":
     case true
@@ -1121,7 +1121,7 @@ proc compileBinary(gen: VancodeCodeGen, op: string, left: Node, right: Node): in
   gen.freeSlot(a)
   dst
 
-proc compileUnary(gen: VancodeCodeGen, op: string, operand: Node): int =
+proc compileUnary(gen: VanCodeCodeGen, op: string, operand: Node): int =
   var handled = false
   extendableCase "vancodeUnaryGuard":
     case true
@@ -1151,7 +1151,7 @@ proc keyNameOf(node: Node): string =
   of nkInt: $node.intVal
   else: ""
 
-proc resolveQualifiedVar(gen: VancodeCodeGen, node: Node): Sym =
+proc resolveQualifiedVar(gen: VanCodeCodeGen, node: Node): Sym =
   if gen.module == nil or node == nil or node.kind != nkDot or
       node.len < 2:
     return nil
@@ -1164,7 +1164,7 @@ proc resolveQualifiedVar(gen: VancodeCodeGen, node: Node): Sym =
     return selectVarSym(owner, member)
   nil
 
-proc resolveQualifiedProcSym(gen: VancodeCodeGen, node: Node): Sym =
+proc resolveQualifiedProcSym(gen: VanCodeCodeGen, node: Node): Sym =
   ## Overload candidate for a qualified call `alias.member(...)`.
   if gen.module == nil or node == nil or node.kind != nkDot or
       node.len < 2:
@@ -1177,7 +1177,7 @@ proc resolveQualifiedProcSym(gen: VancodeCodeGen, node: Node): Sym =
     return nil
   procCandidate(m, member)
 
-proc compileArgList(gen: VancodeCodeGen, node: Node,
+proc compileArgList(gen: VanCodeCodeGen, node: Node,
     argc: int): tuple[base: int, tys: seq[Sym]] =
   ## Compile call arguments into a contiguous block, collecting
   ## their static types for overload resolution.
@@ -1190,7 +1190,7 @@ proc compileArgList(gen: VancodeCodeGen, node: Node,
     gen.freeSlot(argSlot)
   (argBase, tys)
 
-proc emitHostCallArgs(gen: VancodeCodeGen, procSym: Sym, argc: int,
+proc emitHostCallArgs(gen: VanCodeCodeGen, procSym: Sym, argc: int,
     argBase: int): int =
   let callee = gen.allocSlot()
   let idx = gen.addConstant(ConstDesc(kind: ckBits,
@@ -1201,13 +1201,13 @@ proc emitHostCallArgs(gen: VancodeCodeGen, procSym: Sym, argc: int,
     int64(argc))
   gen.freeSlot(callee)
 
-proc argTypeList(gen: VancodeCodeGen, tys: seq[Sym]): string =
+proc argTypeList(gen: VanCodeCodeGen, tys: seq[Sym]): string =
   var parts: seq[string] = @[]
   for t in tys:
     parts.add(if t == nil: "any" else: $t)
   parts.join(", ")
 
-proc compileCallExpr(gen: VancodeCodeGen, node: Node): int =
+proc compileCallExpr(gen: VanCodeCodeGen, node: Node): int =
   if node.len < 1:
     unsupported(node, "call")
   var handled = false
@@ -1286,7 +1286,7 @@ proc compileCallExpr(gen: VancodeCodeGen, node: Node): int =
   gen.freeSlot(callee)
   gen.exprType = gen.anyType()
 
-proc compileLogical(gen: VancodeCodeGen, left: Node, right: Node, isAnd: bool): int =
+proc compileLogical(gen: VanCodeCodeGen, left: Node, right: Node, isAnd: bool): int =
   let a = gen.compileExpr(left)
   let aTy = gen.exprType
   gen.checkBoolType(aTy, "operand of '" & (if isAnd: "and" else: "or") & "'")
@@ -1309,7 +1309,7 @@ proc compileLogical(gen: VancodeCodeGen, left: Node, right: Node, isAnd: bool): 
   gen.freeSlot(a)
   gen.patchJump(patch, gen.instrs.len)
 
-proc compileExpr(gen: VancodeCodeGen, node: Node): int =
+proc compileExpr(gen: VanCodeCodeGen, node: Node): int =
   var handled = false
   extendableCase "vancodeExprGuard":
     case true
@@ -1588,7 +1588,7 @@ proc compileExpr(gen: VancodeCodeGen, node: Node): int =
   else:
     unsupported(node, "expression")
 
-proc allocLocal(gen: VancodeCodeGen, name: string): int =
+proc allocLocal(gen: VanCodeCodeGen, name: string): int =
   let key = envKey(name)
   if key in gen.env:
     return gen.env[key]
@@ -1602,13 +1602,13 @@ proc allocLocal(gen: VancodeCodeGen, name: string): int =
   gen.envSet[key] = true
   gen.envMutable[key] = true
 
-proc allocPermanentTemp(gen: VancodeCodeGen): int =
+proc allocPermanentTemp(gen: VanCodeCodeGen): int =
   result = gen.nextSlot
   inc gen.nextSlot
   if gen.nextSlot > gen.maxSlot:
     gen.maxSlot = gen.nextSlot
 
-proc compileTry(gen: VancodeCodeGen, node: Node) =
+proc compileTry(gen: VanCodeCodeGen, node: Node) =
   if node.len < 1:
     unsupported(node, "try")
   let tryBody = node[0]
@@ -1662,7 +1662,7 @@ proc compileTry(gen: VancodeCodeGen, node: Node) =
     gen.patchJump(endJump, gen.instrs.len)
   dec gen.tryDepth
 
-proc compileWhile(gen: VancodeCodeGen, node: Node) =
+proc compileWhile(gen: VanCodeCodeGen, node: Node) =
   if node.len < 2:
     unsupported(node, "while")
   let startPc = gen.instrs.len
@@ -1686,7 +1686,7 @@ proc isExprStatement(node: Node): bool =
     nkCall, nkIf, nkAssign, nkDynOp, nkPatOp, nkTuple, nkArray,
     nkObjectStorage, nkAwait}
 
-proc preRegisterProc(gen: VancodeCodeGen, node: Node,
+proc preRegisterProc(gen: VanCodeCodeGen, node: Node,
     scriptLevel: bool) =
   ## Forward-reference pass: register every proc's name/signature
   ## (module symbol or local env slot) before any body compiles, so
@@ -1723,7 +1723,7 @@ proc preRegisterProc(gen: VancodeCodeGen, node: Node,
     gen.envSet[key] = true
     gen.envMutable[key] = true
 
-proc compileStmtList(gen: VancodeCodeGen, stmts: seq[Node], scriptLevel: bool = false) =
+proc compileStmtList(gen: VanCodeCodeGen, stmts: seq[Node], scriptLevel: bool = false) =
   for stmt in stmts:
     if stmt.kind in {nkProc, nkCoroutine}:
       gen.preRegisterProc(stmt, scriptLevel)
@@ -1742,7 +1742,7 @@ proc compileStmtList(gen: VancodeCodeGen, stmts: seq[Node], scriptLevel: bool = 
     else:
       gen.compileStmt(stmt, scriptLevel)
 
-proc tryCompileSelfTailCall(gen: VancodeCodeGen, node: Node): bool =
+proc tryCompileSelfTailCall(gen: VanCodeCodeGen, node: Node): bool =
   ## Lower `return <self>(args)` to argument moves + a jump to the
   ## prologue start, keeping self tail-recursion in constant stack
   ## in every tier. Only for direct self-calls with matching arity,
@@ -1780,7 +1780,7 @@ proc tryCompileSelfTailCall(gen: VancodeCodeGen, node: Node): bool =
   gen.emit(opJump, -1, -1, -1, int64(gen.selfStartPc))
   true
 
-proc compileStmt(gen: VancodeCodeGen, node: Node, scriptLevel: bool = false) =
+proc compileStmt(gen: VanCodeCodeGen, node: Node, scriptLevel: bool = false) =
   var handled = false
   extendableCase "vancodeStmtGuard":
     case true
@@ -1930,10 +1930,10 @@ proc scriptCapturesOf(program: Ast, topNames: seq[string]): seq[string] =
     if name in nestedRefs and name notin topNames:
       addName(result, name)
 
-proc compileVancodeScript*(ctx: CompilerContext, program: Ast): CompiledModule =
+proc compileVanCodeScript*(ctx: CompilerContext, program: Ast): CompiledModule =
   let topNames = collectTopNames(program)
   let scriptCaptures = scriptCapturesOf(program, topNames)
-  let gen = newVancodeCodeGen(ctx, @[], scriptCaptures)
+  let gen = newVanCodeCodeGen(ctx, @[], scriptCaptures)
   if gen.envSlot >= 0:
     gen.emit(opNewEnvScope, int32(gen.envSlot), -1, -1)
   gen.compileStmtList(program.nodes, true)
@@ -1952,7 +1952,7 @@ proc compileModuleProgram*(script: Script, module: Module,
     raise newException(ValueError, "vancode codegen: missing script/module")
   let topNames = collectTopNames(program)
   let scriptCaptures = scriptCapturesOf(program, topNames)
-  let gen = newVancodeCodeGen(script.ctx, @[], scriptCaptures, module,
+  let gen = newVanCodeCodeGen(script.ctx, @[], scriptCaptures, module,
     script)
   if gen.envSlot >= 0:
     gen.emit(opNewEnvScope, int32(gen.envSlot), -1, -1)
@@ -1961,5 +1961,5 @@ proc compileModuleProgram*(script: Script, module: Module,
   let topId = gen.finishCompiler(0)
   result = (topId, gen.maxSlot)
 
-proc compileVancodeScript*(program: Ast): CompiledModule =
-  compileVancodeScript(newCompilerContext(), program)
+proc compileVanCodeScript*(program: Ast): CompiledModule =
+  compileVanCodeScript(newCompilerContext(), program)

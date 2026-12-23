@@ -1,5 +1,5 @@
 # Generic vancode codegen backend test: a minimal frontend builds AST
-# directly and runs it through compileVancodeScript + the FFI loader.
+# directly and runs it through compileVanCodeScript + the FFI loader.
 import std/[options, unittest]
 import vancode/abi/value
 import vancode/abi/instr
@@ -8,7 +8,7 @@ import vancode/ffi/client
 import vancode/ffi/loader
 
 proc runProgram(nodes: seq[Node]): tuple[value: Value, status: int32] =
-  let module = compileVancodeScript(Ast(nodes: nodes))
+  let module = compileVanCodeScript(Ast(nodes: nodes))
   let session = runCompiledModule(module)
   check session != nil
   let value = session.result
@@ -210,7 +210,7 @@ suite "codegen semantics (ported)":
 
   test "break outside a loop is a compile error":
     expect ValueError:
-      discard compileVancodeScript(Ast(nodes: @[newTree(nkBreak)]))
+      discard compileVanCodeScript(Ast(nodes: @[newTree(nkBreak)]))
 
   when not vancodeDynamic:
     test "undeclared identifier is a compile error (typed mode)":

@@ -179,7 +179,7 @@ proc compileScript*(script: Script, entryModule: Module,
   script.hasCompiled = true
   result = cs
 
-proc compileVancodeScript*(script: Script, module: Module,
+proc compileVanCodeScript*(script: Script, module: Module,
     program: Ast): CompiledScript =
   ## Convenience overload mirroring the legacy single-module helper.
   compileScript(script, module, program)

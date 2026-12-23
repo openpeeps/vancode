@@ -119,7 +119,7 @@ proc vancodeAsDouble*(v: uint64): float64 {.cdecl, exportc: "vancode_as_double",
 # the matching destroy functions before the runtime is destroyed.
 
 type
-  VancodeInstr = object
+  VanCodeInstr = object
     op*: uint16
     dst*: int32
     a*: int32
@@ -130,16 +130,16 @@ type
     flags*: uint32
 
 static:
-  assert sizeof(VancodeInstr) == 40
-  assert offsetof(VancodeInstr, dst) == 4
-  assert offsetof(VancodeInstr, imm) == 16
-  assert offsetof(VancodeInstr, key) == 24
-  assert offsetof(VancodeInstr, flags) == 32
-  assert sizeof(Instr) == sizeof(VancodeInstr)
-  assert offsetof(Instr, dst) == offsetof(VancodeInstr, dst)
-  assert offsetof(Instr, imm) == offsetof(VancodeInstr, imm)
-  assert offsetof(Instr, key) == offsetof(VancodeInstr, key)
-  assert offsetof(Instr, flags) == offsetof(VancodeInstr, flags)
+  assert sizeof(VanCodeInstr) == 40
+  assert offsetof(VanCodeInstr, dst) == 4
+  assert offsetof(VanCodeInstr, imm) == 16
+  assert offsetof(VanCodeInstr, key) == 24
+  assert offsetof(VanCodeInstr, flags) == 32
+  assert sizeof(Instr) == sizeof(VanCodeInstr)
+  assert offsetof(Instr, dst) == offsetof(VanCodeInstr, dst)
+  assert offsetof(Instr, imm) == offsetof(VanCodeInstr, imm)
+  assert offsetof(Instr, key) == offsetof(VanCodeInstr, key)
+  assert offsetof(Instr, flags) == offsetof(VanCodeInstr, flags)
 
 proc checkEmbedAlloc(p: pointer) {.inline.} =
   if p == nil:
@@ -195,7 +195,7 @@ proc vancodeObjectAddProperty*(rt: pointer, obj: uint64, key: uint64, value: uin
   except CatchableError:
     result = 0
 
-proc vancodeCreateUnlinked*(instrs: ptr UncheckedArray[VancodeInstr],
+proc vancodeCreateUnlinked*(instrs: ptr UncheckedArray[VanCodeInstr],
     count: int64, paramCount: int64, frameSize: int64,
     nameKey: uint64, isAsync: int64 = 0): pointer {.cdecl, exportc: "vancode_create_unlinked", dynlib, raises: [].} =
   ## Copy a C instruction array into owned unlinked code metadata.
@@ -568,7 +568,7 @@ proc vancodeCreateRunState*(rt: pointer): pointer {.cdecl, exportc: "vancode_cre
   if rt == nil:
     return nil
   try:
-    result = cast[pointer](newVancodeRunState(toRuntime(rt)))
+    result = cast[pointer](newVanCodeRunState(toRuntime(rt)))
   except CatchableError:
     result = nil
 
@@ -576,7 +576,7 @@ proc vancodeDestroyRunState*(state: pointer) {.cdecl, exportc: "vancode_destroy_
   if state == nil:
     return
   try:
-    destroyVancodeRunState(cast[VancodeRunState](state))
+    destroyVanCodeRunState(cast[VanCodeRunState](state))
   except CatchableError:
     discard
 
@@ -586,7 +586,7 @@ proc vancodeSetHostIntrinsic*(state: pointer,
   if state == nil:
     return
   try:
-    setHostIntrinsic(cast[VancodeRunState](state), fn)
+    setHostIntrinsic(cast[VanCodeRunState](state), fn)
   except CatchableError:
     discard
 
@@ -594,7 +594,7 @@ proc vancodeSetStringAddConcat*(state: pointer, enabled: cint) {.cdecl, exportc:
   ## Language policy: treat opAddNumber on two string cells as concatenation.
   if state == nil:
     return
-  setStringAddConcat(cast[VancodeRunState](state), enabled != 0)
+  setStringAddConcat(cast[VanCodeRunState](state), enabled != 0)
 
 proc vancodeExecute*(state: pointer, cb: pointer, hookCtx: pointer,
     ext: ExtensionProc, host: HostCallProc, resolve: HostResolveProc,
@@ -606,7 +606,7 @@ proc vancodeExecute*(state: pointer, cb: pointer, hookCtx: pointer,
     let codeBlock = toCodeBlock(cb)
     if codeBlock == nil or codeBlock.unlinked == nil:
       return runError
-    let res = executeVancode(cast[VancodeRunState](state), codeBlock,
+    let res = executeVanCode(cast[VanCodeRunState](state), codeBlock,
       int(codeBlock.unlinked.frameSize), ext, host, resolve, hookCtx)
     if outResult != nil:
       outResult[] = bitsOf(res.result)
@@ -1110,7 +1110,7 @@ proc vancodeExecuteFunction*(state: pointer, fnBits: uint64,
       let arr = cast[ptr UncheckedArray[uint64]](argsBits)
       for i in 0 ..< int(argc):
         args.add(fromBits(arr[i]))
-    let res = executeFunctionValue(cast[VancodeRunState](state),
+    let res = executeFunctionValue(cast[VanCodeRunState](state),
       fromBits(fnBits), args, fromBits(thisBits), ext, host, resolve,
       hookCtx, if maxSteps > 0: int(maxSteps) else: 0)
     if outResult != nil:
@@ -1135,7 +1135,7 @@ proc vancodeExecuteFunctionSuspended*(state: pointer, fnBits: uint64,
       let arr = cast[ptr UncheckedArray[uint64]](argsBits)
       for i in 0 ..< int(argc):
         args.add(fromBits(arr[i]))
-    let res = executeFunctionSuspended(cast[VancodeRunState](state),
+    let res = executeFunctionSuspended(cast[VanCodeRunState](state),
       fromBits(fnBits), args, fromBits(thisBits), ext, host, resolve,
       hookCtx, if maxSteps > 0: int(maxSteps) else: 0)
     if outResult != nil:
@@ -1157,7 +1157,7 @@ proc vancodeResumeSuspended*(state: pointer, handle: uint64,
   if state == nil or handle == 0:
     return runError
   try:
-    let res = resumeSuspended(cast[VancodeRunState](state), handle,
+    let res = resumeSuspended(cast[VanCodeRunState](state), handle,
       if mode != 0: 1'i32 else: 0'i32, fromBits(valueBits), ext, host,
       resolve, hookCtx, if maxSteps > 0: int(maxSteps) else: 0)
     if outResult != nil:
@@ -1186,7 +1186,7 @@ proc vancodeSetAsyncHooks*(state: pointer, hookCtx: pointer,
   if state == nil:
     return 0
   try:
-    setAsyncHooks(cast[VancodeRunState](state), hookCtx, mint, settle,
+    setAsyncHooks(cast[VanCodeRunState](state), hookCtx, mint, settle,
       suspended)
     1
   except Exception:

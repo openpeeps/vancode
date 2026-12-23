@@ -7,14 +7,14 @@
 
 import pkg/voodoo/extensibles
 
-const VancodeCodegenModule = "vancode/frontend/codegen.nim"
+const VanCodeCodegenModule = "vancode/frontend/codegen.nim"
 
-block extendVancodeTest:
+block extendVanCodeTest:
   extendEnum NodeKind:
     nkSum3
       # [a, b, c] expression nodes; the guard emits opcSum3.
 
-  extendModule VancodeCodegenModule:
+  extendModule VanCodeCodegenModule:
     const
       opcSum3* = OpcodeId(3000)
         ## Host extension opcode (core ids < 1000, globals at 2100+;
