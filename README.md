@@ -31,7 +31,7 @@ It's also pretty flexible so you can easily extend it with your own custom nodes
 - [x] Async functions with suspended contexts (await points park the frame; hosts resume or settle them)
 - [x] Friendly host FFI: register Nim procs with `addProc` (legacy `ForeignProc` shape or the raw `HostProcImpl`), overloads dispatch by runtime argument kinds, and native addons can be built as `.addon` shared libraries exporting callable host-function cells
 - [x] Embeddable C ABI: build `libvancode` (static or shared, `--mm:none`) and drive the runtime from C or any other language
-- [x] Typed or dynamic compilation: strict mode rejects undeclared names and dynamic ops at compile time; `-d:features.vancode.dynamic` relaxes both for JS-like frontends
+- [x] Typed or dynamic languages, chosen per host build at compile time: the default frontend statically checks annotated declarations, assignments, returns, calls and overloads (with int→float widening and nominal object types); `-d:features.vancode.dynamic` relaxes every check to gradual `any` semantics for JS-like frontends, and `-d:features.vancode.caseSensitive` switches symbol-name matching from Nim-style canonicalization to exact spelling
 - [x] Written in Nim language
 
 > [!NOTE]
@@ -143,6 +143,48 @@ guard anchor lowers it, and compile-time extension opcodes (ids ≥ 1000)
 route to the host's extension hook at run time, falling back to the
 interpreter when unhandled.
 
+### Typed or dynamic languages
+
+The frontend's static type system is compile-time gated with Nim
+`features` defines, so one library serves both kinds of language —
+pick a row per host build in your `.nims`/nimble:
+
+| Defines | Semantics | Typical host |
+|---|---|---|
+| *(none)* | strict type checking, case-insensitive names (Nim-style: first letter kept, rest lowered) | typed DSLs in the Tim style |
+| `caseSensitive` | strict type checking, exact name spelling | case-sensitive typed languages |
+| `dynamic` | checks relaxed to gradual `any`, case-insensitive | (rare alone) |
+| `dynamic` + `caseSensitive` | checks relaxed, exact spelling | JavaScript-like runtimes (Carne) |
+
+```sh
+# typed language host:  no defines
+# dynamic language host:
+--define:features.vancode.dynamic
+--define:features.vancode.caseSensitive
+```
+
+In strict mode the code generator infers expression types and
+rejects, at compile time: undeclared names and unknown type
+annotations, assignment/return/argument type mismatches (the one
+implicit conversion is int→float widening; `any` is assignable both
+ways), reassignment of `let`/`const`, reads of never-assigned
+variables, missing fields on declared object types, non-int
+indexes, non-bool conditions, and heterogeneous array literals.
+Overloads resolve by static argument types (exact match beats
+widening beats `any`); script procs, host procs and qualified
+module calls all participate. Declared types include nominal
+objects (`newObjectType`), aliases (`newAliasType`), pointers,
+JSON kinds, generic instantiation with caching (`array[T]`,
+`coroutine[T]`, custom generics via `newGenericParam` /
+`instantiateType`), and coroutine result/yield types. Declare them
+on the module, annotate AST declarations (`nkIdentDefs` type slot,
+`nkFormalParams` slot/return slot), and the checker does the rest —
+see `examples/typed_calc.nim` and `tests/test_typed.nim`, which must
+pass in both mode configurations. Dynamic builds fold every check
+away (`when defined(features.vancode.dynamic)`), so dynamic
+frontends pay nothing and guard-lowered operations (dynamic ops,
+pattern ops, JS coercion hooks) stay entirely in host territory.
+
 ### Execution tiers: interpreter, Baseline JIT, optimizing JIT
 
 One bytecode format, three execution strategies, chosen automatically per
@@ -166,8 +208,10 @@ already running when they get promoted (OSR) — speed up in place. Both JIT
 tiers run on macOS/Linux x86_64 and ARM64.
 
 Tests: `clue test test_vancode`, `clue test test_jit`, `clue test
-test_codegen`, `clue test test_modules` (typed and dynamic modes), and
-`clue test test_core_none` for the `--mm:none` embed build.
+test_codegen`, `clue test test_modules`, `clue test test_typed`
+(typed and dynamic modes: retry with
+`--define:features.vancode.dynamic --define:features.vancode.caseSensitive`),
+and `clue test test_core_none` for the `--mm:none` embed build.
 
 ### Embedding and native addons
 
