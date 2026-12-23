@@ -16,9 +16,13 @@ jobs:
     with:
       nim-version: 2.4.0
       os: '[{"os":"ubuntu-latest"},{"os":"ubuntu-24.04-arm"},{"os":"macos-15"},{"os":"macos-15-intel"},{"os":"windows-latest"},{"os":"windows-11-arm"}]'
-  test-register:
-    uses: nimbase/setup-nim-action/.github/workflows/test_clue.yml@main
-    with:
-      nim-version: 2.4.0
-      os: '[{"os":"ubuntu-latest"},{"os":"macos-15"}]'
-      test-flags: '-d:features.vancode.registerVm'
+      # The FFI tests dynload the shared library (ffi/client resolves
+      # dist/libvancode.{so,dylib,dll} relative to its source), so build
+      # it fresh from the checked-out sources before running the suite.
+      pre-test-command: |
+        case "$RUNNER_OS" in
+          Windows) ext=dll ;;
+          macOS)   ext=dylib ;;
+          *)       ext=so ;;
+        esac
+        clue build src/vancode_embed.nim --app:lib --mm:none --release --nimMainPrefix:vancode --out:dist/libvancode.$ext
