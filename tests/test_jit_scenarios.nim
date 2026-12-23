@@ -509,3 +509,31 @@ suite "jit scenarios (tier-up correctness)":
       newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(2000)), loopBody),
       newIdent("s")])
     check asNumber(res) == 8000.0
+
+  test "closure capture hot loop stays exact":
+    # proc outer(x) { y = x + 10; f = proc() { return y * 2 }; return f() }
+    # s = 0; i = 0; while i < 100000 { s = s + outer(i); i = i + 1 } s
+    # s = sum_{i=0..99999} 2 * (i + 10)
+    let inner = newTree(nkProc, newEmpty(), newEmpty(),
+      newTree(nkFormalParams, newEmpty()),
+      blk(newTree(nkReturn,
+        binOp("*", newIdent("y"), newIntLit(2)))))
+    let outerBody = blk(
+      declVar("y", binOp("+", newIdent("x"), newIntLit(10))),
+      declVar("f", inner),
+      newTree(nkReturn, newCall(newIdent("f"))))
+    let loopBody = blk(
+      assign("s", binOp("+", newIdent("s"),
+        newCall(newIdent("outer"), newIdent("i")))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let res = runProg(@[
+      newTree(nkProc,
+        newIdent("outer"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())),
+        outerBody),
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(100_000)), loopBody),
+      newIdent("s")])
+    check asNumber(res) == 10_001_900_000.0

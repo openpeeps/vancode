@@ -395,6 +395,84 @@ proc jitOptPropSet*(rt: Runtime, base: Value, key: KeyId,
   discard objectAddProperty(rt, base, key, value)
   1
 
+proc jitOptNewFunction*(rt: Runtime, codeId: int32, env: Value,
+    callee: Value, useEnv: int32, outValue: ptr Value): cint {.cdecl.} =
+  ## Generic function allocation for optimizing code (`ioNewFunction`):
+  ## the captured env comes from the operand slot when present, else
+  ## from the callee's own captured env (mirrors the runtime hook).
+  if rt == nil or outValue == nil or codeId < 0:
+    return 0
+  let cb = findCodeBlock(rt, uint32(codeId))
+  if cb == nil:
+    return 0
+  var envVal = emptyValue()
+  if useEnv != 0:
+    envVal = env
+  elif isCell(callee) and kindOfCell(callee) == cellFunction:
+    envVal = functionEnv(callee)
+  let fnVal = newFunctionValue(rt, cast[pointer](cb), cb.id, envVal)
+  if isEmpty(fnVal):
+    return 0
+  outValue[] = fnVal
+  1
+
+proc jitOptNewEnvScope*(rt: Runtime, callee: Value,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## Capture-environment allocation for optimizing code
+  ## (`ioNewEnvScope`): an empty object whose shape prototypes to the
+  ## callee's captured env when it has one.
+  if rt == nil or outValue == nil:
+    return 0
+  var proto = emptyValue()
+  if isCell(callee) and kindOfCell(callee) == cellFunction:
+    proto = functionEnv(callee)
+  let shape = if isCell(proto) and kindOfCell(proto) == cellObject:
+    shapeWithPrototype(rt, emptyShape(rt), proto)
+  else:
+    emptyShape(rt)
+  let obj = newObjectValue(rt, shape)
+  if isEmpty(obj):
+    return 0
+  outValue[] = obj
+  1
+
+proc jitOptLoadCapture*(rt: Runtime, env: Value, key: KeyId,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## Capture read for optimizing code (`ioLoadCapture`): prototype-chain
+  ## lookup in the env object; a missing key (or non-object env) reads
+  ## as undefined, matching the runtime hook.
+  if rt == nil or outValue == nil:
+    return 0
+  if not isCell(env) or kindOfCell(env) != cellObject:
+    outValue[] = undefinedValue()
+    return 1
+  let found = objectLookup(rt, env, key)
+  outValue[] = if found.found: found.value else: undefinedValue()
+  1
+
+proc jitOptStoreCapture*(rt: Runtime, env: Value, key: KeyId,
+    value: Value): cint {.cdecl.} =
+  ## Capture write for optimizing code (`ioStoreCapture`): update the
+  ## nearest env in the prototype chain owning the key, otherwise add
+  ## the property to the innermost env. Returns 0 to deopt for
+  ## non-object envs, matching the runtime hook.
+  if rt == nil:
+    return 0
+  if not isCell(env) or kindOfCell(env) != cellObject:
+    return 0
+  var current = env
+  for step in 0 ..< 10000:
+    discard step
+    if not isCell(current) or kindOfCell(current) != cellObject:
+      break
+    let offset = objectOffsetOfKey(rt, current, key)
+    if offset >= 0:
+      objectSet(current, offset, value)
+      return 1
+    current = shapePrototype(rt, objectShapeId(current))
+  discard objectAddProperty(rt, env, key, value)
+  1
+
 proc ensureJitHandlerCap(exec: JitExec) {.inline.} =
   if exec.handlerLen < exec.handlerCap:
     return

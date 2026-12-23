@@ -303,7 +303,7 @@ ship; unchecked items are ordered roughly by priority within each group.
 - [x] Feedback-guided policy: per-site profiles, per-pc exit profiling, exponential backoff (up to 32x), and feedback-versioned invalidation with reoptimization when observed facts change
 - [x] Array and property operations in the optimizing tier: guarded inline `opGetIndex`/`opSetIndex` and shape-IC `opGetProperty`/`opSetProperty`, plus generic helper fallbacks for unlearned sites and `opNewArray`/`opNewObject` allocation, so array/object literals no longer exclude a function from the tier
 - [x] Handler ops in the optimizing tier: native push/pop on the shared compiled handler stack, throws and in-try calls deopt to Baseline at the exact pc so catch blocks execute there, and return/call-throw exits pop the frame's handlers
-- [ ] Closures in the optimizing tier (`opNewFunction`, capture load/store, env scopes)
+- [x] Closures in the optimizing tier (`opNewFunction`, capture load/store, env scopes) via runtime helpers with full prototype-chain capture semantics
 - [ ] Extension opcodes in the optimizing tier through a synthesized-context helper, so guard-lowered frontend ops can run inside optimized code
 - [ ] Loop optimizations beyond constant hoisting: LICM, CSE, bounds- and check-elimination, induction strength reduction
 - [ ] Broader inlining: multi-block callees, callees with loops, and nesting depth above 1

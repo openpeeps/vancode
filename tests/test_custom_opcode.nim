@@ -110,3 +110,61 @@ suite "custom opcode via voodoo anchors":
     check status == runReturn
     check asNumber(value) == 600.0
     check sum3Calls == 100
+
+  test "sum3 in a long hot loop (optimizing tier declines extension ops)":
+    # Functions containing extension opcodes decline the optimizing
+    # tier wholesale; Baseline executes the loop. The hook must run
+    # exactly once per iteration. (An optimizing-tier barrier for
+    # extension ops was tried and reverted: snapshot/OSR interactions
+    # corrupted nested JS loops, see the plan log.)
+    sum3Calls = 0
+    let body = newTree(nkBlock,
+      newTree(nkInfix, newIdent("="), newIdent("s"),
+        newTree(nkInfix, newIdent("+"), newIdent("s"),
+          sum3Node(newIntLit(1), newIntLit(2), newIntLit(3)))),
+      newTree(nkInfix, newIdent("="), newIdent("i"),
+        newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))
+    let sDecl = newTree(nkVar, newTree(nkBlock,
+      newIdentDefs([newIdent("s")], newEmpty(), newIntLit(0))))
+    let iDecl = newTree(nkVar, newTree(nkBlock,
+      newIdentDefs([newIdent("i")], newEmpty(), newIntLit(0))))
+    let (value, status) = runWithExt(@[
+      sDecl, iDecl,
+      newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(100_000)),
+        body),
+      newIdent("s")])
+    check status == runReturn
+    check asNumber(value) == 600000.0
+    check sum3Calls == 100000
+
+  test "sum3 in nested loops (extension op declines optimizing tier)":
+    sum3Calls = 0
+    let innerBody = newTree(nkBlock,
+      newTree(nkInfix, newIdent("="), newIdent("s"),
+        newTree(nkInfix, newIdent("+"), newIdent("s"),
+          sum3Node(newIntLit(1), newIntLit(2), newIntLit(3)))),
+      newTree(nkInfix, newIdent("="), newIdent("k"),
+        newTree(nkInfix, newIdent("+"), newIdent("k"), newIntLit(1))))
+    let outerBody = newTree(nkBlock,
+      newTree(nkInfix, newIdent("="), newIdent("k"), newIntLit(0)),
+      newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("k"), newIntLit(20)),
+        innerBody),
+      newTree(nkInfix, newIdent("="), newIdent("i"),
+        newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))
+    let sDecl = newTree(nkVar, newTree(nkBlock,
+      newIdentDefs([newIdent("s")], newEmpty(), newIntLit(0))))
+    let iDecl = newTree(nkVar, newTree(nkBlock,
+      newIdentDefs([newIdent("i")], newEmpty(), newIntLit(0))))
+    let kDecl = newTree(nkVar, newTree(nkBlock,
+      newIdentDefs([newIdent("k")], newEmpty(), newIntLit(0))))
+    let (value, status) = runWithExt(@[
+      sDecl, iDecl, kDecl,
+      newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(20)),
+        outerBody),
+      newIdent("s")])
+    check status == runReturn
+    check asNumber(value) == 2400.0
+    check sum3Calls == 400

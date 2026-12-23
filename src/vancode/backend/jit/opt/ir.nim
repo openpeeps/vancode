@@ -80,6 +80,10 @@ type
     ioPropSet
     ioNewArray
     ioNewObject
+    ioNewFunction
+    ioNewEnvScope
+    ioLoadCapture
+    ioStoreCapture
     ioPushHandler
     ioPopHandler
     ioThrow
@@ -262,7 +266,7 @@ proc writesDstSlot(op: OpcodeId): bool {.inline.} =
       op == opJumpIfFalse or op == opJumpIfTrue or op == opReturn or
       op == opThrow or op == opHalt or op == opLoopHint or
       op == opPushHandler or op == opPopHandler or op == opSetIndex or
-      op == opSetProperty or op == opNop:
+      op == opSetProperty or op == opStoreCapture or op == opNop:
     return false
   true
 
@@ -745,6 +749,40 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     discard makeInst(ioNewObject, res, optNoValue, optNoValue, 0,
       syncDst, snapPc, optNoValue, 0)
     slots[int(ins.dst)] = res
+    return trOk
+  of opNewFunction:
+    if ins.dst < 0 or ins.imm < 0 or ins.imm > int64(high(uint32)):
+      return trUnsupported
+    var envVal = optNoValue
+    if ins.a >= 0:
+      envVal = slots[int(ins.a)]
+    let res = newValue(fn, otTagged, blk, snapPc)
+    discard makeInst(ioNewFunction, res, envVal, optNoValue,
+      uint64(uint32(ins.imm)), syncDst, snapPc, optNoValue, 0)
+    slots[int(ins.dst)] = res
+    return trOk
+  of opNewEnvScope:
+    if ins.dst < 0:
+      return trUnsupported
+    let res = newValue(fn, otTagged, blk, snapPc)
+    discard makeInst(ioNewEnvScope, res, optNoValue, optNoValue, 0,
+      syncDst, snapPc, optNoValue, 0)
+    slots[int(ins.dst)] = res
+    return trOk
+  of opLoadCapture:
+    if ins.dst < 0 or ins.a < 0:
+      return trUnsupported
+    let res = newValue(fn, otTagged, blk, snapPc)
+    discard makeInst(ioLoadCapture, res, slots[int(ins.a)], optNoValue,
+      uint64(uint32(ins.key)), syncDst, snapPc, optNoValue, 0)
+    slots[int(ins.dst)] = res
+    return trOk
+  of opStoreCapture:
+    if ins.a < 0 or ins.dst < 0:
+      return trUnsupported
+    discard makeInst(ioStoreCapture, optNoValue, slots[int(ins.a)],
+      slots[int(ins.dst)], uint64(uint32(ins.key)), -1, snapPc,
+      optNoValue, 0)
     return trOk
   of opBitAnd, opBitOr, opBitXor, opShl, opShr, opUShr:
     if ins.dst < 0 or ins.a < 0 or ins.b < 0:
@@ -1629,7 +1667,8 @@ proc materializeTypes(fn: var IrFunction): bool =
         baseType[v] = uint8(otTagged)
     of ioEntrySlot, ioLoadGlobal, ioLoadModuleGlobal, ioGetLength,
         ioStringConcat, ioStringIndex, ioStringCharCodeAt, ioArrayGet,
-        ioPropGet, ioNewArray, ioNewObject, ioBarrierDeopt,
+        ioPropGet, ioNewArray, ioNewObject, ioNewFunction,
+        ioNewEnvScope, ioLoadCapture, ioBarrierDeopt,
         ioBuilderLength, ioBuilderFreeze, ioHostCall, ioCall:
       baseType[v] = uint8(otTagged)
     of ioBuilderNew:
@@ -1760,6 +1799,14 @@ proc materializeTypes(fn: var IrFunction): bool =
           let nv2 = versionOf(mc, v, otTagged)
           if nv2 < 0: ok = false
           else: fn.callArgs.data[off + k] = nv2
+      of ioNewFunction, ioLoadCapture:
+        if inst.a >= 0:
+          inst.a = versionOf(mc, inst.a, otTagged)
+          if inst.a < 0: ok = false
+      of ioStoreCapture:
+        inst.a = versionOf(mc, inst.a, otTagged)
+        inst.b = versionOf(mc, inst.b, otTagged)
+        if inst.a < 0 or inst.b < 0: ok = false
       of ioBuilderNew:
         inst.a = versionOf(mc, inst.a, otTagged)
         if inst.a < 0: ok = false
@@ -1963,7 +2010,8 @@ proc pruneDeadCode(fn: var IrFunction) =
     case op
     of ioStoreGlobal, ioStoreModuleGlobal, ioGetLength, ioStringConcat,
         ioStringIndex, ioStringCharCodeAt, ioArrayGet, ioArraySet,
-        ioPropGet, ioPropSet, ioNewArray, ioNewObject, ioBuilderNew,
+        ioPropGet, ioPropSet, ioNewArray, ioNewObject, ioNewFunction,
+        ioNewEnvScope, ioLoadCapture, ioStoreCapture, ioBuilderNew,
         ioBuilderAppend,
         ioBuilderFreeze, ioHostCall, ioCall, ioGuardValue, ioInlineGuard,
         ioReturn, ioReturnEmpty, ioJump, ioBranchFalse, ioBranchTrue,
@@ -2277,7 +2325,9 @@ proc tryLowerStringBuilderComp(fn: var IrFunction,
         hasMember = true
       if inst.b >= 0 and int(inst.b) < nv0 and inComp[int(inst.b)]:
         hasMember = true
-      if inst.op == ioCall or inst.op == ioHostCall or inst.op == ioInlineGuard:
+      if inst.op == ioCall or inst.op == ioHostCall or
+          inst.op == ioInlineGuard or inst.op == ioNewArray or
+          inst.op == ioBarrierDeopt:
         let off = int(inst.aux)
         let cnt = int(inst.aux2)
         for k in 0 ..< cnt:
@@ -2347,7 +2397,9 @@ proc tryLowerStringBuilderComp(fn: var IrFunction,
         hasMember = true
       var argStart = -1
       var argCnt = 0
-      if inst.op == ioCall or inst.op == ioHostCall or inst.op == ioInlineGuard:
+      if inst.op == ioCall or inst.op == ioHostCall or
+          inst.op == ioInlineGuard or inst.op == ioNewArray or
+          inst.op == ioBarrierDeopt:
         argStart = int(inst.aux)
         argCnt = int(inst.aux2)
         for k in 0 ..< argCnt:
