@@ -1,5 +1,5 @@
-# Compiled-target invocation shared by Baseline/optimizing helpers.
-# No Nim managed types.
+## Compiled-target invocation shared by Baseline/optimizing helpers.
+## No Nim managed types.
 
 import ../../abi/value
 import ../heap
@@ -23,6 +23,7 @@ proc activeOptimizingCode*(cb: CodeBlock): JitCode =
     return nil
   cast[JitCode](cb.optCode)
 
+## Invoke compiled code for `cb` (optimizing code when active and version-current, else Baseline) on a stack-allocated frame; returns the run status.
 proc invokeCompiled*(exec: JitExec, cb: CodeBlock, callee: Value,
     thisValue: Value, args: ptr UncheckedArray[Value], argc: int32,
     outResult: ptr Value): cint =

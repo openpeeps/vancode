@@ -1,6 +1,6 @@
-# Host-side loader: CompiledScript/CompiledModule -> backend runtime modules,
-# code blocks, and execution. Uses the Nim FFI client only; the backend
-# implementation is not imported.
+## Host-side loader: CompiledScript/CompiledModule -> backend runtime modules,
+## code blocks, and execution. Uses the Nim FFI client only; the backend
+## implementation is not imported.
 
 import std/[tables]
 import ../abi/value, ../abi/types, ../abi/instr
@@ -12,21 +12,36 @@ import ./client
 
 type
   LoadedModule* = ref object
+    ## A loaded script/module: its native runtime, run state, and linked
+    ## code blocks, plus the last run's result/status. Destroy with
+    ## `closeLoadedModule`.
     rt*: Runtime
+      ## Native runtime handle.
     state*: pointer
+      ## Run-state handle (JIT thread state).
     codeBlocks*: seq[pointer]
+      ## Linked code-block handles (destroyed on close).
     unlinkeds*: seq[pointer]
+      ## Unlinked-code handles owned by the code blocks' creation.
     top*: pointer
+      ## Top-level (entry init) code-block handle.
     result*: Value
+      ## Last execution result value.
     status*: int32
+      ## Last `VANCODE_RUN_*` status.
     script*: Script
+      ## Frontend script this load came from (nil for bare modules).
 
   SessionModule* = object
     ## One compiled module loaded into a persistent runtime session.
     moduleId*: uint32
+      ## Frontend module id.
     initId*: uint32
+      ## Code id of the module init function.
     initCb*: pointer
+      ## Linked init code-block handle.
     globalCount*: int
+      ## Global slots the runtime module was created with.
 
   SessionHostCtx = ref object
     script: Script
@@ -39,24 +54,39 @@ type
     ## keeping globals, GC state, and JIT code alive. Module init functions
     ## may execute reentrantly from host procs (for example `require`).
     rt*: Runtime
+      ## Native runtime handle (kept alive across module loads).
     state*: pointer
+      ## Run-state handle.
     script*: Script
+      ## Frontend script this session compiles against.
     ext*: ExtensionProc
+      ## Extension hook forwarded to every run.
     resolve*: HostResolveProc
+      ## Host fast-entry resolver forwarded to every run.
     externalHookCtx*: pointer
+      ## Host-visible hook context (echoed to external hooks).
     hookHost*: HostCallProc
+      ## Dispatching host hook installed on contexts of this session.
     hookCtx: SessionHostCtx
     codeBlocks*: seq[pointer]
+      ## Every code block linked into the session runtime.
     unlinkeds*: seq[pointer]
+      ## Unlinked-code handles created for the session.
     keyMap: seq[KeyId]
     loadedFns*: Table[uint32, pointer]
+      ## Compiled function code ids to linked code-block handles.
     modules*: Table[uint32, SessionModule]
+      ## Loaded modules by frontend module id.
     runtimeModules: Table[uint32, int]
     result*: Value
+      ## Last execution result on this session.
     status*: int32
+      ## Last run status on this session.
 
+## Destroy a session's run state, code blocks, and unlinked code (per-call; also clears its runtime modules' init state).
 proc closeRuntimeSession*(session: RuntimeSession)
 
+## Destroy a loaded module's run state and code blocks, releasing it for GC.
 proc closeLoadedModule*(lm: LoadedModule) =
   if lm == nil:
     return
@@ -245,6 +275,7 @@ proc newRuntimeSession*(script: Script, ext: ExtensionProc = nil,
     externalExt: ext, externalCtx: externalHookCtx)
   result.hookHost = sessionHostCall
 
+## Destroy a session's run state, code blocks, and unlinked code (per-call; also clears its runtime modules' init state).
 proc closeRuntimeSession*(session: RuntimeSession) =
   if session == nil:
     return
@@ -366,6 +397,7 @@ proc scriptHostCall(ctx: pointer, rt: Runtime, callee: Value,
     return 0
   def.impl(cast[pointer](rt), args, argc, outValue)
 
+## Load a `CompiledScript` into a fresh runtime/run state and return the loaded module (init not yet run).
 proc runCompiledScript*(module: CompiledScript,
     ext: ExtensionProc = nil, host: HostCallProc = nil,
     resolve: HostResolveProc = nil,
@@ -505,6 +537,7 @@ proc runCompiledScript*(module: CompiledScript,
     return nil
   return result
 
+## Load a compiled `Script` (see `runCompiledScript`); nil when the script has not been compiled.
 proc runScript*(script: Script, ext: ExtensionProc = nil,
     host: HostCallProc = nil, resolve: HostResolveProc = nil,
     intrinsic: pointer = nil,
@@ -517,6 +550,7 @@ proc runScript*(script: Script, ext: ExtensionProc = nil,
   result = runCompiledScript(script.compiled, ext, hostHook, resolve,
     intrinsic, stringAddConcat, script)
 
+## Load a single bare-frontend `CompiledModule` as a one-module script.
 proc runCompiledModule*(module: CompiledModule,
     ext: ExtensionProc = nil, host: HostCallProc = nil,
     resolve: HostResolveProc = nil,

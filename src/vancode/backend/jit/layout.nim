@@ -1,23 +1,32 @@
-# JIT data layouts and offsets used by generated code.
-#
-# All offsets are derived with `offsetof` and checked with static asserts so
-# changes to the core Value/heap/code layouts fail at compile time instead of
-# silently miscompiling generated code.
+## JIT data layouts and offsets used by generated code.
+##
+## All offsets are derived with `offsetof` and checked with static asserts so
+## changes to the core Value/heap/code layouts fail at compile time instead of
+## silently miscompiling generated code.
 
 import dynasm/exec
 import ../../abi/value, ../heap, ../code, ../feedback, ../vm
 
 type
   JitEntryArgs* = object
-    ## One native entry frame. Allocated on the caller/helper stack.
+    ## One native entry frame. Allocated on the caller/helper stack and
+    ## passed by pointer to every compiled entry (`JitEntryProc`).
     exec*: pointer
+      ## JIT exec state.
     cb*: CodeBlock
+      ## Code block being entered.
     frame*: Frame
+      ## Activation frame.
     pc*: int32
+      ## Entry pc (0 = function start; resume pc for OSR entries).
     callee*: Value
+      ## Function value being called.
     thisValue*: Value
+      ## Receiver for this activation.
     outResult*: ptr Value
+      ## Out slot for the return value.
     frameLinked*: bool
+      ## Whether `frame` is already linked into the runtime frame list.
     argc*: int32
       ## Actual argument count of this invocation, when the entry
       ## path knows it (0 otherwise). Extension ops that read the
@@ -25,68 +34,120 @@ type
       ## from this; 0 would silently empty the arguments array.
 
   JitEntryProc* = proc (args: ptr JitEntryArgs): cint {.cdecl.}
+    ## Compiled-code entry point: runs one activation, returns a run status.
 
   OptCallInfo* = object
     ## Call descriptor passed from optimizing code to the runtime helper.
     targetCb*: pointer
+      ## Target code block (when known statically).
     callee*: Value
+      ## Callee function value.
     args*: pointer
+      ## Argument block pointer (frame slots).
     argc*: int32
+      ## Argument count.
     reserved*: int32
+      ## Padding (zero).
     outValue*: Value
+      ## Out slot for the call result.
 
   OptSlowInfo* = object
     ## Descriptor for optimizing-tier string/extension slow helpers.
     a*: uint64
+      ## First operand bits (value word).
     b*: uint64
+      ## Second operand bits (value word).
     spills*: pointer
+      ## Spilled-register snapshot block.
     roots*: pointer
+      ## GC root snapshot block.
     outPtr*: pointer
+      ## Result slot pointer.
     pc*: int32
+      ## Resume pc for the slow helper.
     reserved*: int32
+      ## Padding (zero).
 
   JitCodeObj* = object
+    ## One compiled code object: executable buffer plus the metadata
+    ## tiers need (pc mapping, snapshots, roots) to enter/resume it.
     next*: pointer
+      ## Next compiled object in the runtime list.
     entry*: pointer
+      ## Native entry point (`JitEntryProc`).
     pcTable*: ptr UncheckedArray[pointer]
+      ## Bytecode pc -> native offset table (deopt/resume mapping).
     pcCount*: int32
+      ## Entries in `pcTable`.
     frameSize*: int32
+      ## Frame size the code was compiled for.
     instrCount*: int32
+      ## Source instruction count.
     hasHandlers*: bool
+      ## Whether the code installs exception handlers.
     fastEntry*: pointer
+      ## Fast-path entry for monomorphic calls (Baseline).
     snapBlock*: pointer
+      ## Snapshot block backing deopt frame materialization.
     rootBlock*: pointer
+      ## Root block keeping captured values alive.
     codeBuf*: ExecutableBuffer
+      ## Owned executable memory.
 
   SnapshotEntry* = object
+    ## One spilled-value record in a deopt snapshot.
     slot*: int32
+      ## Frame slot the value belongs to.
     value*: int32
+      ## SSA value id the slot held at the snapshot point.
     kind*: uint8
+      ## Snapshot entry kind (slot vs. temp vs. root).
     reserved*: array[3, uint8]
+      ## Padding (zero).
 
   SnapshotHeader* = object
+    ## Header of a deopt snapshot block.
     resumePc*: int32
+      ## Bytecode pc to resume interpretation at.
     slotCount*: int32
+      ## Number of `SnapshotEntry` records following the header.
 
   JitCode* = ptr JitCodeObj
+    ## Handle to a compiled code object.
 
   JitHandler* = object
+    ## Runtime exception-handler record installed by compiled code.
     frame*: Frame
+      ## Frame the handler belongs to.
     catchPc*: int32
+      ## Native catch landing-pad offset.
     catchSlot*: int32
+      ## Frame slot receiving the thrown value.
     reserved*: int32
+      ## Padding (zero).
 
   JitExecObj* = object
+    ## JIT thread state: runtime, hooks, compiled-code ownership, and
+    ## the compiled-code handler stack.
     rt*: Runtime
+      ## Owning runtime.
     globals*: ptr UncheckedArray[Value]
+      ## Module-0 globals shortcut (legacy single-module callers).
     hooks*: VmHooks
+      ## Hook table for this exec state.
     hookCtx*: pointer
+      ## Opaque host context echoed to hooks.
     jit*: pointer
+      ## `JitRuntime` owning compiled code (cast at use sites).
     handlers*: ptr UncheckedArray[JitHandler]
+      ## Compiled-code exception handler stack.
     handlerLen*: int32
+      ## Active handlers.
     handlerCap*: int32
+      ## Handler array capacity.
 
   JitExec* = ptr JitExecObj
+    ## Handle to a JIT exec object.
 
 const
   offEntryExec* = offsetof(JitEntryArgs, exec)

@@ -1,11 +1,11 @@
-# Optimizing-tier SSA/CFG IR built from vancode bytecode.
-#
-# The IR keeps the canonical frame as the deopt source of truth: every
-# bytecode-level instruction that writes a slot records its boxed result in
-# the frame slot, so a guard exit only needs to resume Baseline at the exact
-# bytecode pc. SSA values carry typed unboxed spills (double/bool) or tagged
-# values; conversions (number/bool guards, boxing) are inserted from use
-# demand derived from feedback-specialized operations.
+## Optimizing-tier SSA/CFG IR built from vancode bytecode.
+##
+## The IR keeps the canonical frame as the deopt source of truth: every
+## bytecode-level instruction that writes a slot records its boxed result in
+## the frame slot, so a guard exit only needs to resume Baseline at the exact
+## bytecode pc. SSA values carry typed unboxed spills (double/bool) or tagged
+## values; conversions (number/bool guards, boxing) are inserted from use
+## demand derived from feedback-specialized operations.
 
 import ../../../abi/value
 import ../../../abi/types
@@ -18,22 +18,25 @@ import ../layout
 import ./rawvec
 
 const
-  optNoValue* = -1'i32
-  optNoBlock* = -1'i32
-  optMaxInlineInstrs* = 32
-  optMaxInlineFrame* = 32
-  optMaxInlineDepth* = 1
-  irFlagForceTagged* = 1'u32
-  irFlagInlined* = 2'u32
+  optNoValue* = -1'i32 ## No SSA value (sentinel).
+  optNoBlock* = -1'i32 ## No IR block (sentinel).
+  optMaxInlineInstrs* = 32 ## Inline budget: max callee instructions.
+  optMaxInlineFrame* = 32 ## Inline budget: max callee frame slots.
+  optMaxInlineDepth* = 1 ## Inline budget: max nesting depth (1 = leaf-only).
+  irFlagForceTagged* = 1'u32 ## Instruction flag: force tagged (boxed) representation.
+  irFlagInlined* = 2'u32 ## Instruction flag: produced by inlining.
 
 type
   OptType* = enum
+    ## SSA value representation chosen by the optimizing tier.
     otTagged = 0'u8
     otDouble = 1'u8
     otBool = 2'u8
     otBuilder = 3'u8
 
   IrOp* = enum
+    ## Typed SSA operation (subset of bytecode, plus conversions/guards
+    ## and builder/string intrinsics).
     ioNop = 0
     ioEntrySlot
     ioConst
@@ -89,61 +92,115 @@ type
     ioHalt
 
   IrInst* = object
+    ## One SSA instruction. `a`/`b` are SSA value ids (or frame slots for
+    ## slot ops); `imm` carries constants/call descriptors.
     op*: IrOp
+      ## Operation.
     result*: int32
+      ## Produced SSA value id (-1 = none).
     a*, b*: int32
+      ## Operand value ids / slots.
     imm*: uint64
+      ## Immediate payload (constant bits, code id, key, ...).
     pc*: int32
+      ## Source bytecode pc.
     resumePc*: int32
+      ## Deopt resume pc (= `pc` for most ops).
     syncSlot*: int32
+      ## Canonical frame slot this instruction syncs its boxed result to.
     site*: int32
+      ## Feedback site (= `pc`).
     aux*: int32
+      ## Aux operand (block id, slot, ... per op).
     aux2*: int32
+      ## Second aux operand.
     nextConv*: int32
+      ## Next conversion in this value's conversion chain.
     flags*: uint32
+      ## `irFlag*` bits.
 
   PhiIncoming* = object
+    ## One phi edge: `value` flowing from predecessor block `pred`.
     pred*: int32
+      ## Predecessor block id.
     value*: int32
+      ## Incoming SSA value id.
 
   IrBlock* = object
+    ## One basic block of the IR CFG (instruction ids in `insts`).
     id*: int32
+      ## Block id.
     startPc*, endPc*: int32
+      ## Source pc range [startPc, endPc).
     insts*: RawVec[int32]
+      ## Instruction indices in `IrFunction.insts`.
     succ*: array[2, int32]
+      ## Successor block ids (branch targets).
     succCount*: int32
+      ## Live successor count (0/1/2).
     preds*: RawVec[int32]
+      ## Predecessor block ids.
     phiCount*: int32
+      ## Leading phi instructions.
     idom*: int32
+      ## Immediate dominator block id.
     rpoIdx*: int32
+      ## Reverse-postorder index.
     isLoopHeader*: bool
+      ## Loop-header block (OSR/backedge target).
 
   CallTarget* = object
+    ## Resolved call target for one call instruction.
     cb*: pointer
+      ## Target code block (raw `CodeBlock`).
     calleeBits*: uint64
+      ## Callee value bits the resolution was learned for.
 
   IrFunction* = object
+    ## Whole-function IR: blocks/instructions plus per-value side tables
+    ## (types, definitions, conversion chains, phi edges, call info).
     cb*: CodeBlock
+      ## Source code block (nil while inlining helpers build).
     blocks*: RawVec[IrBlock]
+      ## Basic blocks by id.
     insts*: RawVec[IrInst]
+      ## Instructions by index.
     valType*: RawVec[uint8]
+      ## Per-value `OptType` byte.
     valDefBlock*: RawVec[int32]
+      ## Defining block per value.
     valDefPc*: RawVec[int32]
+      ## Defining pc per value.
     valConvHead*: RawVec[int32]
+      ## Head of each value's conversion chain.
     valConvTail*: RawVec[int32]
+      ## Tail of each value's conversion chain.
     phiIns*: RawVec[PhiIncoming]
+      ## Phi edge records (block-local ranges).
     callArgs*: RawVec[int32]
+      ## Call argument value ids (per-call ranges).
     callTargets*: RawVec[CallTarget]
+      ## Resolved call targets (per call instruction).
     frameSize*: int32
+      ## Canonical frame size.
     instrCount*: int32
+      ## Source instruction count.
     entryBlock*: int32
+      ## Entry block id.
     entrySlots*: RawVec[int32]
+      ## Frame slot per SSA value at entry (inlined frames).
     slotMap*: ptr UncheckedArray[int32]
+      ## Slot -> SSA value map for the entry frame.
     liveVal*: RawVec[uint8]
+      ## Liveness flags per value.
     hasUnsupported*: bool
+      ## An unsupported opcode was seen (decline optimization).
     inlineCount*: int32
+      ## Inlined instruction budget consumed.
     numValues*: int32
+      ## SSA value count (high-water id + 1).
 
+## Free all raw-vector storage of an IR function (leaves `fn` zeroed).
 proc freeIrFunction*(fn: var IrFunction) =
   for i in 0 ..< fn.blocks.len:
     freeRawVec(fn.blocks.data[i].insts)
@@ -208,9 +265,13 @@ proc isTerminatorOp(op: IrOp): bool {.inline.} =
 
 type
   TranslateOutcome* = enum
+    ## Result of translating one bytecode instruction to IR.
     trOk
+      ## Translated inline.
     trReturn
+      ## Translated as a return terminator.
     trUnsupported
+      ## Cannot translate (whole function declines).
 
   TranslateCtx = object
     exec: JitExec
@@ -2313,6 +2374,7 @@ proc lowerStringBuilders(fn: var IrFunction) =
   dealloc(cast[pointer](onStack))
   dealloc(cast[pointer](stack))
 
+## Translate `cb` to SSA IR (with feedback-driven guards/inlining); `ok=false` declines optimization.
 proc buildOptimizedIr*(cb: CodeBlock, exec: JitExec = nil):
     tuple[ok: bool, fn: IrFunction] =
   var fn = IrFunction(cb: cb)

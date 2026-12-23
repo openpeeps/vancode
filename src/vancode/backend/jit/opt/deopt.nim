@@ -1,5 +1,5 @@
-# Optimizing-tier deopt helper: materialize canonical frame slots from a
-# compact snapshot and resume Baseline at the exact bytecode pc.
+## Optimizing-tier deopt helper: materialize canonical frame slots from a
+## compact snapshot and resume Baseline at the exact bytecode pc.
 
 import std/math
 import ../../../abi/value
@@ -134,6 +134,7 @@ proc jitOptPushRoots*(execPtr, spillsPtr, rootHdrPtr: pointer): cint {.cdecl.} =
     discard pushRoot(exec.rt, fromBits(v))
   cint(count)
 
+## Deopt helper: pop the snapshot's GC roots off the runtime root stack.
 proc jitOptPopRoots*(execPtr, rootHdrPtr: pointer): cint {.cdecl.} =
   if execPtr == nil or rootHdrPtr == nil:
     return 0
@@ -259,6 +260,7 @@ proc jitOptStringIndexSlow*(execPtr, infoPtr: pointer): cint {.cdecl.} =
   cast[ptr uint64](info.outPtr)[] = bitsOf(outVal)
   1
 
+## Slow path for `ioStringCharCodeAt` (1 = handled, 0 = decline to Baseline).
 proc jitOptStringCharCodeAtSlow*(execPtr, infoPtr: pointer): cint {.cdecl.} =
   when defined(features.vancode.jitLog):
     inc optCharCodeSlowCount
@@ -286,6 +288,7 @@ proc jitOptStringCharCodeAtSlow*(execPtr, infoPtr: pointer): cint {.cdecl.} =
   cast[ptr uint64](info.outPtr)[] = bitsOf(outVal)
   1
 
+## String-builder slow path: create a builder seeded from `info.a` (1 = handled).
 proc jitOptBuilderNew*(execPtr, infoPtr: pointer): cint {.cdecl.} =
   if execPtr == nil or infoPtr == nil:
     return 0
@@ -304,6 +307,7 @@ proc jitOptBuilderNew*(execPtr, infoPtr: pointer): cint {.cdecl.} =
   cast[ptr uint64](info.outPtr)[] = bitsOf(b)
   1
 
+## String-builder slow path: append `info.b` to the builder in `info.a` (1 = handled).
 proc jitOptBuilderAppend*(execPtr, infoPtr: pointer): cint {.cdecl.} =
   if execPtr == nil or infoPtr == nil:
     return 0
@@ -321,6 +325,7 @@ proc jitOptBuilderAppend*(execPtr, infoPtr: pointer): cint {.cdecl.} =
     return 0
   1
 
+## String-builder slow path: freeze the builder in `info.a` into a string result (1 = handled).
 proc jitOptBuilderFreeze*(execPtr, infoPtr: pointer): cint {.cdecl.} =
   if execPtr == nil or infoPtr == nil:
     return 0

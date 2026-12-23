@@ -1,5 +1,5 @@
-# JIT runtime ownership shared by Baseline and optimizing tiers.
-# No Nim managed types.
+## JIT runtime ownership shared by Baseline and optimizing tiers.
+## No Nim managed types.
 
 import dynasm/exec
 import ../code
@@ -7,16 +7,21 @@ import ./layout
 
 type
   JitRuntimeObj* = object
+    ## Owns every compiled code object of one JIT thread state.
     codes*: JitCode
+      ## Head of the compiled-code list (newest first).
 
   JitRuntime* = ptr JitRuntimeObj
+    ## Handle to a JIT runtime object.
 
+## Create an empty JIT runtime (no compiled code yet).
 proc newJitRuntime*(): JitRuntime =
   let mem = alloc0(sizeof(JitRuntimeObj))
   if mem == nil:
     return nil
   cast[JitRuntime](mem)
 
+## Destroy one compiled code object and its executable buffer (nil-safe).
 proc destroyJitCode*(c: JitCode) =
   if c == nil:
     return
@@ -32,6 +37,7 @@ proc destroyJitCode*(c: JitCode) =
   destroy(c.codeBuf)
   dealloc(cast[pointer](c))
 
+## Destroy a JIT runtime and every compiled code object it owns (nil-safe).
 proc destroyJitRuntime*(jit: JitRuntime) =
   if jit == nil:
     return
@@ -43,6 +49,7 @@ proc destroyJitRuntime*(jit: JitRuntime) =
   jit.codes = nil
   dealloc(cast[pointer](jit))
 
+## Link a compiled code object into the exec's JIT runtime; false on nil inputs.
 proc addJitCode*(exec: JitExec, jitCode: JitCode): bool =
   if exec == nil or jitCode == nil:
     return false

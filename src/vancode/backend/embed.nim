@@ -1,13 +1,13 @@
-# C embed ABI for the vancode core.
-#
-# This is the boundary for static and shared library builds. Only opaque
-# runtime pointers, 64-bit value encodings, C strings, and integer status
-# results cross it. No Nim managed types and no Nim exceptions cross the ABI.
-#
-# Library hosts must call the generated initialization entry point once
-# before creating a runtime. With --nimMainPrefix:vancode that symbol is
-# `vancodeNimMain`. C hosts should also call `vancodeNimDestroyGlobals`
-# during process shutdown if they use the library from multiple runtimes.
+## C embed ABI for the vancode core.
+##
+## This is the boundary for static and shared library builds. Only opaque
+## runtime pointers, 64-bit value encodings, C strings, and integer status
+## results cross it. No Nim managed types and no Nim exceptions cross the ABI.
+##
+## Library hosts must call the generated initialization entry point once
+## before creating a runtime. With --nimMainPrefix:vancode that symbol is
+## `vancodeNimMain`. C hosts should also call `vancodeNimDestroyGlobals`
+## during process shutdown if they use the library from multiple runtimes.
 
 import ../abi/value
 import ../abi/types
@@ -91,25 +91,32 @@ proc vancodePopRoot*(rt: pointer): uint64 {.cdecl, exportc: "vancode_pop_root", 
     return 0
   bitsOf(popRoot(toRuntime(rt)))
 
+## C ABI: box an int32 immediate.
 proc vancodeMakeInt32*(v: int32): uint64 {.cdecl, exportc: "vancode_make_int32", dynlib, raises: [].} =
   bitsOf(int32Value(v))
 
+## C ABI: box a double immediate (NaNs purified).
 proc vancodeMakeDouble*(v: float64): uint64 {.cdecl, exportc: "vancode_make_double", dynlib, raises: [].} =
   bitsOf(doubleValue(v))
 
+## C ABI: 1 when `v` is an int32 immediate, else 0.
 proc vancodeIsInt32*(v: uint64): cint {.cdecl, exportc: "vancode_is_int32", dynlib, raises: [].} =
   if isInt32(fromBits(v)): 1 else: 0
 
+## C ABI: 1 when `v` is a double immediate, else 0.
 proc vancodeIsDouble*(v: uint64): cint {.cdecl, exportc: "vancode_is_double", dynlib, raises: [].} =
   if isDouble(fromBits(v)): 1 else: 0
 
+## C ABI: 1 when `v` is a heap cell, else 0.
 proc vancodeIsCell*(v: uint64): cint {.cdecl, exportc: "vancode_is_cell", dynlib, raises: [].} =
   if isCell(fromBits(v)): 1 else: 0
 
+## C ABI: read an int32 immediate (0 when not one).
 proc vancodeAsInt32*(v: uint64): int32 {.cdecl, exportc: "vancode_as_int32", dynlib, raises: [].} =
   let value = fromBits(v)
   if isInt32(value): asInt32(value) else: 0
 
+## C ABI: read a double immediate (0.0 when not one).
 proc vancodeAsDouble*(v: uint64): float64 {.cdecl, exportc: "vancode_as_double", dynlib, raises: [].} =
   let value = fromBits(v)
   if isDouble(value): asDouble(value) else: 0.0
@@ -155,6 +162,7 @@ proc toCodeBlock(p: pointer): CodeBlock {.inline.} =
 proc toContext(p: pointer): ExecContext {.inline.} =
   cast[ExecContext](p)
 
+## C ABI: intern a NUL-terminated key string (0 on failure).
 proc vancodeInternKey*(rt: pointer, s: cstring): uint64 {.cdecl, exportc: "vancode_intern_key", dynlib, raises: [].} =
   if rt == nil:
     return 0
@@ -163,6 +171,7 @@ proc vancodeInternKey*(rt: pointer, s: cstring): uint64 {.cdecl, exportc: "vanco
   except CatchableError:
     result = 0
 
+## C ABI: id of the empty shape.
 proc vancodeEmptyShape*(rt: pointer): uint64 {.cdecl, exportc: "vancode_empty_shape", dynlib, raises: [].} =
   if rt == nil:
     return 0
@@ -171,6 +180,7 @@ proc vancodeEmptyShape*(rt: pointer): uint64 {.cdecl, exportc: "vancode_empty_sh
   except CatchableError:
     result = 0
 
+## C ABI: shape with `key` appended to `parent` (cached).
 proc vancodeTransitionShape*(rt: pointer, parent: uint64, key: uint64): uint64 {.cdecl, exportc: "vancode_transition_shape", dynlib, raises: [].} =
   if rt == nil:
     return 0
@@ -179,6 +189,7 @@ proc vancodeTransitionShape*(rt: pointer, parent: uint64, key: uint64): uint64 {
   except CatchableError:
     result = 0
 
+## C ABI: new object with `shapeId` (0 on failure).
 proc vancodeNewObject*(rt: pointer, shapeId: uint64): uint64 {.cdecl, exportc: "vancode_new_object", dynlib, raises: [].} =
   if rt == nil:
     return 0
@@ -187,6 +198,7 @@ proc vancodeNewObject*(rt: pointer, shapeId: uint64): uint64 {.cdecl, exportc: "
   except CatchableError:
     result = 0
 
+## C ABI: add/replace a property; returns the updated object (0 on failure).
 proc vancodeObjectAddProperty*(rt: pointer, obj: uint64, key: uint64, value: uint64): uint64 {.cdecl, exportc: "vancode_object_add_property", dynlib, raises: [].} =
   if rt == nil:
     return 0
@@ -225,6 +237,7 @@ proc vancodeCreateUnlinked*(instrs: ptr UncheckedArray[VanCodeInstr],
   except CatchableError:
     result = nil
 
+## C ABI: destroy unlinked code (nil-safe).
 proc vancodeDestroyUnlinked*(code: pointer) {.cdecl, exportc: "vancode_destroy_unlinked", dynlib, raises: [].} =
   if code == nil:
     return
@@ -259,6 +272,7 @@ proc vancodeCreateCodeBlock*(rt: pointer, id: uint64, unlinked: pointer,
   except CatchableError:
     result = nil
 
+## C ABI: destroy a code block (nil-safe; runtime may be nil).
 proc vancodeDestroyCodeBlock*(rt: pointer, cb: pointer) {.cdecl, exportc: "vancode_destroy_codeblock", dynlib, raises: [].} =
   if cb == nil:
     return
@@ -270,6 +284,7 @@ proc vancodeDestroyCodeBlock*(rt: pointer, cb: pointer) {.cdecl, exportc: "vanco
   except CatchableError:
     discard
 
+## C ABI: create/fetch a runtime module with `globalCount` slots (1 = success).
 proc vancodeCreateModule*(rt: pointer, moduleId: uint64,
     globalCount: int64): cint {.cdecl, exportc: "vancode_create_module",
     dynlib, raises: [].} =
@@ -282,6 +297,7 @@ proc vancodeCreateModule*(rt: pointer, moduleId: uint64,
   except CatchableError:
     result = 0
 
+## C ABI: read a module global slot (1 + `outValue` written on success).
 proc vancodeModuleGetGlobal*(rt: pointer, moduleId: uint64, idx: int64,
     outValue: ptr uint64): cint {.cdecl,
     exportc: "vancode_module_get_global", dynlib, raises: [].} =
@@ -293,6 +309,7 @@ proc vancodeModuleGetGlobal*(rt: pointer, moduleId: uint64, idx: int64,
   outValue[] = bitsOf(module.globals[int(idx)])
   1
 
+## C ABI: write a module global slot (1 on success).
 proc vancodeModuleSetGlobal*(rt: pointer, moduleId: uint64, idx: int64,
     value: uint64): cint {.cdecl, exportc: "vancode_module_set_global",
     dynlib, raises: [].} =
@@ -304,6 +321,7 @@ proc vancodeModuleSetGlobal*(rt: pointer, moduleId: uint64, idx: int64,
   module.globals[int(idx)] = fromBits(value)
   1
 
+## C ABI: module namespace object value (0 when none/unknown).
 proc vancodeModuleNamespace*(rt: pointer, moduleId: uint64): uint64 {.cdecl,
     exportc: "vancode_module_namespace", dynlib, raises: [].} =
   if rt == nil:
@@ -313,6 +331,7 @@ proc vancodeModuleNamespace*(rt: pointer, moduleId: uint64): uint64 {.cdecl,
     return 0
   bitsOf(moduleNamespace(module))
 
+## C ABI: link the module namespace object (1 on success).
 proc vancodeSetModuleNamespace*(rt: pointer, moduleId: uint64,
     value: uint64): cint {.cdecl, exportc: "vancode_set_module_namespace",
     dynlib, raises: [].} =
@@ -324,6 +343,7 @@ proc vancodeSetModuleNamespace*(rt: pointer, moduleId: uint64,
   setModuleNamespace(module, fromBits(value))
   1
 
+## C ABI: module init-state byte (-1 when unknown).
 proc vancodeModuleInitState*(rt: pointer, moduleId: uint64): cint {.cdecl,
     exportc: "vancode_module_init_state", dynlib, raises: [].} =
   if rt == nil:
@@ -333,6 +353,7 @@ proc vancodeModuleInitState*(rt: pointer, moduleId: uint64): cint {.cdecl,
     return -1
   cint(moduleInitState(module))
 
+## C ABI: set the module init-state byte (1 on success).
 proc vancodeSetModuleInitState*(rt: pointer, moduleId: uint64,
     state: cint): cint {.cdecl, exportc: "vancode_set_module_init_state",
     dynlib, raises: [].} =
@@ -374,6 +395,7 @@ proc vancodeCreateCodeBlockInModule*(rt: pointer, moduleId: uint64,
   except CatchableError:
     result = nil
 
+## C ABI: registered code block by id (nil when absent).
 proc vancodeFindCodeBlock*(rt: pointer, id: uint64): pointer {.cdecl, exportc: "vancode_find_codeblock", dynlib, raises: [].} =
   if rt == nil:
     return nil
@@ -382,6 +404,7 @@ proc vancodeFindCodeBlock*(rt: pointer, id: uint64): pointer {.cdecl, exportc: "
   except CatchableError:
     result = nil
 
+## C ABI: function value for a code block + captured env (0 on failure).
 proc vancodeNewFunction*(rt: pointer, cb: pointer, env: uint64): uint64 {.cdecl, exportc: "vancode_new_function", dynlib, raises: [].} =
   if rt == nil or cb == nil:
     return 0
@@ -390,6 +413,7 @@ proc vancodeNewFunction*(rt: pointer, cb: pointer, env: uint64): uint64 {.cdecl,
   except CatchableError:
     result = 0
 
+## C ABI: code block behind a function value (nil when not compiled code).
 proc vancodeFunctionCodeBlock*(rt: pointer, v: uint64): pointer {.cdecl, exportc: "vancode_function_codeblock", dynlib, raises: [].} =
   if rt == nil:
     return nil
@@ -431,6 +455,7 @@ proc vancodeDestroyContext*(ctxPtr: pointer) {.cdecl, exportc: "vancode_destroy_
   except CatchableError:
     discard
 
+## C ABI: drive the interpreter on a context; returns a `VANCODE_RUN_*` status.
 proc vancodeRunInterpreter*(ctxPtr: pointer, maxSteps: int64): int32 {.cdecl, exportc: "vancode_run_interpreter", dynlib.} =
   if ctxPtr == nil:
     return runError
@@ -440,6 +465,7 @@ proc vancodeRunInterpreter*(ctxPtr: pointer, maxSteps: int64): int32 {.cdecl, ex
   except CatchableError:
     result = runError
 
+## C ABI: current `VANCODE_RUN_*` status of a context.
 proc vancodeContextStatus*(ctxPtr: pointer): int32 {.cdecl, exportc: "vancode_context_status", dynlib, raises: [].} =
   if ctxPtr == nil:
     return runError
@@ -513,16 +539,19 @@ proc vancodeContextAsyncPromise*(ctxPtr: pointer): uint64 {.cdecl, exportc: "van
     return 0
   bitsOf(toContext(ctxPtr).asyncPromise)
 
+## C ABI: current pc of a context.
 proc vancodeContextPc*(ctxPtr: pointer): int64 {.cdecl, exportc: "vancode_context_pc", dynlib, raises: [].} =
   if ctxPtr == nil:
     return -1
   int64(toContext(ctxPtr).pc)
 
+## C ABI: current result value of a context.
 proc vancodeContextResult*(ctxPtr: pointer): uint64 {.cdecl, exportc: "vancode_context_result", dynlib, raises: [].} =
   if ctxPtr == nil:
     return 0
   bitsOf(toContext(ctxPtr).result)
 
+## C ABI: write a frame slot (1 on success, 0 out of range).
 proc vancodeSetFrameSlot*(ctxPtr: pointer, idx: int64, v: uint64): cint {.cdecl, exportc: "vancode_set_frame_slot", dynlib, raises: [].} =
   if ctxPtr == nil:
     return 0
@@ -532,6 +561,7 @@ proc vancodeSetFrameSlot*(ctxPtr: pointer, idx: int64, v: uint64): cint {.cdecl,
   ctx.frame.slots[int(idx)] = fromBits(v)
   1
 
+## C ABI: read a frame slot (0 when out of range).
 proc vancodeFrameSlot*(ctxPtr: pointer, idx: int64): uint64 {.cdecl, exportc: "vancode_frame_slot", dynlib, raises: [].} =
   if ctxPtr == nil:
     return 0
@@ -564,6 +594,7 @@ proc vancodeSetExtension*(ctxPtr: pointer, fn: ExtensionProc) {.cdecl, exportc: 
 # Full execution, run state, and host-accessor ABI used by FFI hosts.
 # ---------------------------------------------------------------------------
 
+## C ABI: create a run state for a runtime (nil on failure).
 proc vancodeCreateRunState*(rt: pointer): pointer {.cdecl, exportc: "vancode_create_run_state", dynlib, raises: [].} =
   if rt == nil:
     return nil
@@ -572,6 +603,7 @@ proc vancodeCreateRunState*(rt: pointer): pointer {.cdecl, exportc: "vancode_cre
   except CatchableError:
     result = nil
 
+## C ABI: destroy a run state (nil-safe).
 proc vancodeDestroyRunState*(state: pointer) {.cdecl, exportc: "vancode_destroy_run_state", dynlib, raises: [].} =
   if state == nil:
     return
@@ -580,6 +612,7 @@ proc vancodeDestroyRunState*(state: pointer) {.cdecl, exportc: "vancode_destroy_
   except CatchableError:
     discard
 
+## C ABI: install the intrinsic-classifier hook on a run state.
 proc vancodeSetHostIntrinsic*(state: pointer,
     fn: HostIntrinsicProc) {.cdecl, exportc: "vancode_set_host_intrinsic",
     dynlib, raises: [].} =
@@ -614,6 +647,7 @@ proc vancodeExecute*(state: pointer, cb: pointer, hookCtx: pointer,
   except Exception:
     result = runError
 
+## C ABI: byte string from an explicit-length buffer (0 on failure, not rooted).
 proc vancodeStringFromBytes*(rt: pointer, data: pointer,
     length: int64): uint64 {.cdecl, exportc: "vancode_string_from_bytes", dynlib, raises: [].} =
   if rt == nil or length < 0 or (length > 0 and data == nil):
@@ -621,6 +655,7 @@ proc vancodeStringFromBytes*(rt: pointer, data: pointer,
   let p = if length > 0: cast[ptr UncheckedArray[char]](data) else: nil
   bitsOf(newStringValue(toRuntime(rt), p, int(length)))
 
+## C ABI: UTF-16 string cell from code units (0 on failure, not rooted).
 proc vancodeStringFromUtf16*(rt: pointer, units: pointer,
     length: int64): uint64 {.cdecl, exportc: "vancode_string_from_utf16", dynlib, raises: [].} =
   if rt == nil or length < 0 or (length > 0 and units == nil):
@@ -628,6 +663,7 @@ proc vancodeStringFromUtf16*(rt: pointer, units: pointer,
   let p = if length > 0: cast[ptr UncheckedArray[uint16]](units) else: nil
   bitsOf(newStringUtf16(toRuntime(rt), p, int(length)))
 
+## C ABI: code unit at `idx`, or -1 when invalid.
 proc vancodeStringUnitAt*(v: uint64, idx: int64): cint {.cdecl, exportc: "vancode_string_unit_at", dynlib, raises: [].} =
   let value = fromBits(v)
   if not isCell(value) or kindOfCell(value) != cellString:
@@ -636,12 +672,14 @@ proc vancodeStringUnitAt*(v: uint64, idx: int64): cint {.cdecl, exportc: "vancod
     return -1
   cint(stringUnitAt(value, int(idx)))
 
+## C ABI: string encoding id (1 = Latin-1, 2 = UTF-16, -1 = not a string).
 proc vancodeStringEncoding*(v: uint64): cint {.cdecl, exportc: "vancode_string_encoding", dynlib, raises: [].} =
   let value = fromBits(v)
   if not isCell(value) or kindOfCell(value) != cellString:
     return -1
   cint(stringEncoding(value))
 
+## C ABI: content equality of two string cells (1/0).
 proc vancodeStringEquals*(a, b: uint64): cint {.cdecl, exportc: "vancode_string_equals", dynlib, raises: [].} =
   if stringEquals(fromBits(a), fromBits(b)): 1 else: 0
 
@@ -705,6 +743,7 @@ proc vancodeFrameSlots*(ctxPtr: pointer): pointer {.cdecl, exportc: "vancode_fra
     return nil
   cast[pointer](ctx.frame.slots)
 
+## C ABI: new array with `capacity` element room (0 on failure).
 proc vancodeNewArray*(rt: pointer, capacity: int64): uint64 {.cdecl, exportc: "vancode_new_array", dynlib, raises: [].} =
   if rt == nil or capacity < 0:
     return 0
@@ -713,12 +752,14 @@ proc vancodeNewArray*(rt: pointer, capacity: int64): uint64 {.cdecl, exportc: "v
   except CatchableError:
     result = 0
 
+## C ABI: array element count (-1 when not an array).
 proc vancodeArrayLength*(v: uint64): int64 {.cdecl, exportc: "vancode_array_length", dynlib, raises: [].} =
   let value = fromBits(v)
   if not isCell(value) or kindOfCell(value) != cellArray:
     return -1
   int64(arrayLength(value))
 
+## C ABI: element at `idx` (0 when out of range).
 proc vancodeArrayGet*(v: uint64, idx: int64): uint64 {.cdecl, exportc: "vancode_array_get", dynlib, raises: [].} =
   let value = fromBits(v)
   if not isCell(value) or kindOfCell(value) != cellArray:
@@ -727,6 +768,7 @@ proc vancodeArrayGet*(v: uint64, idx: int64): uint64 {.cdecl, exportc: "vancode_
     return 0
   bitsOf(arrayGet(value, int(idx)))
 
+## C ABI: write element `idx`, growing as needed (1 on success).
 proc vancodeArraySet*(v: uint64, idx: int64, val: uint64): cint {.cdecl, exportc: "vancode_array_set", dynlib, raises: [].} =
   let value = fromBits(v)
   if not isCell(value) or kindOfCell(value) != cellArray:
@@ -736,6 +778,7 @@ proc vancodeArraySet*(v: uint64, idx: int64, val: uint64): cint {.cdecl, exportc
   arraySet(value, int(idx), fromBits(val))
   1
 
+## C ABI: append an element (1 on success).
 proc vancodeArrayPush*(v: uint64, val: uint64): cint {.cdecl, exportc: "vancode_array_push", dynlib, raises: [].} =
   let value = fromBits(v)
   if not isCell(value) or kindOfCell(value) != cellArray:
@@ -743,12 +786,14 @@ proc vancodeArrayPush*(v: uint64, val: uint64): cint {.cdecl, exportc: "vancode_
   arrayPush(value, fromBits(val))
   1
 
+## C ABI: remove/return the last element (0 when empty).
 proc vancodeArrayPop*(v: uint64): uint64 {.cdecl, exportc: "vancode_array_pop", dynlib, raises: [].} =
   let value = fromBits(v)
   if not isCell(value) or kindOfCell(value) != cellArray:
     return 0
   bitsOf(arrayPop(value))
 
+## C ABI: set the logical array length (1 on success).
 proc vancodeArraySetLength*(v: uint64, newLen: int64): cint {.cdecl, exportc: "vancode_array_set_length", dynlib, raises: [].} =
   let value = fromBits(v)
   if not isCell(value) or kindOfCell(value) != cellArray or newLen < 0:
@@ -756,6 +801,7 @@ proc vancodeArraySetLength*(v: uint64, newLen: int64): cint {.cdecl, exportc: "v
   arraySetLength(value, int(newLen))
   1
 
+## C ABI: new ArrayBuffer of `byteLen` zero bytes (0 on failure).
 proc vancodeNewArrayBuffer*(rt: pointer, byteLen: int64): uint64 {.cdecl, exportc: "vancode_new_array_buffer", dynlib, raises: [].} =
   if rt == nil or byteLen < 0:
     return 0
@@ -780,6 +826,7 @@ proc vancodeNewUint8Array*(rt: pointer, buffer: uint64, byteOffset: int64,
   except CatchableError:
     result = 0
 
+## C ABI: owning Uint8Array copying bytes from `data` (0 on failure).
 proc vancodeNewUint8ArrayFromBytes*(rt: pointer, data: pointer, len: int64,
     clamped: cint): uint64 {.cdecl, exportc: "vancode_new_uint8_array_from_bytes", dynlib, raises: [].} =
   if rt == nil or len < 0 or (len > 0 and data == nil):
@@ -790,18 +837,21 @@ proc vancodeNewUint8ArrayFromBytes*(rt: pointer, data: pointer, len: int64,
   except CatchableError:
     result = 0
 
+## C ABI: ArrayBuffer byte length (-1 when not a buffer).
 proc vancodeArrayBufferLength*(v: uint64): int64 {.cdecl, exportc: "vancode_array_buffer_length", dynlib, raises: [].} =
   let value = fromBits(v)
   if not isCell(value) or kindOfCell(value) != cellArrayBuffer:
     return -1
   int64(arrayBufferLength(value))
 
+## C ABI: byte length of a Uint8Array view or ArrayBuffer.
 proc vancodeBytesLength*(v: uint64): int64 {.cdecl, exportc: "vancode_bytes_length", dynlib, raises: [].} =
   let value = fromBits(v)
   if not isCell(value) or kindOfCell(value) != cellUint8Array:
     return -1
   int64(bytesLength(value))
 
+## C ABI: byte at `idx` of a view/buffer (-1 out of range).
 proc vancodeBytesGet*(v: uint64, idx: int64): int64 {.cdecl, exportc: "vancode_bytes_get", dynlib, raises: [].} =
   let value = fromBits(v)
   if not isCell(value) or kindOfCell(value) != cellUint8Array:
@@ -810,6 +860,7 @@ proc vancodeBytesGet*(v: uint64, idx: int64): int64 {.cdecl, exportc: "vancode_b
     return -1
   int64(bytesGet(value, int(idx)))
 
+## C ABI: write a byte of a view/buffer (1 on success).
 proc vancodeBytesSet*(v: uint64, idx: int64, val: cint): cint {.cdecl, exportc: "vancode_bytes_set", dynlib, raises: [].} =
   let value = fromBits(v)
   if not isCell(value) or kindOfCell(value) != cellUint8Array:
@@ -819,18 +870,21 @@ proc vancodeBytesSet*(v: uint64, idx: int64, val: cint): cint {.cdecl, exportc: 
   bytesSet(value, int(idx), uint8(val))
   1
 
+## C ABI: backing buffer of a view (the value itself for buffers).
 proc vancodeBytesBuffer*(v: uint64): uint64 {.cdecl, exportc: "vancode_bytes_buffer", dynlib, raises: [].} =
   let value = fromBits(v)
   if not isCell(value) or kindOfCell(value) != cellUint8Array:
     return 0
   bitsOf(bytesBuffer(value))
 
+## C ABI: view byte offset within its buffer.
 proc vancodeBytesByteOffset*(v: uint64): int64 {.cdecl, exportc: "vancode_bytes_byte_offset", dynlib, raises: [].} =
   let value = fromBits(v)
   if not isCell(value) or kindOfCell(value) != cellUint8Array:
     return -1
   int64(bytesByteOffset(value))
 
+## C ABI: clamped-indexing flag of a view (1/0).
 proc vancodeBytesClamped*(v: uint64): cint {.cdecl, exportc: "vancode_bytes_clamped", dynlib, raises: [].} =
   let value = fromBits(v)
   if not isCell(value) or kindOfCell(value) != cellUint8Array:
@@ -850,6 +904,7 @@ proc vancodeBytesCopyTo*(v: uint64, dst: pointer, len: int64): cint {.cdecl, exp
     copyMem(dst, cast[pointer](bytesDataPtr(value)), len)
   1
 
+## C ABI: copy bytes from `src` into a view (1 on success).
 proc vancodeBytesCopyFrom*(v: uint64, src: pointer, len: int64): cint {.cdecl, exportc: "vancode_bytes_copy_from", dynlib, raises: [].} =
   let value = fromBits(v)
   if not isCell(value) or kindOfCell(value) != cellUint8Array:
@@ -861,6 +916,7 @@ proc vancodeBytesCopyFrom*(v: uint64, src: pointer, len: int64): cint {.cdecl, e
     copyMem(cast[pointer](bytesDataPtr(value)), src, len)
   1
 
+## C ABI: new RegExp cell from pattern value + flags (0 on failure).
 proc vancodeNewRegExp*(rt: pointer, pattern: uint64,
     flags: cint): uint64 {.cdecl, exportc: "vancode_new_regexp", dynlib, raises: [].} =
   if rt == nil:
@@ -873,24 +929,28 @@ proc vancodeNewRegExp*(rt: pointer, pattern: uint64,
   except CatchableError:
     result = 0
 
+## C ABI: pattern string of a RegExp (0 when not one).
 proc vancodeRegexPattern*(v: uint64): uint64 {.cdecl, exportc: "vancode_regex_pattern", dynlib, raises: [].} =
   let value = fromBits(v)
   if not isCell(value) or kindOfCell(value) != cellRegExp:
     return 0
   bitsOf(regexPattern(value))
 
+## C ABI: flag bitmask of a RegExp.
 proc vancodeRegexFlags*(v: uint64): int64 {.cdecl, exportc: "vancode_regex_flags", dynlib, raises: [].} =
   let value = fromBits(v)
   if not isCell(value) or kindOfCell(value) != cellRegExp:
     return -1
   int64(regexFlags(value))
 
+## C ABI: `lastIndex` cursor of a RegExp.
 proc vancodeRegexLastIndex*(v: uint64): int64 {.cdecl, exportc: "vancode_regex_last_index", dynlib, raises: [].} =
   let value = fromBits(v)
   if not isCell(value) or kindOfCell(value) != cellRegExp:
     return -1
   regexLastIndex(value)
 
+## C ABI: set a RegExp's `lastIndex` (1 on success).
 proc vancodeSetRegexLastIndex*(v: uint64, n: int64): cint {.cdecl, exportc: "vancode_set_regex_last_index", dynlib, raises: [].} =
   let value = fromBits(v)
   if not isCell(value) or kindOfCell(value) != cellRegExp:
@@ -898,6 +958,7 @@ proc vancodeSetRegexLastIndex*(v: uint64, n: int64): cint {.cdecl, exportc: "van
   setRegexLastIndex(value, n)
   1
 
+## C ABI: new DataView over a buffer window (0 on failure).
 proc vancodeNewDataView*(rt: pointer, buffer: uint64, byteOffset: int64,
     byteLength: int64): uint64 {.cdecl, exportc: "vancode_new_data_view", dynlib, raises: [].} =
   if rt == nil or byteOffset < 0 or byteLength < 0:
@@ -913,24 +974,28 @@ proc vancodeNewDataView*(rt: pointer, buffer: uint64, byteOffset: int64,
   except CatchableError:
     result = 0
 
+## C ABI: backing buffer of a DataView (0 when not one).
 proc vancodeDataviewBuffer*(v: uint64): uint64 {.cdecl, exportc: "vancode_dataview_buffer", dynlib, raises: [].} =
   let value = fromBits(v)
   if not isCell(value) or kindOfCell(value) != cellDataView:
     return 0
   bitsOf(dataviewBuffer(value))
 
+## C ABI: window offset of a DataView.
 proc vancodeDataviewByteOffset*(v: uint64): int64 {.cdecl, exportc: "vancode_dataview_byte_offset", dynlib, raises: [].} =
   let value = fromBits(v)
   if not isCell(value) or kindOfCell(value) != cellDataView:
     return -1
   int64(dataviewByteOffset(value))
 
+## C ABI: window length of a DataView.
 proc vancodeDataviewByteLength*(v: uint64): int64 {.cdecl, exportc: "vancode_dataview_byte_length", dynlib, raises: [].} =
   let value = fromBits(v)
   if not isCell(value) or kindOfCell(value) != cellDataView:
     return -1
   int64(dataviewByteLength(value))
 
+## C ABI: prototype-chain property lookup (1 + `outValue` when found).
 proc vancodeObjectLookup*(rt: pointer, obj: uint64, key: uint64,
     outValue: ptr uint64): cint {.cdecl, exportc: "vancode_object_lookup", dynlib, raises: [].} =
   if rt == nil or outValue == nil:
@@ -945,6 +1010,7 @@ proc vancodeObjectLookup*(rt: pointer, obj: uint64, key: uint64,
   except CatchableError:
     0
 
+## C ABI: own-property lookup (1 + `outValue` when found).
 proc vancodeObjectLookupOwn*(rt: pointer, obj: uint64, key: uint64,
     outValue: ptr uint64): cint {.cdecl, exportc: "vancode_object_lookup_own", dynlib, raises: [].} =
   if rt == nil or outValue == nil:
@@ -959,6 +1025,7 @@ proc vancodeObjectLookupOwn*(rt: pointer, obj: uint64, key: uint64,
   except CatchableError:
     0
 
+## C ABI: raw object slot by offset (0 when out of range).
 proc vancodeObjectGet*(obj: uint64, idx: int64): uint64 {.cdecl, exportc: "vancode_object_get", dynlib, raises: [].} =
   let value = fromBits(obj)
   if not isCell(value) or kindOfCell(value) != cellObject:
@@ -967,6 +1034,7 @@ proc vancodeObjectGet*(obj: uint64, idx: int64): uint64 {.cdecl, exportc: "vanco
     return 0
   bitsOf(objectGet(value, int(idx)))
 
+## C ABI: raw object slot write (1 on success).
 proc vancodeObjectSet*(obj: uint64, idx: int64, val: uint64): cint {.cdecl, exportc: "vancode_object_set", dynlib, raises: [].} =
   let value = fromBits(obj)
   if not isCell(value) or kindOfCell(value) != cellObject:
@@ -991,18 +1059,21 @@ proc vancodeSetObjectPrototype*(rt: pointer, obj: uint64,
   except CatchableError:
     result = 0
 
+## C ABI: shape id of an object (0 when not an object).
 proc vancodeObjectShapeId*(obj: uint64): uint64 {.cdecl, exportc: "vancode_object_shape_id", dynlib, raises: [].} =
   let value = fromBits(obj)
   if not isCell(value) or kindOfCell(value) != cellObject:
     return 0
   uint64(objectShapeId(value))
 
+## C ABI: slot count of an object's shape.
 proc vancodeObjectSlotCount*(obj: uint64): int64 {.cdecl, exportc: "vancode_object_slot_count", dynlib, raises: [].} =
   let value = fromBits(obj)
   if not isCell(value) or kindOfCell(value) != cellObject:
     return -1
   int64(objectSlotCount(value))
 
+## C ABI: slot offset of `key` in an object's shape (-1 absent).
 proc vancodeObjectOffsetOfKey*(rt: pointer, obj: uint64, key: uint64): int64 {.cdecl, exportc: "vancode_object_offset_of_key", dynlib, raises: [].} =
   if rt == nil:
     return -1
@@ -1011,11 +1082,13 @@ proc vancodeObjectOffsetOfKey*(rt: pointer, obj: uint64, key: uint64): int64 {.c
   except CatchableError:
     result = -1
 
+## C ABI: prototype value linked from a shape (0 = none/raw empty).
 proc vancodeShapePrototype*(rt: pointer, shapeId: uint64): uint64 {.cdecl, exportc: "vancode_shape_prototype", dynlib, raises: [].} =
   if rt == nil:
     return 0
   bitsOf(shapePrototype(toRuntime(rt), uint32(shapeId)))
 
+## C ABI: number of keys in a shape.
 proc vancodeShapeKeyCount*(rt: pointer, shapeId: uint64): int64 {.cdecl, exportc: "vancode_shape_key_count", dynlib, raises: [].} =
   if rt == nil:
     return -1
@@ -1024,6 +1097,7 @@ proc vancodeShapeKeyCount*(rt: pointer, shapeId: uint64): int64 {.cdecl, exportc
     return -1
   int64(shapeSlotCount(shape))
 
+## C ABI: key id at shape slot `idx` (0 out of range).
 proc vancodeShapeKeyAt*(rt: pointer, shapeId: uint64, idx: int64): uint64 {.cdecl, exportc: "vancode_shape_key_at", dynlib, raises: [].} =
   if rt == nil or idx < 0:
     return 0
@@ -1032,6 +1106,7 @@ proc vancodeShapeKeyAt*(rt: pointer, shapeId: uint64, idx: int64): uint64 {.cdec
     return 0
   uint64(uint32(shapeKeyAt(shape, int(idx))))
 
+## C ABI: byte length of a key's name (-1 invalid).
 proc vancodeKeyLength*(rt: pointer, key: uint64): int64 {.cdecl, exportc: "vancode_key_length", dynlib, raises: [].} =
   if rt == nil:
     return -1
@@ -1040,6 +1115,7 @@ proc vancodeKeyLength*(rt: pointer, key: uint64): int64 {.cdecl, exportc: "vanco
   except CatchableError:
     result = -1
 
+## C ABI: byte of a key's name (-1 invalid).
 proc vancodeKeyByteAt*(rt: pointer, key: uint64, idx: int64): cint {.cdecl, exportc: "vancode_key_byte_at", dynlib, raises: [].} =
   if rt == nil or idx < 0:
     return -1
@@ -1051,6 +1127,7 @@ proc vancodeKeyByteAt*(rt: pointer, key: uint64, idx: int64): cint {.cdecl, expo
   except CatchableError:
     -1
 
+## C ABI: intern a key from explicit byte length (0 on failure).
 proc vancodeInternKeyBytes*(rt: pointer, data: pointer, length: int64): uint64 {.cdecl, exportc: "vancode_intern_key_bytes", dynlib, raises: [].} =
   if rt == nil or length < 0 or (length > 0 and data == nil):
     return 0

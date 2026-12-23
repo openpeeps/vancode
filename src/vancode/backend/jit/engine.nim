@@ -1,4 +1,4 @@
-# JIT runtime ownership and hook wiring. No Nim managed types.
+## JIT runtime ownership and hook wiring. No Nim managed types.
 
 import dynasm/exec
 import ../heap, ../code, ../feedback, ../vm
@@ -6,6 +6,7 @@ import ./layout, ./helpers, ./baseline, ./state
 
 export state
 
+## Create JIT exec state for `rt` with the given hooks/JIT runtime (nil on allocation failure).
 proc newJitExec*(rt: Runtime, hooks: VmHooks, hookCtx: pointer,
     jit: JitRuntime): JitExec =
   let mem = alloc0(sizeof(JitExecObj))
@@ -18,6 +19,7 @@ proc newJitExec*(rt: Runtime, hooks: VmHooks, hookCtx: pointer,
   result.hookCtx = hookCtx
   result.jit = cast[pointer](jit)
 
+## Destroy JIT exec state and its handler stack (nil-safe; compiled code is owned by the `JitRuntime`).
 proc destroyJitExec*(exec: JitExec) =
   if exec != nil:
     when defined(features.vancode.jitLog):
@@ -53,6 +55,7 @@ proc compileCode(exec: JitExec, cb: CodeBlock): cint =
   cb.tier.optDisabled = false
   1
 
+## `VmHooks.jitCompile` adapter: compile `cb` now (nonzero = compiled code available).
 proc jitCompileHook*(jitThread: pointer, rt: Runtime,
     cb: CodeBlock): cint {.cdecl.} =
   discard rt
@@ -60,6 +63,7 @@ proc jitCompileHook*(jitThread: pointer, rt: Runtime,
     return 0
   compileCode(cast[JitExec](jitThread), cb)
 
+## `VmHooks.jitEnsureCompiled` adapter: charge one execution and compile when the tier threshold is reached.
 proc jitEnsureCompiledHook*(jitThread: pointer, rt: Runtime,
     cb: CodeBlock): cint {.cdecl.} =
   discard rt

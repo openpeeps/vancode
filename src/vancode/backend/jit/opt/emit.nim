@@ -1,9 +1,9 @@
-# Optimizing-tier code generator for the typed SSA subset.
-#
-# Values live in unboxed native stack spills (one 8-byte slot per SSA
-# value). Bytecode-level results are also boxed into the canonical frame
-# slot, which keeps GC roots and deopt resume points exact. Guards exit to
-# Baseline at the instruction's resume pc.
+## Optimizing-tier code generator for the typed SSA subset.
+##
+## Values live in unboxed native stack spills (one 8-byte slot per SSA
+## value). Bytecode-level results are also boxed into the canonical frame
+## slot, which keeps GC roots and deopt resume points exact. Guards exit to
+## Baseline at the instruction's resume pc.
 
 import dynasm
 import ../../../abi/value
@@ -32,13 +32,22 @@ const
 
 type
   EmitResult* = object
+    ## Outcome of `emitOptimized`: the executable buffer plus the
+    ## metadata the runtime needs to enter/resume the code.
     ok*: bool
+      ## Emission succeeded (false on unsupported arch/opcode).
     buf*: ExecutableBuffer
+      ## Owned executable code buffer.
     osrOffsets*: ptr UncheckedArray[int32]
+      ## Per-pc OSR entry offsets (native offsets by bytecode pc).
     snapBlock*: pointer
+      ## Snapshot block backing deopt.
     rootBlock*: pointer
+      ## Root block keeping captured values alive.
     fastEntryOffset*: int32
+      ## Offset of the monomorphic fast entry in `buf`.
     instrCount*: int32
+      ## Source instruction count emitted.
 
   EmitCtx = object
     a: Assembler
@@ -4663,6 +4672,7 @@ proc emitFastEntryConvChain(ctx: var EmitCtx, value: int32, slot: int,
         emitFastEntryConvChain(ctx, conv.result, slot, false)
     c = conv.nextConv
 
+## Emit native code for a translated IR function (amd64/arm64; declines elsewhere).
 proc emitOptimized*(fn: var IrFunction): EmitResult =
   result.ok = false
   result.buf = ExecutableBuffer(mem: nil, mappedSize: 0, length: 0)

@@ -1,8 +1,8 @@
-# Host-side Nim bindings to the vancode native library C ABI.
-#
-# This module is part of the Nim library layer (host memory manager). It
-# loads `libvancode.dylib` / `.so` / `.dll` and exposes Nim-friendly wrappers
-# around the C ABI. The backend implementation is not imported.
+## Host-side Nim bindings to the vancode native library C ABI.
+##
+## This module is part of the Nim library layer (host memory manager). It
+## loads `libvancode.dylib` / `.so` / `.dll` and exposes Nim-friendly wrappers
+## around the C ABI. The backend implementation is not imported.
 
 import std/[os, unicode]
 import ../abi/value, ../abi/types, ../abi/instr
@@ -21,18 +21,26 @@ const
 
 type
   Runtime* = pointer
+    ## Opaque native runtime handle (C `VanCodeRuntime*`).
   ExtensionProc* = proc(ctx: pointer, rt: Runtime, execCtx: pointer,
-    instr: ptr Instr, outValue: ptr Value): cint {.cdecl.}
+      instr: ptr Instr, outValue: ptr Value): cint {.cdecl.}
+    ## Extension-opcode hook: nonzero = handled (`*outValue` written),
+    ## 0 = unhandled. Mirrors the backend hook table.
   HostCallProc* = proc(ctx: pointer, rt: Runtime, callee: Value,
-    args: ptr UncheckedArray[Value], argc: int32,
-    outValue: ptr Value): cint {.cdecl.}
+      args: ptr UncheckedArray[Value], argc: int32,
+      outValue: ptr Value): cint {.cdecl.}
+    ## Generic host-call hook (`VANCODE_HOST_*` result codes).
   HostFastProc* = proc(rt: Runtime, args: ptr UncheckedArray[Value],
-    argc: int32, outValue: ptr Value): cint {.cdecl.}
+      argc: int32, outValue: ptr Value): cint {.cdecl.}
+    ## Resolved fast host entry for JIT inline caches (no ctx/callee).
   HostResolveProc* = proc(ctx: pointer, rt: Runtime, callee: Value,
-    argc: int32): HostFastProc {.cdecl.}
+      argc: int32): HostFastProc {.cdecl.}
+    ## Resolve a host-callable value to a fast entry (nil = generic path).
   HostIntrinsic* = distinct int32
+    ## Pure-intrinsic classification of a callee (`hi*` constants).
   HostIntrinsicProc* = proc(ctx: pointer, rt: Runtime, callee: Value,
-    argc: int32): HostIntrinsic {.cdecl.}
+      argc: int32): HostIntrinsic {.cdecl.}
+    ## Classify a callee value as a pure intrinsic (`hiNone` = not one).
   AsyncMintProc* = proc(ctx: pointer, rt: Runtime,
     outValue: ptr Value): cint {.cdecl.}
     ## Mirror of the backend async hook types (see backend/vm.nim).
@@ -43,13 +51,21 @@ type
 
 const
   hiNone* = HostIntrinsic(0)
+    ## Not a pure intrinsic.
   hiFloorDouble* = HostIntrinsic(1)
+    ## `floor(x: double): double`.
   hiCeilDouble* = HostIntrinsic(2)
+    ## `ceil(x: double): double`.
   hiAbsDouble* = HostIntrinsic(3)
+    ## `abs(x: double): double`.
   hiSqrtDouble* = HostIntrinsic(4)
+    ## `sqrt(x: double): double`.
   hiStringCharCodeAt* = HostIntrinsic(5)
+    ## `charCodeAt(s, idx): int` on a string cell.
   hiStringCharAt* = HostIntrinsic(6)
+    ## `charAt(s, idx): string` (one-unit cell).
 
+## `==` for intrinsic classifications (raw comparison).
 proc `==`*(a, b: HostIntrinsic): bool {.inline.} =
   int32(a) == int32(b)
 
@@ -280,22 +296,27 @@ proc ensureInit() =
     vancodeNimMain()
     initialized = true
 
+## Create a native runtime (initializes the library on first use).
 proc newRuntime*(): Runtime =
   ensureInit()
   result = vancodeCreateRuntime()
 
+## Destroy a native runtime and everything registered with it.
 proc destroyRuntime*(rt: Runtime) =
   if rt != nil:
     vancodeDestroyRuntime(rt)
 
+## Create a byte string from `len` chars at `data` (result not rooted).
 proc newStringValue*(rt: Runtime, data: ptr UncheckedArray[char],
     len: int): Value =
   let p = if len > 0: cast[pointer](data) else: nil
   fromBits(vancodeStringFromBytes(rt, p, int64(len)))
 
+## Create a Latin-1 string from a NUL-terminated `s` (result not rooted).
 proc newStringValueZ*(rt: Runtime, s: cstring): Value =
   fromBits(vancodeStringFromCstr(rt, s))
 
+## Create a UTF-16 string cell from `len` code units (result not rooted).
 proc newStringUtf16*(rt: Runtime, units: ptr UncheckedArray[uint16],
     len: int): Value =
   let p = if len > 0: cast[pointer](units) else: nil
@@ -331,30 +352,39 @@ proc hostStringValue*(rt: Runtime, s: string): Value =
   newStringUtf16(rt, cast[ptr UncheckedArray[uint16]](addr units[0]),
     units.len)
 
+## String length without flattening (bytes for Latin-1, units for UTF-16); -1 when not a string.
 proc stringLength*(v: Value): int =
   int(vancodeStringLength(bitsOf(v)))
 
+## Code unit at `idx`, or -1 when out of range/invalid.
 proc stringUnitAt*(v: Value, idx: int): int32 =
   int32(vancodeStringUnitAt(bitsOf(v), int64(idx)))
 
+## String encoding id (1 = Latin-1, 2 = UTF-16, -1 = not a string).
 proc stringEncoding*(v: Value): uint8 =
   uint8(vancodeStringEncoding(bitsOf(v)))
 
+## Content equality, seeing through rope structure.
 proc stringEquals*(a, b: Value): bool =
   vancodeStringEquals(bitsOf(a), bitsOf(b)) != 0
 
+## Rope concatenation of two strings (result not rooted).
 proc stringConcat*(rt: Runtime, a, b: Value): Value =
   fromBits(vancodeStringConcat(rt, bitsOf(a), bitsOf(b)))
 
+## Materialize a rope string into a flat cell.
 proc flattenString*(rt: Runtime, v: Value): Value =
   fromBits(vancodeStringFlatten(rt, bitsOf(v)))
 
+## Single-unit string cell for `unit`.
 proc stringChar*(rt: Runtime, unit: int32): Value =
   fromBits(vancodeStringChar(rt, unit))
 
+## Numeric code unit at `idx`, or -1 when invalid.
 proc stringCharCodeAt*(rt: Runtime, v: Value, idx: int64): int32 =
   int32(vancodeStringCharCodeAt(rt, bitsOf(v), idx))
 
+## Single-unit string cell at `idx` (empty value when invalid).
 proc stringCharAt*(rt: Runtime, v: Value, idx: int64): Value =
   fromBits(vancodeStringCharAt(rt, bitsOf(v), idx))
 
@@ -380,6 +410,7 @@ proc stringVal*(v: Value): string =
     result.add(toUTF8(Rune(cp)))
     inc i
 
+## Raw frame slot array of an execution-context pointer (hook use; do not free).
 proc frameSlots*(ctx: pointer): ptr UncheckedArray[Value] =
   cast[ptr UncheckedArray[Value]](vancodeFrameSlots(ctx))
 
@@ -440,6 +471,7 @@ proc internKey*(rt: Runtime, data: ptr UncheckedArray[char],
     len: int): KeyId =
   KeyId(uint32(vancodeInternKeyBytes(rt, cast[pointer](data), int64(len))))
 
+## Intern a NUL-terminated key string.
 proc internKeyZ*(rt: Runtime, s: cstring): KeyId =
   var len = 0
   if s != nil:
@@ -447,27 +479,35 @@ proc internKeyZ*(rt: Runtime, s: cstring): KeyId =
       inc len
   internKey(rt, cast[ptr UncheckedArray[char]](s), len)
 
+## New array value with room for `capacity` elements.
 proc newArrayValue*(rt: Runtime, capacity: int): Value =
   fromBits(vancodeNewArray(rt, int64(capacity)))
 
+## Element count, or -1 when not an array.
 proc arrayLength*(v: Value): int =
   int(vancodeArrayLength(bitsOf(v)))
 
+## Element at `idx` (empty value when out of range).
 proc arrayGet*(v: Value, idx: int): Value =
   fromBits(vancodeArrayGet(bitsOf(v), int64(idx)))
 
+## Write element `idx`, growing as needed; true on success.
 proc arraySet*(v: Value, idx: int, value: Value) =
   discard vancodeArraySet(bitsOf(v), int64(idx), bitsOf(value))
 
+## Append a value; true on success.
 proc arrayPush*(v: Value, value: Value) =
   discard vancodeArrayPush(bitsOf(v), bitsOf(value))
 
+## Remove and return the last element (empty when none).
 proc arrayPop*(v: Value): Value =
   fromBits(vancodeArrayPop(bitsOf(v)))
 
+## Set the logical length; true on success.
 proc arraySetLength*(v: Value, newLen: int) =
   discard vancodeArraySetLength(bitsOf(v), int64(newLen))
 
+## True when `v` is an ArrayBuffer cell.
 proc isArrayBufferValue*(v: Value): bool {.inline.} =
   isCell(v) and kindOfCell(v) == cellArrayBuffer
 
@@ -478,14 +518,17 @@ proc isBytesValue*(v: Value): bool {.inline.} =
 proc newArrayBufferValue*(rt: Runtime, byteLen: int): Value =
   fromBits(vancodeNewArrayBuffer(rt, int64(byteLen)))
 
+## Byte length of an ArrayBuffer, or -1 when not one.
 proc arrayBufferLength*(v: Value): int =
   int(vancodeArrayBufferLength(bitsOf(v)))
 
+## New Uint8Array view over `buffer` at offset/length (`clamped` selects clamped indexing).
 proc newUint8ArrayValue*(rt: Runtime, buffer: Value, byteOffset: int,
     length: int, clamped: bool = false): Value =
   fromBits(vancodeNewUint8Array(rt, bitsOf(buffer), int64(byteOffset),
     int64(length), if clamped: 1 else: 0))
 
+## New owning Uint8Array copying `len` bytes from `data`.
 proc uint8ArrayFromBytes*(rt: Runtime, data: pointer, len: int,
     clamped: bool = false): Value =
   let p = if len > 0: data else: nil
@@ -499,21 +542,27 @@ proc uint8ArrayFromString*(rt: Runtime, s: string,
     return uint8ArrayFromBytes(rt, nil, 0, clamped)
   uint8ArrayFromBytes(rt, cast[pointer](addr s[0]), s.len, clamped)
 
+## Byte length of a Uint8Array view (or ArrayBuffer).
 proc bytesLength*(v: Value): int =
   int(vancodeBytesLength(bitsOf(v)))
 
+## Byte at `idx`, or -1 when out of range.
 proc bytesGet*(v: Value, idx: int): int =
   int(vancodeBytesGet(bitsOf(v), int64(idx)))
 
+## Write a byte; true on success.
 proc bytesSet*(v: Value, idx: int, byteVal: uint8) =
   discard vancodeBytesSet(bitsOf(v), int64(idx), int32(byteVal))
 
+## Backing ArrayBuffer of a view (the value itself for buffers).
 proc bytesBuffer*(v: Value): Value =
   fromBits(vancodeBytesBuffer(bitsOf(v)))
 
+## Byte offset of a view within its buffer.
 proc bytesByteOffset*(v: Value): int =
   int(vancodeBytesByteOffset(bitsOf(v)))
 
+## Whether the view uses clamped indexing.
 proc bytesClamped*(v: Value): bool =
   vancodeBytesClamped(bitsOf(v)) != 0
 
@@ -528,38 +577,49 @@ proc bytesToString*(v: Value): string =
     discard vancodeBytesCopyTo(bitsOf(v), cast[pointer](addr result[0]),
       int64(n))
 
+## True when `v` is a RegExp cell.
 proc isRegExpValue*(v: Value): bool {.inline.} =
   isCell(v) and kindOfCell(v) == cellRegExp
 
+## New RegExp from pattern string value and flags bitmask.
 proc newRegExpValue*(rt: Runtime, pattern: Value, flags: uint8): Value =
   fromBits(vancodeNewRegExp(rt, bitsOf(pattern), int32(flags)))
 
+## Pattern string value of a RegExp (empty when not one).
 proc regexPattern*(v: Value): Value =
   fromBits(vancodeRegexPattern(bitsOf(v)))
 
+## Flags bitmask of a RegExp.
 proc regexFlags*(v: Value): int =
   int(vancodeRegexFlags(bitsOf(v)))
 
+## `lastIndex` cursor of a RegExp.
 proc regexLastIndex*(v: Value): int64 =
   vancodeRegexLastIndex(bitsOf(v))
 
+## Set a RegExp's `lastIndex`; true on success.
 proc setRegexLastIndex*(v: Value, n: int64) =
   discard vancodeSetRegexLastIndex(bitsOf(v), n)
 
+## True when `v` is a DataView cell.
 proc isDataViewValue*(v: Value): bool {.inline.} =
   isCell(v) and kindOfCell(v) == cellDataView
 
+## New DataView over `buffer` at a byte offset/length window.
 proc newDataViewValue*(rt: Runtime, buffer: Value, byteOffset: int,
     byteLength: int): Value =
   fromBits(vancodeNewDataView(rt, bitsOf(buffer), int64(byteOffset),
     int64(byteLength)))
 
+## Backing buffer of a DataView (empty when not one).
 proc dataviewBuffer*(v: Value): Value =
   fromBits(vancodeDataviewBuffer(bitsOf(v)))
 
+## Window offset of a DataView.
 proc dataviewByteOffset*(v: Value): int =
   int(vancodeDataviewByteOffset(bitsOf(v)))
 
+## Window length of a DataView.
 proc dataviewByteLength*(v: Value): int =
   int(vancodeDataviewByteLength(bitsOf(v)))
 
@@ -574,20 +634,25 @@ proc setBytes*(v: Value, data: pointer, len: int, offset: int = 0): bool =
     bytesSet(v, offset + i, src[i])
   true
 
+## The empty (no-properties) shape id.
 proc emptyShape*(rt: Runtime): uint32 =
   uint32(vancodeEmptyShape(rt))
 
+## Shape with `key` appended to `parent` (cached).
 proc transitionShape*(rt: Runtime, parent: uint32, key: KeyId): uint32 =
   uint32(vancodeTransitionShape(rt, uint64(parent), uint64(uint32(key))))
 
+## New object with the given shape id.
 proc newObjectValue*(rt: Runtime, shapeId: uint32 = 0): Value =
   fromBits(vancodeNewObject(rt, uint64(shapeId)))
 
+## Add/replace a property (transitions shape); returns the updated object.
 proc objectAddProperty*(rt: Runtime, obj: Value, key: KeyId,
     value: Value): Value =
   fromBits(vancodeObjectAddProperty(rt, bitsOf(obj), uint64(uint32(key)),
     bitsOf(value)))
 
+## Prototype-chain property lookup; true and `outValue` written when found.
 proc objectLookup*(rt: Runtime, obj: Value,
     key: KeyId): tuple[value: Value, found: bool] =
   var outBits: uint64 = 0
@@ -595,6 +660,7 @@ proc objectLookup*(rt: Runtime, obj: Value,
     addr outBits)
   (fromBits(outBits), ok != 0)
 
+## Own-property lookup without the prototype walk.
 proc objectLookupOwn*(rt: Runtime, obj: Value,
     key: KeyId): tuple[value: Value, found: bool] =
   var outBits: uint64 = 0
@@ -602,9 +668,11 @@ proc objectLookupOwn*(rt: Runtime, obj: Value,
     addr outBits)
   (fromBits(outBits), ok != 0)
 
+## Raw object slot by offset (empty when out of range).
 proc objectGet*(v: Value, idx: int): Value =
   fromBits(vancodeObjectGet(bitsOf(v), int64(idx)))
 
+## Raw object slot write; true on success.
 proc objectSet*(v: Value, idx: int, value: Value) =
   discard vancodeObjectSet(bitsOf(v), int64(idx), bitsOf(value))
 
@@ -613,74 +681,94 @@ proc setObjectPrototype*(rt: Runtime, obj: Value, proto: Value) =
   if rt != nil:
     discard vancodeSetObjectPrototype(rt, bitsOf(obj), bitsOf(proto))
 
+## Shape id of an object value (0 when not an object).
 proc objectShapeId*(v: Value): uint32 =
   uint32(vancodeObjectShapeId(bitsOf(v)))
 
+## Number of slots in the object's shape.
 proc objectSlotCount*(v: Value): int =
   int(vancodeObjectSlotCount(bitsOf(v)))
 
+## Slot offset of `key` in the object's shape, or -1.
 proc objectOffsetOfKey*(rt: Runtime, obj: Value, key: KeyId): int =
   int(vancodeObjectOffsetOfKey(rt, bitsOf(obj), uint64(uint32(key))))
 
+## Prototype shape linked from `shapeId` (0 = none).
 proc shapePrototype*(rt: Runtime, shapeId: uint32): Value =
   fromBits(vancodeShapePrototype(rt, uint64(shapeId)))
 
+## Number of keys in a shape.
 proc shapeKeyCount*(rt: Runtime, shapeId: uint32): int =
   int(vancodeShapeKeyCount(rt, uint64(shapeId)))
 
+## Key id at slot `idx` of a shape (0 when out of range).
 proc shapeKeyAt*(rt: Runtime, shapeId: uint32, idx: int): KeyId =
   KeyId(uint32(vancodeShapeKeyAt(rt, uint64(shapeId), int64(idx))))
 
+## Byte length of a key's name, or -1 when invalid.
 proc keyLength*(rt: Runtime, key: KeyId): int =
   int(vancodeKeyLength(rt, uint64(uint32(key))))
 
+## Byte of a key's name, or -1 when invalid.
 proc keyByteAt*(rt: Runtime, key: KeyId, idx: int): char =
   char(uint8(vancodeKeyByteAt(rt, uint64(uint32(key)), int64(idx))))
 
+## Frame slot read by index (empty value when out of range).
 proc frameSlot*(ctx: pointer, idx: int): Value =
   fromBits(vancodeFrameSlot(ctx, int64(idx)))
 
+## Frame slot write by index; true on success.
 proc setFrameSlot*(ctx: pointer, idx: int, v: Value) =
   discard vancodeSetFrameSlot(ctx, int64(idx), bitsOf(v))
 
 # Host-side wrappers used by the module loader.
 
+## Create a JIT run state bound to `rt`.
 proc createRunState*(rt: Runtime): pointer =
   vancodeCreateRunState(rt)
 
+## Install the intrinsic-classifier hook on a run state.
 proc setHostIntrinsic*(state: pointer, fn: pointer) =
   if state != nil:
     vancodeSetHostIntrinsic(state, fn)
 
+## Enable/disable the string-add concat fast path on a run state.
 proc setStringAddConcat*(state: pointer, enabled: bool) =
   if state != nil:
     vancodeSetStringAddConcat(state, if enabled: 1.cint else: 0.cint)
 
+## Destroy a run state.
 proc destroyRunState*(state: pointer) =
   if state != nil:
     vancodeDestroyRunState(state)
 
+## Create unlinked code from an instruction array (copied).
 proc createUnlinked*(instrs: pointer, count, paramCount, frameSize: int64,
     nameKey: uint64 = 0, isAsync: bool = false): pointer =
   vancodeCreateUnlinked(instrs, count, paramCount, frameSize, nameKey,
     if isAsync: 1'i64 else: 0'i64)
 
+## Destroy an unlinked code object.
 proc destroyUnlinked*(code: pointer) =
   if code != nil:
     vancodeDestroyUnlinked(code)
 
+## Link unlinked code into a code block with a constant pool.
 proc createCodeBlock*(rt: Runtime, id: uint64, unlinked: pointer,
     constants: pointer, constantCount: int64): pointer =
   vancodeCreateCodeBlock(rt, id, unlinked, constants, constantCount)
 
+## Link unlinked code into a code block bound to a runtime module.
 proc createCodeBlockInModule*(rt: Runtime, moduleId: uint64, id: uint64,
     unlinked: pointer, constants: pointer, constantCount: int64): pointer =
   vancodeCreateCodeBlockInModule(rt, moduleId, id, unlinked, constants,
     constantCount)
 
+## Create (or fetch) a runtime module with `globalCount` global slots; true on success.
 proc createModule*(rt: Runtime, moduleId: uint64, globalCount: int): bool =
   rt != nil and vancodeCreateModule(rt, moduleId, int64(globalCount)) != 0
 
+## Read a module global slot; true (and `outValue` written) on success.
 proc moduleGetGlobal*(rt: Runtime, moduleId: uint64,
     idx: int): tuple[value: Value, ok: bool] =
   if rt == nil or idx < 0:
@@ -689,34 +777,42 @@ proc moduleGetGlobal*(rt: Runtime, moduleId: uint64,
   let ok = vancodeModuleGetGlobal(rt, moduleId, int64(idx), addr outBits)
   (fromBits(outBits), ok != 0)
 
+## Write a module global slot; true on success.
 proc moduleSetGlobal*(rt: Runtime, moduleId: uint64, idx: int,
     value: Value): bool =
   rt != nil and idx >= 0 and
     vancodeModuleSetGlobal(rt, moduleId, int64(idx), bitsOf(value)) != 0
 
+## The module's GC-traced namespace object (empty when none/linked unknown).
 proc moduleNamespace*(rt: Runtime, moduleId: uint64): Value =
   if rt == nil: emptyValue()
   else: fromBits(vancodeModuleNamespace(rt, moduleId))
 
+## Link `value` as the module's namespace object; true on success.
 proc setModuleNamespace*(rt: Runtime, moduleId: uint64, value: Value): bool =
   rt != nil and
     vancodeSetModuleNamespace(rt, moduleId, bitsOf(value)) != 0
 
+## Module init-state byte, or -1 when the module is unknown.
 proc moduleInitState*(rt: Runtime, moduleId: uint64): int =
   if rt == nil: -1
   else: int(vancodeModuleInitState(rt, moduleId))
 
+## Set the module init-state byte; true on success.
 proc setModuleInitState*(rt: Runtime, moduleId: uint64, state: int): bool =
   rt != nil and state >= 0 and state <= 255 and
     vancodeSetModuleInitState(rt, moduleId, cint(state)) != 0
 
+## Destroy a code block (and its JIT code).
 proc destroyCodeBlock*(rt: Runtime, cb: pointer) =
   if rt != nil and cb != nil:
     vancodeDestroyCodeBlock(rt, cb)
 
+## Push a GC root; returns the root index (-1 on failure).
 proc pushRoot*(rt: Runtime, v: Value): int =
   int(vancodePushRoot(rt, bitsOf(v)))
 
+## Pop one GC root and return its value (empty when none).
 proc popRoot*(rt: Runtime): Value =
   fromBits(vancodePopRoot(rt))
 
@@ -725,6 +821,7 @@ proc collectGarbage*(rt: Runtime): int64 =
   if rt == nil: 0
   else: vancodeCollect(rt)
 
+## Raw execute entry on a run state with explicit hook pointers (loader use).
 proc executeRaw*(state, cb, hookCtx, ext, host, resolve: pointer,
     outResult: ptr uint64): int32 =
   vancodeExecuteRaw(state, cb, hookCtx, ext, host, resolve, outResult)

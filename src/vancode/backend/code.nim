@@ -1,14 +1,15 @@
-# Generic bytecode and per-executable metadata contracts.
-#
-# The split mirrors JSC: UnlinkedCode is immutable program metadata shared
-# by executions, while CodeBlock is mutable per-executable state holding
-# feedback, tier counters, constants, and invalidation state. Language
-# adapters define opcode ids and semantics; vancode owns the metadata layout.
-#
-# This module contains no Nim managed types and is safe under --mm:none.
-# GC root scanning for CodeBlock constants arrives with the runtime code
-# registry; until then callers must keep constants rooted through frames,
-# globals, or the explicit root stack.
+## Generic bytecode and per-executable metadata contracts.
+##
+## The split mirrors JSC: UnlinkedCode is immutable program metadata shared
+## by executions, while CodeBlock is mutable per-executable state holding
+## feedback, tier counters, constants, and invalidation state. Language
+## adapters define opcode ids and semantics; vancode owns the metadata layout.
+##
+## This module contains no Nim managed types and is safe under --mm:none.
+## CodeBlock constants are registered as GC root ranges when the block
+## is created/registered with a runtime; blocks without a runtime must
+## keep their constants rooted through frames, globals, or the explicit
+## root stack for as long as the block can execute.
 
 import ../abi/value
 import ../abi/types
@@ -20,39 +21,76 @@ export instr
 
 const
   icRootCapacity* = 64
+    ## Call-inline-cache root slots reserved per code block created with a runtime.
 
 type
   SiteFeedback* = object
+    ## Per-site feedback record (one per instruction pc): value/shape
+    ## profiles for the interpreter and JIT guards, inline caches for
+    ## property/call/host sites, and exit accounting. Mutated only by
+    ## the `record*At` procs below, which bump `feedbackVersion` when
+    ## observed facts change so compiled code can be invalidated.
     value*: ValueProfile
+      ## Types/shapes observed flowing through this site's result.
     array*: ArrayProfile
+      ## Array-access modes/flags observed at this site.
     binaryArith*: BinaryArithProfile
+      ## Operand/result type masks + flags for binary arithmetic here.
     unaryArith*: UnaryArithProfile
+      ## Operand/result type masks for unary arithmetic here.
     call*: CallProfile
+      ## Call-target polymorphism at this call site.
     property*: PropertyProfile
+      ## Shape/offset polymorphism at this property site.
     argValue*: ValueProfile
+      ## Types observed for the (single) argument value at this site.
     propIcShape*: uint32
+      ## Property IC: shape id the fast path is specialized for.
     propIcOffset*: int32
+      ## Property IC: slot offset for `propIcShape` (-1 = unlearned).
     propIcHits*: uint32
+      ## Property IC hit count.
     propIcMisses*: uint32
+      ## Property IC miss count.
     callIcRootIdx*: int32
+      ## Call IC: index into the block's IC root array (-1 = unlearned).
     callIcCodeId*: uint32
+      ## Call IC: code id of the learned target.
     callIcCode*: pointer
+      ## Call IC: learned target code block (validated by id + root).
     callIcHits*: uint32
+      ## Call IC hit count.
     callIcMisses*: uint32
+      ## Call IC miss count.
     hostIcFn*: pointer
+      ## Host IC: resolved fast-entry proc pointer.
     hostIcCallee*: Value
+      ## Host IC: callee value the fast entry was resolved for.
     hostIcHits*: uint32
+      ## Host IC hit count.
     hostIcMisses*: uint32
+      ## Host IC miss count.
     exitTotal*: uint32
+      ## Tier exits recorded at this site.
     lastExitKind*: uint8
+      ## Most recent exit kind (`exit*` constants).
     reserved*: array[3, uint8]
+      ## Padding (zero).
 
   UnlinkedCode* = object
+    ## Immutable program metadata shared by executions of one function
+    ## body: the instruction array and frame layout. Created by
+    ## `newUnlinkedCode`, linked into a `CodeBlock` by `newCodeBlock`.
     nameKey*: KeyId
+      ## Interned function name key (0 = anonymous).
     paramCount*: uint32
+      ## Leading frame slots bound to call arguments.
     frameSize*: uint32
+      ## Total frame slots.
     instrCount*: int
+      ## Number of instructions in `instrs`.
     instrs*: ptr UncheckedArray[Instr]
+      ## Owned instruction copy (nil when `instrCount` is 0).
     isAsync*: bool
       ## Async/coroutine function: calls mint a promise-like value via
       ## the async hooks, the body may suspend at await points, and
@@ -60,29 +98,56 @@ type
       ## field offsets (read by the JIT emitters) stay stable.
 
   CodeBlockObj* = object
+    ## Mutable per-executable state for one unlinked program: feedback,
+    ## tier counters, constants, IC roots, and compiled-code pointers.
+    ## Shared-nothing across executions except through this record;
+    ## invalidate via `invalidateCodeBlock` when semantics change.
     id*: uint32
+      ## Runtime code id (registry key).
     unlinked*: ptr UnlinkedCode
+      ## Immutable program metadata (shared).
     feedback*: ptr UncheckedArray[SiteFeedback]
+      ## Per-pc feedback (count = `instrCount`).
     feedbackCount*: int
+      ## Number of feedback records.
     constants*: ptr UncheckedArray[Value]
+      ## Constant pool copy.
     constantCount*: int
+      ## Number of constants.
     constantRoot*: RootRange
+      ## GC root range covering `constants` (when runtime-bound).
     icRoots*: ptr UncheckedArray[Value]
+      ## Call-IC callee roots (`icRootCapacity` slots, runtime-bound only).
     icRootCount*: int
+      ## Number of IC root slots.
     icRootRange*: RootRange
+      ## GC root range covering `icRoots`.
     tier*: TierState
+      ## Tier counters/backoff policy state.
     exits*: ExitProfile
+      ## Aggregate tier-exit accounting.
     invalidated*: bool
+      ## Set by `invalidateCodeBlock`; compiled tiers must not enter.
     reserved*: array[7, uint8]
+      ## Padding (zero).
     version*: uint32
+      ## Invalidation version (bumped on invalidate).
     jitCode*: pointer
+      ## Baseline/native entry block, when compiled.
     optCode*: pointer
+      ## Optimizing-tier compiled object, when compiled.
     optExitSites*: ptr UncheckedArray[OptExitSite]
+      ## Per-pc optimizing-exit counters.
     optExitSiteCount*: int
+      ## Number of optimizing-exit sites.
     feedbackVersion*: uint32
+      ## Bumped whenever observed feedback facts change.
     module*: RuntimeModule
+      ## Owning runtime module (globals namespace for this code).
 
   CodeBlock* = ptr CodeBlockObj
+    ## Handle to a code block object (raw pointer; ownership follows the
+    ## matching create/destroy pair, never GC-managed).
 
 proc checkAlloc(p: pointer) {.inline.} =
   if p == nil:
@@ -118,6 +183,7 @@ proc isAsyncCode*(cb: CodeBlock): bool {.inline.} =
   ## native-stack tier cannot represent.
   cb != nil and cb.unlinked != nil and cb.unlinked.isAsync
 
+## Destroy unlinked metadata and its instruction copy (nil-safe).
 proc destroyUnlinkedCode*(code: ptr UnlinkedCode) =
   if code == nil:
     return
@@ -212,25 +278,30 @@ proc destroyCodeBlock*(cb: CodeBlock, rt: Runtime = nil) =
     dealloc(cast[pointer](cb.constants))
   dealloc(cast[pointer](cb))
 
+## Bind a code block to a runtime module (inline setter).
 proc setCodeBlockModule*(cb: CodeBlock, module: RuntimeModule) {.inline.} =
   if cb != nil:
     cb.module = module
 
+## Instruction at `pc` (asserts bounds).
 proc instrAt*(code: ptr UnlinkedCode, pc: int): Instr {.inline.} =
   assert code != nil
   assert pc >= 0 and pc < code.instrCount
   code.instrs[pc]
 
+## Feedback record for `pc` (asserts bounds).
 proc feedbackAt*(cb: CodeBlock, pc: int): ptr SiteFeedback {.inline.} =
   assert cb != nil
   assert pc >= 0 and pc < cb.feedbackCount
   addr cb.feedback[pc]
 
+## Constant pool entry `idx` (asserts bounds).
 proc constantAt*(cb: CodeBlock, idx: int): Value {.inline.} =
   assert cb != nil
   assert idx >= 0 and idx < cb.constantCount
   cb.constants[idx]
 
+## Record a value flowing through `pc`; bumps `feedbackVersion` when type/shape facts change.
 proc recordSiteValue*(cb: CodeBlock, pc: int, v: Value) =
   let fb = feedbackAt(cb, pc)
   let oldTypes = fb.value.types
@@ -239,12 +310,14 @@ proc recordSiteValue*(cb: CodeBlock, pc: int, v: Value) =
   if fb.value.types != oldTypes or fb.value.lastShapeId != oldShape:
     inc cb.feedbackVersion
 
+## Record a tier exit of `kind` at `pc` (site and block counters).
 proc recordSiteExit*(cb: CodeBlock, pc: int, kind: uint8) =
   let site = feedbackAt(cb, pc)
   inc site.exitTotal
   site.lastExitKind = kind
   recordExit(cb.exits, kind)
 
+## Record binary-arithmetic operand/result kinds at `site`; bumps `feedbackVersion` on fact change.
 proc recordBinaryArithAt*(cb: CodeBlock, site: int, a, b, result: Value,
     overflow: bool = false) =
   let fb = feedbackAt(cb, site)
@@ -259,6 +332,7 @@ proc recordBinaryArithAt*(cb: CodeBlock, site: int, a, b, result: Value,
       fb.binaryArith.flags != oldFlags:
     inc cb.feedbackVersion
 
+## Record an array access (base/index/found) at `site`; bumps `feedbackVersion` on fact change.
 proc recordArrayAccessAt*(cb: CodeBlock, site: int, base: Value, idx: int,
     found: bool) =
   let fb = feedbackAt(cb, site)
@@ -268,6 +342,7 @@ proc recordArrayAccessAt*(cb: CodeBlock, site: int, base: Value, idx: int,
   if fb.array.observedModes != oldModes or fb.array.flags != oldFlags:
     inc cb.feedbackVersion
 
+## Record a call target id at `site`; bumps `feedbackVersion` on fact change.
 proc recordCallAt*(cb: CodeBlock, site: int, targetId: uint32) =
   let fb = feedbackAt(cb, site)
   let oldTarget = fb.call.monomorphicTarget
@@ -279,6 +354,7 @@ proc recordCallAt*(cb: CodeBlock, site: int, targetId: uint32) =
       fb.call.megamorphic != oldMega:
     inc cb.feedbackVersion
 
+## Record a property hit (shape+offset) at `site`; bumps `feedbackVersion` on fact change.
 proc recordPropertyHitAt*(cb: CodeBlock, site: int, shapeId: uint32,
     offset: int) =
   let fb = feedbackAt(cb, site)
@@ -293,6 +369,7 @@ proc recordPropertyHitAt*(cb: CodeBlock, site: int, shapeId: uint32,
       fb.property.megamorphic != oldMega:
     inc cb.feedbackVersion
 
+## Record a property miss (shape) at `site`; bumps `feedbackVersion` on fact change.
 proc recordPropertyMissAt*(cb: CodeBlock, site: int, shapeId: uint32) =
   let fb = feedbackAt(cb, site)
   let oldShape = fb.property.lastShapeId
@@ -320,12 +397,14 @@ proc recordOptExit*(cb: CodeBlock, pc: int, kind: uint8) =
     site.lastExitKind = kind
   noteOptExit(cb.tier)
 
+## Optimizing-exit count recorded for `pc` (0 when none).
 proc optExitCountAt*(cb: CodeBlock, pc: int): uint32 {.inline.} =
   if cb == nil or pc < 0 or pc >= cb.optExitSiteCount or
       cb.optExitSites == nil:
     return 0'u32
   cb.optExitSites[pc].count
 
+## Last optimizing-exit kind recorded for `pc` (`exitOther` when none).
 proc optExitKindAt*(cb: CodeBlock, pc: int): uint8 {.inline.} =
   if cb == nil or pc < 0 or pc >= cb.optExitSiteCount or
       cb.optExitSites == nil:
@@ -381,9 +460,11 @@ proc invalidateCodeBlock*(cb: CodeBlock) =
   cb.invalidated = true
   inc cb.version
 
+## True when `cb` exists and has not been invalidated.
 proc codeBlockValid*(cb: CodeBlock): bool {.inline.} =
   cb != nil and not cb.invalidated
 
+## Install the Baseline/native entry pointer on a code block (inline setter).
 proc setCodeBlockJitCode*(cb: CodeBlock, code: pointer) {.inline.} =
   assert cb != nil
   cb.jitCode = code

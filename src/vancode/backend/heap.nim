@@ -1,21 +1,21 @@
-# Owned dynamic heap, cells, roots, frames, and mark-sweep GC.
-#
-# Everything in this module is allocated from memory owned by one Runtime.
-# There are no process-global roots and no Nim managed fields in visible
-# data. The public types are raw pointers and fixed-layout objects so the
-# same core can be compiled standalone with --mm:none.
+## Owned dynamic heap, cells, roots, frames, and mark-sweep GC.
+##
+## Everything in this module is allocated from memory owned by one Runtime.
+## There are no process-global roots and no Nim managed fields in visible
+## data. The public types are raw pointers and fixed-layout objects so the
+## same core can be compiled standalone with --mm:none.
 
 import ../abi/value
 import ../abi/types
 
 const
-  pageSize* = 65536
-  pageHeaderSize* = 32
-  minBlockSize* = 32
-  maxSmallSize* = 4096
-  sizeClassCount* = 8
-  initialGcThreshold* = 1024 * 1024
-  stringAsciiFlag* = 1'u8
+  pageSize* = 65536 ## Bytes per heap page.
+  pageHeaderSize* = 32 ## Reserved bytes at the head of each page.
+  minBlockSize* = 32 ## Smallest allocation block (size-class 0).
+  maxSmallSize* = 4096 ## Largest size-class block; larger allocations round up to 16 bytes.
+  sizeClassCount* = 8 ## Number of size classes (powers of two from `minBlockSize`).
+  initialGcThreshold* = 1024 * 1024 ## Heap bytes that trigger the first collection.
+  stringAsciiFlag* = 1'u8 ## String cell flag: payload is pure ASCII.
   stringRopeFlag* = 2'u8
     ## String cell is a concatenation node (payload holds two child Values)
     ## until flattened.
@@ -23,11 +23,11 @@ const
     ## Rope cell that has been flattened; payload[0] is the flat string.
   stringHashFlag* = 8'u8
     ## `hash` holds a computed FNV-1a hash of the code units.
-  stringLatin1Encoding* = 1'u8
-  stringUtf16Encoding* = 2'u8
-  ropeCellSize* = 64
-  ropeCellClass* = 1
-  flatConcatMaxBytes* = 24
+  stringLatin1Encoding* = 1'u8 ## String encoding id: Latin-1 bytes.
+  stringUtf16Encoding* = 2'u8 ## String encoding id: UTF-16 code units.
+  ropeCellSize* = 64 ## Allocation size of a rope concatenation cell.
+  ropeCellClass* = 1 ## Size class of rope cells.
+  flatConcatMaxBytes* = 24 ## Byte length under which concatenation flattens eagerly instead of roping.
 
 type
   PageHeader = object
@@ -39,69 +39,114 @@ type
     reserved*: array[3, uint8]
 
   StringCell* = object
+    ## String cell. Flat payloads follow the header in the same
+    ## allocation; rope cells instead hold two child `Value`s in the
+    ## payload words (see the `string*Flag` constants).
     cell*: CellHeader
+      ## Common cell header.
     length*: uint32
+      ## Length in bytes (Latin-1) or code units (UTF-16); rope depth count for ropes.
     hash*: uint32
+      ## Cached FNV-1a hash (valid with `stringHashFlag`).
     flags*: uint8
+      ## `stringAsciiFlag`/`stringRopeFlag`/`stringFlatFlag`/`stringHashFlag` bits.
     encoding*: uint8
+      ## `stringLatin1Encoding` or `stringUtf16Encoding`.
     reserved*: uint16
+      ## Padding (zero).
 
   BuilderCell* = object
     ## Mutable string accumulator used only by the optimizing tier. The
     ## backing buffer is native memory owned by this cell and released when
     ## the cell is swept or the runtime is destroyed.
     cell*: CellHeader
+      ## Common cell header.
     length*: uint32
+      ## Current byte/unit length in `data`.
     capacity*: uint32
+      ## Allocated capacity of `data`.
     data*: pointer
+      ## Owned native backing buffer (not a GC cell).
     encoding*: uint8
+      ## `stringLatin1Encoding` or `stringUtf16Encoding`.
     flags*: uint8
+      ## Encoding/builder flags (see the optimizing tier).
     reserved*: uint16
+      ## Padding (zero).
 
   ArrayCell* = object
+    ## Array cell: separately allocated element block.
     cell*: CellHeader
+      ## Common cell header.
     elems*: ptr UncheckedArray[Value]
+      ## Element block (`capacity` values; holes are `emptyValue()`).
     length*: uint32
+      ## Logical element count.
     capacity*: uint32
+      ## Allocated element capacity.
 
   ArrayBufferCell* = object
     ## Inline byte storage (like StringCell): the bytes follow the
     ## header in the same allocation.
     cell*: CellHeader
+      ## Common cell header.
     length*: uint32
+      ## Byte length; bytes start right after this object.
     reserved*: uint32
+      ## Padding (zero).
 
   TypedArrayCell* = object
     ## View over an ArrayBufferCell: `length` elements starting at
     ## `byteOffset` in the buffer. `flags` bit 0 marks clamped
     ## (Uint8ClampedArray) assignment semantics.
     cell*: CellHeader
+      ## Common cell header.
     buffer*: Value
+      ## Backing ArrayBuffer cell value.
     byteOffset*: uint32
+      ## View start offset in bytes.
     length*: uint32
+      ## View length in bytes (Uint8Array element = byte).
     flags*: uint8
+      ## Bit 0: clamped-indexing semantics.
     reserved*: array[3, uint8]
+      ## Padding (zero).
 
   DataViewCell* = object
+    ## Byte window over an ArrayBufferCell for arbitrary-width access.
     cell*: CellHeader
+      ## Common cell header.
     buffer*: Value
+      ## Backing ArrayBuffer cell value.
     byteOffset*: uint32
+      ## Window start offset in bytes.
     byteLength*: uint32
+      ## Window length in bytes.
 
   RegExpCell* = object
     ## `flags` bits: 1 global, 2 ignoreCase, 4 multiline, 8 dotAll,
     ## 16 sticky, 32 unicode, 64 hasIndices.
     cell*: CellHeader
+      ## Common cell header.
     pattern*: Value
+      ## Pattern string cell value.
     lastIndex*: int64
+      ## Mutable match cursor (`lastIndex` semantics).
     flags*: uint8
+      ## Flag bitmask (see type doc).
     reserved*: array[7, uint8]
+      ## Padding (zero).
 
   ObjectCell* = object
+    ## Shaped object: property values in shape-slot order.
     cell*: CellHeader
+      ## Common cell header (`shapeId` selects the shape).
     slots*: ptr UncheckedArray[Value]
+      ## Property value block (shape order).
     slotCount*: uint32
+      ## Live slot count (mirrors the shape at allocation growth).
     capacity*: uint32
+      ## Allocated slot capacity.
 
   KeyEntry = object
     bytes*: ptr UncheckedArray[char]
@@ -112,21 +157,36 @@ type
     ## Dense property shape. Slot offsets are the index of each key in
     ## `keyIds`. Dictionary mode is reserved for a later large-shape path.
     keyIds*: ptr UncheckedArray[KeyId]
+      ## Property keys in slot order.
     count*: uint32
+      ## Number of keys/slots.
     capacity*: uint32
+      ## Allocated key capacity.
     parent*: uint32
+      ## Parent shape id this shape transitioned from (0 = root/empty).
     transitionKey*: KeyId
+      ## Key added to reach this shape from `parent`.
     prototype*: Value
+      ## Prototype value for objects of this shape.
     version*: uint32
+      ## Shape version (bumped when the prototype link changes).
     dictionary*: bool
+      ## Reserved: dictionary-mode layout flag.
     reserved*: array[3, uint8]
+      ## Padding (zero).
 
   FrameObj* = object
+    ## One activation frame: GC-scanned slot array linked into the
+    ## runtime's frame list for the duration of the call.
     next*: ptr FrameObj
+      ## Next live frame (runtime list head).
     slots*: ptr UncheckedArray[Value]
+      ## Slot block (arguments first, then locals/temps).
     count*: int
+      ## Slot count.
 
   Frame* = ptr FrameObj
+    ## Handle to a frame object (raw pointer; freed via the runtime).
 
   RootRangeObj = object
     next*: ptr RootRangeObj
@@ -134,93 +194,164 @@ type
     count*: int
 
   RootRange* = ptr RootRangeObj
+    ## Handle to a registered GC root range (Value block + count).
 
   RuntimeModuleObj* = object
     ## One module's isolated runtime namespace. Globals and the optional
     ## namespace value are traced by the runtime collector.
     id*: uint32
+      ## Frontend module id.
     globalCount*: int32
+      ## Allocated global slots.
     initState*: uint8
+      ## Loader-managed init lifecycle byte (0 fresh, 1 running, 2 done, 3 failed by convention).
     reserved*: array[3, uint8]
+      ## Padding (zero).
     globals*: ptr UncheckedArray[Value]
+      ## Global slot block.
     namespace*: Value
+      ## Optional GC-traced namespace object for the module.
 
   RuntimeModule* = ptr RuntimeModuleObj
+    ## Handle to a runtime module object.
 
   FunctionCell* = object
+    ## Callable cell: either compiled code (`code`/`codeId`) or a native
+    ## host function (`hostFn`/`hostCtx`), plus the captured environment.
     cell*: CellHeader
+      ## Common cell header.
     code*: pointer
+      ## Code-block pointer (compiled functions; nil for host cells).
     codeId*: uint32
+      ## Code id (registry fallback lookup).
     reserved*: uint32
+      ## Padding (zero).
     env*: Value
+      ## Captured closure environment (empty = none).
     hostFn*: pointer
       ## Non-nil for host-function cells (no code block): a C-callable
       ## `HostFunctionProc` (see vm.nim) invoked by `opCall`.
     hostCtx*: pointer
 
   GcStats* = object
+    ## Outcome of one `collectGarbage` run.
     markedCells*: int
+      ## Cells marked live.
     sweptCells*: int
+      ## Cells freed back to free lists.
     liveBytes*: int
+      ## Live heap bytes after collection.
     heapBytes*: int
+      ## Total allocated heap bytes after collection.
     collections*: int
+      ## Lifetime collection count including this run.
 
   HeapStats* = object
+    ## Point-in-time runtime counters (`heapStats`).
     heapBytes*: int
+      ## Currently allocated heap bytes.
     liveBytes*: int
+      ## Bytes in live blocks (approx. tracked at allocation).
     collections*: int
+      ## Lifetime collections.
     sweptCells*: int
+      ## Lifetime swept cells.
     rootCount*: int
+      ## Explicit roots currently pushed.
     frameCount*: int
+      ## Live frames.
     rootRangeCount*: int
+      ## Registered root ranges.
     codeBlockCount*: int
+      ## Registered code blocks.
     keyCount*: int
+      ## Interned keys.
     shapeCount*: int
+      ## Shapes (excluding the reserved id 0).
 
   RuntimeObj* = object
+    ## The owned heap and all registries of one runtime. All fields are
+    ## raw storage managed by this module (no Nim containers), so the
+    ## object itself is safe under `--mm:none`.
     pages*: ptr PageHeader
+      ## All mapped pages (newest first).
     currentPages*: array[sizeClassCount, ptr PageHeader]
+      ## Bump page per size class.
     freeLists*: array[sizeClassCount, ptr CellHeader]
+      ## Swept-block free lists per size class.
     allocated*: ptr CellHeader
+      ## Head of the allocation list (all live-size blocks).
     heapBytes*: int
+      ## Bytes handed out by the allocator.
     liveBytes*: int
+      ## Bytes in allocated (non-free) blocks.
     nextGcBytes*: int
+      ## Heap-bytes threshold for the next automatic collection.
     collections*: int
+      ## Lifetime collections.
     sweptCells*: int
+      ## Lifetime swept cells.
     rootStack*: ptr UncheckedArray[Value]
+      ## Explicit GC root stack block.
     rootLen*: int
+      ## Roots pushed.
     rootCap*: int
+      ## Root-stack capacity.
     worklist*: ptr UncheckedArray[ptr CellHeader]
+      ## Mark-phase traversal stack.
     worklistLen*: int
+      ## Worklist depth.
     worklistCap*: int
+      ## Worklist capacity.
     frames*: Frame
+      ## Live activation frames (GC-scanned).
     globals*: ptr UncheckedArray[Value]
       ## Legacy alias to module 0's globals for single-module callers.
     modules*: ptr UncheckedArray[RuntimeModule]
+      ## Runtime modules by id (index = module id).
     moduleLen*: int32
+      ## Modules created (high-water id + 1).
     moduleCap*: int32
+      ## Module array capacity.
     charStrings*: array[256, Value]
+      ## Cached single-char string cells (Latin-1).
     rootRanges*: RootRange
+      ## Registered root ranges (GC scan list).
     rootRangeCount*: int
+      ## Registered ranges.
     codeBlocks*: ptr UncheckedArray[pointer]
+      ## Code-block registry (handles by registration order).
     codeLen*: int
+      ## Registered code blocks.
     codeCap*: int
+      ## Registry capacity.
     keys*: ptr UncheckedArray[KeyEntry]
+      ## Interned key entries (index = KeyId - 1).
     keyLen*: int
+      ## Interned keys.
     keyCap*: int
+      ## Key array capacity.
     keyTable*: ptr UncheckedArray[int32]
+      ## Open-addressing hash index into `keys`.
     keyTableCap*: int
+      ## Hash table capacity (power of two).
     keyTableUsed*: int
+      ## Occupied hash slots.
     shapes*: ptr UncheckedArray[ptr Shape]
+      ## Shapes by id (index = shape id; 0 reserved).
     shapeLen*: int
+      ## Shapes created (high-water id + 1).
     shapeCap*: int
+      ## Shape array capacity.
     emptyShapeId*: uint32
+      ## Id of the empty (no-properties) shape.
 
     # Internal accounting kept explicit because this module intentionally
     # contains no managed containers.
     frameCount*: int
 
   Runtime* = ptr RuntimeObj
+    ## Handle to a runtime object (raw pointer; owned by the creator).
 
 static:
   assert sizeof(PageHeader) <= pageHeaderSize
@@ -258,6 +389,7 @@ proc roundedAllocSize(size: int): int =
   else:
     alignUpInt(size, 16)
 
+## Shape record for `shapeId`, or nil for id 0/out-of-range.
 proc shapeOf*(rt: Runtime, shapeId: uint32): ptr Shape {.inline.} =
   if rt == nil or shapeId == 0 or rt.shapes == nil:
     return nil
@@ -499,6 +631,7 @@ proc collectGarbage*(rt: Runtime): GcStats =
   rt.nextGcBytes = max(initialGcThreshold, rt.heapBytes * 2)
   result
 
+## Allocate a cell of `kind` with at least `size` bytes (auto-collects past the GC threshold when needed).
 proc allocCell*(rt: Runtime, kind: CellKind, size: int,
     shapeId: uint32 = 0): ptr CellHeader =
   assert rt != nil
@@ -613,11 +746,13 @@ proc unregisterCodeBlock*(rt: Runtime, blk: pointer) =
       rt.codeBlocks[rt.codeLen] = nil
       return
 
+## Registered code block at registry index `idx` (asserts bounds).
 proc codeBlockAt*(rt: Runtime, idx: int): pointer {.inline.} =
   assert rt != nil
   assert idx >= 0 and idx < rt.codeLen
   rt.codeBlocks[idx]
 
+## Number of registered code blocks (0 for nil runtime).
 proc codeBlockCount*(rt: Runtime): int {.inline.} =
   if rt == nil: 0 else: rt.codeLen
 
@@ -727,17 +862,21 @@ proc keyEntryOf(rt: Runtime, key: KeyId): ptr KeyEntry {.inline.} =
   assert int(uint32(key)) >= 1 and int(uint32(key)) <= rt.keyLen
   addr rt.keys[int(uint32(key)) - 1]
 
+## Byte length of a key's name.
 proc keyLength*(rt: Runtime, key: KeyId): int {.inline.} =
   int(keyEntryOf(rt, key).length)
 
+## Cached FNV-1a hash of a key's name.
 proc keyHash*(rt: Runtime, key: KeyId): uint32 {.inline.} =
   keyEntryOf(rt, key).hash
 
+## Byte of a key's name at `idx` (asserts bounds).
 proc keyByteAt*(rt: Runtime, key: KeyId, idx: int): char {.inline.} =
   let entry = keyEntryOf(rt, key)
   assert idx >= 0 and idx < int(entry.length)
   entry.bytes[idx]
 
+## Key identity equality (ids are canonical per runtime).
 proc keyEquals*(rt: Runtime, a, b: KeyId): bool {.inline.} =
   a == b
 
@@ -828,6 +967,7 @@ proc destroyMetadata(rt: Runtime) =
         dealloc(cast[pointer](shape))
     dealloc(cast[pointer](rt.shapes))
 
+## Id of the runtime's empty (no-properties) shape.
 proc emptyShape*(rt: Runtime): uint32 {.inline.} =
   assert rt != nil
   rt.emptyShapeId
@@ -861,25 +1001,31 @@ proc shapeWithPrototype*(rt: Runtime, parent: uint32, prototype: Value): uint32 
       return uint32(id)
   allocShape(rt, parent, KeyId(0), prototype)
 
+## Slot count of a shape (0 for nil).
 proc shapeSlotCount*(shape: ptr Shape): int {.inline.} =
   if shape == nil: 0 else: int(shape.count)
 
+## Key id at slot `offset` of a shape (asserts bounds).
 proc shapeKeyAt*(shape: ptr Shape, offset: int): KeyId {.inline.} =
   assert shape != nil
   assert offset >= 0 and offset < int(shape.count)
   shape.keyIds[offset]
 
+## Prototype value linked from a shape (asserts the shape exists).
 proc shapePrototype*(rt: Runtime, shapeId: uint32): Value {.inline.} =
   let shape = shapeOf(rt, shapeId)
   assert shape != nil
   shape.prototype
 
+## Parent shape id (0 for nil/root).
 proc shapeParent*(shape: ptr Shape): uint32 {.inline.} =
   if shape == nil: 0 else: shape.parent
 
+## Key added to reach this shape from its parent.
 proc shapeTransitionKey*(shape: ptr Shape): KeyId {.inline.} =
   if shape == nil: KeyId(0) else: shape.transitionKey
 
+## Shape version counter (0 for nil).
 proc shapeVersion*(shape: ptr Shape): uint32 {.inline.} =
   if shape == nil: 0 else: shape.version
 
@@ -942,31 +1088,38 @@ proc ensureRuntimeModule*(rt: Runtime, id: uint32,
   if id == 0'u32:
     rt.globals = result.globals
 
+## Runtime module by id, or nil when unknown.
 proc findRuntimeModule*(rt: Runtime, id: uint32): RuntimeModule {.inline.} =
   if rt == nil or int(id) >= int(rt.moduleLen) or rt.modules == nil:
     return nil
   rt.modules[int(id)]
 
+## Read a module global slot (asserts bounds).
 proc moduleGlobal*(module: RuntimeModule, idx: int): Value {.inline.} =
   assert module != nil
   assert idx >= 0 and idx < int(module.globalCount)
   module.globals[idx]
 
+## Write a module global slot (asserts bounds).
 proc setModuleGlobal*(module: RuntimeModule, idx: int, v: Value) {.inline.} =
   assert module != nil
   assert idx >= 0 and idx < int(module.globalCount)
   module.globals[idx] = v
 
+## Module namespace value (empty for nil module).
 proc moduleNamespace*(module: RuntimeModule): Value {.inline.} =
   if module == nil: emptyValue() else: module.namespace
 
+## Set the module namespace value (no-op for nil module).
 proc setModuleNamespace*(module: RuntimeModule, v: Value) {.inline.} =
   if module != nil:
     module.namespace = v
 
+## Module init-state byte (0 for nil module).
 proc moduleInitState*(module: RuntimeModule): uint8 {.inline.} =
   if module == nil: 0'u8 else: module.initState
 
+## Set a module's init-state byte (no-op for nil module).
 proc setModuleInitState*(module: RuntimeModule, state: uint8) {.inline.} =
   if module != nil:
     module.initState = state
@@ -1038,6 +1191,7 @@ proc destroyRuntime*(rt: Runtime) =
   destroyMetadata(rt)
   dealloc(cast[pointer](rt))
 
+## Snapshot of runtime counters (asserts non-nil runtime).
 proc heapStats*(rt: Runtime): HeapStats =
   assert rt != nil
   result.heapBytes = rt.heapBytes
@@ -1060,6 +1214,7 @@ proc pushRoot*(rt: Runtime, v: Value): int =
   rt.rootStack[result] = v
   inc rt.rootLen
 
+## Pop one explicit root (asserts the stack is non-empty).
 proc popRoot*(rt: Runtime): Value =
   assert rt != nil
   assert rt.rootLen > 0
@@ -1067,16 +1222,19 @@ proc popRoot*(rt: Runtime): Value =
   result = rt.rootStack[rt.rootLen]
   rt.rootStack[rt.rootLen] = emptyValue()
 
+## Explicit root at stack index `idx` (asserts bounds).
 proc rootAt*(rt: Runtime, idx: int): Value {.inline.} =
   assert rt != nil
   assert idx >= 0 and idx < rt.rootLen
   rt.rootStack[idx]
 
+## Replace the explicit root at stack index `idx` (asserts bounds).
 proc setRoot*(rt: Runtime, idx: int, v: Value) {.inline.} =
   assert rt != nil
   assert idx >= 0 and idx < rt.rootLen
   rt.rootStack[idx] = v
 
+## Legacy module-0 global read (asserts bounds).
 proc globalSlot*(rt: Runtime, idx: int): Value {.inline.} =
   assert rt != nil
   let module = findRuntimeModule(rt, 0'u32)
@@ -1084,6 +1242,7 @@ proc globalSlot*(rt: Runtime, idx: int): Value {.inline.} =
   assert idx >= 0 and idx < int(module.globalCount)
   module.globals[idx]
 
+## Legacy module-0 global write (asserts bounds).
 proc setGlobalSlot*(rt: Runtime, idx: int, v: Value) {.inline.} =
   assert rt != nil
   let module = findRuntimeModule(rt, 0'u32)
@@ -1148,11 +1307,13 @@ proc freeFrame*(rt: Runtime, frame: Frame) =
     dealloc(cast[pointer](frame.slots))
   dealloc(cast[pointer](frame))
 
+## Frame slot read by index (asserts bounds).
 proc frameSlot*(frame: Frame, idx: int): Value {.inline.} =
   assert frame != nil
   assert idx >= 0 and idx < frame.count
   frame.slots[idx]
 
+## Write a frame slot by index (asserts bounds).
 proc setFrameSlot*(frame: Frame, idx: int, v: Value) {.inline.} =
   assert frame != nil
   assert idx >= 0 and idx < frame.count
@@ -1190,10 +1351,12 @@ proc newStringValueZ*(rt: Runtime, s: cstring): Value =
       inc len
   newStringValue(rt, cast[ptr UncheckedArray[char]](s), len)
 
+## String cell header behind a string value (unchecked cast).
 proc stringCell*(v: Value): ptr StringCell {.inline.} =
   assert isCell(v) and kindOfCell(v) == cellString
   cast[ptr StringCell](asCell(v))
 
+## String length in bytes/code units without flattening (asserts string kind).
 proc stringLength*(v: Value): int {.inline.} =
   int(stringCell(v).length)
 
@@ -1207,9 +1370,11 @@ proc resolveFlatStringCell(cell: ptr StringCell): ptr StringCell {.inline.} =
       (result.flags and stringFlatFlag) != 0:
     result = cast[ptr StringCell](asCell(stringPayload(result)[0]))
 
+## True when the string cell carries the ASCII flag.
 proc stringIsAscii*(v: Value): bool {.inline.} =
   (stringCell(v).flags and stringAsciiFlag) != 0
 
+## Encoding id of a string cell (asserts string kind).
 proc stringEncoding*(v: Value): uint8 {.inline.} =
   stringCell(v).encoding
 
@@ -1350,6 +1515,7 @@ proc hashLeaf(cell: ptr StringCell, h: var uint32) =
     for i in 0 ..< int(cell.length):
       h = (h xor uint32(uint8(data[i]))) * 16777619'u32
 
+## Cached hash of a string cell's code units (computing when absent).
 proc stringHash*(v: Value): uint32 =
   let cell = stringCell(v)
   if (cell.flags and stringHashFlag) != 0:
@@ -1369,11 +1535,13 @@ proc stringHash*(v: Value): uint32 =
   cell.flags = cell.flags or stringHashFlag
   h
 
+## Raw payload pointer of a flat string cell (bytes or UTF-16 units).
 proc stringData*(v: Value): ptr UncheckedArray[char] {.inline.} =
   let cell = resolveFlatStringCell(stringCell(v))
   assert (cell.flags and stringRopeFlag) == 0
   stringDataPtr(cell)
 
+## Raw byte/code unit at `idx` of a flat cell (asserts bounds).
 proc stringByteAt*(v: Value, idx: int): char {.inline.} =
   assert idx >= 0 and idx < stringLength(v)
   let cell = stringCell(v)
@@ -1389,6 +1557,7 @@ proc leafUnitAt(cell: ptr StringCell, idx: int): int32 {.inline.} =
   else:
     int32(uint8(stringDataPtr(cell)[idx]))
 
+## Content equality of two string cells through ropes.
 proc stringEquals*(a, b: Value): bool =
   if not isCell(a) or not isCell(b):
     return false
@@ -1722,6 +1891,7 @@ proc builderAppend*(rt: Runtime, builder: Value, piece: Value): bool =
   discard popRoot(rt)
   true
 
+## Current length of a string-builder cell (asserts builder kind).
 proc builderLength*(builder: Value): int {.inline.} =
   assert isCell(builder) and kindOfCell(builder) == cellBuilder
   int(cast[ptr BuilderCell](asCell(builder)).length)
@@ -1788,21 +1958,26 @@ proc newArrayValue*(rt: Runtime, capacity: int): Value =
       cell.elems[i] = emptyValue()
   cellValue(cast[pointer](cell))
 
+## Array cell header behind an array value (unchecked cast).
 proc arrayCell*(v: Value): ptr ArrayCell {.inline.} =
   assert isCell(v) and kindOfCell(v) == cellArray
   cast[ptr ArrayCell](asCell(v))
 
+## Element count of an array cell.
 proc arrayLength*(v: Value): int {.inline.} =
   int(arrayCell(v).length)
 
+## Allocated element capacity of an array cell.
 proc arrayCapacity*(v: Value): int {.inline.} =
   int(arrayCell(v).capacity)
 
+## Element at `idx`; empty value when out of range or a hole.
 proc arrayGet*(v: Value, idx: int): Value {.inline.} =
   let cell = arrayCell(v)
   assert idx >= 0 and idx < int(cell.length)
   arrayElements(cell)[idx]
 
+## Write element `idx`, growing the block when needed.
 proc arraySet*(v: Value, idx: int, value: Value) {.inline.} =
   let cell = arrayCell(v)
   assert idx >= 0 and idx < int(cell.length)
@@ -1831,6 +2006,7 @@ proc arrayPush*(v: Value, value: Value) =
   cell.elems[int(cell.length)] = value
   inc cell.length
 
+## Remove and return the last element (empty value when empty).
 proc arrayPop*(v: Value): Value =
   let cell = arrayCell(v)
   if cell.length == 0:
@@ -1869,16 +2045,20 @@ proc newArrayBufferValue*(rt: Runtime, byteLen: int): Value =
     zeroMem(cast[pointer](arrayBufferDataPtr(cell)), byteLen)
   cellValue(cast[pointer](cell))
 
+## ArrayBuffer cell header behind a buffer value (unchecked cast).
 proc arrayBufferCell*(v: Value): ptr ArrayBufferCell {.inline.} =
   assert isCell(v) and kindOfCell(v) == cellArrayBuffer
   cast[ptr ArrayBufferCell](asCell(v))
 
+## Byte length of an ArrayBuffer cell.
 proc arrayBufferLength*(v: Value): int {.inline.} =
   int(arrayBufferCell(v).length)
 
+## Pointer to an ArrayBuffer's inline bytes.
 proc arrayBufferData*(v: Value): ptr UncheckedArray[byte] {.inline.} =
   arrayBufferDataPtr(arrayBufferCell(v))
 
+## Typed-array cell header behind a view value (unchecked cast).
 proc typedArrayCell*(v: Value): ptr TypedArrayCell {.inline.} =
   assert isCell(v) and kindOfCell(v) == cellUint8Array
   cast[ptr TypedArrayCell](asCell(v))
@@ -1913,15 +2093,19 @@ proc newUint8ArrayFromBytes*(rt: Runtime,
   result = newUint8ArrayValue(rt, buf, 0, len, clamped)
   discard popRoot(rt)
 
+## Byte length of a typed-array view or ArrayBuffer.
 proc bytesLength*(v: Value): int {.inline.} =
   int(typedArrayCell(v).length)
 
+## Backing ArrayBuffer value of a view (the value itself for buffers).
 proc bytesBuffer*(v: Value): Value {.inline.} =
   typedArrayCell(v).buffer
 
+## Byte offset of a typed-array view.
 proc bytesByteOffset*(v: Value): int {.inline.} =
   int(typedArrayCell(v).byteOffset)
 
+## Clamped-indexing flag of a typed-array view.
 proc bytesClamped*(v: Value): bool {.inline.} =
   (typedArrayCell(v).flags and 1'u8) != 0
 
@@ -1931,14 +2115,17 @@ proc bytesDataPtr*(v: Value): ptr UncheckedArray[byte] {.inline.} =
   cast[ptr UncheckedArray[byte]](bytePtr(
     cast[pointer](arrayBufferData(view.buffer)), int(view.byteOffset)))
 
+## Byte at `idx` of a view/buffer (asserts bounds).
 proc bytesGet*(v: Value, idx: int): int {.inline.} =
   assert idx >= 0 and idx < bytesLength(v)
   int(bytesDataPtr(v)[idx])
 
+## Write one byte of a view/buffer (asserts string/buffer kinds; no-op out of range).
 proc bytesSet*(v: Value, idx: int, byteVal: uint8) {.inline.} =
   assert idx >= 0 and idx < bytesLength(v)
   bytesDataPtr(v)[idx] = byteVal
 
+## DataView cell header behind a view value (unchecked cast).
 proc dataViewCell*(v: Value): ptr DataViewCell {.inline.} =
   assert isCell(v) and kindOfCell(v) == cellDataView
   cast[ptr DataViewCell](asCell(v))
@@ -1958,15 +2145,19 @@ proc newDataViewValue*(rt: Runtime, buffer: Value, byteOffset: int,
   cell.byteLength = uint32(byteLength)
   cellValue(cast[pointer](cell))
 
+## Backing buffer value of a DataView cell.
 proc dataviewBuffer*(v: Value): Value {.inline.} =
   dataViewCell(v).buffer
 
+## Window offset of a DataView cell.
 proc dataviewByteOffset*(v: Value): int {.inline.} =
   int(dataViewCell(v).byteOffset)
 
+## Window length of a DataView cell.
 proc dataviewByteLength*(v: Value): int {.inline.} =
   int(dataViewCell(v).byteLength)
 
+## RegExp cell header behind a regexp value (unchecked cast).
 proc regExpCell*(v: Value): ptr RegExpCell {.inline.} =
   assert isCell(v) and kindOfCell(v) == cellRegExp
   cast[ptr RegExpCell](asCell(v))
@@ -1985,15 +2176,19 @@ proc newRegExpValue*(rt: Runtime, pattern: Value, flags: uint8): Value =
   cell.reserved = default(array[7, uint8])
   cellValue(cast[pointer](cell))
 
+## Pattern string value of a RegExp cell.
 proc regexPattern*(v: Value): Value {.inline.} =
   regExpCell(v).pattern
 
+## Flag bitmask of a RegExp cell.
 proc regexFlags*(v: Value): uint8 {.inline.} =
   regExpCell(v).flags
 
+## `lastIndex` cursor of a RegExp cell.
 proc regexLastIndex*(v: Value): int64 {.inline.} =
   regExpCell(v).lastIndex
 
+## Set a RegExp cell's `lastIndex` cursor.
 proc setRegexLastIndex*(v: Value, n: int64) {.inline.} =
   regExpCell(v).lastIndex = n
 
@@ -2019,21 +2214,26 @@ proc newObjectValue*(rt: Runtime, shapeId: uint32 = 0): Value =
     cell.slots = nil
   cellValue(cast[pointer](cell))
 
+## Object cell header behind an object value (unchecked cast).
 proc objectCell*(v: Value): ptr ObjectCell {.inline.} =
   assert isCell(v) and kindOfCell(v) == cellObject
   cast[ptr ObjectCell](asCell(v))
 
+## Shape id of an object cell.
 proc objectShapeId*(v: Value): uint32 {.inline.} =
   cellHeader(v).shapeId
 
+## Slot count recorded on an object cell.
 proc objectSlotCount*(v: Value): int {.inline.} =
   int(objectCell(v).slotCount)
 
+## Raw object slot by offset (empty value when out of range).
 proc objectGet*(v: Value, idx: int): Value {.inline.} =
   let cell = objectCell(v)
   assert idx >= 0 and idx < int(cell.slotCount)
   objectSlots(cell)[idx]
 
+## Write a raw object slot by offset (asserts bounds).
 proc objectSet*(v: Value, idx: int, value: Value) {.inline.} =
   let cell = objectCell(v)
   assert idx >= 0 and idx < int(cell.slotCount)
@@ -2150,18 +2350,23 @@ proc newHostFunctionValue*(rt: Runtime, hostCtx: pointer,
   cell.hostCtx = hostCtx
   cellValue(cast[pointer](cell))
 
+## Function cell header behind a function value (unchecked cast).
 proc functionCell*(v: Value): ptr FunctionCell {.inline.} =
   assert isCell(v) and kindOfCell(v) == cellFunction
   cast[ptr FunctionCell](asCell(v))
 
+## Code-block pointer of a function cell (nil for host cells).
 proc functionCode*(v: Value): pointer {.inline.} =
   functionCell(v).code
 
+## Code id of a function cell (registry fallback).
 proc functionCodeId*(v: Value): uint32 {.inline.} =
   functionCell(v).codeId
 
+## Captured environment value of a function cell.
 proc functionEnv*(v: Value): Value {.inline.} =
   functionCell(v).env
 
+## Replace a function cell's captured environment.
 proc setFunctionEnv*(v: Value, env: Value) {.inline.} =
   functionCell(v).env = env

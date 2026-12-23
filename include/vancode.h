@@ -287,8 +287,9 @@ int vancode_string_byte_at(uint64_t v, int64_t idx);
 /* One code unit of any string encoding, or -1 when invalid. */
 int vancode_string_unit_at(uint64_t v, int64_t idx);
 
-/* String encoding id: 0 = Latin-1 bytes, 1 = UTF-16 units (as reported
- * by vancode_string_encoding on the unflattened cell). */
+/* String encoding id: 1 = Latin-1 bytes, 2 = UTF-16 units, -1 = not a
+ * string cell (as reported by vancode_string_encoding on the
+ * unflattened cell). */
 int vancode_string_encoding(uint64_t v);
 
 /* Content equality (1/0), seeing through rope structure. */

@@ -1,9 +1,9 @@
-# Runtime helpers called by Baseline JIT slow paths.
-#
-# These functions use the C ABI and only receive raw pointers/values. Fast
-# paths in generated code stay allocation-free; anything that can allocate,
-# call a host hook, or enter the interpreter comes through here and re-reads
-# operands from the canonical frame slots.
+## Runtime helpers called by Baseline JIT slow paths.
+##
+## These functions use the C ABI and only receive raw pointers/values. Fast
+## paths in generated code stay allocation-free; anything that can allocate,
+## call a host hook, or enter the interpreter comes through here and re-reads
+## operands from the canonical frame slots.
 
 import std/math
 import ../../abi/value, ../heap, ../feedback, ../code, ../vm
@@ -148,6 +148,7 @@ proc runAsyncInterpreted(exec: JitExec, cb: CodeBlock, callee: Value,
     return runReturn
   status
 
+## VmHooks.jitCall adapter: invoke compiled `cb` and return its status.
 proc jitCallHook*(jitThread: pointer, rt: Runtime, cb: CodeBlock,
     callee: Value, thisValue: Value, args: ptr UncheckedArray[Value],
     argc: int32, outResult: ptr Value): cint {.cdecl.} =
@@ -168,6 +169,7 @@ proc jitCallHook*(jitThread: pointer, rt: Runtime, cb: CodeBlock,
   maybeOptimizeOnCall(exec, cb)
   invokeCompiled(exec, cb, callee, thisValue, args, argc, outResult)
 
+## VmHooks.jitEnter adapter: enter compiled code for the current context at `pc`.
 proc jitEnterHook*(jitThread: pointer, rt: Runtime, cb: CodeBlock,
     frame: Frame, pc: int32, callee: Value, thisValue: Value,
     argc: int32, outResult: ptr Value): cint {.cdecl.} =
@@ -210,6 +212,7 @@ proc jitEnterHook*(jitThread: pointer, rt: Runtime, cb: CodeBlock,
   let entry = cast[JitEntryProc](jitCode.codeBuf.mem)
   result = entry(addr entryArgs)
 
+## Deopt/resume helper: materialize the canonical frame from JIT state and resume interpretation at `pc`.
 proc jitFallbackHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     pc: int32, argsPtr: pointer): cint {.cdecl.} =
   if execPtr == nil or cb == nil or cb.unlinked == nil or frame == nil or
@@ -234,6 +237,7 @@ proc jitFallbackHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
   destroyExecContextTree(ctx)
   result = status
 
+## Truthiness slow helper for compiled branches (returns 1/0).
 proc jitTruthyHelper*(v: Value): cint {.cdecl.} =
   when defined(features.vancode.jitLog):
     inc profTruthy
@@ -265,6 +269,7 @@ proc storeHelperResult(cb: CodeBlock, frame: Frame, instr: Instr,
   recordSiteValue(cb, int(instr.site), v)
   0
 
+## Extension-op slow path from Baseline code (synthesized exec context).
 proc jitExtensionSlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     pc: int32, argsPtr: pointer): cint {.cdecl.} =
   when defined(features.vancode.jitLog):
@@ -287,6 +292,7 @@ proc jitExtensionSlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
       return st
   1
 
+## Arithmetic slow path: extension hook first, then the bare string-concat fallback for `&`.
 proc jitArithSlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     pc: int32): cint {.cdecl.} =
   when defined(features.vancode.jitLog):
@@ -345,12 +351,14 @@ proc jitStringConcatHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
   recordSiteValue(cb, int(instr.site), v)
   0
 
+## Comparison slow path (extension-first semantics for compiled comparisons).
 proc jitCmpSlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     pc: int32): cint {.cdecl.} =
   when defined(features.vancode.jitLog):
     inc profCmpSlow
   jitArithSlowHelper(execPtr, cb, frame, pc)
 
+## Property-read slow path for compiled code (own/prototype/hooks).
 proc jitGetPropertySlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     pc: int32): cint {.cdecl.} =
   when defined(features.vancode.jitLog):
@@ -409,6 +417,7 @@ proc jitGetPropertySlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
   recordSiteExit(cb, int(instr.site), exitBadType)
   runUnhandledOp
 
+## Property-write slow path for compiled code.
 proc jitSetPropertySlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     pc: int32): cint {.cdecl.} =
   when defined(features.vancode.jitLog):
@@ -510,6 +519,7 @@ proc ensureJitHandlerCap(exec: JitExec) {.inline.} =
   exec.handlers = cast[ptr UncheckedArray[JitHandler]](mem)
   exec.handlerCap = newCap
 
+## Install an exception handler from compiled code.
 proc jitPushHandlerHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     catchSlot: int32, catchPc: int32): cint {.cdecl.} =
   discard cb
@@ -522,6 +532,7 @@ proc jitPushHandlerHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
   inc exec.handlerLen
   0
 
+## Pop the innermost handler from compiled code.
 proc jitPopHandlerHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     unused: int32): cint {.cdecl.} =
   discard cb
@@ -533,6 +544,7 @@ proc jitPopHandlerHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     dec exec.handlerLen
   0
 
+## Drop all handlers of a frame (return/throw unwinding).
 proc jitPopFrameHandlersHelper*(execPtr: pointer, cb: CodeBlock,
     frame: Frame, unused: int32): cint {.cdecl.} =
   discard cb
@@ -545,6 +557,7 @@ proc jitPopFrameHandlersHelper*(execPtr: pointer, cb: CodeBlock,
     dec exec.handlerLen
   0
 
+## Throw from compiled code through the handler stack.
 proc jitThrowCatchHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     thrown: Value): cint {.cdecl.} =
   discard cb
@@ -563,6 +576,7 @@ proc jitThrowCatchHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     frame.slots[int(top.catchSlot)] = thrown
   result = top.catchPc
 
+## Compiled `opCall` slow path (call-IC aware dispatch).
 proc jitCallOpHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     pc: int32, argsPtr: pointer): cint {.cdecl.} =
   when defined(features.vancode.jitLog):
@@ -648,6 +662,7 @@ proc jitCallOpHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     return runDone
   return status
 
+## Compiled `opCallHost` slow path (host hook dispatch).
 proc jitCallHostOpHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     pc: int32, argsPtr: pointer): cint {.cdecl.} =
   when defined(features.vancode.jitLog):

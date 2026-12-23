@@ -1,7 +1,7 @@
-# Optimizing-tier installation, entry policy, and backoff handling.
-#
-# Kept separate from runtime helpers so tier checks and call helpers can
-# share the same compile/backoff decisions without a module cycle.
+## Optimizing-tier installation, entry policy, and backoff handling.
+##
+## Kept separate from runtime helpers so tier checks and call helpers can
+## share the same compile/backoff decisions without a module cycle.
 
 import ../../code
 import ../../feedback
@@ -10,6 +10,7 @@ import ../entry
 import ../state
 import ./compile
 
+## Compile `cb` with the optimizing tier and install it (false = declined/backed off).
 proc installOptimizing*(exec: JitExec, cb: CodeBlock): bool =
   if exec == nil or cb == nil:
     return false
@@ -43,6 +44,7 @@ proc installOptimizing*(exec: JitExec, cb: CodeBlock): bool =
       $cb.feedbackVersion & " backoffs=" & $cb.tier.optBackoffCount)
   true
 
+## Call-site tier policy: refresh stale optimizing code, then install/refresh when due.
 proc maybeOptimizeOnCall*(exec: JitExec, cb: CodeBlock) =
   if exec == nil or cb == nil or cb.jitCode == nil:
     return

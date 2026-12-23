@@ -1,8 +1,8 @@
-# Generic backend execution runtime.
-#
-# Owns the runtime-side execution state (runtime pointer plus JIT code
-# cache), implements the standard ops emitted by the generic compiler, and
-# exposes the execution entry used by the C ABI. No Nim managed types.
+## Generic backend execution runtime.
+##
+## Owns the runtime-side execution state (runtime pointer plus JIT code
+## cache), implements the standard ops emitted by the generic compiler, and
+## exposes the execution entry used by the C ABI. No Nim managed types.
 
 import ../abi/value
 import ../abi/types
@@ -14,10 +14,16 @@ import ./jit
 
 type
   VanCodeRunStateObj* = object
+    ## Backend execution state: runtime pointer, JIT thread state, and
+    ## the per-state hook/policy configuration (`VanCodeRunState`).
     rt*: Runtime
+      ## Owning runtime.
     jit*: JitRuntime
+      ## JIT thread state (code caches).
     resolveHostIntrinsic*: HostIntrinsicProc
+      ## Intrinsic classifier hook (nil = no intrinsics).
     stringAddConcat*: bool
+      ## Enable the string-add concat fast path for this state.
     asyncMint*: AsyncMintProc
       ## Async-function hooks registered for this state (see
       ## `setAsyncHooks`); nil disables async calls loudly.
@@ -28,6 +34,7 @@ type
       ## per-session state, e.g. a process/run record).
 
   VanCodeRunState* = ptr VanCodeRunStateObj
+    ## Handle to a run-state object.
 
   VanCodeHookCtx = object
     state: VanCodeRunState
@@ -36,6 +43,7 @@ type
     languageResolve: HostResolveProc
     externalHookCtx: pointer
 
+## Create execution state for `rt` (fresh JIT thread state); nil on allocation failure.
 proc newVanCodeRunState*(rt: Runtime): VanCodeRunState =
   let mem = alloc0(sizeof(VanCodeRunStateObj))
   if mem == nil:
@@ -44,10 +52,12 @@ proc newVanCodeRunState*(rt: Runtime): VanCodeRunState =
   result.rt = rt
   result.jit = newJitRuntime()
 
+## Install the intrinsic-classifier hook on a run state (nil clears it).
 proc setHostIntrinsic*(state: VanCodeRunState, fn: HostIntrinsicProc) =
   if state != nil:
     state.resolveHostIntrinsic = fn
 
+## Enable/disable the string-add concat fast path on a run state.
 proc setStringAddConcat*(state: VanCodeRunState, enabled: bool) =
   if state != nil:
     state.stringAddConcat = enabled

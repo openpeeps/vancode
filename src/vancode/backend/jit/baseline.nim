@@ -1,9 +1,9 @@
-# Non-speculative Baseline JIT compiler over vancode `UnlinkedCode`.
-#
-# One shared template compiler emits native code for x64 and ARM64 through
-# dynasm. Common operations have inline fast paths; failures and uncommon
-# operations branch to C-ABI runtime helpers. Unsupported core opcodes fall
-# back to the interpreter on the canonical frame at the exact pc.
+## Non-speculative Baseline JIT compiler over vancode `UnlinkedCode`.
+##
+## One shared template compiler emits native code for x64 and ARM64 through
+## dynasm. Common operations have inline fast paths; failures and uncommon
+## operations branch to C-ABI runtime helpers. Unsupported core opcodes fall
+## back to the interpreter on the canonical frame at the exact pc.
 
 import dynasm
 import ../../abi/value, ../../abi/types, ../heap, ../code, ../vm

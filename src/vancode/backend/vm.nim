@@ -1,13 +1,13 @@
-# Generic execution context, host hooks, and handler-stack contracts.
-#
-# The VM loop and JIT tiers are built on these structures. ExecContext is
-# the canonical resumable state: a compiled tier must be able to rebuild
-# it at a safepoint, and deoptimization resumes by restoring it and
-# dispatching at `pc` in the interpreter or Baseline tier.
-#
-# Host hooks are plain C function pointers with an opaque context. They
-# never capture Nim closures and never carry Nim managed values across an
-# allocation or callback boundary except through rooted Value slots.
+## Generic execution context, host hooks, and handler-stack contracts.
+##
+## The VM loop and JIT tiers are built on these structures. ExecContext is
+## the canonical resumable state: a compiled tier must be able to rebuild
+## it at a safepoint, and deoptimization resumes by restoring it and
+## dispatching at `pc` in the interpreter or Baseline tier.
+##
+## Host hooks are plain C function pointers with an opaque context. They
+## never capture Nim closures and never carry Nim managed values across an
+## allocation or callback boundary except through rooted Value slots.
 
 import std/math
 import ../abi/value
@@ -100,18 +100,33 @@ type
     ## is reached. Returns nonzero when compiled code is available.
 
   VmHooks* = object
+    ## Hook table for one execution: host/extension dispatch, property
+    ## interception, JIT entry points, and async support. Nil hooks mean
+    ## "not handled" (the VM core semantics apply or the op errors).
     callHost*: HostCallProc
+      ## Generic host-call dispatch (`opCallHost`).
     execExtension*: ExtensionProc
+      ## Extension-opcode dispatch (nonzero return = handled).
     getProperty*: HostCallProc
+      ## Property-read interception hook (nil = core semantics).
     setProperty*: HostCallProc
+      ## Property-write interception hook (nil = core semantics).
     throwValue*: HostCallProc
+      ## Throw-value interception/normalization hook (nil = core semantics).
     resolveHostCall*: HostResolveProc
+      ## Resolve fast host entries for JIT inline caches.
     resolveHostIntrinsic*: HostIntrinsicProc
+      ## Classify callee values as pure intrinsics for the optimizing tier.
     jitThread*: pointer
+      ## Opaque JIT thread state passed to the `jit*` hooks.
     jitCall*: JitCallProc
+      ## Call a compiled callee directly from the interpreter.
     jitEnter*: JitEnterProc
+      ## Enter compiled code for the current context at a pc.
     jitCompile*: JitCompileProc
+      ## Compile a code block when its tier threshold is reached.
     jitEnsureCompiled*: JitEnsureCompiledProc
+      ## Charge + compile-if-due probe used on call sites.
     stringAddConcat*: bool
       ## Language policy: opAddNumber on two string cells concatenates.
     asyncMint*: AsyncMintProc
@@ -121,20 +136,37 @@ type
     onSuspended*: SuspendedProc
 
   ExecContextObj* = object
+    ## One activation record: code + frame + pc + call state, chained to
+    ## its nested child call while that call runs. Allocated/freed as a
+    ## tree (`destroyExecContextTree`); the top frame stays caller-owned.
     rt*: Runtime
+      ## Owning runtime.
     code*: CodeBlock
+      ## Code being executed.
     frame*: Frame
+      ## Activation frame (slots).
     hooks*: VmHooks
+      ## Hook table for this run (copied from the parent for children).
     hookCtx*: pointer
+      ## Opaque host context echoed to hooks.
     handlers*: HandlerStack
+      ## Exception handler stack (created lazily by `opPushHandler`).
     child*: ExecContext
+      ## Nested call currently driven by this context (nil = none).
     pendingDst*: int32
+      ## Destination slot for the pending child call's result.
     pendingSite*: int32
+      ## Call site pc of the pending child call (feedback).
     pendingTarget*: uint32
+      ## Target id of the pending child call (feedback).
     pc*: int32
+      ## Current program counter (next instruction to execute).
     callee*: Value
+      ## Function value being executed (empty for top-level code).
     thisValue*: Value
+      ## Receiver (`this`) for this activation.
     result*: Value
+      ## Return/thrown value once the context finishes.
     asyncPromise*: Value
       ## Promise-like value minted for this context when it is the
       ## root of an async function call; empty for ordinary calls.
@@ -145,21 +177,31 @@ type
       ## resume path writes the fulfilled value there. -1 when the
       ## context is not suspended on an await.
     status*: int32
+      ## Current `VANCODE_RUN_*` status.
     argc*: int32
+      ## Arguments this activation was entered with.
     returnPc*: int32
+      ## Caller pc to resume at on return (-1 = top-level run).
 
   ExecContext* = ptr ExecContextObj
+    ## Handle to an execution context object.
 
   NativeEntryProc* = proc (ctx: ExecContext): int32 {.cdecl.}
     ## Future compiled-tier entry. The return value is a bytecode pc or a
     ## negative status defined by the tier contract.
 
   Handler* = object
+    ## One pushed exception handler (catch landing pad).
     catchPc*: int32
+      ## Pc to jump to when a throw is caught.
     catchSlot*: int32
+      ## Frame slot receiving the thrown value (-1 = discard).
     frameDepth*: int32
+      ## Frame depth at push time (unwind validation).
     stackDepth*: int32
+      ## Value-stack depth at push time (unwind validation).
     codeId*: uint32
+      ## Owning code id (cross-function throws do not catch here).
 
   HandlerStackObj = object
     handlers*: ptr UncheckedArray[Handler]
@@ -167,16 +209,25 @@ type
     cap*: int
 
   HandlerStack* = ptr HandlerStackObj
+    ## Handle to a handler stack object.
 
 const
   hiNone* = HostIntrinsic(0)
+    ## Not a pure intrinsic.
   hiFloorDouble* = HostIntrinsic(1)
+    ## `floor(x: double): double`.
   hiCeilDouble* = HostIntrinsic(2)
+    ## `ceil(x: double): double`.
   hiAbsDouble* = HostIntrinsic(3)
+    ## `abs(x: double): double`.
   hiSqrtDouble* = HostIntrinsic(4)
+    ## `sqrt(x: double): double`.
   hiStringCharCodeAt* = HostIntrinsic(5)
+    ## `charCodeAt(s, idx): int` on a string cell.
   hiStringCharAt* = HostIntrinsic(6)
+    ## `charAt(s, idx): string` (one-unit cell).
 
+## `==` for intrinsic classifications (raw comparison).
 proc `==`*(a, b: HostIntrinsic): bool {.inline.} =
   int32(a) == int32(b)
 
@@ -185,6 +236,7 @@ proc checkAlloc(p: pointer) {.inline.} =
     assert false
     quit(1)
 
+## Initialize an existing context allocation in place (does not allocate).
 proc initExecContext*(ctx: ExecContext, rt: Runtime, code: CodeBlock,
     frame: Frame, pc: int32, callee: Value, thisValue: Value, argc: int32,
     returnPc: int32) =
@@ -209,6 +261,7 @@ proc initExecContext*(ctx: ExecContext, rt: Runtime, code: CodeBlock,
   ctx.argc = argc
   ctx.returnPc = returnPc
 
+## Allocate and initialize a fresh execution context.
 proc newExecContext*(rt: Runtime, code: CodeBlock, frame: Frame,
     pc: int32, callee: Value, thisValue: Value, argc: int32,
     returnPc: int32): ExecContext =
@@ -218,10 +271,12 @@ proc newExecContext*(rt: Runtime, code: CodeBlock, frame: Frame,
   initExecContext(result, rt, code, frame, pc, callee, thisValue,
     argc, returnPc)
 
+## Free one context object (not its frame or children).
 proc destroyExecContext*(ctx: ExecContext) =
   if ctx != nil:
     dealloc(cast[pointer](ctx))
 
+## Allocate a handler stack with `initialCap` slots (grows on demand).
 proc newHandlerStack*(initialCap: int = 16): HandlerStack =
   assert initialCap > 0
   let mem = alloc0(sizeof(HandlerStackObj))
@@ -233,6 +288,7 @@ proc newHandlerStack*(initialCap: int = 16): HandlerStack =
   result.len = 0
   result.cap = initialCap
 
+## Free a handler stack and its handler array (nil-safe).
 proc destroyHandlerStack*(stack: HandlerStack) =
   if stack == nil:
     return
@@ -250,6 +306,7 @@ proc growHandlerStack(stack: HandlerStack) =
   stack.handlers = cast[ptr UncheckedArray[Handler]](mem)
   stack.cap = newCap
 
+## Push a handler (grows the stack when full).
 proc pushHandler*(stack: HandlerStack, handler: Handler) =
   assert stack != nil
   if stack.len >= stack.cap:
@@ -257,17 +314,20 @@ proc pushHandler*(stack: HandlerStack, handler: Handler) =
   stack.handlers[stack.len] = handler
   inc stack.len
 
+## Pop the innermost handler (asserts non-empty).
 proc popHandler*(stack: HandlerStack): Handler =
   assert stack != nil
   assert stack.len > 0
   dec stack.len
   result = stack.handlers[stack.len]
 
+## Innermost handler by pointer (asserts non-empty).
 proc topHandler*(stack: HandlerStack): ptr Handler {.inline.} =
   assert stack != nil
   assert stack.len > 0
   addr stack.handlers[stack.len - 1]
 
+## Number of pushed handlers (0 for nil stack).
 proc handlerCount*(stack: HandlerStack): int {.inline.} =
   if stack == nil: 0 else: stack.len
 
