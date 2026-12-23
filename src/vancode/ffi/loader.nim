@@ -540,9 +540,9 @@ proc runCompiledModule*(module: CompiledModule,
 proc interpret*(script: Script): Value =
   ## Friendly one-shot run (legacy `interpret` shape): execute the
   ## script's compiled program in a fresh runtime and return the
-  ## completion value. Raises CatchableError on load failure, on a
-  ## recorded friendly foreign-proc failure (`Script.hostError`),
-  ## or on a non-completion run status.
+  ## completion value. Raises CatchableError on load failure, on
+  ## an uncaught throw (message from the thrown string value when
+  ## available), or on a non-completion run status.
   if script == nil:
     raise newException(CatchableError, "interpret: nil script")
   let loaded = runScript(script)
@@ -550,10 +550,15 @@ proc interpret*(script: Script): Value =
     raise newException(CatchableError, "interpret: failed to load script")
   let status = loaded.status
   let res = loaded.result
-  let hostError = script.hostError
+  var uncaughtMsg = ""
+  if status == runUncaughtThrow and isCell(res) and
+      kindOfCell(res) == cellString:
+    uncaughtMsg = stringVal(res)
   closeLoadedModule(loaded)
-  if hostError.len > 0:
-    raise newException(CatchableError, hostError)
+  if status == runUncaughtThrow:
+    raise newException(CatchableError,
+      if uncaughtMsg.len > 0: uncaughtMsg
+      else: "interpret: uncaught throw")
   if not isRunOk(status):
     raise newException(CatchableError,
       "interpret: runtime error (status " & $status & ")")

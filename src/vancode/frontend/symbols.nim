@@ -5,6 +5,8 @@
 import std/[math, tables, options, strutils, os]
 import pkg/voodoo/extensibles
 import ../abi/value
+import ../abi/instr
+import ../ffi/client
 import ./ast
 import ./compiler
 import ./resolver
@@ -158,9 +160,6 @@ type
     hasCompiled*: bool
     entryModule*: Module
     initOrder*: seq[Module]
-    hostError*: string
-      ## First failure recorded by a friendly foreign proc (see the
-      ## `addProc` ForeignProc overload); `interpret` re-raises it.
     friendlyGroups*: Table[string, seq[FriendlyOverload]]
       ## Friendly foreign-proc overload groups by `name/argc`; the
       ## first registration installs a kind-dispatching trampoline.
@@ -506,9 +505,8 @@ proc addProc*(script: Script, module: Module, name: string,
   ## grouped by name+arity behind one dispatching trampoline that
   ## picks the candidate whose declared param kinds match the
   ## runtime argument kinds (the frontend resolver selects by
-  ## arity only). A CatchableError from the chosen impl is recorded
-  ## on the script (`hostError`, surfaced by `ffi/loader.interpret`)
-  ## because the VM call channel cannot carry the exception object.
+  ## arity only). A CatchableError from the chosen impl becomes a
+  ## catchable script throw carrying the message string.
   if impl == nil:
     let noImpl: HostProcImpl = nil
     return addProc(script, module, name, params, returnTy, noImpl, exportSym)
@@ -545,10 +543,12 @@ proc addProc*(script: Script, module: Module, name: string,
         outValue[] = group[best].impl(cast[StackView](args), int(argc))
         1
       except CatchableError as e:
-        if scr.hostError.len == 0:
-          scr.hostError = e.msg
-        outValue[] = emptyValue()
-        0
+        # Convert to a catchable script throw carrying the message
+        # (legacy foreign-proc semantics): script try handlers see
+        # the string; uncaught, `interpret` re-raises it. Defects
+        # are not caught here and propagate as-is.
+        outValue[] = hostStringValue(cast[Runtime](rtPtr), e.msg)
+        hostCallThrow
   addProc(script, module, name, params, returnTy, trampoline, exportSym)
 
 proc declareGlobal*(script: Script, module: Module, name: string,
