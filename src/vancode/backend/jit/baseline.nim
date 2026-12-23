@@ -556,7 +556,13 @@ proc emitCallHostFast(a: var Assembler, instr: Instr, pc: int) =
       arch x64
       test eax, eax
       jz fwd(slowLbl)
-      jmp fwd(doneLbl)
+      cmp eax, 2 # hostCallThrow: route through the throw epilogue
+      jne fwd(doneLbl)
+      mov rax, [rbx + dDst]
+      mov rcx, [r15 + offEntryOut]
+      mov [rcx], rax
+      mov eax, runUncaughtThrow
+      jmp fwd("jitEpi")
     a.localLabel(slowLbl)
     emitCallHostOp(a, pc32)
     a.localLabel(doneLbl)
@@ -590,7 +596,13 @@ proc emitCallHostFast(a: var Assembler, instr: Instr, pc: int) =
       add x4, x19, x12
       blr x16
       cbz w0, fwd(slowLbl)
-      b fwd(doneLbl)
+      cmp w0, 2 # hostCallThrow: route through the throw epilogue
+      b.ne fwd(doneLbl)
+      ldr x9, [x19, dDst]
+      ldr x10, [x23, offEntryOut]
+      str x9, [x10]
+      mov w0, runUncaughtThrow
+      b fwd("jitEpi")
     a.localLabel(slowLbl)
     emitCallHostOp(a, pc32)
     a.localLabel(doneLbl)

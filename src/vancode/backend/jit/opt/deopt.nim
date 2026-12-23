@@ -492,7 +492,9 @@ proc jitOptHostCallDynamic*(execPtr, cbPtr: pointer, calleeBits: uint64,
   ## into feedback (bumping the feedback version, which retires this
   ## optimized code for recompilation on the next tier check).
   ## Returns the fast entry's status, or 0 to deopt to Baseline (which
-  ## re-executes the call through its slow helper exactly once).
+  ## re-executes the call through its slow helper exactly once). The
+  ## emitter also deopts on a throw status, so Baseline propagates
+  ## the throw through its handler stack.
   if execPtr == nil or cbPtr == nil or outPtr == nil:
     return 0
   let exec = cast[JitExec](execPtr)

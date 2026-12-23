@@ -4384,6 +4384,8 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         mov eax, dword [rbp + statusOff]
         test eax, eax
         jz fwd(failLbl)
+        cmp eax, 2 # hostCallThrow: deopt so Baseline propagates it
+        je fwd(failLbl)
         mov rax, [rbp + outScratch]
         mov [rbp + resOff], rax
         jmp fwd(doneLbl)
@@ -4422,6 +4424,8 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         mov eax, dword [rbp + statusOff]
         test eax, eax
         jz fwd(failLbl)
+        cmp eax, 2 # hostCallThrow: deopt so Baseline propagates it
+        je fwd(failLbl)
         mov rax, [rbp + outScratch]
         mov [rbp + resOff], rax
         jmp fwd(doneLbl)
@@ -4449,6 +4453,8 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         arch aarch64
         ldr w0, [x24, statusOff]
         cbz w0, fwd(failLbl)
+        cmp w0, 2 # hostCallThrow: deopt so Baseline propagates it
+        b.eq fwd(failLbl)
         ldr x9, [x24, outScratch]
         str x9, [x24, resOff]
         b fwd(doneLbl)
@@ -4472,6 +4478,8 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         arch aarch64
         ldr w0, [x24, statusOff]
         cbz w0, fwd(failLbl)
+        cmp w0, 2 # hostCallThrow: deopt so Baseline propagates it
+        b.eq fwd(failLbl)
         ldr x9, [x24, outScratch]
         str x9, [x24, resOff]
         b fwd(doneLbl)
