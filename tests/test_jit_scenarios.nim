@@ -297,6 +297,43 @@ suite "jit scenarios (tier-up correctness)":
       newIdent("s")])
     check asNumber(res) == 1_250_050_000.0
 
+  test "osr into inner loop materializes outer phi conversions and aux values":
+    # a = [0.0 x8]; v = 3.0; i = 0.0 (any)
+    # while i < 8.0 { j = 0.0
+    #   while j < 100000.0 { a[i] = v; j = j + 1.0 }
+    #   i = i + 1.0 }
+    # a[0] + ... + a[7] == 24.0
+    # The inner ArraySet's index is a boxed conversion of the outer
+    # loop phi and its value operand (`aux`) is the pre-loop constant
+    # `v`; both are live-in at the inner loop header, exercising OSR
+    # stub materialization for conversion bases and aux operands.
+    let innerBody = blk(
+      assign2(newTree(nkBracket, newIdent("a"), newIdent("i")),
+        newIdent("v")),
+      assign("j", binOp("+", newIdent("j"), newFloatLit(1.0))))
+    let outerBody = blk(
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("j")], newIdent("any"), newFloatLit(0.0)))),
+      newTree(nkWhile, binOp("<", newIdent("j"), newFloatLit(100_000.0)),
+        innerBody),
+      assign("i", binOp("+", newIdent("i"), newFloatLit(1.0))))
+    var sum = newTree(nkBracket, newIdent("a"), newIntLit(0))
+    for k in 1 .. 7:
+      sum = binOp("+", sum,
+        newTree(nkBracket, newIdent("a"), newIntLit(k)))
+    let res = runProg(@[
+      declVar("a", newTree(nkArray,
+        newFloatLit(0.0), newFloatLit(0.0), newFloatLit(0.0),
+        newFloatLit(0.0), newFloatLit(0.0), newFloatLit(0.0),
+        newFloatLit(0.0), newFloatLit(0.0))),
+      declVar("v", newFloatLit(3.0)),
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("i")], newIdent("any"), newFloatLit(0.0)))),
+      newTree(nkWhile, binOp("<", newIdent("i"), newFloatLit(8.0)),
+        outerBody),
+      sum])
+    check asNumber(res) == 24.0
+
   test "property get/set hot loop with shape flip stays exact":
     # o = {x: 1}; s = 0; i = 0
     # while i < 100000 { if i == 50000 { o = {x: o.x + 1000, y: 9} }

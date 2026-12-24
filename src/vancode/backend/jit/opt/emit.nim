@@ -416,6 +416,8 @@ proc prepareBlockRegs(ctx: var EmitCtx, blkId: int32) =
           markOperandUses(fn.callArgs.data[evOff + evK])
       else:
         markOperandUses(evInst.b)
+        if evInst.op == ioArraySet:
+          markOperandUses(evInst.aux)
         if evInst.op == ioHostCall or evInst.op == ioNewArray:
           let evOff = int(evInst.aux)
           let evCnt = int(evInst.aux2)
@@ -5480,6 +5482,9 @@ proc computeOsrLiveIn(fn: ptr IrFunction, header: int32,
           setBit(useSet, bi, int(inst.a))
         if inst.b >= 0 and int(inst.b) < nv:
           setBit(useSet, bi, int(inst.b))
+        # ioArraySet carries its value operand in `aux`.
+        if inst.op == ioArraySet and inst.aux >= 0 and int(inst.aux) < nv:
+          setBit(useSet, bi, int(inst.aux))
       if inst.result >= 0 and int(inst.result) < nv:
         setBit(defSet, bi, int(inst.result))
         processConvs(bi, inst.result)
@@ -5588,6 +5593,25 @@ proc emitOsrMaterialize(ctx: var EmitCtx, fn: ptr IrFunction, v: int32,
   if v < 0:
     return true
   if isPhi[int(v)]:
+    if materialized[int(v)]:
+      return true
+    # On-demand phi materialization. The stub's phi loop only covers
+    # phis in the OSR live-in set, but a conversion result can be
+    # live-in while its base phi is not (liveness tracks the conv
+    # result as defined in the phi's block). Conversion-base
+    # recursion reaches the phi here; materialize it from its slot
+    # instead of assuming it was already done.
+    var phiFound = false
+    for i in 0 ..< fn.insts.len:
+      let cand = fn.insts.data[i]
+      if cand.op == ioPhi and cand.result == v:
+        emitOsrFrameToValue(ctx, int(cand.imm), v,
+          fn.valType.data[int(v)], failLbl)
+        phiFound = true
+        break
+    if not phiFound:
+      return false
+    materialized[int(v)] = true
     return true
   if materialized[int(v)]:
     return true
