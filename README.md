@@ -126,6 +126,15 @@ clue build examples/miniscript.nim && ./miniscript examples/fizzbuzz.ms
 
 👉 Check the [examples/miniscript.nim](examples/miniscript.nim) for the lexer, parser, AST lowering, FFI builtins (`print`, `len`) and CLI, plus the [examples/fizzbuzz.ms](examples/fizzbuzz.ms) sample script.
 
+### Embedding without a language: the imgfilter example
+
+Not every embedder wants a scripting language. [examples/imgfilter.c](examples/imgfilter.c) and [examples/imgfilter.nim](examples/imgfilter.nim) show the C embedding API (`include/vancode.h`, mirrored by the Nim FFI client) used directly: the host hand-builds one bytecode kernel (contrast plus brightness plus clamp over an RGB framebuffer), links it once, and re-runs it per frame. The host owns the pixel buffer and verifies the first frame against its own reference implementation, writes `imgfilter.ppm`, and the per-frame timings show the kernel tiering up from the interpreter through Baseline to the optimizing JIT. Both examples build the identical instruction stream and produce byte-identical output.
+
+```sh
+clue build examples/imgfilter.nim && ./imgfilter
+cc -Iinclude -O2 examples/imgfilter.c dist/libvancode.dylib -o imgfilter_c && ./imgfilter_c
+```
+
 ### Extending VanCode with Voodoo
 
 VanCode's frontend `ast` and `codegen` are open for extension without forking:
