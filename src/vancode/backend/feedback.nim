@@ -362,7 +362,13 @@ proc recordCall*(profile: var CallProfile, targetId: uint32) =
   if targetId == profile.monomorphicTarget and profile.variantCount == 1:
     inc profile.monomorphicCount
     return
-  if targetId != profile.monomorphicTarget:
+  if targetId != profile.monomorphicTarget and
+      not profile.megamorphic:
+    # Saturate once megamorphic: variantCount is only meaningful
+    # before the megamorphic threshold, and freezing it stops
+    # recordCallAt from bumping feedbackVersion on every
+    # polymorphic call (which would retire/recompile optimizing
+    # code per call).
     inc profile.variantCount
     if profile.variantCount > maxCallVariants:
       profile.megamorphic = true
@@ -377,9 +383,10 @@ proc recordPropertyHit*(profile: var PropertyProfile, shapeId: uint32, offset: i
   elif shapeId != profile.lastShapeId:
     profile.lastShapeId = shapeId
     profile.lastOffset = int32(offset)
-    inc profile.variantCount
-    if profile.variantCount > maxCallVariants:
-      profile.megamorphic = true
+    if not profile.megamorphic:
+      inc profile.variantCount
+      if profile.variantCount > maxCallVariants:
+        profile.megamorphic = true
   else:
     profile.lastOffset = int32(offset)
 
@@ -388,9 +395,10 @@ proc recordPropertyMiss*(profile: var PropertyProfile, shapeId: uint32) =
   inc profile.samples
   profile.lastShapeId = shapeId
   profile.lastOffset = -1
-  inc profile.variantCount
-  if profile.variantCount > maxCallVariants:
-    profile.megamorphic = true
+  if not profile.megamorphic:
+    inc profile.variantCount
+    if profile.variantCount > maxCallVariants:
+      profile.megamorphic = true
 
 ## Count one tier exit of `kind` in an exit profile.
 proc recordExit*(profile: var ExitProfile, kind: uint8) =

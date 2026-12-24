@@ -563,6 +563,21 @@ Per-site record contents:
   host-function cells directly. `OptCallInfo` carries the caller block
   (`targetCb`), site (`reserved`), and an optional receiver override
   (`thisValue`/`hasThis`) for `thisBeforeArgs` calls.
+- **Mid-activation invalidation:** a feedback bump retires optimized
+  code at the next entry (`activeOptimizingCode`), but a long-running
+  activation would otherwise keep executing dynamic-only code compiled
+  before its sites learned (measured: 39,999 monomorphic dynamic-helper
+  calls in one `binary_search` main activation). Optimizing code for
+  functions with call sites therefore checks `cb.feedbackVersion`
+  (layout offset `offCodeFeedbackVersion`, cb held in r12/x20) against
+  the version captured at emit time at every non-entry loop header,
+  after the header phi conversions, and deopts to Baseline at the
+  exact header pc (`exitInvalidation`) on mismatch; the header snapshot
+  is marked used at build time for exactly these blocks. Pure loops
+  without call sites emit no check. Variant counting saturates once a
+  call/property profile goes megamorphic, so polymorphic sites stop
+  bumping the version on every call and the header exit cannot thrash
+  into recompile cycles.
 - **Host IC:** `hostIcCallee` (the exact callee value learned for),
   `hostIcFn` (fast-entry pointer), `hostIcCtx` (context pointer for
   ctx-carrying entries, nil for context-free ones), hit/miss counters.

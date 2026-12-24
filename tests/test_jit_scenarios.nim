@@ -250,6 +250,44 @@ suite "jit scenarios (tier-up correctness)":
       newIdent("s")])
     check asNumber(res) == 60000.0
 
+  test "callee flip mid-loop stays exact (version exit)":
+    # proc apply(fn, n) { s=0; i=0; while i<n { s+=fn(2); i++ } return s }
+    # apply(inc, 5000) + apply(dbl, 5000) == 35000. The first
+    # activation tiers up with the fn(2) site still unlearned, learns
+    # inc through the dynamic helper mid-activation (bumping
+    # feedbackVersion), and the loop-header version check must exit
+    # the stale dynamic-only code to Baseline at the exact header pc.
+    # The second activation flips the site callee to dbl (guard miss
+    # + variant bump) and must stay exact across the same path.
+    let incBody2 = blk(newTree(nkReturn,
+      binOp("+", newIdent("x"), newIntLit(1))))
+    let dblBody2 = blk(newTree(nkReturn,
+      binOp("*", newIdent("x"), newIntLit(2))))
+    let applyBody = blk(
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIdent("n")), blk(
+        assign("s", binOp("+", newIdent("s"),
+          newCall(newIdent("fn"), newIntLit(2)))),
+        assign("i", binOp("+", newIdent("i"), newIntLit(1))))),
+      newTree(nkReturn, newIdent("s")))
+    let flipRes = runProg(@[
+      newTree(nkProc, newIdent("inc"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())), incBody2),
+      newTree(nkProc, newIdent("dbl"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())), dblBody2),
+      newTree(nkProc, newIdent("apply"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("fn")], newEmpty()),
+          newIdentDefs(@[newIdent("n")], newEmpty())),
+        applyBody),
+      binOp("+",
+        newCall(newIdent("apply"), newIdent("inc"), newIntLit(5000)),
+        newCall(newIdent("apply"), newIdent("dbl"), newIntLit(5000)))])
+    check asNumber(flipRes) == 35000.0
+
   test "array mutation loop stays exact":
     # a = [0,0,0,0]; i = 0; while i < 4 { a[i] = i * 10; i = i + 1 }
     # a[0] + a[1] + a[2] + a[3] == 60

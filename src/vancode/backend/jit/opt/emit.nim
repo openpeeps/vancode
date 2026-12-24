@@ -93,6 +93,14 @@ type
     epiDefined: bool
       ## True once the shared epilogue label has been emitted; deopt
       ## jumps must go backward from then on (see emitDeopt).
+    hasCallSites: bool
+      ## True when the function has ioCall/ioHostCall/ioInlineGuard
+      ## sites, whose helpers can bump feedbackVersion mid-activation
+      ## (IC learns). Gates the loop-header version checks.
+    compiledFeedbackVersion: uint32
+      ## cb.feedbackVersion captured at emit time; loop-header checks
+      ## compare against this (install stamps the same value into
+      ## tier.optFeedbackVersion, and nothing executes during emit).
 
 proc newLabel(ctx: var EmitCtx, prefix: string): LabelName =
   result = makeLabelName(prefix, ctx.labelSeq)
@@ -563,6 +571,42 @@ proc emitDeopt(ctx: var EmitCtx, resumePc: int32,
       dynasm ctx.a:
         arch aarch64
         b fwd("optEpi")
+
+proc emitVersionCheck(ctx: var EmitCtx, headerPc: int32) =
+  ## Loop-header feedback-version check: when any helper bumped
+  ## cb.feedbackVersion since this code was compiled (call/host IC
+  ## learns routed through the dynamic helpers), exit to Baseline at
+  ## the exact header pc instead of executing stale dynamic-only or
+  ## old-shape code for the rest of the activation. Baseline has the
+  ## learned ICs/profiles, and re-entry or OSR recompiles with them.
+  ## Emitted after the header phi conversions, so the snapshot at
+  ## headerPc (post-phi, pre-first-instruction) matches guard deopts
+  ## at the first instruction. Terminal on mismatch (emitDeopt jumps
+  ## to the epilogue); falls through when current.
+  let ver = ctx.compiledFeedbackVersion
+  let okLbl = ctx.newLabel("fvOk")
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov eax, [r12 + offCodeFeedbackVersion]
+      mov ecx, int32(ver)
+      cmp eax, ecx
+      je fwd(okLbl)
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      ldr w9, [x20, offCodeFeedbackVersion]
+    armLoadImm64X10(ctx.a, cast[uint64](ver))
+    dynasm ctx.a:
+      arch aarch64
+      cmp w9, w10
+      b.eq fwd(okLbl)
+  emitDeopt(ctx, headerPc, exitInvalidation)
+  ctx.a.localLabel(okLbl)
+  when defined(features.vancode.jitLog):
+    if ctx.fn.cb != nil:
+      stderr.writeLine("opt version check cb=" & $ctx.fn.cb.id &
+        " pc=" & $headerPc & " ver=" & $ver)
 
 proc emitOsrFail(a: var Assembler, failLbl: LabelName) =
   when defined(amd64):
@@ -6974,9 +7018,13 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
   ctx.tailCall = tailCallArr
   ctx.hasFastEntry = analyzeFastEntry(addr fn, boxSrcArr, tailCallArr)
   for i in 0 ..< fn.insts.len:
-    if fn.insts.data[i].op == ioPushHandler:
+    let scanOp = fn.insts.data[i].op
+    if scanOp == ioPushHandler:
       ctx.hasHandlers = true
-      break
+    elif scanOp in {ioCall, ioHostCall, ioInlineGuard}:
+      ctx.hasCallSites = true
+  if fn.cb != nil:
+    ctx.compiledFeedbackVersion = fn.cb.feedbackVersion
   when defined(features.vancode.jitLog):
     stderr.writeLine("opt fastEntry cb=" & $fn.cb.id & " enabled=" &
       $ctx.hasFastEntry)
@@ -7040,6 +7088,11 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
     alloc0(max(int(fn.numValues), 1) * sizeof(bool)))
   for bi in 0 ..< fn.blocks.len:
     let b = fn.blocks.data[bi]
+    if ctx.hasCallSites and bi != 0 and b.isLoopHeader and
+        b.startPc >= 0 and int(b.startPc) <= instrCountI:
+      # Loop-header version checks deopt with the post-phi snapshot
+      # at the block start pc; build it even if no guard marks it.
+      used[int(b.startPc)] = true
     for ii in 0 ..< b.insts.len:
       let inst = fn.insts.data[int(b.insts.data[ii])]
       if inst.op == ioEntrySlot and inst.result >= 0:
@@ -7202,6 +7255,13 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
         break
     if ctx.failed:
       break
+    if ctx.hasCallSites and blkId != 0 and b.isLoopHeader:
+      # Entry (block 0) needs no check: jitEnterHook already retired
+      # stale code via activeOptimizingCode, and pc-0 loop headers
+      # have no post-phi snapshot (their slotMap row is entry state).
+      emitVersionCheck(ctx, b.startPc)
+      if ctx.failed:
+        break
     for ii in int(b.phiCount) ..< b.insts.len:
       if blkId == 0 and ctx.hasFastEntry and not fastBodyEmitted:
         let nextInst = fn.insts.data[int(b.insts.data[ii])]

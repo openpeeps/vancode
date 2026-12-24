@@ -211,6 +211,7 @@ const
   offCodeTierCounter* = offsetof(CodeBlockObj, tier) +
     offsetof(TierState, counter)
   offCodeFeedback* = offsetof(CodeBlockObj, feedback)
+  offCodeFeedbackVersion* = offsetof(CodeBlockObj, feedbackVersion)
   offCodeConstants* = offsetof(CodeBlockObj, constants)
   offCodeConstantCount* = offsetof(CodeBlockObj, constantCount)
   offCodeUnlinked* = offsetof(CodeBlockObj, unlinked)
@@ -285,5 +286,6 @@ static:
   doAssert offEntryFrameLinked + 8 <= sizeof(JitEntryArgs)
   doAssert offEntryArgc + 4 <= sizeof(JitEntryArgs)
   doAssert offCodeJitCode >= 0
+  doAssert offCodeFeedbackVersion >= 0
   doAssert offExecGlobals >= 0
   doAssert offJitCodePcTable >= 0
