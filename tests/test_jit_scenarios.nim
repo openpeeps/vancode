@@ -5,7 +5,7 @@
 # loops far past the tier-up thresholds so OSR/deopt paths run;
 # results must stay exact across kind flips and shape changes.
 
-import std/[options, strutils, unittest]
+import std/[math, options, strutils, unittest]
 
 import vancode/abi/value
 import vancode/backend/vm
@@ -577,3 +577,58 @@ suite "jit scenarios (tier-up correctness)":
       newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(100_000)), body),
       newIdent("s")])
     check asNumber(res) == 5_000_050_000.0
+
+  test "int accumulation loop stays exact under int32 specialization":
+    # s = 0; i = 0; while i < 100000 { s = s + i; i = i + 1 } s
+    let body = blk(
+      assign("s", binOp("+", newIdent("s"), newIdent("i"))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let res = runProg(@[
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(100_000)), body),
+      newIdent("s")])
+    check asNumber(res) == 4_999_950_000.0
+
+  test "int accumulation overflowing int32 stays exact as double":
+    # s = 0; i = 0; while i < 100000 { s = s + 100000; i = i + 1 } s
+    # Crosses int32 range mid-loop: int guard deopts, result is the
+    # exact double accumulation (all values < 2^53).
+    let body = blk(
+      assign("s", binOp("+", newIdent("s"), newIntLit(100_000))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let res = runProg(@[
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(100_000)), body),
+      newIdent("s")])
+    check asNumber(res) == 10_000_000_000.0
+
+  test "division loop stays floating point":
+    # s = 0.0; i = 1; while i <= 10000 { s = s + 7 / 2; i = i + 1 } s
+    let body = blk(
+      assign("s", binOp("+", newIdent("s"),
+        binOp("/", newIntLit(7), newIntLit(2)))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let res = runProg(@[
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("s")], newIdent("float"), newFloatLit(0.0)))),
+      declVar("i", newIntLit(1)),
+      newTree(nkWhile, binOp("<=", newIdent("i"), newIntLit(10_000)), body),
+      newIdent("s")])
+    check asNumber(res) == 35000.0
+
+  test "zero times negative keeps negative zero sign":
+    # x = 0.0; n = -3; i = 0;
+    # while i < 10000 { x = 0 * n; i = i + 1 } 1 / x
+    let body = blk(
+      assign("x", binOp("*", newIntLit(0), newIdent("n"))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let res = runProg(@[
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("x")], newIdent("float"), newFloatLit(0.0)))),
+      declVar("n", newIntLit(-3)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(10_000)), body),
+      binOp("/", newIntLit(1), newIdent("x"))])
+    check asNumber(res) == NegInf
