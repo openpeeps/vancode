@@ -1,0 +1,943 @@
+# VanCode Architecture
+
+How the VanCode VM/JIT works internally: layers, data formats, execution
+tiers, extension points, and the invariants that keep them correct.
+
+This document is written for two readers at once. Humans get the narrative,
+the rationale, and the diagrams. LLMs (and engineers searching with grep)
+get exact file paths, type and proc names, constants, and checklists. Every
+section names its source files; when this document and the code disagree,
+the code wins. Symbol names are given instead of line numbers because lines
+drift; names do not.
+
+For user-facing material (feature list, examples, roadmap), see
+`README.md`. For the C contract, see `include/vancode.h`, which is the
+authoritative header. This file owns the internals those two do not cover.
+
+## 0. How to use this document
+
+- New to the codebase: read sections 1, 2, 6, and 13 in order.
+- Embedding VanCode from Nim: sections 9 and 10, then `examples/`.
+- Embedding from C: section 11 and `include/vancode.h`.
+- Working on the JIT: sections 4, 6, 7, 8, and 14.
+- Working on a language frontend: sections 5, 8, and 14.
+
+Conventions used below: `file.nim:Symbol` means the named declaration in
+that file. Code blocks with `nim` show real API shapes; ellipses mark
+omitted detail, never invented API.
+
+## 1. System at a glance
+
+VanCode is a language-agnostic dynamic VM/JIT core in Nim, built so that
+many different language frontends (typed DSLs, dynamic scripting languages,
+game scripting layers) can share one execution engine. The engine knows
+nothing about any specific language: semantics that differ per language
+live in the frontend (AST lowering) and in host hooks, while the engine
+owns values, heap, bytecode execution, JIT tiers, and feedback.
+
+```
+ host process (Nim managed types, normal GC)
+ ┌──────────────────────────────────────────────────────────────┐
+ │ frontend/                                                    │
+ │   ast.nim       extensible AST (NodeKind via Voodoo)         │
+ │   symbols.nim   Script/Module/Sym, host registration, bindFn │
+ │   resolver.nim  name/type resolution                         │
+ │   codegen.nim   AST -> Instr CodeBlocks (guard anchors)      │
+ │   script.nim    module graph -> CompiledScript               │
+ │        │  Compiled* plain-data hand-off (frontend/compiler)  │
+ │ ffi/loader.nim  CompiledScript -> runtime modules + execute  │
+ │ ffi/client.nim  Nim wrappers over the C ABI (dlopen path)    │
+ └──────────────────────────┬───────────────────────────────────┘
+                            │  C ABI: uint64 values, opaque ptrs,
+                            │  int32 statuses (backend/embed.nim)
+                            ▼
+ backend process image (--mm:none, no Nim managed types)
+ ┌──────────────────────────────────────────────────────────────┐
+ │ abi/      value encoding, opcode/status ABI, primitive ids  │
+ │ backend/  heap+GC, UnlinkedCode/CodeBlock, feedback, VM loop│
+ │ jit/      Baseline template compiler, runtime helpers       │
+ │ jit/opt/  SSA IR, CSE/LICM, regalloc, emitter, deopt        │
+ └──────────────────────────────────────────────────────────────┘
+```
+
+Two hard boundaries organize everything:
+
+1. **The `--mm:none` boundary.** Backend code (`abi/`, `backend/`) never
+   touches Nim managed types. Heap cells, frames, and code are raw
+   pointers into runtime-owned memory. The same sources build standalone
+   as a static/shared library (`src/vancode_embed.nim`) and inside a host
+   process. Guarded by `tests/test_core_none.nim` (`--mm:none` build).
+2. **The C ABI boundary.** Only opaque runtime pointers, `uint64` value
+   words, C strings, and `int32` statuses cross from host to backend
+   (`backend/embed.nim`, mirrored by `ffi/client.nim` and
+   `include/vancode.h`). No Nim exceptions, closures, or managed values
+   cross it; host functionality enters through hook function pointers
+   with explicit context pointers (section 8).
+
+The host Nim API most embedders use is small: build an AST, compile it
+against a `Script`/`Module` pair, register host procs, run a session. See
+`examples/miniscript.nim` (full pipeline), `examples/calculator.nim`
+(minimal), `examples/typed_calc.nim` (typed frontend), and
+`examples/bindings.nim` (library bindings tier).
+
+## 2. Repository map
+
+All runtime sources live under `src/vancode/` (34 files). The package
+entry points are `src/vancode.nim` (backend facade) and
+`src/vancode_embed.nim` (library build entry; see section 12 for build
+commands). Tests live in `tests/`, examples in `examples/`, the C header
+in `include/vancode.h`.
+
+### `src/vancode/abi/`: shared ABI, mm:none-safe
+
+| File | Owns | Key declarations |
+|---|---|---|
+| `types.nim` | Primitive identities | `KeyId` (interned name ids) |
+| `value.nim` | Value encoding, cell header | `Value`, `CellKind`/`cell*`, `CellHeader`, tags, `initValue`, `try*Val` |
+| `instr.nim` | Bytecode and status ABI | `Instr` (40 bytes), `op*` opcodes, `run*` statuses, `hostCall*` codes, flags |
+
+### `src/vancode/frontend/`: host-side, managed types OK
+
+| File | Owns | Key declarations |
+|---|---|---|
+| `ast.nim` | Extensible AST | `Node`, `nk*` kinds, `newTree`/`newCall`/`newIdentDefs` builders |
+| `symbols.nim` | Modules, symbols, host registry | `Script`, `Module`, `Sym`, `HostProcDef`, `addProc` (raw + friendly), `ForeignProc`, `bindFn`, `declareGlobal`/`addVar` |
+| `resolver.nim` | Name and type resolution | qualified names, overload selection by arity (dynamic) or argument types (typed) |
+| `policy.nim` | Compilation policies | `PolicyKind` forbiddens checked at resolve time |
+| `codegen.nim` | AST to bytecode lowering | `VanCodeCodeGen`, guard anchors (`vancodeExprGuard`, `vancodeCallGuard`, `vancodeBinaryGuard`, `vancodeUnaryGuard`, `vancodePostfixGuard`, `vancodeStmtGuard`) |
+| `compiler.nim` | Compiled hand-off format | `CompiledFunction`, `CompiledModule`, `CompiledHostVar`, `CompiledModuleUnit`, `CompiledScript` |
+| `script.nim` | Module graph compilation | `compileScript`, `initCompiler`/`genScript` friendly pipeline, `CodeGen` binding |
+| `errors.nim` | Frontend error types | compile-time diagnostics |
+| `utils.nim` | Convenience re-exports | `paramDef`/`p`, `addProc`/`addVar`/`load` shortcuts |
+
+### `src/vancode/backend/`: mm:none execution core
+
+| File | Owns | Key declarations |
+|---|---|---|
+| `heap.nim` | Owned heap, cells, roots, GC | `Runtime`, `newRuntime`, `pushRoot`/`popRoot`, `collectGarbage`, shapes, `objectLookup` |
+| `code.nim` | Program metadata split | `UnlinkedCode` (immutable), `CodeBlock` (mutable), `SiteFeedback` |
+| `feedback.nim` | Profiles and tier counters | `ValueProfile`, `TierState`, thresholds, `record*At` procs, backoff state |
+| `vm.nim` | Exec contexts and hook contracts | `ExecContext`, `VmHooks`, handler stack, interpreter loop |
+| `runtime.nim` | Run-state and execution entry | `VanCodeRunState`, combined hook wrappers, `setHostResolve2` etc. |
+| `embed.nim` | C ABI exports | `vancode_*` procs (section 11) |
+| `jit.nim` | JIT facade | re-exports `jit/engine` |
+
+### `src/vancode/backend/jit/` and `jit/opt/`
+
+| File | Owns | Key declarations |
+|---|---|---|
+| `jit/state.nim` | Shared JIT ownership | `JitRuntime` |
+| `jit/engine.nim` | Hook wiring, tier entry | `jitEnterIfCompiled` routing |
+| `jit/entry.nim` | Compiled-target invocation | call/enter helpers shared by tiers |
+| `jit/layout.nim` | Generated-code offsets | `offsetof`-derived `off*` constants (static-asserted) |
+| `jit/baseline.nim` | Baseline template compiler | `emitCallHostFast`, inline fast paths, slow-path calls |
+| `jit/helpers.nim` | Runtime helpers for slow paths | `jitCallHostOpHelper` (IC learning), interpreter fallbacks |
+| `jit/opt/ir.nim` | SSA IR construction and optimization | `IrFunction`, translate, CSE, LICM, liveness |
+| `jit/opt/emit.nim` | SSA code emission | `emitSingleInst`, guards, `ioHostCall` emission |
+| `jit/opt/deopt.nim` | Deopt materialization | `jitOptDeoptHelper`, `jitOptHostCallDynamic`, closure/capture helpers |
+| `jit/opt/compile.nim` | Optimizing compile entry | IR build + emit + `JitCode` setup |
+| `jit/opt/tier.nim` | Tier transition and OSR entry | Baseline-to-optimizing promotion |
+| `jit/opt/policy.nim` | Install/backoff decisions | budget checks, `invalidateStaleOptCode` |
+| `jit/opt/rawvec.nim` | Raw vectors for IR storage | allocation-free growable arrays |
+
+### `src/vancode/ffi/`: host Nim bindings
+
+| File | Owns | Key declarations |
+|---|---|---|
+| `client.nim` | C ABI client wrappers | `Runtime`, string/object/array constructors, `setHostResolve2`, `setHostIntrinsic`, `stringVal`/`tryStringVal` |
+| `loader.nim` | Script loading and sessions | `LoadedModule`, `RuntimeSession`, `runScript`, `interpret`, session trampolines |
+
+## 3. Values, heap, and GC
+
+### 3.1 The one-word value
+
+Every dynamic value is one machine word (`Value = distinct uint64` in
+`abi/value.nim`). Primitives are immediates; heap values are aligned cell
+pointers with the top 16 bits clear. NaNs are purified to one canonical
+bit pattern on encode, so bitwise equality is value equality for doubles.
+
+| Kind | Encoding (from `abi/value.nim`) |
+|---|---|
+| `empty` | `0x0`: array holes/uninitialized slots; never a usable program value |
+| `deleted` | `0x4`: hash-table tombstone; never visible |
+| `null` | `otherTag` (`0x2`) |
+| `undefined` | `otherTag or undefinedTag` (`0x2 or 0x8`) |
+| `false` / `true` | `otherTag or boolTag` (`0x2 or 0x4`, plus `0x1`) |
+| int32 | top bits `0xfffe000000000000` (`numberTag`) with the low 32 bits holding the integer |
+| double | raw IEEE bits plus `doubleEncodeOffset` (1 shl 49); any high bit set but not all means double |
+| cell | aligned pointer, top 16 bits clear |
+
+Detection (`isInt32`, `isDouble`, `isCell`, `isNumber`, truthiness) is pure
+bit inspection and never dereferences. Friendly projections live in the
+same module: `initValue` constructors (bool/int/int64/float64, with int64
+falling back to double out of int32 range), lossy `intVal`/`floatVal`/
+`boolVal`, and checked `tryIntVal`/`tryFloatVal`/`tryBoolVal` returning
+`(ok, value)` tuples. String projections need the client layer:
+`stringVal`/`tryStringVal` in `ffi/client.nim`.
+
+### 3.2 Cells
+
+Every heap allocation starts with a `CellHeader` (≤ 32 bytes, asserted):
+`next` (allocation-list link while live, free-list link after sweep),
+`size`, `kind`, `marked`, and `shapeId` (objects only). Cell kinds:
+
+| Id | Kind | Payload |
+|---|---|---|
+| 0 | `cellInvalid` | absent |
+| 1 | `cellString` | rope or flat string (Latin-1 bytes or UTF-16 units) |
+| 2 | `cellArray` | growable value array (holes are `empty`) |
+| 3 | `cellObject` | shaped record (shape id + slot array) |
+| 4 | `cellFunction` | code-block function or host-function cell |
+| 5 | `cellCodeBlock` | linked code block identity |
+| 6 | `cellBuilder` | optimizing-tier rope-concat accumulator |
+| 7 | `cellArrayBuffer` | inline byte storage |
+| 8 | `cellUint8Array` | typed-array view (buffer + offset + length; clamped flag) |
+| 9 | `cellRegExp` | pattern cell, flag bits, mutable `lastIndex` |
+| 10 | `cellDataView` | buffer + offset + length over an `ArrayBuffer` |
+
+Cell addresses are stable: the collector never moves objects. That
+stability is what makes raw `Value` bits usable as identity in tables
+(hosts do this legitimately), and it is also why stale bits can be
+dangerous if a value was not rooted (see 3.4).
+
+### 3.3 Shapes, keys, and strings
+
+- **Keys** are interned per runtime (`KeyId`, `abi/types.nim`,
+  `internKey`/`internKeyZ` in `ffi/client.nim`). Property instructions
+  carry a `KeyId` baked at compile time; there is no per-access string
+  hashing on hot paths.
+- **Objects** are records laid out by an immutable **shape**: an ordered
+  key list plus a prototype link. Adding a property transitions the shape;
+  `objectLookup` walks own slots then the prototype chain (capped walk),
+  `objectLookupOwn` does not. Shape ids drive property ICs (section 7).
+- **Strings** are ropes: concatenation is O(1) structure sharing
+  (`vancode_string_concat`), materialized on demand by
+  `flattenString`. Encodings are Latin-1 bytes (id 1) or UTF-16 units
+  (id 2); `stringLength` counts per encoding, `stringUnitAt` reads one
+  unit, `stringEquals` compares through rope structure. The optimizing
+  tier additionally recognizes string-builder patterns and lowers them to
+  rope-builder cells instead of repeated concatenation.
+
+### 3.4 Roots and mark-sweep GC
+
+The heap is owned by one `Runtime` (`backend/heap.nim`). Garbage
+collection is non-moving mark-and-sweep over runtime-owned cells,
+completely independent of the host Nim GC. Reachable set:
+
+- the explicit root stack (`pushRoot`/`popRoot`, LIFO);
+- registered root ranges (code-block constants, IC root arrays; see
+  `backend/code.nim` header notes);
+- live frames (slots), module global arrays, exec-context trees;
+- feedback records are **never** roots: profiles store primitive facts
+  only (type masks, shape ids, offsets), never sampled `Value`s, so they
+  need no write barriers (`backend/feedback.nim`).
+
+Consequences that bite in practice:
+
+- A freshly created value that is not stored anywhere reachable may be
+  collected at the next allocation. Host code must `pushRoot` temporaries
+  across allocations that can trigger collection (the C header states
+  this contract; Nim client code follows the same rule).
+- Raw ctx pointers stored in backend-visible records (ICs, host cells)
+  do not keep Nim-side objects alive. Anything a host cell captures must
+  be retained on the host side for the run (see the box-retention rule in
+  section 13).
+- Host-side Nim objects referenced from cells (closures in host tables)
+  are the host process’s GC problem, never the backend’s.
+
+## 4. Bytecode ABI
+
+### 4.1 Instructions
+
+One instruction is 40 bytes (`Instr` in `abi/instr.nim`; layout asserted
+for the C ABI): opcode, destination slot `dst` (-1 = stores nowhere),
+source slots `a`/`b`, instruction flags, immediate `imm`, and property
+key `key` (valid only with `instrFlagHasKey`). Flags: `instrFlagHasKey`,
+`instrFlagIsCall`, `instrFlagIsLoopHint` (tier/OSR charge point), and
+`instrFlagThisBeforeArgs` (method-call shape: receiver sits immediately
+before the argument block).
+
+Operand conventions worth memorizing (full per-opcode list is in
+`abi/instr.nim` and summarized in `include/vancode.h`):
+
+- Stores write to `dst` and record feedback at the instruction’s pc;
+  `opSetIndex`/`opSetProperty` are the exceptions: the value slot travels
+  in `dst` and nothing is written back.
+- `opCallHost`: callee slot holds the host id constant (int32 host-proc
+  id) or a string-cell builtin name; args at `b`, `imm` = argc.
+- `opCall`: script call, callee in `a`, args at `b`, `imm` = argc;
+  with `instrFlagThisBeforeArgs`, `this` is the slot at `b - 1`.
+
+### 4.2 Opcode space
+
+| Range | Meaning |
+|---|---|
+| 0–42 | Core opcodes (`opNop` … `opIsNumber`): loads, int32/number arithmetic, comparison, jumps, return/throw, loop hint, halt, host call, index/property access, script call, bitwise ops, `opNe`, `opIsNumber` |
+| 1000+ | Host-extension opcodes (`opExtension`): dispatch to the extension hook; declined everywhere yields `runUnhandledOp` |
+| 2100–2111 | Named extension ops used by the generic frontend: module globals (2100/2101, 2110/2111 cross-module), array/object/function construction (2102/2103/2106), handlers (2104/2105), captures (2107/2108), env scopes (2109) |
+
+Hosts allocate their own extension ids above 1000 (e.g. AST node kinds and
+custom ops in downstream frontends start in the same range; the exact
+allocation is the host’s contract with its hooks).
+
+### 4.3 Program metadata: UnlinkedCode vs CodeBlock
+
+The split mirrors JSC and is load-bearing for tiering:
+
+- **`UnlinkedCode`** (`backend/code.nim`): immutable per-function-body
+  metadata shared by executions: instruction array copy, `paramCount`,
+  `frameSize`, name key, `isAsync` flag.
+- **`CodeBlock`**: mutable per-executable state: one `SiteFeedback` per
+  pc, constant pool copy, tier state/counters, IC root array (64 slots),
+  compiled-code pointers, feedback version. Invalidate via
+  `invalidateCodeBlock` when semantics change; compiled code checks the
+  feedback version it was built against.
+
+### 4.4 Statuses
+
+Run statuses (`abi/instr.nim`): `runRunning` 0, `runDone` 1 (halted, no
+result), `runReturn` 2, `runUncaughtThrow` 3 (result slot holds the thrown
+value), `runError` 4 (hard error: invalid operands, step exhaustion),
+`runTierCheck` 5 (step budget spent at a tier boundary; re-running
+resumes), `runUnhandledOp` 6 (extension op declined by every hook),
+`runSuspended` 7 (async root parked; exec tree stays alive for
+`resumeSuspended`, distinct from every terminal status). Helpers:
+`isRunOk` (done/return), `isRunOkOrSuspended`, `isRunOkThrow`.
+
+Host-hook return codes: `hostCallUnhandled` 0 (declined; caller may fall
+back), `hostCallHandled` 1 (`outValue` written), `hostCallThrow` 2
+(`outValue` holds the thrown value; the VM routes it through the handler
+stack).
+
+## 5. Frontend
+
+The frontend is host-side Nim (managed types allowed) and language-owned
+in spirit: VanCode provides the AST, symbol/module model, resolver, and
+code generator; each language supplies its parser and any custom lowering
+through guard anchors.
+
+### 5.1 AST
+
+`frontend/ast.nim` defines `Node`/`NodeKind`. The kind enum is extensible
+via Voodoo (`extendEnum NodeKind`), which is how downstream languages add
+kinds (classes, pattern ops, indirect-call shapes) without forking the
+core. Builders (`newTree`, `newCall`, `newIdent`, `newIdentDefs`,
+literal constructors) are the supported construction API; the legacy
+friendly shapes from the original VanCode are preserved where they do not
+conflict with the typed model.
+
+### 5.2 Symbols, modules, scripts
+
+`frontend/symbols.nim` is the center of the host API:
+
+- **`Script`**: one whole compilation: module graph, host-proc registry
+  (`hostProcs`, indexed by host id), host variables, resolver/policy
+  configuration, friendly-overload groups.
+- **`Module`**: a namespace with its own symbol table and global-slot
+  allocation. Modules declare globals, import other modules (`load`),
+  and register procs. Runtime module namespaces are isolated per module
+  (section 9); the frontend `Module` is the compile-time mirror.
+- **`Sym`**: one declared entity (var/const/proc/type/generic) with
+  owner, type, slot, mutability, optionality/defaults, and host id for
+  procs. Object types carry stamps and field lists; aliases and pointers
+  are first-class type syms (see `examples/typed_calc.nim`).
+- **`initSystemTypes`** declares scalar type symbols on a module so
+  `paramDef` kinds resolve. Call it once per module before registering
+  typed procs.
+- Registration: raw `addProc` (HostProcImpl, int32 ids) and the friendly
+  overload (`ForeignProc`, section 9), plus `addVar` (load-time host
+  variables) and `declareGlobal` (host-supplied slots).
+
+Resolution (`frontend/resolver.nim`) is name-based with canonicalization
+rules (below) and, in typed builds, type-aware overload selection;
+proc registration is two-phase so forward references and mutual recursion
+resolve in strict mode.
+
+### 5.3 Compile-time modes
+
+Three independent feature defines shape frontend behavior. Hosts select
+them in their own build config; there is no runtime strictness policy.
+
+| Define | Default | Effect |
+|---|---|---|
+| `features.vancode.dynamic` | off (typed mode) | Off: static checking of annotations, assignments, returns, calls, overloads by argument types, immutable `let`/`const`, read-before-assignment, field/index/condition checks; homogeneous arrays enforced. On: relaxed dynamic semantics, checks fold away. |
+| `features.vancode.caseSensitive` | off | Off: names canonicalize Nim-style (`lowerName`: first letter kept, rest lowered) at symbol boundaries only, never on literal string keys, so `myVar`/`myVAR` are one symbol. On: exact spellings. |
+| `features.vancode.jitLog` | off | Enables JIT diagnostic `stderr` lines in tier/policy code. |
+
+Mode matrix: default = strict + case-insensitive; `caseSensitive` = strict
++ exact; `dynamic` = relaxed + case-insensitive; both = relaxed + exact
+(hosts embedding dynamic languages typically pick the last). Numeric
+policy in typed mode: implicit `int` to `float` widening only, never
+float to int; `any` is assignable both ways; type identity (`sameType`)
+stays exact (nominal objects by id/stamp, generics by base plus args).
+
+### 5.4 Codegen and hand-off
+
+`frontend/codegen.nim` lowers AST to `Instr` arrays in `CodeBlock`s:
+slot allocator, constant pool, closure capture analysis, control-flow
+lowering shared by all frontends. Language-specific lowering plugs in
+through Voodoo guard anchors evaluated during lowering:
+`vancodeExprGuard`, `vancodeCallGuard`, `vancodeBinaryGuard`,
+`vancodeUnaryGuard`, `vancodePostfixGuard`, `vancodeStmtGuard`. Guards
+return handled/not-handled; unhandled nodes fall through to generic
+lowering. Guard code is injected into the codegen module
+(`extendModule "vancode/frontend/codegen.nim"`), so guard procs can use
+codegen-private helpers such as `internName` and the slot allocator.
+
+The hand-off format (`frontend/compiler.nim`) is plain data:
+`CompiledFunction` (per-function bytecode + frame info),
+`CompiledModule` (functions, host vars, globals), `CompiledHostVar`,
+`CompiledModuleUnit` (runtime module identity + init wiring), and
+`CompiledScript` (whole program). `frontend/script.nim` builds the
+module graph (imports, includes) and produces the `CompiledScript`;
+`ffi/loader.nim` consumes it. Frontends never hand backend objects
+across this boundary directly.
+
+## 6. Execution tiers
+
+Execution is tiered per `CodeBlock`: interpreter first, then Baseline,
+then optimizing SSA. Every tier works on the same canonical frame (slot
+array) and the same feedback records; tiers differ only in how much
+speculation they bake in and how they exit. This is the central design
+invariant: **a compiled tier must be able to rebuild the canonical
+`ExecContext` at any safepoint, and deoptimization resumes by restoring
+it and dispatching at the exact pc in a lower tier**
+(`backend/vm.nim` header contract).
+
+Tier promotion is charge-based (`backend/feedback.nim`): execution
+accumulates charge (loop hints and calls cost; `runTierCheck` returns at
+the bytecode boundary when budget is spent). Thresholds: Baseline at
+500, optimizing at 1000, top reserved at 64000. Async functions never
+enter JIT tiers (`UnlinkedCode.isAsync`).
+
+### 6.1 Interpreter
+
+`backend/vm.nim` runs the dispatch loop over `ExecContext` trees: one
+context per activation (code, frame, pc, handler stack, child link for
+nested calls). It handles core opcodes directly, property ICs warmed per
+site, extension opcodes via the extension hook, and host calls via
+`callHost`. Interpreter code also records all feedback (profiles, ICs,
+exit accounting); JIT tiers mostly read it.
+
+### 6.2 Baseline JIT
+
+`backend/jit/baseline.nim` is one shared template compiler emitting
+native code for x64 and ARM64 through dynasm (same source, two backends;
+offsets from `jit/layout.nim` are `offsetof`-derived and static-asserted
+so layout changes fail at compile time, never silently miscompile).
+
+- Common operations get inline fast paths with kind guards; guard
+  failure branches to runtime helpers in `jit/helpers.nim` (C ABI, raw
+  pointers only), which re-read operands from canonical frame slots.
+- Host calls inline through the host IC: cached fast entry plus context
+  called directly when the callee matches; misses and declines go to the
+  slow helper (`jitCallHostOpHelper`), which resolves-and-learns or
+  falls back to the generic host hook, and propagates throws to the
+  handler epilogue.
+- Unsupported core opcodes fall back to the interpreter on the canonical
+  frame at the exact pc. Compiled handlers (push/pop on a shared
+  compiled handler stack) support try/catch/finally in compiled code;
+  throws from compiled code route through `jitEnterIfCompiled` into the
+  interpreter handler stack when needed.
+
+### 6.3 Optimizing tier (SSA)
+
+`backend/jit/opt/` builds a typed SSA IR from bytecode
+(`ir.nim` translate), optimizes it, and emits native code (`emit.nim`):
+
+- **Canonical frame discipline:** SSA values live in unboxed native
+  spills (one 8-byte slot per SSA value; doubles/bools unboxed, rest
+  tagged), and callee-visible results are also boxed into canonical
+  frame slots at bytecode boundaries. Deopt therefore only needs a
+  compact snapshot per pc: materialize slots, resume Baseline at the
+  exact resume pc (`jitOptDeoptHelper` in `deopt.nim`).
+- **Guards:** kind/shape/index guards exit to Baseline at the failing
+  instruction’s pc with an exit kind recorded per site
+  (`exit*` constants in `feedback.nim`).
+- **Optimizations today:** dominator-ordered CSE over pure arithmetic
+  with alias rewriting (uses, call args, phi edges, conversions,
+  slot maps); LICM hoisting pure invariant ops to the loop entry when
+  operands are available there and uses are dominated by it. Memory
+  ops, guards, and calls are never hoisted or eliminated.
+- **IR coverage:** arithmetic/comparison, branches and phis, guarded
+  array get/set and property get/set (shape ICs or generic helpers),
+  array/object/function/env/capture construction, handlers
+  (push/pop/throw deopt), calls (script inlining for known targets,
+  polymorphic dynamic calls), host calls (section 7), string-builder
+  lowering (rope accumulation instead of repeated concat when operands
+  escape-check clean), and extension-opcode barriers (section 8).
+- **OSR:** hot loops can enter optimized code mid-activation via OSR
+  stubs that materialize live-in values at the loop header; live-in
+  computation must agree with prune/move-elimination liveness (see
+  footguns, section 13).
+- **Self tail calls:** in typed builds, direct self-recursive
+  `return f(args)` is lowered to argument moves plus a jump to the
+  prologue (disabled in try bodies, coroutines, dynamic builds, and
+  shadowed-name cases). Interpreter nesting depth is additionally
+  guarded (`call stack overflow` as a catchable throw) so deep
+  non-tail recursion unwinds instead of overflowing the C stack.
+
+Declined translations (unsupported opcode/shape, unlearned required IC
+in older paths) simply keep the block at its current tier; the tier
+policy in `jit/opt/policy.nim` owns install/backoff decisions (below).
+
+### 6.4 Backoff and reoptimization
+
+Pure optimization attempts that keep exiting are worse than useless, so
+the optimizing tier backs off exponentially (`backend/feedback.nim`):
+after `optExitThreshold` (4) exits at a site, the block enters backoff
+with budget `optBackoffBase` (4000 charge) shifted left by consecutive
+backoff count (max shift 5). Reoptimization happens when feedback facts
+changed since the last compile/backoff decision (feedback version moved),
+which clears backoff. Compile/install budget failures also enter backoff
+with diagnostic logging under `features.vancode.jitLog`.
+
+## 7. Feedback and inline caches
+
+Feedback is the contract between tiers. One `SiteFeedback` record per pc
+(`backend/code.nim`), mutated only through `record*At` procs which bump
+the block’s `feedbackVersion` whenever observed facts change. Compiled
+code stamps the version it was built against; a mismatch retires it.
+
+Per-site record contents:
+
+- **Profiles:** `value`/`argValue` type masks, `array` access modes,
+  `binaryArith`/`unaryArith` operand-result masks, `call` target
+  polymorphism, `property` shape/offset polymorphism. Profiles store
+  primitive facts only, never sampled values (section 3.4).
+- **Property IC:** `propIcShape` + `propIcOffset` (own-property fast
+  path; offset -1 unlearned or inherited), hit/miss counters.
+- **Call IC:** `callIcCodeId`/`callIcCode` (learned script target,
+  validated by id plus IC root slot), hit/miss counters.
+- **Host IC:** `hostIcCallee` (the exact callee value learned for),
+  `hostIcFn` (fast-entry pointer), `hostIcCtx` (context pointer for
+  ctx-carrying entries, nil for context-free ones), hit/miss counters.
+- **Exit accounting:** `exitTotal`, `lastExitKind`.
+
+Host-call resolution is two-layer and identical in spirit across tiers:
+
+1. **Legacy resolver** (`HostResolveProc`): callee + argc to a
+   context-free `HostFastProc(rt, args, argc, out)`.
+2. **Ctx-carrying resolver** (`HostResolveProc2`, preferred when
+   installed): additionally returns an opaque context stored beside the
+   entry in the IC (`HostFastProc2(ctx, rt, args, argc, out)`). Legacy
+   entries adapt through a trampoline whose ctx is the old fn pointer.
+
+Baseline learns ICs in its slow helper on miss (version bump retires
+stale compiled code). The optimizing tier loads fn/ctx/callee from
+feedback at runtime and, on miss, uses `jitOptHostCallDynamic`
+(`jit/opt/deopt.nim`): resolve through the hooks, learn into feedback
+with a version bump, call; if unresolvable it returns 0 and deopts
+*before* the call so the generic hook still executes exactly once via
+Baseline. Throw status (`hostCallThrow`) from a fast entry deopts in
+the optimizing emitter (Baseline propagates it), and routes to the
+throw epilogue in Baseline inline code, mirroring the `ioCall`
+precedent. Host entries that decline must do so before mutating, since
+deopt re-executes the call below.
+
+## 8. Hooks and extension points
+
+All host customization enters through `VmHooks` (`backend/vm.nim`), one
+table per execution, copied to child contexts. Nil means “not handled”:
+core semantics apply, or the operation errors. Return codes follow
+section 4.4 (`hostCallHandled`/`hostCallUnhandled`/`hostCallThrow`).
+
+| Hook | Contract |
+|---|---|
+| `callHost` | Generic `opCallHost` dispatch: callee value (host id or name cell), args, `outValue`. The workhorse; most hosts implement everything here. |
+| `resolveHostCall` / `resolveHostCall2` | Fast-entry resolvers for JIT inline caches (section 7). Resolve2 preferred; legacy adapts via trampoline. |
+| `resolveHostIntrinsic` | Classify a callee as a pure intrinsic for optimizing-tier inlining. Codes: `hiNone` 0, `hiFloorDouble` 1, `hiCeilDouble` 2, `hiAbsDouble` 3, `hiSqrtDouble` 4, `hiStringCharCodeAt` 5 (argc 2: string, index), `hiStringCharAt` 6. Unknown callees must return `hiNone`. |
+| `execExtension` | Extension-opcode dispatch (`ExtensionProc`): receives the `ExecContext` pointer and instruction; nonzero return means handled with `outValue` as the destination result. In the optimizing tier, unknown ops at or above `opExtension` become barrier deopts (below). |
+| `getProperty` / `setProperty` | Property interception hooks (nil = core semantics, including prototype walk). |
+| `throwValue` | Throw-value normalization/interception hook. |
+| `jitCall` / `jitEnter` / `jitCompile` / `jitEnsureCompiled` | JIT tier entry points wired by `jit/engine.nim`; hosts rarely replace these. |
+| `asyncMint` / `asyncSettle` / `onSuspended` | Async function support (section 11). Nil mint makes async calls fail loudly with `runError`. |
+| `stringAddConcat` | Language policy flag: `opAddNumber` on two string cells concatenates instead of erroring/coercing. |
+
+**Context unwrapping chain.** Raw hooks receive the backend’s internal
+`VanCodeHookCtx`, which wraps the run state plus the host’s external
+context pointer. The runtime installs *combined* wrappers
+(`combinedHostResolve2Hook`, `combinedIntrinsicHook`, and siblings in
+`backend/runtime.nim`) that unwrap to the external context before
+calling the run-state hooks; the loader adds a second unwrap layer
+(`SessionHostCtx` trampolines in `ffi/loader.nim`) mirroring the same
+pattern. Casts in this chain must be pointer casts
+(`cast[ptr VanCodeHookCtx](ctx)`): an object-value cast reads garbage
+fields and fails silently (wrong classification, occasional crashes).
+This has bitten in practice; treat it as a standing invariant.
+
+**Extension barriers in the optimizing tier.** Because extension ops
+have no IR translation, the optimizing compiler lowers unknown ops at
+or above `opExtension` (and host/script calls lexically inside try
+bodies) to barrier deopts: record the conventional operand slots (plus
+the immediate when it is a valid slot index), deopt to Baseline at the
+exact pc, and let Baseline/interpreter execute the op once. Cold
+guard-fallback blocks never fire the barrier, so guarded loops still
+optimize fully. Hot extension ops therefore deopt per execution, like
+in-try calls; this is deliberate: correctness of handler/snapshot
+semantics first, coverage second.
+
+**Frontend extension points** are compile-time, not hooks: Voodoo guard
+anchors (section 5.4) plus extensible `NodeKind` and opcode ids. A
+language adds AST kinds and lowering in its own wires module, imported
+before the backend modules it extends (the registration order is
+load-bearing; see downstream wires examples).
+
+## 9. FFI layers (host Nim API)
+
+Three layers, from thinnest to deepest. Pick the lowest tier that covers
+your use; do not hand-roll name dispatch when a resolver exists.
+
+### 9.1 `ffi/client.nim`: C ABI client
+
+Loads the backend shared library (`dist/libvancode.dylib` on macOS,
+`.so`/`.dll` equivalents; path overridable via the `vancodeLibPath`
+strdefine) and exposes Nim-friendly wrappers with the backend
+implementation *not* imported. Values cross as `Value` (one word);
+`Runtime` here is an opaque pointer. Constructors that allocate
+(`newStringValue`, `hostStringValue`, `newArrayValue`, `newObjectValue`,
+`newHostFunctionValue`) return unrooted values: root across allocations
+(section 3.4). Also home of `stringVal`/`tryStringVal`, shape/property
+accessors, host-hook setters (`setHostResolve2`, `setHostIntrinsic`,
+`setStringAddConcat`), and run-state creation (`createRunState`).
+
+### 9.2 `ffi/loader.nim`: sessions and execution
+
+Turns `CompiledScript`/`CompiledModule` hand-offs into live runtime
+modules and executes them:
+
+- `LoadedModule`: one-shot loaded program (runtime, run state, code
+  blocks, result/status). `runScript` loads a compiled script fresh;
+  `interpret(script)` is the friendly one-shot wrapper returning the
+  completion value and raising `CatchableError` on load failure,
+  uncaught throw (message lifted from a string throw when available),
+  or non-completion status.
+- `RuntimeSession`: persistent runtime + run state + loaded modules.
+  `newRuntimeSession` installs session trampolines that unwrap the
+  session context to the host’s external context before calling host
+  hooks (the second unwrap layer of section 8), prefers the
+  ctx-carrying resolver, and falls back to legacy resolvers via
+  trampolines. Modules load reentrantly (host procs may load more
+  modules mid-execution); module globals are isolated per
+  `RuntimeModule` with optional GC-traced namespace values.
+- `runCompiledScript` is the lower-level entry used by advanced hosts
+  (custom hook sets, string-concat policy, intrinsic classifier).
+
+Lifecycle discipline: destroy loaded modules/sessions with their
+`close*` procs; code blocks and unlinked programs passed across the
+loader boundary must outlive the session that executes them.
+
+### 9.3 Host-binding tiers (`frontend/symbols.nim`)
+
+For exposing Nim code to scripts, three tiers exist, cheapest first:
+
+1. **`bindFn` macro (recommended for libraries).** Infers param/return
+   kinds from a Nim proc literal signature (`string`, `int`, `int64`,
+   `float64`, `bool`, raw `Value`; no result type means void),
+   generates exact-arity and strict-kind checks (mismatches raise
+   `CatchableError`, converted by the friendly trampoline to catchable
+   script throws), and converts results (strings via the runtime,
+   scalars via `initValue`). Same-name bindings group as overloads.
+   Defaults and grouped parameter names are compile errors for now.
+2. **Friendly `ForeignProc` + `addProc` overloads.** Register
+   `proc (rt: Runtime, args: StackView, argc: int): Value` closures
+   with hand-written `paramDef` kinds. Same-name/same-arity
+   registrations group behind one dispatching trampoline that picks
+   the candidate whose declared kinds match runtime argument kinds
+   (the frontend resolver selects by arity only; scoring prefers int
+   for integral doubles, a known approximation). `CatchableError`
+   becomes a string script throw; Defects propagate as host defects.
+   Checked projections (`tryIntVal` and siblings) let impls fail
+   cleanly instead of silently coercing.
+3. **Raw `HostProcImpl`.** `proc (rt: pointer, args, argc, outValue):
+   cint` with manual status codes. Required for fast entries with
+   custom contexts, direct cell patching, async providers, and
+   anything performance-critical in hot script loops. Registered
+   procs automatically become IC-fast in Baseline/opt via the
+   resolvers (section 7); friendly-tier procs ride the same path
+   through their trampoline.
+
+All tiers end up as int32 host ids in `Script.hostProcs`; script calls
+to them are `opCallHost` with the id in the callee slot. String-name
+callees (`opCallHost` with a string cell) are the legacy/fallback path
+for dynamically named builtins and remain available through the generic
+host hook.
+
+## 10. C embedding
+
+`src/vancode_embed.nim` is the library entry point; it exports the C ABI
+implemented in `backend/embed.nim` and declared in `include/vancode.h`
+(118 unique `vancode_*` symbols). The header is organized in sections:
+library initialization, opaque handles, runtime/GC/roots, primitive
+values, instructions and opcodes, strings, objects/shapes/keys, arrays
+and typed arrays/RegExp/DataView accessors, code blocks/modules/
+functions, execution contexts and the interpreter, hooks, host-function
+cells, module runtimes, and async hooks.
+
+Contract highlights (full text in the header):
+
+- Values cross as `uint64_t` tagged words; check kinds with
+  `vancode_is_int32`/`vancode_is_double`/`vancode_is_cell` before
+  reading. Wrong-kind reads return 0 rather than trapping.
+- Heap values are not rooted automatically; use `vancode_push_root` /
+  `vancode_pop_root` around allocations (section 3.4).
+- Lifecycle: create runtime, create run state, link code, execute,
+  destroy in reverse order. `vancode_nim_init`/`vancode_nim_destroy`
+  bracket library use when embedding as a shared library.
+- Hook function-pointer types mirror the Nim `VmHooks` (section 8),
+  including the preferred ctx-carrying fast-entry resolver
+  (`vancode_set_host_resolve2`) and the intrinsic classifier
+  (`vancode_set_host_intrinsic`).
+
+Builds (also nimble tasks `buildShared`/`buildStatic`):
+
+```sh
+# Shared library (macOS example; .so/.dll on Linux/Windows)
+clue build src/vancode_embed.nim --app:lib --mm:none --release \
+  --nimMainPrefix:vancode --out:dist/libvancode.dylib
+
+# Static library
+clue build src/vancode_embed.nim --app:staticlib --mm:none --release \
+  --nimMainPrefix:vancode --out:dist/libvancode.a
+```
+
+The `--nimMainPrefix:vancode` flag matters: it namespaces the Nim
+runtime entry symbols so host processes linking the library do not
+collide with the host’s own Nim runtime. The frontend/host layers must
+not be compiled into the embed library; only `abi` + `backend` belong
+there (enforced by what `vancode_embed.nim` imports and by
+`test_core_none`).
+
+## 11. Async functions and coroutines
+
+Async support is hook-based and segment-oriented. A function marked
+async (`UnlinkedCode.isAsync`) never enters a JIT tier. Calling it mints
+a promise-like value through `asyncMint` and runs the body as a
+resumable exec-context tree until the first await, terminal status, or
+error. At an await the root parks with status `runSuspended`; the
+`suspended` hook hands ownership of the preserved context tree to the
+host (keyed by its pointer bits), and the host resumes it later via the
+session resumption path. `asyncSettle` is called exactly once per minted
+value when its root first reaches a terminal status (fulfilled value or
+rejection reason). Nil `asyncMint` makes async calls fail loudly with
+`runError` rather than silently misbehaving.
+
+Hosts integrating async own: promise representation, scheduling,
+microtask draining, and re-resumption policy. The VM guarantees only the
+segment contract above and that suspended context trees stay alive
+(heap state, not stack state) while parked.
+
+## 12. Build and test workflow
+
+Everything goes through `clue` (no raw `nim c` / nimble builds):
+
+```sh
+# Backend shared library (rebuild after ANY backend/abi change, before
+# testing anything that loads it through ffi/client, e.g. downstream
+# hosts: a stale dylib silently tests old backend code)
+clue build src/vancode_embed.nim --app:lib --mm:none --release \
+  --nimMainPrefix:vancode --out:dist/libvancode.dylib
+
+# ARM64 cross-check of the same library
+clue build src/vancode_embed.nim --app:lib --mm:none --release \
+  --nimMainPrefix:vancode --cpu:arm64 --os:macosx \
+  --out:/tmp/libvancode_arm64.dylib
+
+# Tests: bare names only, one suite per invocation
+clue test test_vancode        # facade + basic execution
+clue test test_codegen        # frontend lowering scenarios
+clue test test_typed          # typed-mode frontend checks
+clue test test_bindings       # bindFn tier
+clue test test_jit            # Baseline tier
+clue test test_jit_scenarios  # tier-crossing exactness scenarios
+clue test test_try_except     # handlers across tiers
+clue test test_modules        # sessions, host procs, module isolation
+clue test test_custom_opcode  # extension opcodes and barriers
+clue test test_addvar         # host variables
+clue test test_rope           # string ropes/builders
+clue test test_core_none --mm:none   # standalone core guard
+
+# Typed frontend modes: same test file must pass under both
+clue test test_typed --define:features.vancode.dynamic \
+  --define:features.vancode.caseSensitive
+
+# Examples (each is a self-contained host program)
+clue build examples/miniscript.nim --release --out:/tmp/miniscript
+clue build examples/calculator.nim --release --out:/tmp/calculator
+clue build examples/typed_calc.nim --release --out:/tmp/typed_calc
+clue build examples/bindings.nim  --release --out:/tmp/bindings
+```
+
+Notes:
+
+- Fast type checking without codegen: `clue check <file>`.
+- `tests/bench_tiers.nim` and `tests/test_vancode.nim` include
+  session-based tier-timing scenarios; treat timing outputs as
+  diagnostics, not gates.
+- CI (`.github/workflows/test.yml`) builds the shared library per-OS as
+  a pre-test command, then runs the suites above.
+
+## 13. Invariants and footguns
+
+Rules whose violation compiles fine and fails later, usually as silent
+misbehavior or rare crashes. Treat this list as review checklist material.
+
+1. **mm:none means mm:none.** No Nim managed types (`string`, `seq`,
+   `Table`, closures with captured managed state) in visible backend
+   data or on paths the embed library compiles. If a type would need
+   the GC, it belongs in `frontend/` or `ffi/`, not `backend/`.
+2. **Hook casts are pointer casts.** Combined/session hook wrappers
+   cast `cast[ptr VanCodeHookCtx](ctx)` / `cast[SessionHostCtx](ctx)`.
+   An object-value cast (`cast[VanCodeHookCtx](ctx)`) reads garbage
+   fields and fails silently (wrong intrinsic classification, phantom
+   nils). This exact bug shipped once; do not reintroduce it.
+3. **Unrooted values die at the next allocation.** Anything returned by
+   a creator must be stored in a reachable slot or `pushRoot`ed before
+   another allocating call (section 3.4). This applies symmetrically to
+   host-side boxes referenced only by raw ctx pointers in cells/ICs:
+   retain them in a traced host structure for the run, or the GC frees
+   them under reuse.
+4. **Liveness must be recorded everywhere new uses appear.** When a new
+   IR op gains an operand use (callee, call args, barrier operands),
+   every consumer must learn it: dead-code prune marking, move
+   elimination alias rewriting, safepoint root sets, OSR live-in
+   computation, and register-allocation cross-block marking. Missing
+   one site has produced zeroed snapshots and silent wrong results.
+5. **IC learning bumps the feedback version.** Any `record*At` that
+   changes observed facts (new shape, new host IC, new call target)
+   must bump so compiled code built on old facts retires. Forgetting
+   this serves stale guards instead of crashing, which is worse.
+6. **Deopt re-executes.** Optimizing-tier exits resume in Baseline at
+   the exact pc and re-execute the faulting operation. Guards must
+   therefore be side-effect-free up to the exit point, and fast entries
+   that decline must decline *before* mutating. (Throwing fast entries
+   deopt the same way, per the `ioCall` precedent.)
+7. **Profiles never store values.** Feedback holds masks/ids/counts
+   only. Storing a sampled `Value` would make it a GC root needing
+   barriers and would pin memory.
+8. **Layout is ABI.** `Instr` (40 bytes), `CellHeader`, `SiteFeedback`,
+   and JIT offsets are read by generated code and the C header. Append
+   fields at the end (see `UnlinkedCode.isAsync`), keep static asserts
+   green, and regenerate header comments when layout changes.
+9. **Extension ops are barriers, not translations.** Do not give an
+   unknown extension opcode IR semantics implicitly; the barrier-deopt
+   path is the correctness baseline. New translations must preserve
+   handler-stack and snapshot semantics exactly.
+10. **Frontend mode is compile-time.** Typed/dynamic and
+    case-sensitivity behavior come from defines at host build time.
+    Library code that must work in both modes may not assume strict
+    checks fire; runtime kind checks belong in trampolines/impls.
+
+## 14. Extension recipes
+
+Checklists for the five common changes. File lists are the primary
+touchpoints; tests named are the minimum gate.
+
+### Add a core opcode
+
+1. Allocate the id in `abi/instr.nim` (core range below 1000), document
+   operand conventions in its comment and in `include/vancode.h`.
+2. Interpreter case in `backend/vm.nim`; record feedback if the op has a
+   site profile.
+3. Baseline: inline fast path in `backend/jit/baseline.nim` or slow-path
+   helper in `jit/helpers.nim` (default: interpreter fallback at exact
+   pc is acceptable initially).
+4. Optimizing tier: translate in `jit/opt/ir.nim` (with liveness rules
+   per section 13.4) and emit in `jit/opt/emit.nim`, or deliberately
+   barrier-deopt.
+5. Frontend: emit from `frontend/codegen.nim` (or a guard) where the AST
+   maps to it.
+6. Tests: `test_codegen` (lowering), `test_jit`/`test_jit_scenarios`
+   (compiled tiers), `test_core_none` (mm:none build).
+
+### Add an intrinsic (`hi*` code)
+
+1. Allocate the code in the `HostIntrinsic` lists in `backend/vm.nim`
+   and `ffi/client.nim` (keep them in sync) and document it in
+   `include/vancode.h` if exposed there.
+2. Classifier side: hosts return the code from their intrinsic hook
+   (section 8); the optimizing translator maps it in `jit/opt/ir.nim`
+   (`opCallHost` intrinsic branch) to a new or existing `ioIntrinsic*`
+   op.
+3. Emitter: implement the op in `jit/opt/emit.nim` for x64 and ARM64,
+   including NaN purification and operand widening rules.
+4. Verify the fast path is only taken when the classifier guarantees
+   purity/shape; anything weaker belongs in a guarded IR op instead.
+5. Tests: `test_jit_scenarios` with a host classifier double.
+
+### Add a host fast entry
+
+1. Implement the entry as `HostFastProc2(ctx, rt, args, argc, out)`
+   (or legacy context-free shape) returning `hostCallHandled`,
+   `hostCallUnhandled` (decline *before* mutating), or
+   `hostCallThrow` with `outValue` set.
+2. Resolver: return it (plus ctx) from `HostResolveProc2`; retain any
+   boxed state in a host structure with run lifetime (section 13.3).
+3. Confirm all three tiers: Baseline inline IC, optimizing inline IC,
+   optimizing dynamic resolve (`jitOptHostCallDynamic`).
+4. Tests: hot-loop scenario in `test_jit_scenarios` plus a decline-path
+   case (wrong receiver kind must fall back to the generic hook).
+
+### Add a frontend node kind or guard
+
+1. Extend `NodeKind` via Voodoo in the language’s wires module
+   (imported before backend modules; order is load-bearing, see
+   section 8).
+2. Register the guard branch (`extendCaseStmt` on the appropriate
+   anchor) returning handled with a slot; set `gen.exprType` when the
+   result type is known.
+3. If the node needs new semantics at runtime, allocate an extension
+   opcode (section 14.1 ranges) and handle it in the host hooks.
+4. Tests: codegen scenario in the language’s suite plus execution
+   through `ffi/loader` (interpreter at minimum; tiers if compiled).
+
+### Add an optimizing-tier IR op
+
+1. Add the op and operand conventions to `jit/opt/ir.nim`; record uses
+   in *every* liveness consumer listed in section 13.4.
+2. Translate from bytecode in `ir.nim` with guards that deopt at the
+   exact pc; keep canonical-frame boxing discipline (section 6.3).
+3. Emit in `jit/opt/emit.nim` for both architectures; route allocation
+   and host calls through existing helpers instead of open-coding them.
+4. Confirm CSE/LICM eligibility explicitly: pure ops only, never memory
+   ops, guards, or calls.
+5. Tests: tier-crossing scenario with kind flips and a deopt case in
+   `test_jit_scenarios`; full suite pass.
+
+## 15. Glossary
+
+- **CodeBlock / UnlinkedCode**: mutable per-executable state vs
+  immutable per-function program metadata (section 4.3). “Linked” means
+  an `UnlinkedCode` has been bound to a runtime `CodeBlock`.
+- **CodeGen (frontend) vs JitCode (backend)**: `frontend/codegen.nim`’s
+  `VanCodeCodeGen` lowers AST to bytecode. Backend `JitCode` holds
+  compiled native code pointers per tier on a `CodeBlock`. The shared
+  word “code” is historical; context disambiguates.
+- **IC (inline cache)**: per-site learned specialization: property
+  shape/offset, script call target, or host fast entry (section 7).
+- **Feedback version**: per-block counter bumped when observed facts
+  change; compiled code stamped with an older version is retired.
+- **OSR (on-stack replacement)**: entering optimized code mid-activation
+  at a loop header instead of only at function entry.
+- **Deopt**: exiting compiled code to a lower tier at an exact pc with
+  canonical frame state materialized from the snapshot.
+- **Rope**: O(1)-concat string tree (`cellString` with child links),
+  flattened on demand; the optimizing tier builds ropes via
+  `cellBuilder` accumulators for string-builder patterns.
+- **Shape**: immutable ordered key list describing an object’s layout,
+  plus prototype link; ids drive property ICs.
+- **KeyId**: interned property/global name identity (section 3.3).
+- **Guard**: a runtime check in compiled code whose failure exits to a
+  lower tier at a recorded site; guards are the optimizing tier’s
+  correctness contract (section 6.3).
+- **Barrier deopt**: forced exit to Baseline around an operation with
+  no IR translation (extension ops, in-try calls), executed exactly
+  once below (section 8).
+- **Session**: a persistent loader runtime (`RuntimeSession`): one
+  heap, one run state, many loadable modules, reentrant execution.
+- **Host id**: index into `Script.hostProcs`; the int32 callee value
+  for registered host procs in script code.
+
+
+
+
