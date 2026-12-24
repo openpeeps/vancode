@@ -446,11 +446,27 @@ so layout changes fail at compile time, never silently miscompile).
 (`ir.nim` translate), optimizes it, and emits native code (`emit.nim`):
 
 - **Canonical frame discipline:** SSA values live in unboxed native
-  spills (one 8-byte slot per SSA value; doubles/bools unboxed, rest
-  tagged), and callee-visible results are also boxed into canonical
-  frame slots at bytecode boundaries. Deopt therefore only needs a
-  compact snapshot per pc: materialize slots, resume Baseline at the
-  exact resume pc (`jitOptDeoptHelper` in `deopt.nim`).
+  spills (one 8-byte slot per SSA value; doubles/bools/int32 unboxed
+  with int32 values sign-extended, rest tagged), and callee-visible
+  results are also boxed into canonical frame slots at bytecode
+  boundaries. Deopt therefore only needs a compact snapshot per pc:
+  materialize slots (snapshot kind 6 writes int32-tagged values),
+  resume Baseline at the exact resume pc (`jitOptDeoptHelper` in
+  `deopt.nim`).
+- **Int32 specialization:** arithmetic sites whose feedback profile is
+  numeric-only with enough samples and no overflow/non-integral/
+  negative-zero fact (`pureIntArithAt` in `ir.nim`; integral doubles
+  qualify via the `arithFlagNonIntegral` poison bit in
+  `feedback.nim`) emit guarded int ops (`ioAddI` and friends) with
+  overflow exits; JS `/` never specializes. Comparisons specialize by
+  int origin (constants/int results) only; the profile compare gate
+  is disabled pending root-cause of its interaction with
+  polymorphic-loop scripts. Int specialization is off inside
+  inlined bodies and self-recursive functions (fast-entry ABI).
+  Direct-call emission must set `frameLinked`/`argc` in the callee
+  entry-args scratch: the deopt helper reads `frameLinked` to decide
+  whether to link/unlink the frame around Baseline resume, and a
+  stale byte there double-links the frame.
 - **Guards:** kind/shape/index guards exit to Baseline at the failing
   instruction’s pc with an exit kind recorded per site
   (`exit*` constants in `feedback.nim`).
@@ -556,7 +572,7 @@ section 4.4 (`hostCallHandled`/`hostCallUnhandled`/`hostCallThrow`).
 |---|---|
 | `callHost` | Generic `opCallHost` dispatch: callee value (host id or name cell), args, `outValue`. The workhorse; most hosts implement everything here. |
 | `resolveHostCall` / `resolveHostCall2` | Fast-entry resolvers for JIT inline caches (section 7). Resolve2 preferred; legacy adapts via trampoline. |
-| `resolveHostIntrinsic` | Classify a callee as a pure intrinsic for optimizing-tier inlining. Codes: `hiNone` 0, `hiFloorDouble` 1, `hiCeilDouble` 2, `hiAbsDouble` 3, `hiSqrtDouble` 4, `hiStringCharCodeAt` 5 (argc 2: string, index), `hiStringCharAt` 6. Unknown callees must return `hiNone`. |
+| `resolveHostIntrinsic` | Classify a callee as a pure intrinsic for optimizing-tier inlining. Codes: `hiNone` 0, `hiFloorDouble` 1, `hiCeilDouble` 2, `hiAbsDouble` 3, `hiSqrtDouble` 4, `hiStringCharCodeAt` 5 (argc 2: string, index), `hiStringCharAt` 6, `hiRoundDouble` 7 (half away from zero, C `round`), `hiTruncDouble` 8 (argc 1 for the numeric codes). Unknown callees must return `hiNone`. |
 | `execExtension` | Extension-opcode dispatch (`ExtensionProc`): receives the `ExecContext` pointer and instruction; nonzero return means handled with `outValue` as the destination result. In the optimizing tier, unknown ops at or above `opExtension` become barrier deopts (below). |
 | `getProperty` / `setProperty` | Property interception hooks (nil = core semantics, including prototype walk). |
 | `throwValue` | Throw-value normalization/interception hook. |

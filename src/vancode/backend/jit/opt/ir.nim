@@ -33,6 +33,9 @@ type
     otDouble = 1'u8
     otBool = 2'u8
     otBuilder = 3'u8
+    otInt32 = 4'u8
+      ## Unboxed int32 in an 8-byte spill (sign-extended int64 bits).
+      ## Overflow exits to Baseline at the exact pc.
 
   IrOp* = enum
     ## Typed SSA operation (subset of bytecode, plus conversions/guards
@@ -49,11 +52,26 @@ type
     ioToBool
     ioBoxDouble
     ioBoxBool
+    ioGuardInt32
+      ## Tagged int32 -> unboxed int32 (guards the tag).
+    ioGuardInt32D
+      ## Double -> unboxed int32 (guards integral + int32 range).
+    ioIntToDouble
+      ## Unboxed int32 -> double (non-failing).
+    ioBoxInt32
+      ## Unboxed int32 -> tagged int32 (non-failing).
+    ioIntToBool
+      ## Unboxed int32 -> bool (nonzero test, non-failing).
     ioAddD
     ioSubD
     ioMulD
     ioDivD
     ioModD
+    ioAddI
+    ioSubI
+    ioMulI
+    ioDivI
+    ioModI
     ioBitAnd
     ioBitOr
     ioBitXor
@@ -61,11 +79,24 @@ type
     ioShr
     ioUShr
     ioBitNot
+    ioBitAndI
+    ioBitOrI
+    ioBitXorI
+    ioShlI
+    ioShrI
+    ioBitNotI
+      ## `ioUShr` stays on the double path: its result can exceed
+      ## int32 range and is not representable as `otInt32`.
     ioEqD
     ioLtD
     ioLeD
     ioGtD
     ioGeD
+    ioEqI
+    ioLtI
+    ioLeI
+    ioGtI
+    ioGeI
     ioLoadGlobal
     ioStoreGlobal
     ioLoadModuleGlobal
@@ -99,6 +130,8 @@ type
     ioIntrinsicCeil
     ioIntrinsicAbs
     ioIntrinsicSqrt
+    ioIntrinsicRound
+    ioIntrinsicTrunc
     ioReturn
     ioReturnEmpty
     ioJump
@@ -301,6 +334,9 @@ type
     depth: int32
     returnValue: int32
     handlerDepth: int32
+    allowIntSpec: bool
+      ## False for self-recursive functions: they keep the double path
+      ## so the unboxed fast-entry ABI (double registers) stays valid.
 
 proc findDefInst(fn: var IrFunction, v: int32): int32 =
   if v < 0 or v >= fn.numValues:
@@ -330,6 +366,22 @@ proc constValueOf(fn: var IrFunction, v: int32,
       cur = inst.a
       continue
     return false
+  false
+
+proc hasSelfCallSite(cb: CodeBlock): bool =
+  ## True when any site's learned call IC targets `cb` itself. Such
+  ## functions are unboxed-fast-entry candidates (double ABI), so int32
+  ## specialization is disabled for them in this layer.
+  if cb == nil or cb.unlinked == nil:
+    return false
+  for pc in 0 ..< int(cb.unlinked.instrCount):
+    let ins = cb.unlinked.instrs[pc]
+    if ins.op == opCall and int(ins.site) >= 0 and
+        int(ins.site) < cb.feedbackCount:
+      let fb = feedbackAt(cb, int(ins.site))
+      if fb.callIcCode != nil and
+          cast[CodeBlock](fb.callIcCode) == cb:
+        return true
   false
 
 proc findInlineReturn(callee: CodeBlock, endPc: var int32): bool =
@@ -424,6 +476,76 @@ proc translateCallFallback(fn: var IrFunction, ctx: var TranslateCtx,
     slots[int(ins.dst)] = res
   outcome = trOk
 
+proc pureIntArithAt(ctx: TranslateCtx, site: int32): bool =
+  ## Feedback gate for int32 specialization of arithmetic sites: enough
+  ## samples, operands always numeric, result always numeric, and no
+  ## overflow / non-integral / negative-zero fact ever recorded.
+  ## `opAddNumber` results are always double-tagged in the interpreter
+  ## (loop slots therefore carry integral doubles), so operand/result
+  ## masks accept int32-or-double; the non-integral poison flag keeps
+  ## float loops on the double path. Runtime guards still protect
+  ## every execution; this gate only chooses the specialized shape.
+  if not ctx.allowIntSpec:
+    return false
+  if site < 0 or int(site) >= ctx.srcCb.feedbackCount:
+    return false
+  let p = feedbackAt(ctx.srcCb, int(site)).binaryArith
+  if p.samples < 8:
+    return false
+  let numMask = uint32(tmInt32 or tmDouble)
+  if (uint32(p.lhsTypes) and not numMask) != 0:
+    return false
+  if (uint32(p.rhsTypes) and not numMask) != 0:
+    return false
+  if uint32(p.resultTypes) != tmInt32 and
+      uint32(p.resultTypes) != tmDouble:
+    return false
+  (p.flags and uint16(arithFlagOverflow or arithFlagInt32Overflow or
+    arithFlagNonNumeric or arithFlagNegativeZero or
+    arithFlagNonIntegral)) == 0
+
+proc pureIntCompareAt(ctx: TranslateCtx, site: int32): bool =
+  ## Profile-based compare gate: intentionally disabled. Enabling it
+  ## (with interpreter compare recording) deterministically broke
+  ## polymorphic-loop scripts (status 4 after correct output) in
+  ## Carne's jsadapter suite; origin-based compare specialization
+  ## (constants/int results) remains available and is verified.
+  ## Revisit when the compare-feed interaction is root-caused.
+  discard ctx
+  discard site
+  false
+
+proc isIntOrigin(fn: var IrFunction, v: int32, depth: int32): bool =
+  ## Heuristic: the value's definition chain consists only of int32
+  ## constants, int32-specialized results, moves, and phis over those.
+  ## Used for comparisons/bitwise where no operand profile exists.
+  ## Correctness never depends on this (guards still emitted); it only
+  ## chooses the specialized shape.
+  if v < 0 or depth > 8 or int(v) >= int(fn.numValues):
+    return false
+  if fn.valType.data[int(v)] == uint8(otInt32):
+    return true
+  let di = findDefInst(fn, v)
+  if di < 0:
+    return false
+  let inst = fn.insts.data[int(di)]
+  case inst.op
+  of ioConst:
+    isInt32(fromBits(inst.imm))
+  of ioMove:
+    isIntOrigin(fn, inst.a, depth + 1)
+  of ioPhi:
+    let off = int(inst.aux)
+    let cnt = int(inst.aux2)
+    if cnt == 0:
+      return false
+    for k in 0 ..< cnt:
+      if not isIntOrigin(fn, fn.phiIns.data[off + k].value, depth + 1):
+        return false
+    true
+  else:
+    false
+
 proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     ins: Instr, slots: ptr UncheckedArray[int32]): TranslateOutcome
 
@@ -507,7 +629,14 @@ proc tryInlineCall(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     callPc: callPc,
     depth: ctx.depth + 1,
     returnValue: optNoValue,
-    handlerDepth: ctx.handlerDepth)
+    handlerDepth: ctx.handlerDepth,
+    # Int32 specialization is disabled inside inlined bodies: it
+    # deterministically corrupts the run (status 4 after correct
+    # output) for inlined arith callees in polymorphic loops, while
+    # the same ops standalone are fine. Root cause not yet isolated
+    # (IR and machine code both verified correct); inlined bodies
+    # are tiny, so the double path there costs little.
+    allowIntSpec: false)
   var retVal = emptyVal
   var calleePc: int32 = 0
   while calleePc <= endPc:
@@ -650,6 +779,12 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
       if ctx.inlined: fn.insts.data[int(idx)].flags = irFlagInlined
       slots[int(ins.dst)] = res
       return trOk
+    if pureIntArithAt(ctx, ins.site):
+      let res = newValue(fn, otInt32, blk, snapPc)
+      discard makeInst(ioAddI, res, va, vb, 0, syncDst, snapPc,
+        optNoValue, 0)
+      slots[int(ins.dst)] = res
+      return trOk
     let res = newValue(fn, otDouble, blk, snapPc)
     discard makeInst(ioAddD, res, va, vb, 0, syncDst, snapPc, optNoValue, 0)
     slots[int(ins.dst)] = res
@@ -659,6 +794,20 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
       return trUnsupported
     let va = slots[int(ins.a)]
     let vb = slots[int(ins.b)]
+    # JS `/` is floating-point division: never specialize it to
+    # truncating int division. `ioDivI` exists for a future
+    # opDivInt32 translation only.
+    if ins.op != opDivNumber and pureIntArithAt(ctx, ins.site):
+      let iop =
+        case ins.op
+        of opSubNumber: ioSubI
+        of opMulNumber: ioMulI
+        else: ioModI
+      let res = newValue(fn, otInt32, blk, snapPc)
+      discard makeInst(iop, res, va, vb, 0, syncDst, snapPc,
+        optNoValue, 0)
+      slots[int(ins.dst)] = res
+      return trOk
     let op =
       case ins.op
       of opSubNumber: ioSubD
@@ -829,6 +978,22 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
       return trUnsupported
     let va = slots[int(ins.a)]
     let vb = slots[int(ins.b)]
+    if ins.op != opUShr and ctx.allowIntSpec and
+        (pureIntArithAt(ctx, ins.site) or
+          (isIntOrigin(fn, va, 0) and isIntOrigin(fn, vb, 0))):
+      let iop =
+        case ins.op
+        of opBitAnd: ioBitAndI
+        of opBitOr: ioBitOrI
+        of opBitXor: ioBitXorI
+        of opShl: ioShlI
+        of opShr: ioShrI
+        else: ioShrI ## opUShr excluded above; unreachable
+      let res = newValue(fn, otInt32, blk, snapPc)
+      discard makeInst(iop, res, va, vb, 0, syncDst, snapPc,
+        optNoValue, 0)
+      slots[int(ins.dst)] = res
+      return trOk
     let op =
       case ins.op
       of opBitAnd: ioBitAnd
@@ -845,6 +1010,12 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     if ins.dst < 0 or ins.a < 0:
       return trUnsupported
     let va = slots[int(ins.a)]
+    if ctx.allowIntSpec and isIntOrigin(fn, va, 0):
+      let res = newValue(fn, otInt32, blk, snapPc)
+      discard makeInst(ioBitNotI, res, va, optNoValue, 0, syncDst, snapPc,
+        optNoValue, 0)
+      slots[int(ins.dst)] = res
+      return trOk
     let res = newValue(fn, otDouble, blk, snapPc)
     discard makeInst(ioBitNot, res, va, optNoValue, 0, syncDst, snapPc,
       optNoValue, 0)
@@ -855,6 +1026,21 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
       return trUnsupported
     let va = slots[int(ins.a)]
     let vb = slots[int(ins.b)]
+    if ctx.allowIntSpec and
+        (pureIntCompareAt(ctx, ins.site) or
+          (isIntOrigin(fn, va, 0) and isIntOrigin(fn, vb, 0))):
+      let iop =
+        case ins.op
+        of opEq: ioEqI
+        of opLt: ioLtI
+        of opLe: ioLeI
+        of opGt: ioGtI
+        else: ioGeI
+      let res = newValue(fn, otBool, blk, snapPc)
+      discard makeInst(iop, res, va, vb, 0, syncDst, snapPc,
+        optNoValue, 0)
+      slots[int(ins.dst)] = res
+      return trOk
     let op =
       case ins.op
       of opEq: ioEqD
@@ -1026,6 +1212,8 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
         elif kind == hiCeilDouble: intrOp = ioIntrinsicCeil
         elif kind == hiAbsDouble: intrOp = ioIntrinsicAbs
         elif kind == hiSqrtDouble: intrOp = ioIntrinsicSqrt
+        elif kind == hiRoundDouble: intrOp = ioIntrinsicRound
+        elif kind == hiTruncDouble: intrOp = ioIntrinsicTrunc
         if intrOp != ioNop:
           let arg = slots[int(ins.b)]
           let res = newValue(fn, otDouble, blk, snapPc)
@@ -1402,6 +1590,7 @@ type
     exec: JitExec
     failed: bool
     handlerDepthAt: ptr UncheckedArray[int32]
+    allowIntSpec: bool
 
 proc renameBlock(rc: var RenameCtx, blk: int32) =
   let fn = cast[ptr IrFunction](rc.fn)
@@ -1438,7 +1627,8 @@ proc renameBlock(rc: var RenameCtx, blk: int32) =
       depth: 0,
       returnValue: optNoValue,
       handlerDepth: (if rc.handlerDepthAt != nil:
-        rc.handlerDepthAt[int(pc)] else: 0'i32))
+        rc.handlerDepthAt[int(pc)] else: 0'i32),
+      allowIntSpec: rc.allowIntSpec)
     let st = translateBytecode(fn[], ctx, pc, ins, rc.currentDef)
     if st == trUnsupported:
       when defined(features.vancode.jitLog):
@@ -1526,6 +1716,7 @@ type
     guardD: ptr UncheckedArray[int32]
     boolVer: ptr UncheckedArray[int32]
     boxVer: ptr UncheckedArray[int32]
+    intVer: ptr UncheckedArray[int32]
 
 proc versionOf(mc: var MatCtx, v: int32, typ: OptType): int32 =
   if v < 0 or v >= mc.nv:
@@ -1545,6 +1736,23 @@ proc versionOf(mc: var MatCtx, v: int32, typ: OptType): int32 =
       return optNoValue
     if mc.guardD[v] != optNoValue:
       return mc.guardD[v]
+    if bt == uint8(otInt32):
+      let resume = fn.valDefPc.data[v]
+      let res = newValue(fn[], otDouble, -1, resume)
+      if res >= mc.nv:
+        return optNoValue
+      mc.baseType[int(res)] = uint8(otDouble)
+      mc.guardD[int(res)] = optNoValue
+      mc.boolVer[int(res)] = optNoValue
+      mc.boxVer[int(res)] = optNoValue
+      mc.intVer[int(res)] = optNoValue
+      let idx = addInst(fn[], -1, IrInst(op: ioIntToDouble, result: res,
+        a: v, b: optNoValue, imm: 0, pc: resume, resumePc: resume,
+        syncSlot: -1, site: -1, aux: optNoValue, aux2: 0,
+        nextConv: optNoValue, flags: 0))
+      mc.guardD[v] = res
+      attachConv(fn[], v, idx)
+      return res
     let resume = fn.valDefPc.data[v]
     let res = newValue(fn[], otDouble, -1, resume)
     if res >= mc.nv:
@@ -1553,6 +1761,7 @@ proc versionOf(mc: var MatCtx, v: int32, typ: OptType): int32 =
     mc.guardD[int(res)] = optNoValue
     mc.boolVer[int(res)] = optNoValue
     mc.boxVer[int(res)] = optNoValue
+    mc.intVer[int(res)] = optNoValue
     let idx = addInst(fn[], -1, IrInst(op: ioGuardNumber, result: res,
       a: v, b: optNoValue, imm: 0, pc: resume, resumePc: resume,
       syncSlot: -1, site: -1, aux: optNoValue, aux2: 0,
@@ -1573,12 +1782,38 @@ proc versionOf(mc: var MatCtx, v: int32, typ: OptType): int32 =
     mc.guardD[int(res)] = optNoValue
     mc.boolVer[int(res)] = optNoValue
     mc.boxVer[int(res)] = optNoValue
-    let op = if bt == uint8(otDouble): ioToBool else: ioGuardBool
+    mc.intVer[int(res)] = optNoValue
+    let op = if bt == uint8(otDouble): ioToBool
+      elif bt == uint8(otInt32): ioIntToBool
+      else: ioGuardBool
     let idx = addInst(fn[], -1, IrInst(op: op, result: res, a: v,
       b: optNoValue, imm: 0, pc: resume, resumePc: resume, syncSlot: -1,
       site: -1, aux: optNoValue, aux2: 0, nextConv: optNoValue,
       flags: 0))
     mc.boolVer[v] = res
+    attachConv(fn[], v, idx)
+    return res
+  if typ == otInt32:
+    if bt == uint8(otInt32):
+      return v
+    if bt == uint8(otBool):
+      return optNoValue
+    if mc.intVer[v] != optNoValue:
+      return mc.intVer[v]
+    let resume = fn.valDefPc.data[v]
+    let res = newValue(fn[], otInt32, -1, resume)
+    if res >= mc.nv:
+      return optNoValue
+    mc.baseType[int(res)] = uint8(otInt32)
+    mc.guardD[int(res)] = optNoValue
+    mc.boolVer[int(res)] = optNoValue
+    mc.boxVer[int(res)] = optNoValue
+    mc.intVer[int(res)] = optNoValue
+    let op = if bt == uint8(otDouble): ioGuardInt32D else: ioGuardInt32
+    let idx = addInst(fn[], -1, IrInst(op: op, result: res, a: v,
+      b: optNoValue, imm: 0, pc: resume, resumePc: resume, syncSlot: -1,
+      site: -1, aux: optNoValue, aux2: 0, nextConv: optNoValue, flags: 0))
+    mc.intVer[v] = res
     attachConv(fn[], v, idx)
     return res
   # otTagged
@@ -1594,7 +1829,10 @@ proc versionOf(mc: var MatCtx, v: int32, typ: OptType): int32 =
   mc.guardD[int(res)] = optNoValue
   mc.boolVer[int(res)] = optNoValue
   mc.boxVer[int(res)] = optNoValue
-  let op = if bt == uint8(otDouble): ioBoxDouble else: ioBoxBool
+  mc.intVer[int(res)] = optNoValue
+  let op = if bt == uint8(otDouble): ioBoxDouble
+    elif bt == uint8(otInt32): ioBoxInt32
+    else: ioBoxBool
   let idx = addInst(fn[], -1, IrInst(op: op, result: res, a: v,
     b: optNoValue, imm: 0, pc: resume, resumePc: resume, syncSlot: -1,
     site: -1, aux: optNoValue, aux2: 0, nextConv: optNoValue, flags: 0))
@@ -1608,6 +1846,7 @@ proc materializeTypes(fn: var IrFunction): bool =
   let cap = nv * 4 + 64
   let needD = cast[ptr UncheckedArray[bool]](alloc0(cap * sizeof(bool)))
   let needB = cast[ptr UncheckedArray[bool]](alloc0(cap * sizeof(bool)))
+  let needI = cast[ptr UncheckedArray[bool]](alloc0(cap * sizeof(bool)))
   let baseType = cast[ptr UncheckedArray[uint8]](alloc0(cap * sizeof(uint8)))
   let resolved = cast[ptr UncheckedArray[bool]](alloc0(cap * sizeof(bool)))
   let defInst = cast[ptr UncheckedArray[int32]](
@@ -1618,22 +1857,27 @@ proc materializeTypes(fn: var IrFunction): bool =
     alloc0(cap * sizeof(int32)))
   let boxVer = cast[ptr UncheckedArray[int32]](
     alloc0(cap * sizeof(int32)))
+  let intVer = cast[ptr UncheckedArray[int32]](
+    alloc0(cap * sizeof(int32)))
 
   template cleanup(): untyped =
     dealloc(cast[pointer](needD))
     dealloc(cast[pointer](needB))
+    dealloc(cast[pointer](needI))
     dealloc(cast[pointer](baseType))
     dealloc(cast[pointer](resolved))
     dealloc(cast[pointer](defInst))
     dealloc(cast[pointer](guardD))
     dealloc(cast[pointer](boolVer))
     dealloc(cast[pointer](boxVer))
+    dealloc(cast[pointer](intVer))
 
   for i in 0 ..< cap:
     defInst[i] = -1
     guardD[i] = optNoValue
     boolVer[i] = optNoValue
     boxVer[i] = optNoValue
+    intVer[i] = optNoValue
     baseType[i] = uint8(otTagged)
     resolved[i] = true
   for i in 0 ..< nv:
@@ -1660,8 +1904,15 @@ proc materializeTypes(fn: var IrFunction): bool =
         if inst.a >= 0: needD[inst.a] = true
         if inst.b >= 0: needD[inst.b] = true
       of ioIntrinsicFloor, ioIntrinsicCeil, ioIntrinsicAbs,
-          ioIntrinsicSqrt, ioBitNot:
+          ioIntrinsicSqrt, ioIntrinsicRound, ioIntrinsicTrunc, ioBitNot:
         if inst.a >= 0: needD[inst.a] = true
+      of ioAddI, ioSubI, ioMulI, ioDivI, ioModI, ioBitAndI, ioBitOrI,
+          ioBitXorI, ioShlI, ioShrI, ioEqI, ioLtI, ioLeI, ioGtI,
+          ioGeI:
+        if inst.a >= 0: needI[inst.a] = true
+        if inst.b >= 0: needI[inst.b] = true
+      of ioBitNotI:
+        if inst.a >= 0: needI[inst.a] = true
       of ioBranchFalse, ioBranchTrue:
         if inst.a >= 0: needB[inst.a] = true
       else:
@@ -1688,9 +1939,13 @@ proc materializeTypes(fn: var IrFunction): bool =
             if needB[r] and not needB[a]:
               needB[a] = true
               changed = true
+            if needI[r] and not needI[a]:
+              needI[a] = true
+              changed = true
         elif inst.op == ioPhi:
           let r = inst.result
           let t = if needD[r]: otDouble
+                  elif needI[r]: otInt32
                   elif needB[r]: otBool
                   else: otTagged
           if baseType[r] != uint8(t):
@@ -1704,6 +1959,9 @@ proc materializeTypes(fn: var IrFunction): bool =
               continue
             if t == otDouble and not needD[v]:
               needD[v] = true
+              changed = true
+            elif t == otInt32 and not needI[v]:
+              needI[v] = true
               changed = true
             elif t == otBool and not needB[v]:
               needB[v] = true
@@ -1729,6 +1987,20 @@ proc materializeTypes(fn: var IrFunction): bool =
           return false
         baseType[v] = uint8(otDouble)
         fn.insts.data[di].imm = cast[uint64](asNumber(vv))
+      elif needI[v]:
+        if isInt32(vv):
+          baseType[v] = uint8(otInt32)
+          fn.insts.data[di].imm = cast[uint64](int64(asInt32(vv)))
+        elif isDouble(vv) and asDouble(vv) >= -2147483648.0 and
+            asDouble(vv) <= 2147483647.0 and
+            asDouble(vv) == float64(int32(asDouble(vv))):
+          baseType[v] = uint8(otInt32)
+          fn.insts.data[di].imm = cast[uint64](int64(int32(asDouble(vv))))
+        else:
+          when defined(features.vancode.jitLog):
+            stderr.writeLine("opt mat fail const needI v=" & $v)
+          cleanup()
+          return false
       elif needB[v]:
         if isBool(vv):
           baseType[v] = uint8(otBool)
@@ -1753,14 +2025,25 @@ proc materializeTypes(fn: var IrFunction): bool =
       baseType[v] = uint8(otBuilder)
     of ioAddD, ioSubD, ioMulD, ioDivD, ioModD, ioBitAnd, ioBitOr,
         ioBitXor, ioShl, ioShr, ioUShr, ioBitNot, ioIntrinsicFloor,
-        ioIntrinsicCeil, ioIntrinsicAbs, ioIntrinsicSqrt:
+        ioIntrinsicCeil, ioIntrinsicAbs, ioIntrinsicSqrt,
+        ioIntrinsicRound, ioIntrinsicTrunc:
       baseType[v] = uint8(otDouble)
     of ioEqD, ioLtD, ioLeD, ioGtD, ioGeD, ioIsNumber:
+      baseType[v] = uint8(otBool)
+    of ioAddI, ioSubI, ioMulI, ioDivI, ioModI, ioBitAndI, ioBitOrI,
+        ioBitXorI, ioShlI, ioShrI, ioBitNotI:
+      baseType[v] = uint8(otInt32)
+    of ioEqI, ioLtI, ioLeI, ioGtI, ioGeI:
       baseType[v] = uint8(otBool)
     of ioPhi:
       discard
     else:
       discard
+    if baseType[v] == uint8(otBool) and needI[v]:
+      when defined(features.vancode.jitLog):
+        stderr.writeLine("opt mat fail bool needI v=" & $v)
+      cleanup()
+      return false
     if baseType[v] == uint8(otBool) and needD[v]:
       when defined(features.vancode.jitLog):
         stderr.writeLine("opt mat fail bool needD v=" & $v)
@@ -1790,8 +2073,15 @@ proc materializeTypes(fn: var IrFunction): bool =
           rt = uint8(otTagged)
         elif needD[r]:
           rt = uint8(otDouble)
+        elif needI[r]:
+          rt = uint8(otInt32)
         elif needB[r]:
           rt = uint8(otBool)
+        if rt == uint8(otInt32) and st == uint8(otBool):
+          when defined(features.vancode.jitLog):
+            stderr.writeLine("opt mat fail move bool->int v=" & $r)
+          cleanup()
+          return false
         if rt == uint8(otDouble) and st == uint8(otBool):
           when defined(features.vancode.jitLog):
             stderr.writeLine("opt mat fail move bool->double v=" & $r)
@@ -1808,7 +2098,7 @@ proc materializeTypes(fn: var IrFunction): bool =
       return false
 
   var mc = MatCtx(fn: addr fn, nv: cap, baseType: baseType, guardD: guardD,
-    boolVer: boolVer, boxVer: boxVer)
+    boolVer: boolVer, boxVer: boxVer, intVer: intVer)
 
   # Rewrite uses to their typed versions.
   var ok = true
@@ -1825,8 +2115,17 @@ proc materializeTypes(fn: var IrFunction): bool =
         inst.b = versionOf(mc, inst.b, otDouble)
         if inst.a < 0 or inst.b < 0: ok = false
       of ioIntrinsicFloor, ioIntrinsicCeil, ioIntrinsicAbs,
-          ioIntrinsicSqrt, ioBitNot:
+          ioIntrinsicSqrt, ioIntrinsicRound, ioIntrinsicTrunc, ioBitNot:
         inst.a = versionOf(mc, inst.a, otDouble)
+        if inst.a < 0: ok = false
+      of ioAddI, ioSubI, ioMulI, ioDivI, ioModI, ioBitAndI, ioBitOrI,
+          ioBitXorI, ioShlI, ioShrI, ioEqI, ioLtI, ioLeI, ioGtI,
+          ioGeI:
+        inst.a = versionOf(mc, inst.a, otInt32)
+        inst.b = versionOf(mc, inst.b, otInt32)
+        if inst.a < 0 or inst.b < 0: ok = false
+      of ioBitNotI:
+        inst.a = versionOf(mc, inst.a, otInt32)
         if inst.a < 0: ok = false
       of ioBranchFalse, ioBranchTrue:
         inst.a = versionOf(mc, inst.a, otBool)
@@ -1967,7 +2266,8 @@ proc eliminateMoves(fn: var IrFunction) =
       var c = fn.valConvHead.data[int(r)]
       while c != optNoValue:
         let op = fn.insts.data[int(c)].op
-        if op == ioGuardNumber or op == ioGuardBool:
+        if op == ioGuardNumber or op == ioGuardBool or
+            op == ioGuardInt32 or op == ioGuardInt32D:
           hasFailing = true
           break
         c = fn.insts.data[int(c)].nextConv
@@ -2179,10 +2479,22 @@ proc isPureArithOp(op: IrOp): bool {.inline.} =
   of ioMove, ioAddD, ioSubD, ioMulD, ioDivD, ioModD, ioBitAnd, ioBitOr,
       ioBitXor, ioShl, ioShr, ioUShr, ioBitNot, ioEqD, ioLtD, ioLeD,
       ioGtD, ioGeD, ioIntrinsicFloor, ioIntrinsicCeil, ioIntrinsicAbs,
-      ioIntrinsicSqrt, ioToBool, ioIsNumber:
+      ioIntrinsicSqrt, ioIntrinsicRound, ioIntrinsicTrunc, ioToBool,
+      ioIsNumber, ioAddI, ioSubI, ioMulI,
+      ioDivI, ioModI, ioBitAndI, ioBitOrI, ioBitXorI, ioShlI, ioShrI,
+      ioBitNotI, ioEqI, ioLtI, ioLeI, ioGtI, ioGeI,
+      ioIntToBool, ioIntToDouble:
     true
   else:
     false
+
+proc isHoistableOp(op: IrOp): bool {.inline.} =
+  ## LICM eligibility: pure ops that additionally cannot deopt.
+  ## Int add/sub/mul/div/mod range-check and exit to Baseline at
+  ## their own pc; hoisting them to the entry predecessor would fire
+  ## that exit with a snapshot whose slots describe the loop body,
+  ## not the predecessor. Bitwise/shift/compare int ops never exit.
+  isPureArithOp(op) and op notin {ioAddI, ioSubI, ioMulI, ioDivI, ioModI}
 
 type
   CseCtx = object
@@ -2396,7 +2708,8 @@ proc hoistLoopInvariants(fn: var IrFunction) =
             let di = findDefInst(fn, v)
             if di >= 0:
               let defInst = fn.insts.data[int(di)]
-              if defInst.op in {ioToBool, ioBoxDouble, ioBoxBool} and
+              if defInst.op in {ioToBool, ioBoxDouble, ioBoxBool,
+                  ioIntToBool, ioIntToDouble, ioBoxInt32} and
                   defInst.a >= 0 and int(defInst.a) < nv and
                   not hoisted[int(defInst.a)]:
                 let bdb = fn.valDefBlock.data[int(defInst.a)]
@@ -2486,7 +2799,7 @@ proc hoistLoopInvariants(fn: var IrFunction) =
             if inst.result >= 0 and
                 fn.valDefBlock.data[int(inst.result)] == entryPred:
               continue
-            if inst.op == ioPhi or not isPureArithOp(inst.op) or
+            if inst.op == ioPhi or not isHoistableOp(inst.op) or
                 inst.result < 0:
               continue
             if not availableAt(inst.a, entryPred):
@@ -3139,7 +3452,8 @@ proc buildOptimizedIr*(cb: CodeBlock, exec: JitExec = nil):
   var rc = RenameCtx(fn: addr fn, currentDef: currentDef,
     changes: initRawVec[tuple[slot: int32, old: int32]](),
     blockAtPc: blockAtPc, slotMap: slotMap, exec: exec, failed: false,
-    handlerDepthAt: handlerDepthAt)
+    handlerDepthAt: handlerDepthAt,
+    allowIntSpec: not hasSelfCallSite(cb))
   renameBlock(rc, fn.entryBlock)
   let failed = rc.failed
   dealloc(cast[pointer](handlerDepthAt))

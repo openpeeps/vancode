@@ -73,6 +73,10 @@ const
     ## `charCodeAt(s, idx): int` on a string cell.
   hiStringCharAt* = HostIntrinsic(6)
     ## `charAt(s, idx): string` (one-unit cell).
+  hiRoundDouble* = HostIntrinsic(7)
+    ## `round(x: double): double`, half away from zero (C `round`).
+  hiTruncDouble* = HostIntrinsic(8)
+    ## `trunc(x: double): double`, toward zero.
 
 ## `==` for intrinsic classifications (raw comparison).
 proc `==`*(a, b: HostIntrinsic): bool {.inline.} =

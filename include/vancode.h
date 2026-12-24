@@ -712,7 +712,9 @@ enum {
   VANCODE_HI_ABS_DOUBLE = 3,
   VANCODE_HI_SQRT_DOUBLE = 4,
   VANCODE_HI_STRING_CHAR_CODE_AT = 5,
-  VANCODE_HI_STRING_CHAR_AT = 6
+  VANCODE_HI_STRING_CHAR_AT = 6,
+  VANCODE_HI_ROUND_DOUBLE = 7, /* round(x), half away from zero (C round) */
+  VANCODE_HI_TRUNC_DOUBLE = 8 /* trunc(x), toward zero */
 };
 
 /* Classify a callee value as a VANCODE_HI_* intrinsic (VANCODE_HI_NONE

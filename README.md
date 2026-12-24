@@ -295,7 +295,7 @@ ship; unchecked items are ordered roughly by priority within each group.
 - [x] Optimizing tier passes: move elimination, dead-code elimination, and constant hoisting
 - [x] Leaf inlining for small straight-line callees (bounded instr/frame budget, depth 1)
 - [x] Monomorphic direct calls in optimized code, with polymorphic sites staying compiled via a dynamic-call fallback
-- [x] Pure intrinsic inlining via the host classifier hook (`floor`, `ceil`, `abs`, `sqrt`, string `charCodeAt`/`charAt`)
+- [x] Pure intrinsic inlining via the host classifier hook (`floor`, `ceil`, `abs`, `sqrt`, `round` (half away from zero), `trunc`, string `charCodeAt`/`charAt`)
 - [x] Loop OSR for the optimizing tier, including nested loops and live-in materialization from the canonical frame
 - [x] Unboxed fast entry for self-recursive numeric functions, plus tail calls as jumps to a shared restart path
 - [x] String operations in the optimizing tier: concat, index, `charCodeAt`, with inline rope allocation and safepoint root sync
@@ -306,6 +306,7 @@ ship; unchecked items are ordered roughly by priority within each group.
 - [x] Closures in the optimizing tier (`opNewFunction`, capture load/store, env scopes) via runtime helpers with full prototype-chain capture semantics
 - [x] Extension opcodes in the optimizing tier as deopt barriers: the conventional operand slots (a/b, plus an `imm`-encoded slot when in range) are recorded as uses, and Baseline executes the op at the exact pc
 - [x] CSE and LICM for pure arithmetic operations (dominator-ordered common-subexpression elimination; loop-invariant hoisting into the unique entry predecessor for dominated uses)
+- [x] Int32 specialization in the optimizing tier: feedback-gated guarded int arithmetic/comparison ops (`otInt32`) with overflow exits to Baseline, integral-double loop values included via a non-integral poison flag; disabled inside inlined bodies and self-recursive fast-entry functions
 - [ ] Bounds- and check-elimination and induction strength reduction in loops
 - [ ] Broader inlining: multi-block callees, callees with loops, and nesting depth above 1
 - [x] Optimizing-tier call coverage: unlearned call sites resolve dynamically and learn their monomorphic IC at runtime (instead of declining the whole function), receiver-`this` calls compile in the optimizing tier, and host-function cells invoke directly from the dynamic helper

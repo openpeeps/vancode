@@ -21,6 +21,53 @@ proc runProg(nodes: seq[Node]): Value =
   gen.genScript(Ast(sourcePath: "test", nodes: nodes))
   interpret(script)
 
+proc classifyRoundTrunc(ctx: pointer, rt: client.Runtime, callee: Value,
+    argc: int32): client.HostIntrinsic {.cdecl.} =
+  ## Session intrinsic classifier for the round/trunc scenario:
+  ## maps registered host proc ids named "round"/"trunc" to the
+  ## hiRoundDouble/hiTruncDouble classifications.
+  discard rt
+  if argc != 1 or not isInt32(callee):
+    return client.hiNone
+  let script = cast[Script](ctx)
+  let id = asInt32(callee)
+  if script == nil or id < 0 or id >= script.hostProcs.len:
+    return client.hiNone
+  case script.hostProcs[int(id)].name
+  of "round": client.hiRoundDouble
+  of "trunc": client.hiTruncDouble
+  else: client.hiNone
+
+proc runProgWithRoundTrunc(nodes: seq[Node]): Value =
+  ## Like runProg, but registers `round`/`trunc` host procs and runs
+  ## in a session whose intrinsic classifier maps them to the
+  ## round/trunc intrinsic codes.
+  let script = newScript()
+  let module = newModule("test", some("test"))
+  module.initSystemTypes()
+  script.addProc(module, "round", @[p("x", ttyFloat)], ttyFloat,
+    proc (rt: client.Runtime, args: StackView, argc: int): Value =
+      discard rt
+      discard argc
+      initValue(round(args[0].floatVal)))
+  script.addProc(module, "trunc", @[p("x", ttyFloat)], ttyFloat,
+    proc (rt: client.Runtime, args: StackView, argc: int): Value =
+      discard rt
+      discard argc
+      initValue(trunc(args[0].floatVal)))
+  let session = newRuntimeSession(script,
+    intrinsic = cast[pointer](classifyRoundTrunc),
+    externalHookCtx = cast[pointer](script))
+  check session != nil
+  let loaded = session.compileAndLoadModule(module,
+    Ast(sourcePath: "test", nodes: nodes))
+  let res = session.executeModule(loaded)
+  let outVal = res.result
+  let status = res.status
+  closeRuntimeSession(session)
+  check status == runReturn or status == runDone
+  outVal
+
 proc declVar(name: string, init: Node): Node =
   newTree(nkVar, newTree(nkBlock,
     newIdentDefs([newIdent(name)], newEmpty(), init)))
@@ -334,6 +381,43 @@ suite "jit scenarios (tier-up correctness)":
       sum])
     check asNumber(res) == 24.0
 
+  test "round/trunc intrinsics stay exact in a hot loop and at edges":
+    # s = 0.0; i = 0
+    # while i < 100000 { s = s + round(2.5) + trunc(-2.7); i = i + 1 }
+    # s + round(-2.5) + round(-0.5) + round(0.49999999999999994)
+    #   + trunc(2.7) + trunc(-2.7) == 100000 - 3 - 1 + 0 + 2 - 2
+    let body = blk(
+      assign("s", binOp("+",
+        binOp("+", newIdent("s"),
+          newCall(newIdent("round"), newFloatLit(2.5))),
+        newCall(newIdent("trunc"), newFloatLit(-2.7)))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    var tail = binOp("+",
+      binOp("+",
+        binOp("+",
+          binOp("+", newIdent("s"),
+            newCall(newIdent("round"), newFloatLit(-2.5))),
+          newCall(newIdent("round"), newFloatLit(-0.5))),
+        newCall(newIdent("round"), newFloatLit(0.49999999999999994))),
+      newCall(newIdent("trunc"), newFloatLit(2.7)))
+    tail = binOp("+", tail,
+      newCall(newIdent("trunc"), newFloatLit(-2.7)))
+    let res = runProgWithRoundTrunc(@[
+      declVar("s", newFloatLit(0.0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(100_000)), body),
+      tail])
+    check asNumber(res) == 99_996.0
+    # Signed zero and NaN edges through the same intrinsics.
+    let negZero = runProgWithRoundTrunc(@[
+      binOp("/", newIntLit(1),
+        newCall(newIdent("round"), newFloatLit(-0.4)))])
+    check asNumber(negZero) == NegInf
+    let nanRes = runProgWithRoundTrunc(@[
+      newCall(newIdent("round"),
+        binOp("/", newFloatLit(0.0), newFloatLit(0.0)))])
+    check asNumber(nanRes) != asNumber(nanRes)
+
   test "property get/set hot loop with shape flip stays exact":
     # o = {x: 1}; s = 0; i = 0
     # while i < 100000 { if i == 50000 { o = {x: o.x + 1000, y: 9} }
@@ -625,6 +709,22 @@ suite "jit scenarios (tier-up correctness)":
       declVar("i", newIntLit(0)),
       newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(100_000)), body),
       newIdent("s")])
+    check asNumber(res) == 4_999_950_000.0
+
+  test "int loop variable accumulated into float stays exact":
+    # f = 0.0; i = 0; while i < 100000 { f = f + i; i = i + 1 } f
+    # The int loop variable (ioAddI phi) is converted to double for
+    # the float addend; the conversion result must honor block-local
+    # register allocation when the add reads it.
+    let body = blk(
+      assign("f", binOp("+", newIdent("f"), newIdent("i"))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let res = runProg(@[
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("f")], newIdent("float"), newFloatLit(0.0)))),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(100_000)), body),
+      newIdent("f")])
     check asNumber(res) == 4_999_950_000.0
 
   test "int accumulation overflowing int32 stays exact as double":

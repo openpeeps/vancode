@@ -79,6 +79,10 @@ proc jitOptDeoptHelper*(argsPtr, snapPtr, spillPtr: pointer,
         frame.slots[int(e.slot)] = boolValue(spills[int(e.value)] != 0'u64)
     of 4'u8:
       frame.slots[int(e.slot)] = emptyValue()
+    of 6'u8:
+      if e.value >= 0:
+        frame.slots[int(e.slot)] =
+          int32Value(cast[int32](spills[int(e.value)]))
     of 5'u8:
       if e.value >= 0:
         let bv = fromBits(spills[int(e.value)])

@@ -49,6 +49,9 @@ const
   arithFlagNegativeZero* = 1'u16 shl 1 ## Arithmetic produced -0.0.
   arithFlagNonNumeric* = 1'u16 shl 2 ## Arithmetic saw a non-numeric operand.
   arithFlagInt32Overflow* = 1'u16 shl 3 ## Int32 arithmetic overflowed into double.
+  arithFlagNonIntegral* = 1'u16 shl 4
+    ## A numeric result/operand was a double outside int32 range or
+    ## non-integral (poisons int32 specialization at the site).
 
   exitBadType* = 0'u8 ## Exit kind: operand types violated a compiled guard.
   exitBadCache* = 1'u8 ## Exit kind: an inline cache/guard missed.
@@ -303,6 +306,18 @@ proc recordArrayAccess*(profile: var ArrayProfile, base: Value, idx: int, found:
 proc isNegativeZeroValue*(v: Value): bool {.inline.} =
   isDouble(v) and cast[uint64](asDouble(v)) == 0x8000000000000000'u64
 
+## True when `v` is a number not exactly representable as int32
+## (non-integral double, NaN, or out of int32 range). -0.0 counts as
+## integral here (its sign is tracked by arithFlagNegativeZero).
+proc isNonIntegralNumber*(v: Value): bool {.inline.} =
+  if isInt32(v):
+    return false
+  if not isDouble(v):
+    return true
+  let d = asDouble(v)
+  d != d or d < -2147483648.0 or d > 2147483647.0 or
+    d != float64(int32(d))
+
 ## Fold binary-arithmetic operand/result kinds and overflow into a profile.
 proc recordBinaryArith*(profile: var BinaryArithProfile, a, b, result: Value,
     overflow: bool = false) =
@@ -317,6 +332,8 @@ proc recordBinaryArith*(profile: var BinaryArithProfile, a, b, result: Value,
     profile.flags = uint16(uint32(profile.flags) or uint32(arithFlagNegativeZero))
   if not isNumber(result):
     profile.flags = uint16(uint32(profile.flags) or uint32(arithFlagNonNumeric))
+  if isNumber(result) and isNonIntegralNumber(result):
+    profile.flags = uint16(uint32(profile.flags) or uint32(arithFlagNonIntegral))
 
 ## Fold unary-arithmetic operand/result kinds into a profile.
 proc recordUnaryArith*(profile: var UnaryArithProfile, a, result: Value,
@@ -331,6 +348,8 @@ proc recordUnaryArith*(profile: var UnaryArithProfile, a, result: Value,
     profile.flags = uint16(uint32(profile.flags) or uint32(arithFlagNegativeZero))
   if not isNumber(result):
     profile.flags = uint16(uint32(profile.flags) or uint32(arithFlagNonNumeric))
+  if isNumber(result) and isNonIntegralNumber(result):
+    profile.flags = uint16(uint32(profile.flags) or uint32(arithFlagNonIntegral))
 
 ## Fold a call target id into a call profile (monomorphic/variant/megamorphic transitions).
 proc recordCall*(profile: var CallProfile, targetId: uint32) =
