@@ -478,7 +478,11 @@ so layout changes fail at compile time, never silently miscompile).
   dynasm commit with unknown-label.
   `ioGuardInt32` accepts integral double-tagged sources as well as
   int32-tagged ones, so tagged-source operands of int arith do not
-  deopt-churn.
+  deopt-churn. Double modulo (`numberArith` in the interpreter,
+  Baseline `opModNumber`, optimizing `ioModD`) preserves `-0.0`:
+  the trunc formula yields `+0.0` for exact divisions, so each
+  emitter re-applies the dividend's sign bit when the result is
+  zero (`1 / (-4 % 2)` is `-Infinity` in every tier, matching JS).
   Direct-call emission must set `frameLinked`/`argc` in the callee
   entry-args scratch: the deopt helper reads `frameLinked` to decide
   whether to link/unlink the frame around Baseline resume, and a
@@ -616,7 +620,7 @@ section 4.4 (`hostCallHandled`/`hostCallUnhandled`/`hostCallThrow`).
 | `callHost` | Generic `opCallHost` dispatch: callee value (host id or name cell), args, `outValue`. The workhorse; most hosts implement everything here. |
 | `resolveHostCall` / `resolveHostCall2` | Fast-entry resolvers for JIT inline caches (section 7). Resolve2 preferred; legacy adapts via trampoline. |
 | `resolveHostIntrinsic` | Classify a callee as a pure intrinsic for optimizing-tier inlining. Codes: `hiNone` 0, `hiFloorDouble` 1, `hiCeilDouble` 2, `hiAbsDouble` 3, `hiSqrtDouble` 4, `hiStringCharCodeAt` 5 (argc 2: string, index), `hiStringCharAt` 6, `hiRoundDouble` 7 (half away from zero, C `round`), `hiTruncDouble` 8 (argc 1 for the numeric codes). Unknown callees must return `hiNone`. |
-| `execExtension` | Extension-opcode dispatch (`ExtensionProc`): receives the `ExecContext` pointer and instruction; nonzero return means handled with `outValue` as the destination result. In the optimizing tier, unknown ops at or above `opExtension` become barrier deopts (below). |
+| `execExtension` | Extension-opcode dispatch (`ExtensionProc`): receives the `ExecContext` pointer and instruction; nonzero return means handled with `outValue` as the destination result. Returning `hostCallThrow` signals a language-level throw instead: the interpreter routes it through `raiseThrown`, and the Baseline extension slow helper propagates it as `runUncaughtThrow` with the thrown value in the entry out slot (the arith/property slow helpers, which have no out slot, keep the handled-with-value treatment). This is how a host turns a core decline into a catchable script throw, e.g. Carne's non-callable `opCall` TypeError. In the optimizing tier, unknown ops at or above `opExtension` become barrier deopts (below). |
 | `getProperty` / `setProperty` | Property interception hooks (nil = core semantics, including prototype walk). |
 | `throwValue` | Throw-value normalization/interception hook. |
 | `jitCall` / `jitEnter` / `jitCompile` / `jitEnsureCompiled` | JIT tier entry points wired by `jit/engine.nim`; hosts rarely replace these. |

@@ -1952,25 +1952,55 @@ proc emitModDouble(ctx: var EmitCtx, inst: IrInst) =
   loadDoubleToReg(ctx, inst.a, 0)
   loadDoubleToReg(ctx, inst.b, 1)
   when defined(amd64):
+    # Restore -0.0: the trunc formula yields +0.0 for exact
+    # divisions; rax holds a's sign bit across the computation and
+    # is ORed into a zero result (JS semantics, matches fmod).
+    let signBit = cast[int64](0x8000000000000000'u64)
+    let nzLbl = ctx.newLabel("modNz")
     dynasm ctx.a:
       arch x64
+      movq rax, xmm0
+      movabs rcx, signBit
+      `and` rax, rcx
       movapd xmm2, xmm0
       divsd xmm2, xmm1
       roundsd xmm2, xmm2, 3
       mulsd xmm2, xmm1
       subsd xmm0, xmm2
+      movq rcx, xmm0
+      test rcx, rcx
+      jnz fwd(nzLbl)
+      `or` rcx, rax
+      movq xmm0, rcx
+    ctx.a.localLabel(nzLbl)
     purifyNanInReg(ctx, 0)
     if tr >= 0:
       x64MovXmm(ctx.a, tr, 0)
     else:
       x64StoreSpillXmm(ctx.a, 0, spillOff(res))
   elif defined(arm64):
+    # Same -0.0 sign restore as x64 (x11 holds a's sign bit).
+    let nzLbl = ctx.newLabel("modNz")
     dynasm ctx.a:
       arch aarch64
+      fmov x11, d0
+    armLoadImm64X10(ctx.a, 0x8000000000000000'u64)
+    dynasm ctx.a:
+      arch aarch64
+      `and` x11, x11, x10
       fdiv d2, d0, d1
       frintz d2, d2
       fmul d2, d2, d1
       fsub d0, d0, d2
+      fmov x9, d0
+    armLoadImm64X10(ctx.a, 0x7fffffffffffffff'u64)
+    dynasm ctx.a:
+      arch aarch64
+      `and` x10, x9, x10
+      cbnz x10, fwd(nzLbl)
+      orr x9, x9, x11
+      fmov d0, x9
+    ctx.a.localLabel(nzLbl)
     purifyNanInReg(ctx, 0)
     if tr >= 0:
       armFmovRR(ctx.a, tr, 0)

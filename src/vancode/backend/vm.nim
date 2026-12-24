@@ -66,7 +66,10 @@ type
       instr: ptr Instr, outValue: ptr Value): cint {.cdecl.}
     ## Language-adapter opcode hook. `execCtx` points to an ExecContext.
     ## Returns nonzero when the instruction was handled and `outValue`
-    ## contains the result for the destination slot, if any.
+    ## contains the result for the destination slot, if any. Returning
+    ## `hostCallThrow` instead signals a language-level throw with the
+    ## thrown value in `outValue`; the VM routes it through normal
+    ## exception handling (see dispatchExtension).
 
   JitCallProc* = proc (jitThread: pointer, rt: Runtime, cb: CodeBlock,
       callee: Value, thisValue: Value, args: ptr UncheckedArray[Value],
@@ -497,16 +500,26 @@ proc storeDest(ctx: ExecContext, instr: Instr, v: Value): bool =
   recordSiteValue(ctx.code, int(instr.site), v)
   true
 
-proc dispatchExtension(ctx: ExecContext, instr: Instr, storeResult: bool): bool =
+proc dispatchExtension(ctx: ExecContext, instr: Instr,
+    storeResult: bool): int32 =
+  ## Dispatch one instruction to the extension hook.
+  ## Returns 0 = declined, 1 = handled (result stored), 2 = the hook
+  ## signalled hostCallThrow: the thrown value has been routed through
+  ## raiseThrown, so ctx.status is runRunning with pc at the catch
+  ## landing pad when caught, or runUncaughtThrow otherwise. Callers
+  ## must not store a result or advance pc on the 2 path.
   if ctx.hooks.execExtension == nil:
-    return false
+    return 0
   var outValue = emptyValue()
   let ok = ctx.hooks.execExtension(ctx.hookCtx, ctx.rt, cast[pointer](ctx), addr instr, addr outValue)
   if ok == 0:
-    return false
+    return 0
+  if ok == hostCallThrow:
+    discard raiseThrown(ctx, outValue)
+    return 2
   if storeResult and instr.dst >= 0:
     discard storeDest(ctx, instr, outValue)
-  true
+  1
 
 proc intArith(kind: int32, a, b: int32, overflow: var bool): Value =
   let ia = int64(a)
@@ -542,7 +555,14 @@ proc numberArith(kind: int32, a, b: float64): float64 {.inline.} =
     if b == 0.0:
       0.0 / 0.0
     else:
-      a - trunc(a / b) * b
+      # Truncated remainder with the dividend's sign, preserving
+      # -0.0 (the bare trunc formula returns +0.0 for exact
+      # divisions of negative dividends).
+      let r = a - trunc(a / b) * b
+      if r == 0.0 and (cast[uint64](a) shr 63) == 1:
+        -0.0
+      else:
+        r
   else:
     0.0
 
@@ -840,8 +860,13 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           break
         inc ctx.pc
       else:
-        if dispatchExtension(ctx, instr, true):
+        let extRes = dispatchExtension(ctx, instr, true)
+        if extRes == 1:
           inc ctx.pc
+        elif extRes == 2:
+          if ctx.status == runRunning:
+            continue
+          break
         else:
           recordSiteExit(ctx.code, int(instr.site), exitBadType)
           ctx.status = runUnhandledOp
@@ -867,8 +892,13 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           break
         inc ctx.pc
       else:
-        if dispatchExtension(ctx, instr, true):
+        let extRes = dispatchExtension(ctx, instr, true)
+        if extRes == 1:
           inc ctx.pc
+        elif extRes == 2:
+          if ctx.status == runRunning:
+            continue
+          break
         else:
           recordSiteExit(ctx.code, int(instr.site), exitBadType)
           ctx.status = runUnhandledOp
@@ -895,8 +925,13 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           break
         inc ctx.pc
       else:
-        if dispatchExtension(ctx, instr, true):
+        let extRes = dispatchExtension(ctx, instr, true)
+        if extRes == 1:
           inc ctx.pc
+        elif extRes == 2:
+          if ctx.status == runRunning:
+            continue
+          break
         elif instr.op == opBitAnd and isCell(a) and isCell(b) and
             kindOfCell(a) == cellString and kindOfCell(b) == cellString:
           # No extension handled it: bare-frontend `&` on strings
@@ -932,8 +967,13 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           break
         inc ctx.pc
       else:
-        if dispatchExtension(ctx, instr, true):
+        let extRes = dispatchExtension(ctx, instr, true)
+        if extRes == 1:
           inc ctx.pc
+        elif extRes == 2:
+          if ctx.status == runRunning:
+            continue
+          break
         else:
           recordSiteExit(ctx.code, int(instr.site), exitBadType)
           ctx.status = runUnhandledOp
@@ -976,8 +1016,13 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           break
         inc ctx.pc
       else:
-        if dispatchExtension(ctx, instr, true):
+        let extRes = dispatchExtension(ctx, instr, true)
+        if extRes == 1:
           inc ctx.pc
+        elif extRes == 2:
+          if ctx.status == runRunning:
+            continue
+          break
         elif (instr.op == opEq or instr.op == opNe) and
             isCell(a) and isCell(b) and kindOfCell(a) == cellString and
             kindOfCell(b) == cellString:
@@ -1133,12 +1178,18 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           break
       if cb != nil and startNestedCallWithCode(ctx, instr, callee, cb):
         inc ctx.pc
-      elif dispatchExtension(ctx, instr, true):
-        inc ctx.pc
       else:
-        recordSiteExit(ctx.code, int(instr.site), exitBadType)
-        ctx.status = runUnhandledOp
-        break
+        let extRes = dispatchExtension(ctx, instr, true)
+        if extRes == 1:
+          inc ctx.pc
+        elif extRes == 2:
+          if ctx.status == runRunning:
+            continue
+          break
+        else:
+          recordSiteExit(ctx.code, int(instr.site), exitBadType)
+          ctx.status = runUnhandledOp
+          break
     of opCallHost:
       if ctx.hooks.callHost == nil or not slotOk(ctx, instr.a) or instr.imm < 0:
         ctx.status = runError
@@ -1190,8 +1241,13 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           break
         inc ctx.pc
       else:
-        if dispatchExtension(ctx, instr, true):
+        let extRes = dispatchExtension(ctx, instr, true)
+        if extRes == 1:
           inc ctx.pc
+        elif extRes == 2:
+          if ctx.status == runRunning:
+            continue
+          break
         else:
           ctx.status = runUnhandledOp
           break
@@ -1226,8 +1282,13 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           break
         inc ctx.pc
       else:
-        if dispatchExtension(ctx, instr, true):
+        let extRes = dispatchExtension(ctx, instr, true)
+        if extRes == 1:
           inc ctx.pc
+        elif extRes == 2:
+          if ctx.status == runRunning:
+            continue
+          break
         else:
           ctx.status = runUnhandledOp
           break
@@ -1246,14 +1307,25 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
         if found:
           arraySet(base, idx, value)
           inc ctx.pc
-        elif dispatchExtension(ctx, instr, false):
-          inc ctx.pc
         else:
-          ctx.status = runUnhandledOp
-          break
+          let extRes = dispatchExtension(ctx, instr, false)
+          if extRes == 1:
+            inc ctx.pc
+          elif extRes == 2:
+            if ctx.status == runRunning:
+              continue
+            break
+          else:
+            ctx.status = runUnhandledOp
+            break
       else:
-        if dispatchExtension(ctx, instr, false):
+        let extRes = dispatchExtension(ctx, instr, false)
+        if extRes == 1:
           inc ctx.pc
+        elif extRes == 2:
+          if ctx.status == runRunning:
+            continue
+          break
         else:
           ctx.status = runUnhandledOp
           break
@@ -1305,8 +1377,13 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
         if completed:
           inc ctx.pc
       else:
-        if dispatchExtension(ctx, instr, true):
+        let extRes = dispatchExtension(ctx, instr, true)
+        if extRes == 1:
           inc ctx.pc
+        elif extRes == 2:
+          if ctx.status == runRunning:
+            continue
+          break
         else:
           ctx.status = runUnhandledOp
           break
@@ -1321,14 +1398,24 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           objectOffsetOfKey(ctx.rt, base, instr.key))
         inc ctx.pc
       else:
-        if dispatchExtension(ctx, instr, false):
+        let extRes = dispatchExtension(ctx, instr, false)
+        if extRes == 1:
           inc ctx.pc
+        elif extRes == 2:
+          if ctx.status == runRunning:
+            continue
+          break
         else:
           ctx.status = runUnhandledOp
           break
     else:
-      if dispatchExtension(ctx, instr, true):
+      let extRes = dispatchExtension(ctx, instr, true)
+      if extRes == 1:
         inc ctx.pc
+      elif extRes == 2:
+        if ctx.status == runRunning:
+          continue
+        break
       else:
         ctx.status = runUnhandledOp
         break

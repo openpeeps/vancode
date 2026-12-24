@@ -412,11 +412,15 @@ proc emitExtensionSlow(a: var Assembler, pc: int32) =
   when defined(amd64):
     dynasm a:
       arch x64
+      cmp eax, runUncaughtThrow
+      je fwd("jitEpi")
       test eax, eax
       jnz fwd(contLbl)
   elif defined(arm64):
     dynasm a:
       arch aarch64
+      cmp w0, runUncaughtThrow
+      b.eq fwd("jitEpi")
       cbnz w0, fwd(contLbl)
   emitFallback(a, pc)
   a.localLabel(contLbl)
@@ -706,6 +710,7 @@ proc emitNumberArith(a: var Assembler, instr: Instr, pc: int,
   let slowExtLbl = makeLabelName("nExt", pc)
   let doneLbl = makeLabelName("nDone", pc)
   let nanLbl = makeLabelName("nNan", pc)
+  let modNzLbl = makeLabelName("nModNz", pc)
   let intA = makeLabelName("nIntA", pc)
   let intB = makeLabelName("nIntB", pc)
   let doneA = makeLabelName("nDoneA", pc)
@@ -734,13 +739,26 @@ proc emitNumberArith(a: var Assembler, instr: Instr, pc: int,
         arch x64
         divsd xmm0, xmm1
     of opModNumber:
+      # The trunc formula yields +0.0 for exact divisions; restore
+      # the dividend's sign when the result is zero (JS -0.0, e.g.
+      # -4 % 2). rax holds a's sign bit across the computation.
+      let signBit = cast[int64](0x8000000000000000'u64)
       dynasm a:
         arch x64
+        movq rax, xmm0
+        movabs rcx, signBit
+        `and` rax, rcx
         movapd xmm2, xmm0
         divsd xmm2, xmm1
         roundsd xmm2, xmm2, 3
         mulsd xmm2, xmm1
         subsd xmm0, xmm2
+        movq rcx, xmm0
+        test rcx, rcx
+        jnz fwd(modNzLbl)
+        `or` rcx, rax
+        movq xmm0, rcx
+      a.localLabel(modNzLbl)
     else:
       discard
     dynasm a:
@@ -808,12 +826,28 @@ proc emitNumberArith(a: var Assembler, instr: Instr, pc: int,
         arch aarch64
         fdiv d0, d0, d1
     of opModNumber:
+      # Same -0.0 sign restore as the x64 path: x11 holds a's sign
+      # bit across the computation; applied when the result is zero.
       dynasm a:
         arch aarch64
+        fmov x11, d0
+      armLoadImm64X10(a, 0x8000000000000000'u64)
+      dynasm a:
+        arch aarch64
+        `and` x11, x11, x10
         fdiv d2, d0, d1
         frintz d2, d2
         fmul d2, d2, d1
         fsub d0, d0, d2
+        fmov x9, d0
+      armLoadImm64X10(a, 0x7fffffffffffffff'u64)
+      dynasm a:
+        arch aarch64
+        `and` x10, x9, x10
+        cbnz x10, fwd(modNzLbl)
+        orr x9, x9, x11
+        fmov d0, x9
+      a.localLabel(modNzLbl)
     else:
       discard
     dynasm a:

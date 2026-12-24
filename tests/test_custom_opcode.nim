@@ -56,6 +56,11 @@ proc sum3Ext(ctx: pointer, rt: Runtime, execCtx: pointer,
   let c = slots[int(instr[].imm)]
   if not (isInt32(a) and isInt32(b) and isInt32(c)):
     return 0
+  if asInt32(c) == 13:
+    # Magic operand: exercise the extension throw channel
+    # (hostCallThrow with the thrown value in outValue).
+    outValue[] = int32Value(777)
+    return hostCallThrow
   outValue[] = int32Value(asInt32(a) + asInt32(b) + asInt32(c))
   inc sum3Calls
   1
@@ -164,3 +169,49 @@ suite "custom opcode via voodoo anchors":
     check status == runReturn
     check asNumber(value) == 2400.0
     check sum3Calls == 400
+
+  test "extension hook throw is caught (interpreter)":
+    let sDecl = newTree(nkVar, newTree(nkBlock,
+      newIdentDefs([newIdent("s")], newEmpty(), newIntLit(0))))
+    let tryNode = newTree(nkTry,
+      newTree(nkBlock,
+        newTree(nkInfix, newIdent("="), newIdent("s"),
+          sum3Node(newIntLit(1), newIntLit(2), newIntLit(13)))),
+      newIdent("e"),
+      newTree(nkBlock,
+        newTree(nkInfix, newIdent("="), newIdent("s"), newIdent("e"))),
+      newEmpty())
+    let (value, status) = runWithExt(@[sDecl, tryNode, newIdent("s")])
+    check status == runReturn
+    check asNumber(value) == 777.0
+
+  test "extension hook throw is caught in a hot loop (Baseline/opt)":
+    # Every iteration throws from the hook and catches it: covers
+    # the Baseline extension slow helper propagation and the
+    # optimizing tier's barrier deopt at the extension opcode.
+    let body = newTree(nkBlock,
+      newTree(nkTry,
+        newTree(nkBlock,
+          newTree(nkInfix, newIdent("="), newIdent("s"),
+            newTree(nkInfix, newIdent("+"), newIdent("s"),
+              sum3Node(newIntLit(1), newIntLit(2), newIntLit(13))))),
+        newIdent("e"),
+        newTree(nkBlock,
+          newTree(nkInfix, newIdent("="), newIdent("s"),
+            newTree(nkInfix, newIdent("+"), newIdent("s"),
+              newIdent("e")))),
+        newEmpty()),
+      newTree(nkInfix, newIdent("="), newIdent("i"),
+        newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))
+    let sDecl = newTree(nkVar, newTree(nkBlock,
+      newIdentDefs([newIdent("s")], newEmpty(), newIntLit(0))))
+    let iDecl = newTree(nkVar, newTree(nkBlock,
+      newIdentDefs([newIdent("i")], newEmpty(), newIntLit(0))))
+    let (value, status) = runWithExt(@[
+      sDecl, iDecl,
+      newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(10000)),
+        body),
+      newIdent("s")])
+    check status == runReturn
+    check asNumber(value) == 7770000.0

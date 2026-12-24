@@ -245,9 +245,14 @@ proc jitTruthyHelper*(v: Value): cint {.cdecl.} =
 proc execExtensionOp(exec: JitExec, cb: CodeBlock, frame: Frame,
     pc: int32, instr: Instr, callee: Value = emptyValue(),
     thisValue: Value = emptyValue(), argc: int32 = 0):
-    tuple[ok: bool, value: Value] =
+    tuple[ok: bool, value: Value, threw: bool] =
+  ## Run the extension hook for one instruction. `threw` marks the
+  ## hostCallThrow channel (value = thrown value); callers with an
+  ## entry-out slot (jitExtensionSlowHelper) propagate it as
+  ## runUncaughtThrow, callers without one (arith/property slow
+  ## paths) keep the historical handled-with-value treatment.
   if exec.hooks.execExtension == nil:
-    return (false, emptyValue())
+    return (false, emptyValue(), false)
   var ctxObj {.noinit.}: ExecContextObj
   let ctx = cast[ExecContext](addr ctxObj)
   initExecContext(ctx, exec.rt, cb, frame, pc, callee, thisValue, argc, -1)
@@ -257,8 +262,8 @@ proc execExtensionOp(exec: JitExec, cb: CodeBlock, frame: Frame,
   let ok = exec.hooks.execExtension(exec.hookCtx, exec.rt,
     cast[pointer](ctx), unsafeAddr instr, addr outValue)
   if ok == 0:
-    return (false, emptyValue())
-  (true, outValue)
+    return (false, emptyValue(), false)
+  (true, outValue, ok == hostCallThrow)
 
 proc storeHelperResult(cb: CodeBlock, frame: Frame, instr: Instr,
     v: Value): cint {.inline.} =
@@ -283,6 +288,10 @@ proc jitExtensionSlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
   let instr = instrAt(cb.unlinked, int(pc))
   let res = execExtensionOp(exec, cb, frame, pc, instr, args.callee,
     args.thisValue, args.argc)
+  if res.threw:
+    if args.outResult != nil:
+      args.outResult[] = res.value
+    return runUncaughtThrow
   if not res.ok:
     return 0
   if instr.dst >= 0:
