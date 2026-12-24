@@ -508,14 +508,15 @@ proc pureIntArithAt(ctx: TranslateCtx, site: int32): bool =
     arithFlagNonIntegral)) == 0
 
 proc pureIntCompareAt(ctx: TranslateCtx, site: int32): bool =
-  ## Profile-based compare gate: intentionally disabled. Enabling it
-  ## (with interpreter compare recording) deterministically broke
-  ## polymorphic-loop scripts (status 4 after correct output) in
-  ## Carne's jsadapter suite; origin-based compare specialization
-  ## (constants/int results) remains available and is verified.
-  ## Revisit when the compare-feed interaction is root-caused.
-  discard ctx
-  discard site
+  ## Same gate as pureIntArithAt for comparison sites, whose operand
+  ## masks are recorded by `recordCompareAt` (resultTypes unused
+  ## there). Re-enabling it was stress-validated for correctness but
+  ## regressed JS-shaped loops (binary_search 0.05s -> 0.18s): the
+  ## per-compare guard conversions for double-valued operands cost
+  ## far more than the ucomisd they replace. It stays off; origin-
+  ## based specialization (operands already int-typed, no conversion)
+  ## covers the typed-frontend cases. recordCompareAt recording is
+  ## kept in the interpreter so the gate can be revisited cheaply.
   false
 
 proc isIntOrigin(fn: var IrFunction, v: int32, depth: int32): bool =
@@ -633,12 +634,15 @@ proc tryInlineCall(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     depth: ctx.depth + 1,
     returnValue: optNoValue,
     handlerDepth: ctx.handlerDepth,
-    # Int32 specialization is disabled inside inlined bodies: it
-    # deterministically corrupts the run (status 4 after correct
-    # output) for inlined arith callees in polymorphic loops, while
-    # the same ops standalone are fine. Root cause not yet isolated
-    # (IR and machine code both verified correct); inlined bodies
-    # are tiny, so the double path there costs little.
+    # Int32 specialization stays off inside inlined bodies. The
+    # status-4 failures that originally motivated this traced to
+    # direct-call entry-args (frameLinked), and lifting was
+    # stress-validated for correctness, but measured JS-shaped code
+    # regresses (collatz 0.16s -> 0.22s): inlined arith on
+    # double-valued operands pays guard/conversion overhead around
+    # every op instead of direct double ops. Typed int helpers lose
+    # only marginally (bodies are tiny). Self-recursive functions
+    # keep the double path for the fast-entry ABI regardless.
     allowIntSpec: false)
   var retVal = emptyVal
   var calleePc: int32 = 0

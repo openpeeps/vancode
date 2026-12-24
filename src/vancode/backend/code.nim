@@ -335,6 +335,28 @@ proc recordBinaryArithAt*(cb: CodeBlock, site: int, a, b, result: Value,
       fb.binaryArith.flags != oldFlags:
     inc cb.feedbackVersion
 
+## Record numeric comparison operands at `site` (stored in the site's
+## `binaryArith` profile: operand type masks + non-integral poison);
+## bumps `feedbackVersion` on fact change. Lets the optimizing tier
+## gate int32 comparison specialization the same way as arithmetic.
+proc recordCompareAt*(cb: CodeBlock, site: int, a, b: Value) =
+  let fb = feedbackAt(cb, site)
+  let oldLhs = fb.binaryArith.lhsTypes
+  let oldRhs = fb.binaryArith.rhsTypes
+  let oldFlags = fb.binaryArith.flags
+  inc fb.binaryArith.samples
+  fb.binaryArith.lhsTypes =
+    TypeMask(uint32(fb.binaryArith.lhsTypes) or uint32(typeMaskOf(a)))
+  fb.binaryArith.rhsTypes =
+    TypeMask(uint32(fb.binaryArith.rhsTypes) or uint32(typeMaskOf(b)))
+  if isNonIntegralNumber(a) or isNonIntegralNumber(b):
+    fb.binaryArith.flags = uint16(uint32(fb.binaryArith.flags) or
+      uint32(arithFlagNonIntegral))
+  if fb.binaryArith.lhsTypes != oldLhs or
+      fb.binaryArith.rhsTypes != oldRhs or
+      fb.binaryArith.flags != oldFlags:
+    inc cb.feedbackVersion
+
 ## Record an array access (base/index/found) at `site`; bumps `feedbackVersion` on fact change.
 proc recordArrayAccessAt*(cb: CodeBlock, site: int, base: Value, idx: int,
     found: bool) =

@@ -460,9 +460,15 @@ so layout changes fail at compile time, never silently miscompile).
   `feedback.nim`) emit guarded int ops (`ioAddI` and friends) with
   overflow exits; JS `/` never specializes. Comparisons specialize by
   int origin (constants/int results) only; the profile compare gate
-  is disabled pending root-cause of its interaction with
-  polymorphic-loop scripts. Int specialization is off inside
-  inlined bodies and self-recursive functions (fast-entry ABI).
+  (`pureIntCompareAt`, fed by interpreter `recordCompareAt`) stays
+  off because its per-compare guard conversions regress JS-shaped
+  loops (binary_search 0.05s -> 0.18s when enabled) despite being
+  correctness-clean. Int specialization is off inside inlined bodies
+  (same conversion-overhead reason; collatz 0.16s -> 0.22s when
+  lifted) and self-recursive functions (fast-entry ABI).
+  `ioGuardInt32` accepts integral double-tagged sources as well as
+  int32-tagged ones, so tagged-source operands of int arith do not
+  deopt-churn.
   Direct-call emission must set `frameLinked`/`argc` in the callee
   entry-args scratch: the deopt helper reads `frameLinked` to decide
   whether to link/unlink the frame around Baseline resume, and a

@@ -1380,23 +1380,52 @@ proc emitBox(ctx: var EmitCtx, inst: IrInst) =
 
 proc emitGuardInt32(ctx: var EmitCtx, inst: IrInst, osrMode: bool,
     failLbl: LabelName) =
-  ## Tagged int32 -> sign-extended int64 spill; deopts on any other tag.
+  ## Tagged number -> sign-extended int64 spill. Int32-tagged values
+  ## take the fast path; integral double-tagged values decode and
+  ## range-check (JS values are usually double-tagged, so rejecting
+  ## them here would deopt-churn every int-specialized consumer).
+  ## Anything else deopts / OSR-fails.
   let inOff = spillOff(inst.a)
   let outOff = spillOff(inst.result)
   when defined(amd64):
     let failLbl2 = if osrMode: failLbl else: ctx.newLabel("giF")
     let doneLbl = ctx.newLabel("giD")
+    let intLbl = ctx.newLabel("giI")
+    let numTagBits = cast[int64](optNumberTagU)
+    let offBits = cast[int64](optDoubleOffsetU)
     dynasm ctx.a:
       arch x64
       mov rax, [rbp + inOff]
       mov rcx, rax
       `shr` rcx, 49
       cmp ecx, 0x7fff
+      je fwd(intLbl)
+      mov rcx, rax
+      movabs rdx, numTagBits
+      `and` rcx, rdx
+      test ecx, ecx
+      jz fwd(failLbl2)
+      movabs rdx, offBits
+      sub rax, rdx
+      movq xmm0, rax
+      cvttsd2si rax, xmm0
+      cvtsi2sd xmm1, rax
+      ucomisd xmm0, xmm1
+      jp fwd(failLbl2)
       jne fwd(failLbl2)
+      mov rcx, rax
+      `shl` rcx, 32
+      `sar` rcx, 32
+      cmp rax, rcx
+      jne fwd(failLbl2)
+      mov [rbp + outOff], rax
+      jmp fwd(doneLbl)
+    ctx.a.localLabel(intLbl)
+    dynasm ctx.a:
+      arch x64
       `shl` rax, 32
       `sar` rax, 32
       mov [rbp + outOff], rax
-      jmp fwd(doneLbl)
     if not osrMode:
       ctx.a.localLabel(failLbl2)
       emitDeopt(ctx, inst.resumePc, exitBadType)
@@ -1404,20 +1433,44 @@ proc emitGuardInt32(ctx: var EmitCtx, inst: IrInst, osrMode: bool,
   elif defined(arm64):
     let failLbl2 = if osrMode: failLbl else: ctx.newLabel("giF")
     let doneLbl = ctx.newLabel("giD")
+    let intLbl = ctx.newLabel("giI")
     dynasm ctx.a:
       arch aarch64
       ldr x9, [x24, inOff]
       lsr x10, x9, 49
       movz w11, 0x7fff
       cmp w10, w11
+      b.eq fwd(intLbl)
+    armLoadImm64X11(ctx.a, optNumberTagU)
+    dynasm ctx.a:
+      arch aarch64
+      tst x9, x11
+      b.eq fwd(failLbl2)
+    armLoadImm64X11(ctx.a, optDoubleOffsetU)
+    dynasm ctx.a:
+      arch aarch64
+      sub x9, x9, x11
+      fmov d0, x9
+      fcvtzs x10, d0
+      scvtf d1, x10
+      fcmp d0, d1
+      b.vs fwd(failLbl2)
       b.ne fwd(failLbl2)
+      lsl x11, x10, 32
+      asr x11, x11, 32
+      cmp x10, x11
+      b.ne fwd(failLbl2)
+      str x10, [x24, outOff]
+      b fwd(doneLbl)
+    ctx.a.localLabel(intLbl)
+    dynasm ctx.a:
+      arch aarch64
       lsl x9, x9, 32
       asr x9, x9, 32
       str x9, [x24, outOff]
-      b fwd(doneLbl)
     if not osrMode:
       ctx.a.localLabel(failLbl2)
-      emitDeopt(ctx, inst.resumePc, exitBadType)
+      emitDeopt(ctx, int32(inst.resumePc), exitBadType)
     ctx.a.localLabel(doneLbl)
 
 proc emitGuardInt32D(ctx: var EmitCtx, inst: IrInst, osrMode: bool,

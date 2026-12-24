@@ -944,6 +944,8 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
       if not slotOk(ctx, instr.a) or not slotOk(ctx, instr.b):
         ctx.status = runError
         break
+      if isNumber(a) and isNumber(b):
+        recordCompareAt(ctx.code, int(instr.site), a, b)
       var handled = true
       var cmpResult = false
       if instr.op == opEq or instr.op == opNe:
