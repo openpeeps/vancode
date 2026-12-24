@@ -314,7 +314,6 @@ ship; unchecked items are ordered roughly by priority within each group.
 - [ ] Polymorphic inline-cache stubs for multi-target call sites
 - [ ] More pure intrinsic classifications for common host builtins (rounding, string and array methods)
 - [ ] Full cross-block register allocation (currently stack spills plus block-local double allocation)
-- [ ] Background (off-thread) compilation instead of synchronous tier-up on the hot path
 - [ ] Dictionary-mode shapes for very large objects (layout reserved, not yet implemented)
 
 ### Frontend
@@ -341,7 +340,6 @@ ship; unchecked items are ordered roughly by priority within each group.
 - [x] Embeddable C ABI (`libvancode`, static or shared, built `--mm:none`) with a friendly C header
 - [x] Native addon support: host-function cells exportable from `.addon` shared libraries
 - [ ] Generational or incremental collection for large long-lived heaps
-- [ ] An FTL-style third optimizing tier, only if future profiles justify it
 
 ## What's included
 
