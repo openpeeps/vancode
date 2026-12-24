@@ -16,11 +16,40 @@ when defined(features.vancode.jitLog):
   var optCharCodeSlowCount {.global.}: int64
   var optStringIndexSlowCount {.global.}: int64
   var optConcatSlowCount {.global.}: int64
+  # Dynamic-call helper attribution (see jitOptCallDynamicHelper):
+  # total entries plus the site/callee state that routed each call
+  # here. `unlearned` = no IC at entry (transient until learn+recompile
+  # for script targets); `polyMiss`/`megaMiss` = learned IC missed on
+  # a site already recorded polymorphic/megamorphic (the durable
+  # polymorphic-IC candidates); `monoMiss` = learned IC missed while
+  # the profile still looked monomorphic (first sight of a new target).
+  # `hit` = callee matches the currently learned IC at helper entry, so
+  # the running code was compiled dynamic-only (unlearned at compile
+  # time; the learn bump retires it but the live activation keeps
+  # executing it) rather than a guarded-code miss. Site-state buckets
+  # are only taken on the script-target path; calls that resolve to
+  # no target count in total/unhandled only.
+  var optDynCallTotal {.global.}: int64
+  var optDynCallHost {.global.}: int64
+  var optDynCallScript {.global.}: int64
+  var optDynCallUnhandled {.global.}: int64
+  var optDynCallLearn {.global.}: int64
+  var optDynCallUnlearned {.global.}: int64
+  var optDynCallPolyMiss {.global.}: int64
+  var optDynCallMegaMiss {.global.}: int64
+  var optDynCallMonoMiss {.global.}: int64
+  var optDynCallHit {.global.}: int64
 
   proc optDeoptTotal*(): int64 =
     optDeoptCount
   proc optStringSlowTotals*(): tuple[cc, idx, cat: int64] =
     (optCharCodeSlowCount, optStringIndexSlowCount, optConcatSlowCount)
+  proc optDynCallTotals*(): tuple[tot, host, script, unhandled, learn,
+      unlearned, poly, mega, mono, hit: int64] =
+    (optDynCallTotal, optDynCallHost, optDynCallScript,
+     optDynCallUnhandled, optDynCallLearn, optDynCallUnlearned,
+     optDynCallPolyMiss, optDynCallMegaMiss, optDynCallMonoMiss,
+     optDynCallHit)
 
 proc jitOptDeoptHelper*(argsPtr, snapPtr, spillPtr: pointer,
     kind: cint): cint {.cdecl.} =
@@ -625,6 +654,8 @@ proc jitOptCallDynamicHelper*(argsPtr, infoPtr: pointer): cint {.cdecl.} =
   let info = cast[ptr OptCallInfo](infoPtr)
   if args.exec == nil:
     return runError
+  when defined(features.vancode.jitLog):
+    inc optDynCallTotal
   let exec = cast[JitExec](args.exec)
   let callee = info.callee
   # Host-function cells (native addons, patched builtin cells) have no
@@ -633,6 +664,8 @@ proc jitOptCallDynamicHelper*(argsPtr, infoPtr: pointer): cint {.cdecl.} =
   if isCell(callee) and kindOfCell(callee) == cellFunction:
     let fc = functionCell(callee)
     if fc.hostFn != nil:
+      when defined(features.vancode.jitLog):
+        inc optDynCallHost
       var hargs: ptr UncheckedArray[Value] = nil
       if info.argc > 0:
         if info.args == nil:
@@ -647,10 +680,14 @@ proc jitOptCallDynamicHelper*(argsPtr, infoPtr: pointer): cint {.cdecl.} =
         return runReturn
       if hok == hostCallThrow:
         return runUncaughtThrow
+      when defined(features.vancode.jitLog):
+        inc optDynCallUnhandled
       return runUnhandledOp
   var target = codeBlockOfFunction(exec.rt, callee)
   if target == nil or target.unlinked == nil or
       not codeBlockValid(target):
+    when defined(features.vancode.jitLog):
+      inc optDynCallUnhandled
     info.outValue = emptyValue()
     return runUnhandledOp
   if target.jitCode == nil:
@@ -659,19 +696,50 @@ proc jitOptCallDynamicHelper*(argsPtr, infoPtr: pointer): cint {.cdecl.} =
     elif exec.hooks.jitEnsureCompiled != nil:
       discard exec.hooks.jitEnsureCompiled(cast[pointer](exec), exec.rt, target)
   if target.jitCode == nil:
+    when defined(features.vancode.jitLog):
+      inc optDynCallUnhandled
     info.outValue = emptyValue()
     return runUnhandledOp
+  when defined(features.vancode.jitLog):
+    inc optDynCallScript
   # Record/learn the monomorphic IC for this site when the emitter
   # supplied caller context. Polymorphic sites only accumulate variants.
   if info.targetCb != nil:
     let caller = cast[CodeBlock](info.targetCb)
     let site = int(info.reserved)
     if caller.unlinked != nil and site >= 0 and site < caller.feedbackCount:
+      when defined(features.vancode.jitLog):
+        # Attribute by the profile as it stood on entry, before this
+        # call's recordCallAt folds the new target in.
+        let pre = feedbackAt(caller, site)
+        var icHit = false
+        if pre.callIcCode != nil and pre.callIcRootIdx >= 0 and
+            caller.icRoots != nil:
+          let ri = int(pre.callIcRootIdx)
+          if ri < caller.icRootCount and caller.icRoots[ri] == callee:
+            let cand = cast[CodeBlock](pre.callIcCode)
+            if cand != nil and codeBlockValid(cand) and
+                cand.id == pre.callIcCodeId:
+              icHit = true
+        if icHit:
+          inc optDynCallHit
+        elif pre.callIcCode == nil or pre.callIcRootIdx < 0:
+          inc optDynCallUnlearned
+        elif pre.call.megamorphic:
+          inc optDynCallMegaMiss
+        elif pre.call.variantCount > 1:
+          inc optDynCallPolyMiss
+        else:
+          inc optDynCallMonoMiss
       recordCallAt(caller, site, target.id)
       let fb = feedbackAt(caller, site)
       if fb.call.variantCount == 1 and not fb.call.megamorphic and
           callIcLookup(caller, site, callee) == nil:
-        discard learnCallIc(caller, site, callee, target)
+        when defined(features.vancode.jitLog):
+          if learnCallIc(caller, site, callee, target):
+            inc optDynCallLearn
+        else:
+          discard learnCallIc(caller, site, callee, target)
   var outValue = emptyValue()
   var argArr: ptr UncheckedArray[Value] = nil
   if info.argc > 0:

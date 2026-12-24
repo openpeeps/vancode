@@ -456,7 +456,9 @@ proc translateCallFallback(fn: var IrFunction, ctx: var TranslateCtx,
   if target == nil:
     when defined(features.vancode.jitLog):
       stderr.writeLine("opt call dynamic cb=" & $ctx.srcCb.id &
-        " pc=" & $pc & " reason=" & dynReason)
+        " pc=" & $pc & " reason=" & dynReason &
+        " variants=" & $fb.call.variantCount &
+        " mega=" & $fb.call.megamorphic)
   let callPc = pc
   let calleeVal = slots[int(ins.a)]
   let argOff = fn.callArgs.len

@@ -53,7 +53,8 @@ when defined(features.vancode.jitLog):
       " setPropSlow=" & $profSetPropSlow &
       " optEnter=" & $profOptEnter &
       " optDeopt=" & $optDeoptTotal() &
-      " optSlow=" & $optStringSlowTotals())
+      " optSlow=" & $optStringSlowTotals() &
+      " optDynCall=" & $optDynCallTotals())
 
 proc valueTargetId(v: Value): uint32 {.inline.} =
   let bits = bitsOf(v)
