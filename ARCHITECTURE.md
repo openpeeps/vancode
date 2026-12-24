@@ -429,6 +429,14 @@ so layout changes fail at compile time, never silently miscompile).
 - Common operations get inline fast paths with kind guards; guard
   failure branches to runtime helpers in `jit/helpers.nim` (C ABI, raw
   pointers only), which re-read operands from canonical frame slots.
+  The typed int32 opcodes (`opAddInt32` and friends, hand-built
+  bytecode from C hosts) have int64 fast paths (`emitIntArith`)
+  matching interpreter `intArith` semantics exactly (tagged int32
+  in range, double on overflow, NaN on div/mod by zero); without
+  them these opcodes fell back to the interpreter on iteration one
+  and never accumulated loop-hint charge toward the optimizing tier.
+  The optimizing translator (`ir.nim`) likewise accepts them,
+  mapping straight to the int IR ops.
 - Host calls inline through the host IC: cached fast entry plus context
   called directly when the callee matches; misses and declines go to the
   slow helper (`jitCallHostOpHelper`), which resolves-and-learns or

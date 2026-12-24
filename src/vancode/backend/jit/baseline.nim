@@ -894,6 +894,191 @@ proc emitNumberArith(a: var Assembler, instr: Instr, pc: int,
     emitArithSlow(a, pc32)
     a.localLabel(doneLbl)
 
+proc emitIntArith(a: var Assembler, instr: Instr, pc: int) =
+  ## Baseline fast paths for the typed int32 opcodes, matching the
+  ## interpreter's intArith exactly: int64 compute, in-range results
+  ## stored as tagged int32, overflow stored as double, div/mod by
+  ## zero stored as NaN. Non-int32 operands take the arith slow path
+  ## (extension-first, as in the interpreter). Without this the int
+  ## opcodes hit the generic fallback, which finishes the activation
+  ## in the interpreter with JIT hooks cleared, so typed int loops
+  ## never accumulate loop-hint charge inside Baseline and never
+  ## reach the optimizing tier.
+  let pc32 = int32(pc)
+  let slowLbl = makeLabelName("iSlow", pc)
+  let doneLbl = makeLabelName("iDone", pc)
+  let nanLbl = makeLabelName("iNan", pc)
+  let ovfLbl = makeLabelName("iOvf", pc)
+  let dA = int(instr.a) * 8
+  let dB = int(instr.b) * 8
+  let dDst = int(instr.dst) * 8
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov rax, [rbx + dA]
+      mov rdx, rax
+      `shr` rdx, 49
+      cmp edx, 0x7fff
+      jne fwd(slowLbl)
+      `shl` rax, 32
+      `sar` rax, 32
+      mov rcx, [rbx + dB]
+      mov rdx, rcx
+      `shr` rdx, 49
+      cmp edx, 0x7fff
+      jne fwd(slowLbl)
+      `shl` rcx, 32
+      `sar` rcx, 32
+    case instr.op
+    of opAddInt32:
+      dynasm a:
+        arch x64
+        add rax, rcx
+    of opSubInt32:
+      dynasm a:
+        arch x64
+        sub rax, rcx
+    of opMulInt32:
+      dynasm a:
+        arch x64
+        imul rax, rcx
+    of opDivInt32:
+      dynasm a:
+        arch x64
+        test rcx, rcx
+        jz fwd(nanLbl)
+        cqo
+        idiv rcx
+    of opModInt32:
+      dynasm a:
+        arch x64
+        test rcx, rcx
+        jz fwd(nanLbl)
+        cqo
+        idiv rcx
+        mov rax, rdx
+    else:
+      discard
+    dynasm a:
+      arch x64
+      cmp rax, 2147483647
+      jg fwd(ovfLbl)
+      cmp rax, -2147483648
+      jl fwd(ovfLbl)
+      mov eax, eax
+      movabs rcx, numberTagU
+      `or` rax, rcx
+      mov [rbx + dDst], rax
+      jmp fwd(doneLbl)
+    a.localLabel(ovfLbl)
+    # cvtsi2sd xmm0, rax (REX.W), manual: the dynasm DSL form is
+    # rejected at encode time (dekCheckFailed at commit).
+    a.push(0xF2'u8)
+    a.push(0x48'u8)
+    a.push(0x0F'u8)
+    a.push(0x2A'u8)
+    a.push(0xC0'u8)
+    dynasm a:
+      arch x64
+      movq rax, xmm0
+      movabs rcx, doubleOffsetU
+      add rax, rcx
+      mov [rbx + dDst], rax
+      jmp fwd(doneLbl)
+    a.localLabel(nanLbl)
+    dynasm a:
+      arch x64
+      movabs rax, pureNanEncodedU
+      mov [rbx + dDst], rax
+      jmp fwd(doneLbl)
+    a.localLabel(slowLbl)
+    emitArithSlow(a, pc32)
+    a.localLabel(doneLbl)
+  elif defined(arm64):
+    dynasm a:
+      arch aarch64
+      ldr x9, [x19, dA]
+      lsr x10, x9, 49
+      movz w11, 0x7fff
+      cmp w10, w11
+      b.ne fwd(slowLbl)
+      lsl x9, x9, 32
+      asr x9, x9, 32
+      ldr x10, [x19, dB]
+      lsr x11, x10, 49
+      movz w12, 0x7fff
+      cmp w11, w12
+      b.ne fwd(slowLbl)
+      lsl x10, x10, 32
+      asr x10, x10, 32
+    case instr.op
+    of opAddInt32:
+      dynasm a:
+        arch aarch64
+        add x9, x9, x10
+    of opSubInt32:
+      dynasm a:
+        arch aarch64
+        sub x9, x9, x10
+    of opMulInt32:
+      dynasm a:
+        arch aarch64
+        mul x9, x9, x10
+    of opDivInt32:
+      # sdiv by zero yields 0 on ARM64, so the zero check is required.
+      dynasm a:
+        arch aarch64
+        cbz x10, fwd(nanLbl)
+        sdiv x9, x9, x10
+    of opModInt32:
+      # AArch64 has no srem: remainder via sdiv + msub (as in the
+      # optimizing emitter).
+      dynasm a:
+        arch aarch64
+        cbz x10, fwd(nanLbl)
+        sdiv x11, x9, x10
+        msub x11, x10, x11, x9
+        mov x9, x11
+    else:
+      discard
+    armLoadImm64X10(a, 2147483647'u64)
+    dynasm a:
+      arch aarch64
+      cmp x9, x10
+      b.gt fwd(ovfLbl)
+    armLoadImm64X10(a, 0xFFFFFFFF80000000'u64)
+    dynasm a:
+      arch aarch64
+      cmp x9, x10
+      b.lt fwd(ovfLbl)
+      mov w9, w9
+    armLoadImm64X10(a, numberTagU)
+    dynasm a:
+      arch aarch64
+      orr x9, x9, x10
+      str x9, [x19, dDst]
+      b fwd(doneLbl)
+    a.localLabel(ovfLbl)
+    dynasm a:
+      arch aarch64
+      scvtf d0, x9
+      fmov x9, d0
+    armLoadImm64X10(a, doubleOffsetU)
+    dynasm a:
+      arch aarch64
+      add x9, x9, x10
+      str x9, [x19, dDst]
+      b fwd(doneLbl)
+    a.localLabel(nanLbl)
+    armLoadImm64X9(a, pureNanEncodedU)
+    dynasm a:
+      arch aarch64
+      str x9, [x19, dDst]
+      b fwd(doneLbl)
+    a.localLabel(slowLbl)
+    emitArithSlow(a, pc32)
+    a.localLabel(doneLbl)
+
 proc emitNumberBitwise(a: var Assembler, instr: Instr, pc: int) =
   let pc32 = int32(pc)
   let slowLbl = makeLabelName("bSlow", pc)
@@ -2145,6 +2330,11 @@ proc emitInstr(a: var Assembler, cb: CodeBlock, pc: int, instr: Instr,
       a.localLabel(slowLbl)
       emitFallback(a, pc32)
       a.localLabel(doneLbl)
+  of opAddInt32, opSubInt32, opMulInt32, opDivInt32, opModInt32:
+    if instr.dst < 0 or instr.a < 0 or instr.b < 0:
+      emitFallback(a, pc32)
+    else:
+      emitIntArith(a, instr, pc)
   of opAddNumber, opSubNumber, opMulNumber, opDivNumber, opModNumber:
     if instr.dst < 0 or instr.a < 0 or instr.b < 0:
       emitFallback(a, pc32)

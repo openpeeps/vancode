@@ -7,8 +7,8 @@
 
 import std/[math, options, strutils, unittest]
 
-import vancode/abi/value
-import vancode/backend/vm
+import vancode/abi/[instr, types, value]
+import vancode/backend/[code as bcode, heap as bheap, vm]
 import vancode/frontend/[ast, script, symbols]
 import vancode/ffi/[client, loader]
 
@@ -204,7 +204,7 @@ suite "jit scenarios (tier-up correctness)":
     module.initSystemTypes()
     discard script.addProc(module, "record",
       @[paramDef("s", ttyString)], ttyVoid,
-      proc (rt: Runtime, args: StackView, argc: int): Value =
+      proc (rt: client.Runtime, args: StackView, argc: int): Value =
         seen.add(args[0].stringVal)
         emptyValue())
     let body = blk(
@@ -287,6 +287,227 @@ suite "jit scenarios (tier-up correctness)":
         newCall(newIdent("apply"), newIdent("inc"), newIntLit(5000)),
         newCall(newIdent("apply"), newIdent("dbl"), newIntLit(5000)))])
     check asNumber(flipRes) == 35000.0
+
+  test "int32 overflow to double stays exact across tiers":
+    # big:int = 2000000000; s:float = 0; i:int = 0;
+    # while i < 10000 { s = s + (big + big); i = i + 1 } s == 4e13
+    # big + big overflows int32 every iteration: the interpreter's
+    # intArith stores a double, and the Baseline int fast path must
+    # take its overflow-to-double path with the same exact result.
+    let ovfBody = blk(
+      assign("s", binOp("+", newIdent("s"),
+        binOp("+", newIdent("big"), newIdent("big")))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let ovfRes = runProg(@[
+      declVar("big", newIntLit(2_000_000_000)),
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("s")], newIdent("float"), newFloatLit(0.0)))),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(10_000)), ovfBody),
+      newIdent("s")])
+    check asNumber(ovfRes) == 4.0e13
+
+  test "number div/mod by zero across tiers":
+    # i:int = 0; n:int = 0; d:int = 0; q:float = 0; r:float = 0;
+    # while i < 10000 { d = i - 5000; q = 100 / d; r = 100 % d;
+    #   if q != q { n = n + 1 } if r != r { n = n + 1 } i = i + 1 } n == 1
+    # The frontend lowers / and % to NUMBER ops: / by zero is
+    # +Inf (not NaN, so only the mod check fires), % by zero is NaN
+    # via numberArith.
+    let dzBody = blk(
+      assign("d", binOp("-", newIdent("i"), newIntLit(5000))),
+      assign("q", binOp("/", newIntLit(100), newIdent("d"))),
+      assign("r", binOp("%", newIntLit(100), newIdent("d"))),
+      newTree(nkIf, binOp("!=", newIdent("q"), newIdent("q")),
+        blk(assign("n", binOp("+", newIdent("n"), newIntLit(1)))),
+        blk()),
+      newTree(nkIf, binOp("!=", newIdent("r"), newIdent("r")),
+        blk(assign("n", binOp("+", newIdent("n"), newIntLit(1)))),
+        blk()),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let dzRes = runProg(@[
+      declVar("i", newIntLit(0)),
+      declVar("n", newIntLit(0)),
+      declVar("d", newIntLit(0)),
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("q")], newIdent("float"), newFloatLit(0.0)))),
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("r")], newIdent("float"), newFloatLit(0.0)))),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(10_000)), dzBody),
+      newIdent("n")])
+    check asNumber(dzRes) == 1.0
+
+  test "int32 INT_MIN / -1 overflows to double across tiers":
+    # a:int = 0 - 2147483647 - 1; b:int = 0 - 1; n:int = 0;
+    # s:float = 0; i:int = 0;
+    # while i < 10000 { s = s + (a / b); n = n + (a % b); i = i + 1 }
+    # s + n == 21474836480000.0 (a / b = 2147483648.0, a % b = 0)
+    let minBody = blk(
+      assign("s", binOp("+", newIdent("s"),
+        binOp("/", newIdent("a"), newIdent("b")))),
+      assign("n", binOp("+", newIdent("n"),
+        binOp("%", newIdent("a"), newIdent("b")))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let minRes = runProg(@[
+      declVar("a", binOp("-",
+        binOp("-", newIntLit(0), newIntLit(2147483647)), newIntLit(1))),
+      declVar("b", binOp("-", newIntLit(0), newIntLit(1))),
+      declVar("n", newIntLit(0)),
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("s")], newIdent("float"), newFloatLit(0.0)))),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(10_000)), minBody),
+      binOp("+", newIdent("s"), newIdent("n"))])
+    check asNumber(minRes) == 21474836480000.0
+
+  # Raw-bytecode helpers for the typed int32 opcodes: no frontend
+  # emits them today (the bare frontend lowers + - * / % to NUMBER
+  # ops and the optimizing tier re-specializes), so they are
+  # exercised the way a C host drives them, through the ffi/client
+  # C ABI, like examples/imgfilter.
+  proc emitRaw(ins: var seq[Instr], op: OpcodeId, dst, a, b: int32,
+      imm: int64): int32 =
+    result = int32(ins.len)
+    ins.add Instr(op: op, dst: dst, a: a, b: b, imm: imm, key: KeyId(0),
+      site: result, flags: 0'u32)
+
+  proc runRawIns(rt: client.Runtime, state: pointer, id: uint64,
+      ins: seq[Instr], frameSize: int, runs: int): tuple[result: Value,
+      status: int32] =
+    var insCopy = ins
+    let unlinked = client.createUnlinked(
+      cast[pointer](addr insCopy[0]), int64(insCopy.len), 0,
+      int64(frameSize), 0, false)
+    let cb = client.createCodeBlock(rt, id, unlinked, nil, 0)
+    check cb != nil
+    let fn = bcode.newFunctionForCode(cast[bheap.Runtime](rt),
+      cast[bcode.CodeBlock](cb))
+    result = (emptyValue(), runError)
+    for _ in 0 ..< runs:
+      result = client.executeFunction(state, fn, [])
+    client.destroyCodeBlock(rt, cb)
+    client.destroyUnlinked(unlinked)
+
+  test "raw int32 loop tiers up through Baseline (no fallback)":
+    # acc = (acc + (1000 / (i % 7 + 1)) * 3 + i) % 1000 per iteration
+    # over 200,000 iterations, all in typed int32 opcodes. Before
+    # the Baseline int fast paths this fell back to the interpreter
+    # on iteration one and the optimizing tier never installed.
+    # (All operands stay non-negative so the opt ioModI negative-zero
+    # guard never deopts here and backs the tier off.)
+    let rt = client.newRuntime()
+    let state = client.createRunState(rt)
+    # slots: 0 i, 1 acc, 2 t, 3 q, 4 tmp, 5 cond, 6 k7, 7 k1000,
+    #        8 k1, 9 k3, 10 limit
+    var ins: seq[Instr] = @[]
+    discard emitRaw(ins, opLoadInt32, 0, -1, -1, 0)
+    discard emitRaw(ins, opLoadInt32, 1, -1, -1, 0)
+    discard emitRaw(ins, opLoadInt32, 6, -1, -1, 7)
+    discard emitRaw(ins, opLoadInt32, 7, -1, -1, 1000)
+    discard emitRaw(ins, opLoadInt32, 8, -1, -1, 1)
+    discard emitRaw(ins, opLoadInt32, 9, -1, -1, 3)
+    discard emitRaw(ins, opLoadInt32, 10, -1, -1, 200000)
+    let header = int32(ins.len)
+    discard emitRaw(ins, opLoopHint, -1, -1, -1, 1)
+    discard emitRaw(ins, opLt, 5, 0, 10, 0)
+    let jfExit = emitRaw(ins, opJumpIfFalse, -1, 5, -1, -1)
+    discard emitRaw(ins, opModInt32, 2, 0, 6, 0)
+    discard emitRaw(ins, opAddInt32, 2, 2, 8, 0)
+    discard emitRaw(ins, opDivInt32, 3, 7, 2, 0)
+    discard emitRaw(ins, opMulInt32, 4, 3, 9, 0)
+    discard emitRaw(ins, opAddInt32, 1, 1, 4, 0)
+    discard emitRaw(ins, opAddInt32, 1, 1, 0, 0)
+    discard emitRaw(ins, opModInt32, 1, 1, 7, 0)
+    discard emitRaw(ins, opAddInt32, 0, 0, 8, 0)
+    discard emitRaw(ins, opJump, -1, -1, -1, int64(header))
+    ins[int(jfExit)].imm = int64(ins.len)
+    discard emitRaw(ins, opReturn, -1, 1, -1, 0)
+
+    var racc: int64 = 0
+    for i in 0 ..< 200000:
+      let t = (int64(i) mod 7) + 1
+      racc = (racc + (1000 div t) * 3 + int64(i)) mod 1000
+
+    let unlinked = client.createUnlinked(cast[pointer](addr ins[0]),
+      int64(ins.len), 0, 11, 0, false)
+    let cb = client.createCodeBlock(rt, 9701, unlinked, nil, 0)
+    check cb != nil
+    let fn = bcode.newFunctionForCode(cast[bheap.Runtime](rt),
+      cast[bcode.CodeBlock](cb))
+    var status: int32 = runError
+    var result = emptyValue()
+    for _ in 0 ..< 3:
+      (result, status) = client.executeFunction(state, fn, [])
+      check status == runReturn
+      check isInt32(result) and asInt32(result) == int32(racc)
+    check cast[bcode.CodeBlock](cb).optCode != nil
+    client.destroyRunState(state)
+    client.destroyCodeBlock(rt, cb)
+    client.destroyUnlinked(unlinked)
+    client.destroyRuntime(rt)
+
+  test "raw int32 overflow and div-by-zero paths":
+    let rt = client.newRuntime()
+    let state = client.createRunState(rt)
+    # 2000000000 + 2000000000 overflows int32 -> double 4e9.
+    var ovf: seq[Instr] = @[]
+    discard emitRaw(ovf, opLoadInt32, 0, -1, -1, 2000000000)
+    discard emitRaw(ovf, opLoadInt32, 1, -1, -1, 2000000000)
+    discard emitRaw(ovf, opAddInt32, 2, 0, 1, 0)
+    discard emitRaw(ovf, opReturn, -1, 2, -1, 0)
+    for _ in 0 ..< 3:
+      let (r, st) = runRawIns(rt, state, 9702, ovf, 3, 1)
+      check st == runReturn
+      check isDouble(r) and asDouble(r) == 4.0e9
+    # 100 / 0 and 100 % 0 -> NaN doubles.
+    var dz: seq[Instr] = @[]
+    discard emitRaw(dz, opLoadInt32, 0, -1, -1, 100)
+    discard emitRaw(dz, opLoadInt32, 1, -1, -1, 0)
+    discard emitRaw(dz, opDivInt32, 2, 0, 1, 0)
+    discard emitRaw(dz, opReturn, -1, 2, -1, 0)
+    for _ in 0 ..< 3:
+      let (r, st) = runRawIns(rt, state, 9703, dz, 3, 1)
+      check st == runReturn
+      check isDouble(r) and asDouble(r) != asDouble(r)
+    var mz: seq[Instr] = @[]
+    discard emitRaw(mz, opLoadInt32, 0, -1, -1, 100)
+    discard emitRaw(mz, opLoadInt32, 1, -1, -1, 0)
+    discard emitRaw(mz, opModInt32, 2, 0, 1, 0)
+    discard emitRaw(mz, opReturn, -1, 2, -1, 0)
+    for _ in 0 ..< 3:
+      let (r, st) = runRawIns(rt, state, 9704, mz, 3, 1)
+      check st == runReturn
+      check isDouble(r) and asDouble(r) != asDouble(r)
+    # INT_MIN / -1 -> double 2147483648.0; INT_MIN % -1 -> int32 0.
+    var mn: seq[Instr] = @[]
+    discard emitRaw(mn, opLoadInt32, 0, -1, -1, 0)
+    discard emitRaw(mn, opLoadInt32, 1, -1, -1, 2147483647)
+    discard emitRaw(mn, opSubInt32, 0, 0, 1, 0)
+    discard emitRaw(mn, opLoadInt32, 1, -1, -1, 1)
+    discard emitRaw(mn, opSubInt32, 0, 0, 1, 0)
+    # slot0 = INT_MIN; slot1 = -1 loaded directly
+    discard emitRaw(mn, opLoadInt32, 1, -1, -1, -1)
+    discard emitRaw(mn, opDivInt32, 2, 0, 1, 0)
+    discard emitRaw(mn, opReturn, -1, 2, -1, 0)
+    for _ in 0 ..< 3:
+      let (r, st) = runRawIns(rt, state, 9705, mn, 3, 1)
+      check st == runReturn
+      check isDouble(r) and asDouble(r) == 2147483648.0
+    var mr: seq[Instr] = @[]
+    discard emitRaw(mr, opLoadInt32, 0, -1, -1, 0)
+    discard emitRaw(mr, opLoadInt32, 1, -1, -1, 2147483647)
+    discard emitRaw(mr, opSubInt32, 0, 0, 1, 0)
+    discard emitRaw(mr, opLoadInt32, 1, -1, -1, 1)
+    discard emitRaw(mr, opSubInt32, 0, 0, 1, 0)
+    discard emitRaw(mr, opLoadInt32, 1, -1, -1, -1)
+    discard emitRaw(mr, opModInt32, 2, 0, 1, 0)
+    discard emitRaw(mr, opReturn, -1, 2, -1, 0)
+    for _ in 0 ..< 3:
+      let (r, st) = runRawIns(rt, state, 9706, mr, 3, 1)
+      check st == runReturn
+      check isInt32(r) and asInt32(r) == 0
+    client.destroyRunState(state)
+    client.destroyRuntime(rt)
 
   test "array mutation loop stays exact":
     # a = [0,0,0,0]; i = 0; while i < 4 { a[i] = i * 10; i = i + 1 }

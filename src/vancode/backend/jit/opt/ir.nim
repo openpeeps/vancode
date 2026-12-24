@@ -763,6 +763,28 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     discard makeInst(ioStoreModuleGlobal, optNoValue, src, optNoValue,
       uint64(uint32(ins.a)), -1, snapPc, int32(ins.imm), 0)
     return trOk
+  of opAddInt32, opSubInt32, opMulInt32, opDivInt32, opModInt32:
+    # Typed int32 opcodes (hand-built bytecode, C hosts): translate
+    # straight to the int IR ops; materializeTypes inserts the
+    # ioGuardInt32 conversions for the tagged operands exactly as
+    # for number-op int specialization, and the int emitters guard
+    # div/mod-by-zero and INT_MIN/-1 back to Baseline. Without this
+    # case the optimizing tier declines every int-opcode program.
+    if ins.dst < 0 or ins.a < 0 or ins.b < 0:
+      return trUnsupported
+    let va = slots[int(ins.a)]
+    let vb = slots[int(ins.b)]
+    let iop =
+      case ins.op
+      of opAddInt32: ioAddI
+      of opSubInt32: ioSubI
+      of opMulInt32: ioMulI
+      of opDivInt32: ioDivI
+      else: ioModI
+    let res = newValue(fn, otInt32, blk, snapPc)
+    discard makeInst(iop, res, va, vb, 0, syncDst, snapPc, optNoValue, 0)
+    slots[int(ins.dst)] = res
+    return trOk
   of opAddNumber:
     if ins.dst < 0 or ins.a < 0 or ins.b < 0:
       return trUnsupported
