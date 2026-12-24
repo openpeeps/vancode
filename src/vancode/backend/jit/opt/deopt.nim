@@ -609,7 +609,12 @@ proc jitOptCallHelper*(argsPtr, infoPtr: pointer): cint {.cdecl.} =
 
 proc jitOptCallDynamicHelper*(argsPtr, infoPtr: pointer): cint {.cdecl.} =
   ## Polymorphic call fallback from optimizing code: resolve the callee at
-  ## runtime and invoke it without deoptimizing the caller.
+  ## runtime and invoke it without deoptimizing the caller. The emitter
+  ## stores the caller code block in `targetCb` and the call site in
+  ## `reserved`, so monomorphic sites learn their IC here (bumping the
+  ## feedback version retires this optimized code; the next tier check
+  ## recompiles with the direct guarded call). `thisValue`/`hasThis`
+  ## carry the receiver for `thisBeforeArgs` calls.
   if argsPtr == nil or infoPtr == nil:
     return runError
   let args = cast[ptr JitEntryArgs](argsPtr)
@@ -618,6 +623,27 @@ proc jitOptCallDynamicHelper*(argsPtr, infoPtr: pointer): cint {.cdecl.} =
     return runError
   let exec = cast[JitExec](args.exec)
   let callee = info.callee
+  # Host-function cells (native addons, patched builtin cells) have no
+  # code block: invoke their C entry directly, mirroring the
+  # interpreter's `opCall` handling, instead of deopting per call.
+  if isCell(callee) and kindOfCell(callee) == cellFunction:
+    let fc = functionCell(callee)
+    if fc.hostFn != nil:
+      var hargs: ptr UncheckedArray[Value] = nil
+      if info.argc > 0:
+        if info.args == nil:
+          return runError
+        hargs = cast[ptr UncheckedArray[Value]](info.args)
+      let hThis = if info.hasThis != 0: info.thisValue else: args.thisValue
+      var hout = emptyValue()
+      let hok = cast[HostFunctionProc](fc.hostFn)(fc.hostCtx, exec.rt,
+        hThis, hargs, info.argc, addr hout)
+      info.outValue = hout
+      if hok == hostCallHandled:
+        return runReturn
+      if hok == hostCallThrow:
+        return runUncaughtThrow
+      return runUnhandledOp
   var target = codeBlockOfFunction(exec.rt, callee)
   if target == nil or target.unlinked == nil or
       not codeBlockValid(target):
@@ -631,6 +657,17 @@ proc jitOptCallDynamicHelper*(argsPtr, infoPtr: pointer): cint {.cdecl.} =
   if target.jitCode == nil:
     info.outValue = emptyValue()
     return runUnhandledOp
+  # Record/learn the monomorphic IC for this site when the emitter
+  # supplied caller context. Polymorphic sites only accumulate variants.
+  if info.targetCb != nil:
+    let caller = cast[CodeBlock](info.targetCb)
+    let site = int(info.reserved)
+    if caller.unlinked != nil and site >= 0 and site < caller.feedbackCount:
+      recordCallAt(caller, site, target.id)
+      let fb = feedbackAt(caller, site)
+      if fb.call.variantCount == 1 and not fb.call.megamorphic and
+          callIcLookup(caller, site, callee) == nil:
+        discard learnCallIc(caller, site, callee, target)
   var outValue = emptyValue()
   var argArr: ptr UncheckedArray[Value] = nil
   if info.argc > 0:
@@ -639,7 +676,8 @@ proc jitOptCallDynamicHelper*(argsPtr, infoPtr: pointer): cint {.cdecl.} =
     argArr = cast[ptr UncheckedArray[Value]](info.args)
   discard refreshOptimizingPolicy(target)
   discard advanceOptBackoff(target)
-  let status = invokeCompiled(exec, target, callee, args.thisValue,
+  let thisVal = if info.hasThis != 0: info.thisValue else: args.thisValue
+  let status = invokeCompiled(exec, target, callee, thisVal,
     argArr, info.argc, addr outValue)
   info.outValue = outValue
   status

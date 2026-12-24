@@ -574,6 +574,8 @@ proc addInstUsesToSet(fn: ptr IrFunction, inst: IrInst, b: int,
       inst.op == ioBarrierDeopt:
     if inst.op in {ioCall, ioInlineGuard, ioBarrierDeopt, ioHostCall}:
       setBit(inst.a)
+    if inst.op in {ioCall, ioBarrierDeopt}:
+      setBit(inst.b)
     let off = int(inst.aux)
     let cnt = int(inst.aux2)
     for k in 0 ..< cnt:
@@ -594,6 +596,8 @@ proc addInstUsesToList(fn: ptr IrFunction, inst: IrInst,
       inst.op == ioBarrierDeopt:
     if inst.op in {ioCall, ioInlineGuard, ioBarrierDeopt, ioHostCall}:
       addVal(inst.a)
+    if inst.op in {ioCall, ioBarrierDeopt}:
+      addVal(inst.b)
     let off = int(inst.aux)
     let cnt = int(inst.aux2)
     for k in 0 ..< cnt:
@@ -683,6 +687,8 @@ proc collectExplicitSlots(fn: ptr IrFunction, inst: IrInst,
       addPair(fn.callArgs.data[off + k], bc.b + int32(k))
   of ioCall, ioInlineGuard:
     addPair(inst.a, bc.a)
+    if inst.op == ioCall and inst.b >= 0:
+      addPair(inst.b, bc.b - 1)
     let off = int(inst.aux)
     let cnt = int(inst.aux2)
     for k in 0 ..< cnt:
@@ -1832,19 +1838,42 @@ proc emitDynamicCall(ctx: var EmitCtx, inst: IrInst, finishLbl: LabelName,
   let offArgs = infoBase + offCallInfoArgs
   let offArgc = infoBase + offCallInfoArgc
   let offOut = infoBase + offCallInfoOut
+  let offThis = infoBase + offCallInfoThis
+  let offHasThis = infoBase + offCallInfoHasThis
+  let offSite = infoBase + offCallInfoSite
+  # Caller context for IC learning in the dynamic helper; receiver
+  # override only for real `ioCall` insts (`ioInlineGuard` fakes carry
+  # their result id in `b`, never a receiver).
+  let callerAddr = cast[int64](cast[int](fn.cb))
+  let siteVal = int(inst.site)
+  let hasThisVal = inst.op == ioCall and inst.b >= 0 and
+    int(inst.b) < int(fn.numValues)
+  let thisOff = if hasThisVal: spillOff(inst.b) else: 0
   when defined(amd64):
     for j in 0 ..< argc:
       let v = fn.callArgs.data[argOff + j]
       emitBoxValueToScratch(ctx, v, argBase + j * 8)
     dynasm ctx.a:
       arch x64
-      mov qword [rbp + offTarget], 0
       mov rax, [rbp + calleeOff]
       mov [rbp + offCallee], rax
       lea rax, [rbp + argBase]
       mov [rbp + offArgs], rax
       mov dword [rbp + offArgc], argc
       mov qword [rbp + offOut], 0
+      mov dword [rbp + offSite], siteVal
+      mov dword [rbp + offHasThis], 0
+      mov qword [rbp + offThis], 0
+    if hasThisVal:
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbp + thisOff]
+        mov [rbp + offThis], rax
+        mov dword [rbp + offHasThis], 1
+    dynasm ctx.a:
+      arch x64
+      movabs rax, callerAddr
+      mov [rbp + offTarget], rax
     emitPushRoots(ctx, idx)
     when defined(windows):
       dynasm ctx.a:
@@ -1902,8 +1931,6 @@ proc emitDynamicCall(ctx: var EmitCtx, inst: IrInst, finishLbl: LabelName,
       emitBoxValueToScratch(ctx, v, argBase + j * 8)
     dynasm ctx.a:
       arch aarch64
-      mov x9, 0
-      str x9, [x24, offTarget]
       ldr x9, [x24, calleeOff]
       str x9, [x24, offCallee]
       add x9, x24, argBase
@@ -1912,8 +1939,24 @@ proc emitDynamicCall(ctx: var EmitCtx, inst: IrInst, finishLbl: LabelName,
       str w9, [x24, offArgc]
       mov x9, 0
       str x9, [x24, offOut]
+      mov w9, siteVal
+      str w9, [x24, offSite]
+      mov w9, 0
+      str w9, [x24, offHasThis]
+      str x9, [x24, offThis]
       mov x0, x23
       add x1, x24, infoBase
+    if hasThisVal:
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, thisOff]
+        str x9, [x24, offThis]
+        mov w9, 1
+        str w9, [x24, offHasThis]
+    armLoadImm64X9(ctx.a, cast[uint64](callerAddr))
+    dynasm ctx.a:
+      arch aarch64
+      str x9, [x24, offTarget]
     emitPushRoots(ctx, idx)
     armLoadImm64X16(ctx.a, cast[uint64](fnAddr))
     dynasm ctx.a:
@@ -4498,8 +4541,16 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
       ctx.failed = true
       return
     let target = fn.callTargets.data[targetIdx]
+    if cast[pointer](target.cb) == nil:
+      # Unlearned site: resolve through the dynamic helper every call
+      # until it learns the IC and retires this code (feedback bump).
+      let dynOnlyLbl = ctx.newLabel("cDynOnly")
+      emitDynamicCall(ctx, inst, dynOnlyLbl, idx)
+      ctx.a.localLabel(dynOnlyLbl)
+      emitSyncSlot(ctx, inst.syncSlot, res, uint8(otTagged))
+      return
     let targetCb = cast[CodeBlock](target.cb)
-    if targetCb == nil or targetCb.unlinked == nil:
+    if targetCb.unlinked == nil:
       ctx.failed = true
       return
     let frameSize = int(targetCb.unlinked.frameSize)
@@ -4510,6 +4561,8 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
     let isSelf = cast[pointer](targetCb) == cast[pointer](fn.cb)
     let calleeVal = inst.a
     let hasGuard = calleeVal >= 0 and int(calleeVal) < fn.numValues
+    let hasThisEmit = inst.b >= 0 and int(inst.b) < int(fn.numValues)
+    let thisOffEmit = if hasThisEmit: spillOff(inst.b) else: 0
     let dynLbl = ctx.newLabel("cDyn")
     let finishLbl = ctx.newLabel("cFin")
     if hasGuard:
@@ -4701,8 +4754,18 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         mov qword [rbp + offPc], 0
         movabs rdx, calleeBits
         mov [rbp + offCallee], rdx
-        mov rdx, [r15 + offEntryThis]
-        mov [rbp + offThis], rdx
+      if hasThisEmit:
+        dynasm ctx.a:
+          arch x64
+          mov rdx, [rbp + thisOffEmit]
+          mov [rbp + offThis], rdx
+      else:
+        dynasm ctx.a:
+          arch x64
+          mov rdx, [r15 + offEntryThis]
+          mov [rbp + offThis], rdx
+      dynasm ctx.a:
+        arch x64
         lea rdx, [rbp + outOff]
         mov [rbp + offOutPtr], rdx
         mov qword [rbp + outOff], 0
@@ -4842,8 +4905,18 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
       dynasm ctx.a:
         arch aarch64
         str x13, [x24, offCallee]
-        ldr x13, [x23, offEntryThis]
-        str x13, [x24, offThis]
+      if hasThisEmit:
+        dynasm ctx.a:
+          arch aarch64
+          ldr x13, [x24, thisOffEmit]
+          str x13, [x24, offThis]
+      else:
+        dynasm ctx.a:
+          arch aarch64
+          ldr x13, [x23, offEntryThis]
+          str x13, [x24, offThis]
+      dynasm ctx.a:
+        arch aarch64
         add x13, x24, outOff
         str x13, [x24, offOutPtr]
         mov x13, 0
@@ -5393,6 +5466,9 @@ proc computeOsrLiveIn(fn: ptr IrFunction, header: int32,
         if inst.op in {ioCall, ioInlineGuard, ioBarrierDeopt, ioHostCall} and
             inst.a >= 0 and int(inst.a) < nv:
           setBit(useSet, bi, int(inst.a))
+        if inst.op in {ioCall, ioBarrierDeopt} and
+            inst.b >= 0 and int(inst.b) < nv:
+          setBit(useSet, bi, int(inst.b))
         let off = int(inst.aux)
         let cnt = int(inst.aux2)
         for k in 0 ..< cnt:
@@ -5788,6 +5864,8 @@ proc analyzeFastEntry(fn: ptr IrFunction, boxSrc: ptr UncheckedArray[int32],
       of ioCall:
         let ti = int(inst.imm)
         if ti < 0 or ti >= fn.callTargets.len:
+          return false
+        if inst.b >= 0:
           return false
         let target = fn.callTargets.data[ti]
         if cast[pointer](target.cb) != cast[pointer](fn.cb):

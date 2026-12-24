@@ -555,3 +555,25 @@ suite "jit scenarios (tier-up correctness)":
       newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(100_000)), body),
       newIdent("s")])
     check asNumber(res) == 2400000.0
+
+  test "indirect call through variable in a hot loop stays exact":
+    # var f = inc; s = 0; i = 0;
+    # while i < 100000 { s = s + f(i); i = i + 1 } s
+    # Monomorphic dynamic-slot callee: the call site learns its IC
+    # across tiers (direct guarded call once baked).
+    let incBody = blk(newTree(nkReturn,
+      binOp("+", newIdent("x"), newIntLit(1))))
+    let body = blk(
+      assign("s", binOp("+", newIdent("s"),
+        newCall(newIdent("f"), newIdent("i")))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let res = runProg(@[
+      newTree(nkProc, newIdent("inc"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())), incBody),
+      declVar("f", newIdent("inc")),
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(100_000)), body),
+      newIdent("s")])
+    check asNumber(res) == 5_000_050_000.0

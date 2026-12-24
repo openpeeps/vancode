@@ -39,7 +39,9 @@ type
   OptCallInfo* = object
     ## Call descriptor passed from optimizing code to the runtime helper.
     targetCb*: pointer
-      ## Target code block (when known statically).
+      ## Target code block (when known statically). The dynamic-call
+      ## helper instead reads the caller code block from here (the
+      ## emitter stores `fn.cb`) so it can record/learn the call IC.
     callee*: Value
       ## Callee function value.
     args*: pointer
@@ -47,9 +49,15 @@ type
     argc*: int32
       ## Argument count.
     reserved*: int32
-      ## Padding (zero).
+      ## Call-site pc for IC learning in the dynamic helper (0 = none).
     outValue*: Value
       ## Out slot for the call result.
+    thisValue*: Value
+      ## Receiver override for `thisBeforeArgs` calls (dynamic path).
+    hasThis*: int32
+      ## Nonzero when `thisValue` overrides the caller's `this`.
+    reserved2*: int32
+      ## Padding (zero).
 
   OptSlowInfo* = object
     ## Descriptor for optimizing-tier string/extension slow helpers.
@@ -164,6 +172,9 @@ const
   offCallInfoArgs* = offsetof(OptCallInfo, args)
   offCallInfoArgc* = offsetof(OptCallInfo, argc)
   offCallInfoOut* = offsetof(OptCallInfo, outValue)
+  offCallInfoThis* = offsetof(OptCallInfo, thisValue)
+  offCallInfoHasThis* = offsetof(OptCallInfo, hasThis)
+  offCallInfoSite* = offsetof(OptCallInfo, reserved)
   offSlowInfoA* = offsetof(OptSlowInfo, a)
   offSlowInfoB* = offsetof(OptSlowInfo, b)
   offSlowInfoSpills* = offsetof(OptSlowInfo, spills)

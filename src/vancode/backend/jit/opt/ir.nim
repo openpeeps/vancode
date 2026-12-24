@@ -361,7 +361,14 @@ proc findInlineReturn(callee: CodeBlock, endPc: var int32): bool =
 
 proc translateCallFallback(fn: var IrFunction, ctx: var TranslateCtx,
     pc: int32, ins: Instr, slots: ptr UncheckedArray[int32],
-    outcome: var TranslateOutcome) =
+    thisVal: int32, outcome: var TranslateOutcome) =
+  ## Emit a generic `ioCall`. When the site IC is learned, the target is
+  ## baked in (direct guarded call with dynamic fallback). When it is
+  ## not learned yet, append a nil-target entry: the emitter routes the
+  ## call straight to the dynamic helper, which resolves the callee,
+  ## learns the IC, and retires this code via the feedback version
+  ## bump. `thisVal` carries the receiver SSA value for
+  ## `thisBeforeArgs` calls (optNoValue = inherit caller's `this`).
   outcome = trUnsupported
   if ins.a < 0 or ins.imm < 0:
     return
@@ -372,18 +379,31 @@ proc translateCallFallback(fn: var IrFunction, ctx: var TranslateCtx,
   if int(ins.site) < 0 or int(ins.site) >= ctx.srcCb.feedbackCount:
     return
   let fb = feedbackAt(ctx.srcCb, int(ins.site))
+  var target: CodeBlock = nil
+  var expectedBits: uint64 = 0
+  var dynReason = ""
   if fb.callIcCode == nil or fb.callIcRootIdx < 0:
-    return
-  let rootIdx = int(fb.callIcRootIdx)
-  if ctx.srcCb.icRoots == nil or rootIdx >= ctx.srcCb.icRootCount:
-    return
-  let expected = ctx.srcCb.icRoots[rootIdx]
-  if isEmpty(expected):
-    return
-  let target = cast[CodeBlock](fb.callIcCode)
-  if target == nil or target.unlinked == nil or
-      not codeBlockValid(target) or target.id != fb.callIcCodeId:
-    return
+    dynReason = "no-ic samples=" & $fb.call.samples
+  else:
+    let rootIdx = int(fb.callIcRootIdx)
+    if ctx.srcCb.icRoots == nil or rootIdx >= ctx.srcCb.icRootCount:
+      dynReason = "bad-root-idx"
+    else:
+      let expected = ctx.srcCb.icRoots[rootIdx]
+      if isEmpty(expected):
+        dynReason = "empty-root"
+      else:
+        let cand = cast[CodeBlock](fb.callIcCode)
+        if cand == nil or cand.unlinked == nil or
+            not codeBlockValid(cand) or cand.id != fb.callIcCodeId:
+          dynReason = "bad-target"
+        else:
+          target = cand
+          expectedBits = bitsOf(expected)
+  if target == nil:
+    when defined(features.vancode.jitLog):
+      stderr.writeLine("opt call dynamic cb=" & $ctx.srcCb.id &
+        " pc=" & $pc & " reason=" & dynReason)
   let callPc = pc
   let calleeVal = slots[int(ins.a)]
   let argOff = fn.callArgs.len
@@ -391,12 +411,12 @@ proc translateCallFallback(fn: var IrFunction, ctx: var TranslateCtx,
     fn.callArgs.add(slots[int(ins.b) + i])
   let targetIdx = fn.callTargets.len
   fn.callTargets.add(CallTarget(cb: cast[pointer](target),
-    calleeBits: bitsOf(expected)))
+    calleeBits: expectedBits))
   let res = newValue(fn, otTagged, ctx.blockId, ctx.snapPc)
   let syncDst = if ctx.inlined: -1'i32 else: ins.dst
   let pcForInst = if ctx.inlined: ctx.callPc else: pc
   discard addInst(fn, ctx.blockId, IrInst(op: ioCall, result: res,
-    a: calleeVal, b: optNoValue, imm: uint64(targetIdx), pc: pcForInst,
+    a: calleeVal, b: thisVal, imm: uint64(targetIdx), pc: pcForInst,
     resumePc: ctx.snapPc, syncSlot: syncDst, site: int32(ins.site),
     aux: int32(argOff), aux2: int32(argc), nextConv: optNoValue,
     flags: 0))
@@ -679,13 +699,17 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     let stringMode = (modes and arrayModeString) != 0
     let arrayMode = (modes and (arrayModeInt32 or arrayModeDouble or
       arrayModeContiguous or arrayModeGeneric)) != 0
-    if stringMode == arrayMode:
+    # Unlearned sites emit the guarded array variant: a string base
+    # deopts to Baseline once, which records the mode and bumps the
+    # feedback version so recompilation picks the string variant.
+    # Genuinely mixed sites keep declining the whole function.
+    if stringMode == arrayMode and modes != 0:
       return trUnsupported
     let base = slots[int(ins.a)]
     let index = slots[int(ins.b)]
     let res = newValue(fn, otTagged, blk, snapPc)
     let idx = makeInst(
-      if arrayMode: ioArrayGet else: ioStringIndex,
+      if stringMode and not arrayMode: ioStringIndex else: ioArrayGet,
       res, base, index, 0, syncDst, snapPc, optNoValue, 0)
     if ctx.inlined: fn.insts.data[int(idx)].flags = irFlagInlined
     slots[int(ins.dst)] = res
@@ -697,9 +721,14 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
       return trUnsupported
     let modes = uint32(
       feedbackAt(ctx.srcCb, int(ins.site)).array.observedModes)
-    if (modes and arrayModeString) != 0 or
-        (modes and (arrayModeInt32 or arrayModeDouble or
-          arrayModeContiguous or arrayModeGeneric)) == 0:
+    let hasStringMode = (modes and arrayModeString) != 0
+    let hasArrayMode = (modes and (arrayModeInt32 or arrayModeDouble or
+      arrayModeContiguous or arrayModeGeneric)) != 0
+    # Same unlearned-site policy as `opGetIndex`: guarded `ioArraySet`
+    # deopts once for a string base and lets Baseline teach the mode.
+    if hasStringMode and not hasArrayMode:
+      return trUnsupported
+    if hasStringMode and hasArrayMode:
       return trUnsupported
     let base = slots[int(ins.a)]
     let index = slots[int(ins.b)]
@@ -901,11 +930,19 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
       snapPc, optNoValue, 0)
     return trOk
   of opCall:
-    if (ins.flags and instrFlagThisBeforeArgs) != 0:
-      # Receiver-`this` calls are not modelled by the optimizing
-      # tier's inlining/fallback shapes; deopt to baseline (whose
-      # call helper honors the flag) or the interpreter.
-      return trUnsupported
+    # Receiver-`this` calls carry the receiver in the slot before the
+    # argument block. They skip inlining (the inline shapes do not model
+    # `this`) and go through the generic fallback with the receiver SSA
+    # value recorded in `ioCall.b` (barrier insts record it too, so the
+    # snapshot keeps the receiver slot's definition live).
+    var thisVal = optNoValue
+    let hasThis = (ins.flags and instrFlagThisBeforeArgs) != 0
+    if hasThis:
+      if ins.b <= 0:
+        return trUnsupported
+      thisVal = slots[int(ins.b) - 1]
+      if thisVal < 0:
+        return trUnsupported
     if ctx.handlerDepth > 0 and not ctx.inlined:
       # A throw escaping this call must enter the catch block, which
       # only Baseline implements: deopt before the call instead.
@@ -919,11 +956,15 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
       for i in 0 ..< argc:
         fn.callArgs.add(slots[int(ins.b) + int32(i)])
       let res = newValue(fn, otTagged, blk, snapPc)
-      discard makeInst(ioBarrierDeopt, res, calleeVal, optNoValue, 0,
+      discard makeInst(ioBarrierDeopt, res, calleeVal, thisVal, 0,
         syncDst, snapPc, int32(argOff), int32(argc))
       if ins.dst >= 0:
         slots[int(ins.dst)] = res
       return trOk
+    if hasThis:
+      var outcome = trUnsupported
+      translateCallFallback(fn, ctx, pc, ins, slots, thisVal, outcome)
+      return outcome
     var outcome = trUnsupported
     let savedInsts = fn.insts.len
     let savedBlockInsts = fn.blocks.data[int(blk)].insts.len
@@ -944,7 +985,7 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     fn.valDefPc.len = savedNumValues
     fn.valConvHead.len = savedNumValues
     fn.valConvTail.len = savedNumValues
-    translateCallFallback(fn, ctx, pc, ins, slots, outcome)
+    translateCallFallback(fn, ctx, pc, ins, slots, optNoValue, outcome)
     return outcome
   of opCallHost:
     if ins.dst < 0 or ins.a < 0 or ins.imm < 0:
@@ -1858,6 +1899,9 @@ proc materializeTypes(fn: var IrFunction): bool =
         if inst.a >= 0:
           inst.a = versionOf(mc, inst.a, otTagged)
           if inst.a < 0: ok = false
+        if inst.b >= 0:
+          inst.b = versionOf(mc, inst.b, otTagged)
+          if inst.b < 0: ok = false
         let off = int(inst.aux)
         let cnt = int(inst.aux2)
         for k in 0 ..< cnt:
@@ -1975,6 +2019,8 @@ proc eliminateMoves(fn: var IrFunction) =
         inst.op == ioBarrierDeopt:
       if inst.op in {ioCall, ioBarrierDeopt, ioHostCall} and inst.a >= 0:
         inst.a = resolveAlias(alias, inst.a)
+        if inst.op in {ioCall, ioBarrierDeopt} and inst.b >= 0:
+          inst.b = resolveAlias(alias, inst.b)
         fn.insts.data[i] = inst
       elif inst.op == ioInlineGuard:
         if inst.a >= 0:
@@ -2072,6 +2118,8 @@ proc pruneDeadCode(fn: var IrFunction) =
       if inst.op in {ioCall, ioInlineGuard, ioBarrierDeopt, ioHostCall} and
           inst.a >= 0:
         markVal(inst.a)
+      if inst.op in {ioCall, ioBarrierDeopt} and inst.b >= 0:
+        markVal(inst.b)
       let off = int(inst.aux)
       let cnt = int(inst.aux2)
       for k in 0 ..< cnt:

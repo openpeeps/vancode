@@ -308,6 +308,7 @@ ship; unchecked items are ordered roughly by priority within each group.
 - [x] CSE and LICM for pure arithmetic operations (dominator-ordered common-subexpression elimination; loop-invariant hoisting into the unique entry predecessor for dominated uses)
 - [ ] Bounds- and check-elimination and induction strength reduction in loops
 - [ ] Broader inlining: multi-block callees, callees with loops, and nesting depth above 1
+- [x] Optimizing-tier call coverage: unlearned call sites resolve dynamically and learn their monomorphic IC at runtime (instead of declining the whole function), receiver-`this` calls compile in the optimizing tier, and host-function cells invoke directly from the dynamic helper
 - [ ] Polymorphic inline-cache stubs for multi-target call sites
 - [ ] More pure intrinsic classifications for common host builtins (rounding, string and array methods)
 - [ ] Full cross-block register allocation (currently stack spills plus block-local double allocation)

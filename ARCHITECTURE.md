@@ -463,7 +463,10 @@ so layout changes fail at compile time, never silently miscompile).
   array get/set and property get/set (shape ICs or generic helpers),
   array/object/function/env/capture construction, handlers
   (push/pop/throw deopt), calls (script inlining for known targets,
-  polymorphic dynamic calls), host calls (section 7), string-builder
+  polymorphic dynamic calls, unlearned sites routed to the dynamic
+  helper which learns the IC at runtime, and receiver-`this` calls
+  with the receiver recorded on the call), host calls (section 7),
+  string-builder
   lowering (rope accumulation instead of repeated concat when operands
   escape-check clean), and extension-opcode barriers (section 8).
 - **OSR:** hot loops can enter optimized code mid-activation via OSR
@@ -508,7 +511,14 @@ Per-site record contents:
 - **Property IC:** `propIcShape` + `propIcOffset` (own-property fast
   path; offset -1 unlearned or inherited), hit/miss counters.
 - **Call IC:** `callIcCodeId`/`callIcCode` (learned script target,
-  validated by id plus IC root slot), hit/miss counters.
+  validated by id plus IC root slot), hit/miss counters. Sites whose IC
+  is unlearned at compile time emit a dynamic-only call: the runtime
+  helper (`jitOptCallDynamicHelper`) resolves the callee, records the
+  target, learns the monomorphic IC (feedback bump retires the code for
+  recompilation with the direct guarded call), and also invokes
+  host-function cells directly. `OptCallInfo` carries the caller block
+  (`targetCb`), site (`reserved`), and an optional receiver override
+  (`thisValue`/`hasThis`) for `thisBeforeArgs` calls.
 - **Host IC:** `hostIcCallee` (the exact callee value learned for),
   `hostIcFn` (fast-entry pointer), `hostIcCtx` (context pointer for
   ctx-carrying entries, nil for context-free ones), hit/miss counters.
