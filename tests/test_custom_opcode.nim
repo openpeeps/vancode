@@ -46,8 +46,6 @@ var sum3Calls = 0
 
 proc sum3Ext(ctx: pointer, rt: Runtime, execCtx: pointer,
     instr: ptr Instr, outValue: ptr Value): cint {.cdecl.} =
-  discard ctx
-  discard rt
   if instr == nil or instr[].op != opcSum3:
     return 0
   let slots = frameSlots(execCtx)

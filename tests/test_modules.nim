@@ -11,7 +11,6 @@ import vancode/ffi/loader
 
 proc hostAdd1(rt: pointer, args: ptr UncheckedArray[Value], argc: int32,
     outValue: ptr Value): cint =
-  discard rt
   if argc < 1 or args == nil or not isInt32(args[0]):
     return 0
   outValue[] = int32Value(asInt32(args[0]) + 1)
@@ -19,7 +18,6 @@ proc hostAdd1(rt: pointer, args: ptr UncheckedArray[Value], argc: int32,
 
 proc hostStringLen(rt: pointer, args: ptr UncheckedArray[Value], argc: int32,
     outValue: ptr Value): cint =
-  discard rt
   if argc < 1 or args == nil:
     return 0
   outValue[] = int32Value(int32(stringLength(args[0])))
@@ -93,9 +91,6 @@ suite "vancode modules and scripts":
     script.addProc(host, "loadChild", @[], ttyAny,
       proc (rt: pointer, args: ptr UncheckedArray[Value], argc: int32,
           outValue: ptr Value): cint =
-        discard rt
-        discard args
-        discard argc
         if box.session == nil or box.child == nil:
           return 0
         let loaded = box.session.compileAndLoadModule(box.child,
@@ -130,9 +125,6 @@ suite "vancode modules and scripts":
     script.addProc(host, "loadChild", @[], ttyAny,
       proc (rt: pointer, args: ptr UncheckedArray[Value], argc: int32,
           outValue: ptr Value): cint =
-        discard rt
-        discard args
-        discard argc
         if box.session == nil or box.child == nil:
           return 0
         let loaded = box.session.compileAndLoadModule(box.child,
@@ -172,9 +164,6 @@ suite "vancode modules and scripts":
     script.addProc(host, "fail", @[], ttyAny,
       proc (rt: pointer, args: ptr UncheckedArray[Value], argc: int32,
           outValue: ptr Value): cint =
-        discard rt
-        discard args
-        discard argc
         outValue[] = int32Value(77)
         hostCallThrow)
     let entry = newModule("entry")
@@ -371,7 +360,6 @@ let value* = 41
       s.addProc(result, "twice", @[paramDef("x", ttyInt)], ttyInt,
         proc (rt: pointer, args: ptr UncheckedArray[Value], argc: int32,
             outValue: ptr Value): cint =
-          discard rt
           if argc < 1 or args == nil or not isInt32(args[0]):
             return 0
           outValue[] = int32Value(asInt32(args[0]) * 2)

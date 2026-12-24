@@ -8,7 +8,6 @@ proc testHostCall(ctx: pointer, rt: Runtime, callee: Value,
     args: ptr UncheckedArray[Value], argc: int32,
     outValue: ptr Value): cint {.cdecl.} =
   seenHostHookCtx = ctx
-  discard rt
   discard callee
   if argc > 0 and args != nil and isInt32(args[0]):
     outValue[] = int32Value(asInt32(args[0]) + 1)
@@ -18,7 +17,6 @@ proc testHostCall(ctx: pointer, rt: Runtime, callee: Value,
 proc testExtension(ctx: pointer, rt: Runtime, execCtx: pointer,
     instr: ptr Instr, outValue: ptr Value): cint {.cdecl.} =
   seenExtensionHookCtx = ctx
-  discard rt
   discard execCtx
   discard instr
   outValue[] = int32Value(8)
@@ -580,8 +578,6 @@ suite "owned heap and GC":
     proc hostInc(ctx: pointer, rt: Runtime, thisValue: Value,
         args: ptr UncheckedArray[Value], argc: int32,
         outValue: ptr Value): cint {.cdecl.} =
-      discard ctx
-      discard rt
       discard thisValue
       if argc != 1 or args == nil or not isInt32(args[0]):
         return 0
@@ -619,7 +615,6 @@ suite "owned heap and GC":
     proc callbackHost(ctxPtr: pointer, rt: Runtime, callee: Value,
         args: ptr UncheckedArray[Value], argc: int32,
         outValue: ptr Value): cint {.cdecl.} =
-      discard ctxPtr
       discard callee
       check argc == 2
       let parent = currentExecContext(rt)

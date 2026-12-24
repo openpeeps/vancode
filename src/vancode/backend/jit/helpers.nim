@@ -152,7 +152,6 @@ proc runAsyncInterpreted(exec: JitExec, cb: CodeBlock, callee: Value,
 proc jitCallHook*(jitThread: pointer, rt: Runtime, cb: CodeBlock,
     callee: Value, thisValue: Value, args: ptr UncheckedArray[Value],
     argc: int32, outResult: ptr Value): cint {.cdecl.} =
-  discard rt
   if jitThread == nil or cb == nil:
     return runRunning
   if isAsyncCode(cb):
@@ -173,7 +172,6 @@ proc jitCallHook*(jitThread: pointer, rt: Runtime, cb: CodeBlock,
 proc jitEnterHook*(jitThread: pointer, rt: Runtime, cb: CodeBlock,
     frame: Frame, pc: int32, callee: Value, thisValue: Value,
     argc: int32, outResult: ptr Value): cint {.cdecl.} =
-  discard rt
   if jitThread == nil or cb == nil or cb.unlinked == nil or
       cb.jitCode == nil or frame == nil:
     return runRunning

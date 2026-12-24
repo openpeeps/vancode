@@ -58,7 +58,6 @@ proc compileCode(exec: JitExec, cb: CodeBlock): cint =
 ## `VmHooks.jitCompile` adapter: compile `cb` now (nonzero = compiled code available).
 proc jitCompileHook*(jitThread: pointer, rt: Runtime,
     cb: CodeBlock): cint {.cdecl.} =
-  discard rt
   if jitThread == nil:
     return 0
   compileCode(cast[JitExec](jitThread), cb)
@@ -66,7 +65,6 @@ proc jitCompileHook*(jitThread: pointer, rt: Runtime,
 ## `VmHooks.jitEnsureCompiled` adapter: charge one execution and compile when the tier threshold is reached.
 proc jitEnsureCompiledHook*(jitThread: pointer, rt: Runtime,
     cb: CodeBlock): cint {.cdecl.} =
-  discard rt
   if jitThread == nil or cb == nil:
     return 0
   let exec = cast[JitExec](jitThread)

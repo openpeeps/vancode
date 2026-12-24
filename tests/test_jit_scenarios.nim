@@ -26,7 +26,6 @@ proc classifyRoundTrunc(ctx: pointer, rt: client.Runtime, callee: Value,
   ## Session intrinsic classifier for the round/trunc scenario:
   ## maps registered host proc ids named "round"/"trunc" to the
   ## hiRoundDouble/hiTruncDouble classifications.
-  discard rt
   if argc != 1 or not isInt32(callee):
     return client.hiNone
   let script = cast[Script](ctx)
@@ -47,13 +46,9 @@ proc runProgWithRoundTrunc(nodes: seq[Node]): Value =
   module.initSystemTypes()
   script.addProc(module, "round", @[p("x", ttyFloat)], ttyFloat,
     proc (rt: client.Runtime, args: StackView, argc: int): Value =
-      discard rt
-      discard argc
       initValue(round(args[0].floatVal)))
   script.addProc(module, "trunc", @[p("x", ttyFloat)], ttyFloat,
     proc (rt: client.Runtime, args: StackView, argc: int): Value =
-      discard rt
-      discard argc
       initValue(trunc(args[0].floatVal)))
   let session = newRuntimeSession(script,
     intrinsic = cast[pointer](classifyRoundTrunc),
