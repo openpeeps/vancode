@@ -91,14 +91,15 @@ static void build_kernel(void) {
   int jf_exit = emit(VANCODE_OP_JUMP_IF_FALSE, -1, S_COND, -1, -1);
 
   emit(VANCODE_OP_GET_INDEX, S_V, S_PIXELS, S_I, 0);
-  /* NUMBER opcodes coerce int32/double operands and have fast paths
-   * in every tier (the optimizing tier re-specializes them to int
-   * ops from feedback). SHR converts its operand via ToInt32. */
-  emit(VANCODE_OP_SUB_NUMBER, S_T, S_V, S_K128, 0);
-  emit(VANCODE_OP_MUL_NUMBER, S_T, S_T, S_CONTRAST, 0);
+  /* Typed int32 opcodes: Baseline and the optimizing tier both
+   * have guarded int fast paths for them (operands here are always
+   * int32-tagged bytes and small constants, so guards always hit).
+   * SHR converts its operand via ToInt32. */
+  emit(VANCODE_OP_SUB_INT32, S_T, S_V, S_K128, 0);
+  emit(VANCODE_OP_MUL_INT32, S_T, S_T, S_CONTRAST, 0);
   emit(VANCODE_OP_SHR, S_T, S_T, S_K8, 0);
-  emit(VANCODE_OP_ADD_NUMBER, S_V, S_T, S_K128, 0);
-  emit(VANCODE_OP_ADD_NUMBER, S_V, S_V, S_BRIGHT, 0);
+  emit(VANCODE_OP_ADD_INT32, S_V, S_T, S_K128, 0);
+  emit(VANCODE_OP_ADD_INT32, S_V, S_V, S_BRIGHT, 0);
 
   emit(VANCODE_OP_LT, S_COND, S_V, S_K0, 0);
   int jf_high = emit(VANCODE_OP_JUMP_IF_FALSE, -1, S_COND, -1, -1);
@@ -112,7 +113,7 @@ static void build_kernel(void) {
 
   int store = ncode;
   emit(VANCODE_OP_SET_INDEX, S_V, S_PIXELS, S_I, 0);
-  emit(VANCODE_OP_ADD_NUMBER, S_I, S_I, S_K1, 0);
+  emit(VANCODE_OP_ADD_INT32, S_I, S_I, S_K1, 0);
   emit(VANCODE_OP_JUMP, -1, -1, -1, header);
 
   patch(jf_exit, ncode);

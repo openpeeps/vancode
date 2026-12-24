@@ -87,14 +87,15 @@ proc buildKernel() =
   let jfExit = emit(opJumpIfFalse, -1, sCond, -1, -1)
 
   discard emit(opGetIndex, sV, sPixels, sI, 0)
-  # NUMBER opcodes coerce int32/double operands and have fast paths
-  # in every tier (the optimizing tier re-specializes them to int
-  # ops from feedback). SHR converts its operand via ToInt32.
-  discard emit(opSubNumber, sT, sV, sK128, 0)
-  discard emit(opMulNumber, sT, sT, sContrast, 0)
+  # Typed int32 opcodes: Baseline and the optimizing tier both
+  # have guarded int fast paths for them (operands here are always
+  # int32-tagged bytes and small constants, so guards always hit).
+  # SHR converts its operand via ToInt32.
+  discard emit(opSubInt32, sT, sV, sK128, 0)
+  discard emit(opMulInt32, sT, sT, sContrast, 0)
   discard emit(opShr, sT, sT, sK8, 0)
-  discard emit(opAddNumber, sV, sT, sK128, 0)
-  discard emit(opAddNumber, sV, sV, sBright, 0)
+  discard emit(opAddInt32, sV, sT, sK128, 0)
+  discard emit(opAddInt32, sV, sV, sBright, 0)
 
   discard emit(opLt, sCond, sV, sK0, 0)
   let jfHigh = emit(opJumpIfFalse, -1, sCond, -1, -1)
@@ -108,7 +109,7 @@ proc buildKernel() =
 
   let store = int32(code.len)
   discard emit(opSetIndex, sV, sPixels, sI, 0)
-  discard emit(opAddNumber, sI, sI, sK1, 0)
+  discard emit(opAddInt32, sI, sI, sK1, 0)
   discard emit(opJump, -1, -1, -1, int64(header))
 
   patch(jfExit, int32(code.len))
