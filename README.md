@@ -366,6 +366,8 @@ Here you can find some cool little projects and DSLs engines.
 - [bowdy](https://github.com/openpeeps/bowdy) - A CSS preprocessor and DSL for writing CSS (alternative to SassC, DartSass)
 - [carne](https://github.com/openpeeps/carne) - A JavaScript runtime in Nim, built on VanCode's frontend, JIT tiers and session loader
 
+> VanCode contains work adapted from [hayago](https://github.com/liquidev/hayago), a Nim bytecode VM that is no longer maintained. Thanks to its author for the solid reference implementation. VanCode has since been heavily modified and extended far beyond that foundation.
+
 ### ❤ Contributions & Support
 - 🐛 Found a bug? [Create a new Issue](https://github.com/openpeeps/vancode/issues)
 - 👋 Wanna help? [Fork it!](https://github.com/openpeeps/vancode/fork)
