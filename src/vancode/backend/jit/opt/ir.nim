@@ -25,6 +25,9 @@ const
   optMaxInlineDepth* = 1 ## Inline budget: max nesting depth (1 = leaf-only).
   irFlagForceTagged* = 1'u32 ## Instruction flag: force tagged (boxed) representation.
   irFlagInlined* = 2'u32 ## Instruction flag: produced by inlining.
+  irFlagNoBoundsCheck* = 4'u32
+    ## Instruction flag: array bounds check proven redundant by the
+    ## loop condition (see eliminateBoundsChecks).
 
 type
   OptType* = enum
@@ -2152,13 +2155,29 @@ proc materializeTypes(fn: var IrFunction): bool =
       of ioGetLength, ioIsNumber:
         inst.a = versionOf(mc, inst.a, otTagged)
         if inst.a < 0: ok = false
-      of ioStringConcat, ioStringIndex, ioStringCharCodeAt, ioArrayGet:
+      of ioStringConcat, ioStringIndex, ioStringCharCodeAt:
         inst.a = versionOf(mc, inst.a, otTagged)
         inst.b = versionOf(mc, inst.b, otTagged)
         if inst.a < 0 or inst.b < 0: ok = false
+      of ioArrayGet:
+        inst.a = versionOf(mc, inst.a, otTagged)
+        # Integral-typed indices (otInt32 phis, otDouble loop vars)
+        # get the otInt32 version so emission takes the raw-int
+        # index path; tagged sources (globals, call results) keep
+        # the tagged dispatch to avoid guard churn on doubles.
+        inst.b = (if baseType[inst.b] == uint8(otDouble) or
+            baseType[inst.b] == uint8(otInt32):
+          versionOf(mc, inst.b, otInt32)
+        else:
+          versionOf(mc, inst.b, otTagged))
+        if inst.a < 0 or inst.b < 0: ok = false
       of ioArraySet:
         inst.a = versionOf(mc, inst.a, otTagged)
-        inst.b = versionOf(mc, inst.b, otTagged)
+        inst.b = (if baseType[inst.b] == uint8(otDouble) or
+            baseType[inst.b] == uint8(otInt32):
+          versionOf(mc, inst.b, otInt32)
+        else:
+          versionOf(mc, inst.b, otTagged))
         inst.aux = versionOf(mc, inst.aux, otTagged)
         if inst.a < 0 or inst.b < 0 or inst.aux < 0: ok = false
       of ioPropGet:
@@ -3355,6 +3374,263 @@ proc lowerStringBuilders(fn: var IrFunction) =
   dealloc(cast[pointer](onStack))
   dealloc(cast[pointer](stack))
 
+proc defIdxOf(fn: var IrFunction, v: int32): int32 =
+  ## Index of the instruction defining value `v` (linear scan; also
+  ## finds conversion results, whose valDefBlock is -1).
+  if v < 0:
+    return -1
+  for i in 0 ..< fn.insts.len:
+    if fn.insts.data[i].result == v:
+      return int32(i)
+  -1
+
+proc baseValueOf(fn: var IrFunction, v: int32): int32 =
+  ## Map a typed version back to its source value through conversion
+  ## chains (guards/boxes/int-to-double).
+  var cur = v
+  for _ in 0 ..< 64:
+    if cur < 0:
+      return -1
+    let di = defIdxOf(fn, cur)
+    if di < 0:
+      return cur
+    let inst = fn.insts.data[di]
+    if inst.op in {ioGuardNumber, ioGuardBool, ioToBool, ioIntToDouble,
+        ioIntToBool, ioGuardInt32, ioGuardInt32D, ioBoxDouble, ioBoxBool,
+        ioBoxInt32, ioMove}:
+      cur = inst.a
+    else:
+      return cur
+  cur
+
+proc baseKeyOf(fn: var IrFunction,
+    v: int32): tuple[kind: int32, imm: int64] =
+  ## Identity key for an array base value: global reloads of the same
+  ## slot share a key (kind 1/2); anything else keys by SSA value id
+  ## (kind 0). Used to match an access base against the base whose
+  ## length the loop condition reads.
+  let b = baseValueOf(fn, v)
+  if b < 0:
+    return (-1'i32, 0'i64)
+  let di = defIdxOf(fn, b)
+  if di >= 0:
+    let inst = fn.insts.data[di]
+    if inst.op == ioLoadGlobal:
+      return (1'i32, int64(inst.imm))
+    if inst.op == ioLoadModuleGlobal:
+      return (2'i32, int64(inst.imm))
+  (0'i32, int64(b))
+
+proc constIntInRange(fn: var IrFunction, v: int32): bool =
+  ## True when `v` is a constant with an integral value in [0, 2^31).
+  let di = defIdxOf(fn, v)
+  if di < 0:
+    return false
+  let inst = fn.insts.data[di]
+  if inst.op != ioConst:
+    return false
+  let t = fn.valType.data[int(v)]
+  var f = 0.0
+  if t == uint8(otInt32):
+    f = float64(cast[int64](inst.imm))
+  elif t == uint8(otDouble):
+    f = cast[float64](inst.imm)
+  elif t == uint8(otTagged):
+    let vv = fromBits(inst.imm)
+    if isInt32(vv):
+      f = float64(asInt32(vv))
+    elif isDouble(vv):
+      f = asDouble(vv)
+    else:
+      return false
+  else:
+    return false
+  f >= 0.0 and f <= 2147483647.0 and f == float64(int32(f))
+
+proc stepIsNonNeg(fn: var IrFunction, phi: int32, v: int32): bool =
+  ## True when `v` computes `phi + nonneg-const` (the addend forms a
+  ## loop induction step can take after type materialization).
+  let b = baseValueOf(fn, v)
+  if b < 0:
+    return false
+  let di = defIdxOf(fn, b)
+  if di < 0:
+    return false
+  let inst = fn.insts.data[di]
+  if inst.op == ioIntToDouble:
+    let ii = defIdxOf(fn, inst.a)
+    if ii < 0:
+      return false
+    let inner = fn.insts.data[ii]
+    if inner.op != ioAddI:
+      return false
+    return (baseValueOf(fn, inner.a) == phi and
+        constIntInRange(fn, inner.b)) or
+      (baseValueOf(fn, inner.b) == phi and
+        constIntInRange(fn, inner.a))
+  if inst.op in {ioAddD, ioAddI}:
+    return (baseValueOf(fn, inst.a) == phi and
+        constIntInRange(fn, inst.b)) or
+      (baseValueOf(fn, inst.b) == phi and
+        constIntInRange(fn, inst.a))
+  false
+
+proc isNonNegInductionPhi(fn: var IrFunction, phi: int32, phiDi: int32,
+    loopBlocks: ptr UncheckedArray[bool]): bool =
+  ## True when `phi` starts at a nonneg constant and every backedge
+  ## adds a nonneg constant step, so the phi is always >= 0.
+  let inst = fn.insts.data[phiDi]
+  let off = int(inst.aux)
+  let cnt = int(inst.aux2)
+  var entryCount = 0
+  var ok = true
+  for k in 0 ..< cnt:
+    let inc = fn.phiIns.data[off + k]
+    if inc.pred < 0 or int(inc.pred) >= fn.blocks.len:
+      return false
+    if loopBlocks[int(inc.pred)]:
+      if not stepIsNonNeg(fn, phi, inc.value):
+        ok = false
+    else:
+      inc entryCount
+      if not constIntInRange(fn, inc.value):
+        ok = false
+  ok and entryCount == 1
+
+proc loopBlockSet(fn: var IrFunction,
+    header: int32): ptr UncheckedArray[bool] =
+  ## Blocks in the natural loop of `header` (backedge reachability).
+  result = cast[ptr UncheckedArray[bool]](
+    alloc0(max(fn.blocks.len, 1) * sizeof(bool)))
+  if result == nil:
+    return nil
+  result[int(header)] = true
+  var work = initRawVec[int32]()
+  let hb = fn.blocks.data[int(header)]
+  for pi in 0 ..< hb.preds.len:
+    let p = hb.preds.data[pi]
+    if fn.blocks.data[int(p)].startPc > hb.startPc and
+        not result[int(p)]:
+      result[int(p)] = true
+      work.add(p)
+  while work.len > 0:
+    let b = work.data[work.len - 1]
+    work.len -= 1
+    let bb = fn.blocks.data[int(b)]
+    for pi in 0 ..< bb.preds.len:
+      let p = bb.preds.data[pi]
+      if not result[int(p)]:
+        result[int(p)] = true
+        work.add(p)
+  freeRawVec(work)
+
+proc eliminateBoundsChecks(fn: var IrFunction) =
+  ## Bounds-check elimination for `phi < ioGetLength(base)` loops:
+  ## when a loop header compares a nonneg induction phi (const entry,
+  ## const nonneg steps) strictly against the length of an invariant
+  ## array base, and the loop body contains no call/property/string
+  ## ops that could shrink or swap the array, array accesses in the
+  ## body indexed by that phi are in bounds on every iteration.
+  ## Length can only grow via remaining ops (array writes), never
+  ## shrink, so the header snapshot stays valid. Kind and hole
+  ## checks remain in emission; only the length compare is dropped.
+  for hi32 in 0 ..< fn.blocks.len:
+    let hi = int32(hi32)
+    let hb = fn.blocks.data[hi32]
+    if not hb.isLoopHeader:
+      continue
+    let loopBlocks = loopBlockSet(fn, hi)
+    if loopBlocks == nil:
+      continue
+    block headerPass:
+      var condVal = -1'i32
+      var exitBlk = -1'i32
+      for ii in 0 ..< hb.insts.len:
+        let inst = fn.insts.data[hb.insts.data[ii]]
+        if inst.op == ioBranchFalse:
+          condVal = inst.a
+          exitBlk = int32(inst.aux)
+          break
+      if condVal < 0 or exitBlk < 0 or int(exitBlk) >= fn.blocks.len:
+        break headerPass
+      if loopBlocks[int(exitBlk)]:
+        break headerPass
+      let condDi = defIdxOf(fn, condVal)
+      if condDi < 0:
+        break headerPass
+      let cond = fn.insts.data[condDi]
+      var idxVer = -1'i32
+      var lenVer = -1'i32
+      if cond.op in {ioLtD, ioLtI}:
+        idxVer = cond.a
+        lenVer = cond.b
+      elif cond.op in {ioGtD, ioGtI}:
+        idxVer = cond.b
+        lenVer = cond.a
+      else:
+        break headerPass
+      let lenBase = baseValueOf(fn, lenVer)
+      if lenBase < 0:
+        break headerPass
+      let lenDi = defIdxOf(fn, lenBase)
+      if lenDi < 0 or fn.insts.data[lenDi].op != ioGetLength:
+        break headerPass
+      if fn.valDefBlock.data[int(lenBase)] != hi:
+        break headerPass
+      let phi = baseValueOf(fn, idxVer)
+      if phi < 0:
+        break headerPass
+      let phiDi = defIdxOf(fn, phi)
+      if phiDi < 0 or fn.insts.data[phiDi].op != ioPhi:
+        break headerPass
+      if fn.valDefBlock.data[int(phi)] != hi:
+        break headerPass
+      if not isNonNegInductionPhi(fn, phi, phiDi, loopBlocks):
+        break headerPass
+      let baseKey = baseKeyOf(fn, fn.insts.data[lenDi].a)
+      if baseKey.kind < 0:
+        break headerPass
+      var safe = true
+      for bi in 0 ..< fn.blocks.len:
+        if not loopBlocks[bi]:
+          continue
+        let b = fn.blocks.data[bi]
+        for ii in 0 ..< b.insts.len:
+          let inst = fn.insts.data[b.insts.data[ii]]
+          let op = inst.op
+          if op in {ioCall, ioHostCall, ioInlineGuard, ioPropGet,
+              ioPropSet, ioStringConcat, ioBarrierDeopt, ioThrow}:
+            safe = false
+            break
+          # A same-slot global store could swap the array cell.
+          if baseKey.kind == 1 and op == ioStoreGlobal and
+              int64(inst.imm) == baseKey.imm:
+            safe = false
+            break
+          if baseKey.kind == 2 and op == ioStoreModuleGlobal:
+            safe = false
+            break
+        if not safe:
+          break
+      if not safe:
+        break headerPass
+      for bi in 0 ..< fn.blocks.len:
+        if not loopBlocks[bi] or bi == hi32:
+          continue
+        let b = fn.blocks.data[bi]
+        for ii in 0 ..< b.insts.len:
+          let idx = b.insts.data[ii]
+          var inst = fn.insts.data[idx]
+          if inst.op in {ioArrayGet, ioArraySet} and
+              baseKeyOf(fn, inst.a) == baseKey and
+              baseValueOf(fn, inst.b) == phi:
+            inst.flags = inst.flags or irFlagNoBoundsCheck
+            fn.insts.data[idx] = inst
+            when defined(features.vancode.jitLog):
+              stderr.writeLine("opt bounds elim cb=" & $fn.cb.id &
+                " pc=" & $inst.pc)
+    dealloc(cast[pointer](loopBlocks))
+
 ## Translate `cb` to SSA IR (with feedback-driven guards/inlining); `ok=false` declines optimization.
 proc buildOptimizedIr*(cb: CodeBlock, exec: JitExec = nil):
     tuple[ok: bool, fn: IrFunction] =
@@ -3481,6 +3757,7 @@ proc buildOptimizedIr*(cb: CodeBlock, exec: JitExec = nil):
   hoistLoopInvariants(fn)
   pruneDeadCode(fn)
   hoistConstants(fn)
+  eliminateBoundsChecks(fn)
   result.ok = true
   result.fn = fn
 

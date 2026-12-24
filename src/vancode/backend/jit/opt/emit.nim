@@ -2993,6 +2993,76 @@ proc emitArrayGetOp(ctx: var EmitCtx, inst: IrInst) =
   let intLbl = ctx.newLabel("agI")
   let idxOkLbl = ctx.newLabel("agX")
   let doneLbl = ctx.newLabel("agD")
+  let noBounds = (inst.flags and irFlagNoBoundsCheck) != 0
+  let intIndex = ctx.fn.valType.data[int(inst.b)] == uint8(otInt32)
+  if intIndex:
+    # Raw sign-extended int32 index spill: no tag dispatch or
+    # double conversion. Bounds/sign checks elided when proven.
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbp + baseOff]
+        mov rdx, [rbp + idxOff]
+        movabs r11, optNotCellMaskU
+        test rax, r11
+        jnz fwd(slowLbl)
+        test rax, rax
+        jz fwd(slowLbl)
+        movzx ecx, byte [rax + offCellKind]
+        cmp ecx, 2
+        jne fwd(slowLbl)
+        mov ecx, edx
+      if not noBounds:
+        dynasm ctx.a:
+          arch x64
+          test ecx, ecx
+          js fwd(slowLbl)
+          cmp ecx, [rax + offArrayLength]
+          jae fwd(slowLbl)
+      dynasm ctx.a:
+        arch x64
+        mov rdx, [rax + offArrayElems]
+        mov rdx, [rdx + rcx*8]
+        test rdx, rdx
+        jz fwd(slowLbl)
+        mov [rbp + resOff], rdx
+        jmp fwd(doneLbl)
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, baseOff]
+        ldr x10, [x24, idxOff]
+      armLoadImm64X11(ctx.a, optNotCellMaskU)
+      dynasm ctx.a:
+        arch aarch64
+        tst x9, x11
+        b.ne fwd(slowLbl)
+        cbz x9, fwd(slowLbl)
+        ldrb w12, [x9, offCellKind]
+        cmp w12, 2
+        b.ne fwd(slowLbl)
+        mov w13, w10
+      if not noBounds:
+        dynasm ctx.a:
+          arch aarch64
+          cmp w13, 0
+          b.lt fwd(slowLbl)
+          ldr w12, [x9, offArrayLength]
+          cmp w13, w12
+          b.ge fwd(slowLbl)
+      dynasm ctx.a:
+        arch aarch64
+        ldr x12, [x9, offArrayElems]
+        lsl x13, x13, 3
+        add x12, x12, x13
+        ldr x12, [x12]
+        cbz x12, fwd(slowLbl)
+        str x12, [x24, resOff]
+        b fwd(doneLbl)
+    ctx.a.localLabel(slowLbl)
+    emitDeopt(ctx, inst.pc, exitBadIndexing)
+    ctx.a.localLabel(doneLbl)
+    return
   when defined(amd64):
     dynasm ctx.a:
       arch x64
@@ -3016,24 +3086,34 @@ proc emitArrayGetOp(ctx: var EmitCtx, inst: IrInst) =
       sub rdx, r11
       movq xmm0, rdx
       cvttsd2si rcx, xmm0
-      test rcx, rcx
-      js fwd(slowLbl)
-      mov r8d, [rax + offArrayLength]
-      cmp rcx, r8
-      jae fwd(slowLbl)
-      cvtsi2sd xmm1, rcx
-      ucomisd xmm0, xmm1
-      jp fwd(slowLbl)
-      jne fwd(slowLbl)
-      jmp fwd(idxOkLbl)
+    if noBounds:
+      dynasm ctx.a:
+        arch x64
+        jmp fwd(idxOkLbl)
+    else:
+      dynasm ctx.a:
+        arch x64
+        test rcx, rcx
+        js fwd(slowLbl)
+        mov r8d, [rax + offArrayLength]
+        cmp rcx, r8
+        jae fwd(slowLbl)
+        cvtsi2sd xmm1, rcx
+        ucomisd xmm0, xmm1
+        jp fwd(slowLbl)
+        jne fwd(slowLbl)
+        jmp fwd(idxOkLbl)
     ctx.a.localLabel(intLbl)
     dynasm ctx.a:
       arch x64
       mov ecx, edx
-      test ecx, ecx
-      js fwd(slowLbl)
-      cmp ecx, [rax + offArrayLength]
-      jae fwd(slowLbl)
+    if not noBounds:
+      dynasm ctx.a:
+        arch x64
+        test ecx, ecx
+        js fwd(slowLbl)
+        cmp ecx, [rax + offArrayLength]
+        jae fwd(slowLbl)
     ctx.a.localLabel(idxOkLbl)
     dynasm ctx.a:
       arch x64
@@ -3068,25 +3148,35 @@ proc emitArrayGetOp(ctx: var EmitCtx, inst: IrInst) =
       sub x10, x10, x11
       fmov d0, x10
       fcvtzs x13, d0
-      cmp x13, 0
-      b.lt fwd(slowLbl)
-      ldr w12, [x9, offArrayLength]
-      cmp x13, x12
-      b.ge fwd(slowLbl)
-      scvtf d1, x13
-      fcmp d0, d1
-      b.vs fwd(slowLbl)
-      b.ne fwd(slowLbl)
-      b fwd(idxOkLbl)
+    if noBounds:
+      dynasm ctx.a:
+        arch aarch64
+        b fwd(idxOkLbl)
+    else:
+      dynasm ctx.a:
+        arch aarch64
+        cmp x13, 0
+        b.lt fwd(slowLbl)
+        ldr w12, [x9, offArrayLength]
+        cmp x13, x12
+        b.ge fwd(slowLbl)
+        scvtf d1, x13
+        fcmp d0, d1
+        b.vs fwd(slowLbl)
+        b.ne fwd(slowLbl)
+        b fwd(idxOkLbl)
     ctx.a.localLabel(intLbl)
     dynasm ctx.a:
       arch aarch64
       mov w13, w10
-      cmp w13, 0
-      b.lt fwd(slowLbl)
-      ldr w12, [x9, offArrayLength]
-      cmp w13, w12
-      b.ge fwd(slowLbl)
+    if not noBounds:
+      dynasm ctx.a:
+        arch aarch64
+        cmp w13, 0
+        b.lt fwd(slowLbl)
+        ldr w12, [x9, offArrayLength]
+        cmp w13, w12
+        b.ge fwd(slowLbl)
     ctx.a.localLabel(idxOkLbl)
     dynasm ctx.a:
       arch aarch64
@@ -3109,6 +3199,71 @@ proc emitArraySetOp(ctx: var EmitCtx, inst: IrInst) =
   let intLbl = ctx.newLabel("asetI")
   let idxOkLbl = ctx.newLabel("asetX")
   let doneLbl = ctx.newLabel("asetD")
+  let noBounds = (inst.flags and irFlagNoBoundsCheck) != 0
+  let intIndex = ctx.fn.valType.data[int(inst.b)] == uint8(otInt32)
+  if intIndex:
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbp + baseOff]
+        mov rdx, [rbp + idxOff]
+        movabs r11, optNotCellMaskU
+        test rax, r11
+        jnz fwd(slowLbl)
+        test rax, rax
+        jz fwd(slowLbl)
+        movzx ecx, byte [rax + offCellKind]
+        cmp ecx, 2
+        jne fwd(slowLbl)
+        mov ecx, edx
+      if not noBounds:
+        dynasm ctx.a:
+          arch x64
+          test ecx, ecx
+          js fwd(slowLbl)
+          cmp ecx, [rax + offArrayLength]
+          jae fwd(slowLbl)
+      dynasm ctx.a:
+        arch x64
+        mov rdx, [rax + offArrayElems]
+        mov r8, [rbp + valOff]
+        mov [rdx + rcx*8], r8
+        jmp fwd(doneLbl)
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, baseOff]
+        ldr x10, [x24, idxOff]
+      armLoadImm64X11(ctx.a, optNotCellMaskU)
+      dynasm ctx.a:
+        arch aarch64
+        tst x9, x11
+        b.ne fwd(slowLbl)
+        cbz x9, fwd(slowLbl)
+        ldrb w12, [x9, offCellKind]
+        cmp w12, 2
+        b.ne fwd(slowLbl)
+        mov w13, w10
+      if not noBounds:
+        dynasm ctx.a:
+          arch aarch64
+          cmp w13, 0
+          b.lt fwd(slowLbl)
+          ldr w12, [x9, offArrayLength]
+          cmp w13, w12
+          b.ge fwd(slowLbl)
+      dynasm ctx.a:
+        arch aarch64
+        ldr x12, [x9, offArrayElems]
+        ldr x14, [x24, valOff]
+        lsl x13, x13, 3
+        add x12, x12, x13
+        str x14, [x12]
+        b fwd(doneLbl)
+    ctx.a.localLabel(slowLbl)
+    emitDeopt(ctx, inst.pc, exitBadIndexing)
+    ctx.a.localLabel(doneLbl)
+    return
   when defined(amd64):
     dynasm ctx.a:
       arch x64
@@ -3132,24 +3287,34 @@ proc emitArraySetOp(ctx: var EmitCtx, inst: IrInst) =
       sub rdx, r11
       movq xmm0, rdx
       cvttsd2si rcx, xmm0
-      test rcx, rcx
-      js fwd(slowLbl)
-      mov r8d, [rax + offArrayLength]
-      cmp rcx, r8
-      jae fwd(slowLbl)
-      cvtsi2sd xmm1, rcx
-      ucomisd xmm0, xmm1
-      jp fwd(slowLbl)
-      jne fwd(slowLbl)
-      jmp fwd(idxOkLbl)
+    if noBounds:
+      dynasm ctx.a:
+        arch x64
+        jmp fwd(idxOkLbl)
+    else:
+      dynasm ctx.a:
+        arch x64
+        test rcx, rcx
+        js fwd(slowLbl)
+        mov r8d, [rax + offArrayLength]
+        cmp rcx, r8
+        jae fwd(slowLbl)
+        cvtsi2sd xmm1, rcx
+        ucomisd xmm0, xmm1
+        jp fwd(slowLbl)
+        jne fwd(slowLbl)
+        jmp fwd(idxOkLbl)
     ctx.a.localLabel(intLbl)
     dynasm ctx.a:
       arch x64
       mov ecx, edx
-      test ecx, ecx
-      js fwd(slowLbl)
-      cmp ecx, [rax + offArrayLength]
-      jae fwd(slowLbl)
+    if not noBounds:
+      dynasm ctx.a:
+        arch x64
+        test ecx, ecx
+        js fwd(slowLbl)
+        cmp ecx, [rax + offArrayLength]
+        jae fwd(slowLbl)
     ctx.a.localLabel(idxOkLbl)
     dynasm ctx.a:
       arch x64
@@ -3182,25 +3347,35 @@ proc emitArraySetOp(ctx: var EmitCtx, inst: IrInst) =
       sub x10, x10, x11
       fmov d0, x10
       fcvtzs x13, d0
-      cmp x13, 0
-      b.lt fwd(slowLbl)
-      ldr w12, [x9, offArrayLength]
-      cmp x13, x12
-      b.ge fwd(slowLbl)
-      scvtf d1, x13
-      fcmp d0, d1
-      b.vs fwd(slowLbl)
-      b.ne fwd(slowLbl)
-      b fwd(idxOkLbl)
+    if noBounds:
+      dynasm ctx.a:
+        arch aarch64
+        b fwd(idxOkLbl)
+    else:
+      dynasm ctx.a:
+        arch aarch64
+        cmp x13, 0
+        b.lt fwd(slowLbl)
+        ldr w12, [x9, offArrayLength]
+        cmp x13, x12
+        b.ge fwd(slowLbl)
+        scvtf d1, x13
+        fcmp d0, d1
+        b.vs fwd(slowLbl)
+        b.ne fwd(slowLbl)
+        b fwd(idxOkLbl)
     ctx.a.localLabel(intLbl)
     dynasm ctx.a:
       arch aarch64
       mov w13, w10
-      cmp w13, 0
-      b.lt fwd(slowLbl)
-      ldr w12, [x9, offArrayLength]
-      cmp w13, w12
-      b.ge fwd(slowLbl)
+    if not noBounds:
+      dynasm ctx.a:
+        arch aarch64
+        cmp w13, 0
+        b.lt fwd(slowLbl)
+        ldr w12, [x9, offArrayLength]
+        cmp w13, w12
+        b.ge fwd(slowLbl)
     ctx.a.localLabel(idxOkLbl)
     dynasm ctx.a:
       arch aarch64
@@ -6386,8 +6561,10 @@ proc markConvUses(fn: ptr IrFunction, bi: int32,
   var c = fn.valConvHead.data[int(value)]
   while c != optNoValue:
     let conv = fn.insts.data[int(c)]
-    if conv.a >= 0 and emitBlock[int(conv.a)] >= 0 and
-        emitBlock[int(conv.a)] != bi:
+    # Conversion emitters read the source spill directly, so a conv
+    # source must never be register-resident (its spill would be
+    # stale). Force spill residency for every conv source.
+    if conv.a >= 0 and emitBlock[int(conv.a)] >= 0:
       crossBlock[int(conv.a)] = true
     if conv.result >= 0:
       markConvUses(fn, bi, emitBlock, crossBlock, conv.result)

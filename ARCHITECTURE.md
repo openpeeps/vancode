@@ -467,6 +467,18 @@ so layout changes fail at compile time, never silently miscompile).
   entry-args scratch: the deopt helper reads `frameLinked` to decide
   whether to link/unlink the frame around Baseline resume, and a
   stale byte there double-links the frame.
+- **Array index paths:** integral-typed indices (`otInt32` versions,
+  demanded for `ioArrayGet`/`ioArraySet` when the index base type is
+  double/int32) emit a raw-int index path with no tag dispatch or
+  double conversion. When a loop header compares a nonneg induction
+  phi strictly against `ioGetLength(base)` and the loop body has no
+  call/property/string-concat ops that could shrink or swap the
+  array, accesses indexed by that phi drop the length compare
+  (`irFlagNoBoundsCheck`, `eliminateBoundsChecks` in `ir.nim`; kind
+  and hole checks remain). Conversion sources are never
+  register-allocated (`markConvUses` forces spill residency): conv
+  emitters read the source spill directly, and a register-resident
+  source would leave it stale.
 - **Guards:** kind/shape/index guards exit to Baseline at the failing
   instruction’s pc with an exit kind recorded per site
   (`exit*` constants in `feedback.nim`).

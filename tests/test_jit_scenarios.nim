@@ -381,6 +381,60 @@ suite "jit scenarios (tier-up correctness)":
       sum])
     check asNumber(res) == 24.0
 
+  test "int-index array loop stays exact":
+    # a = [0,0,0,0]; s = 0; i = 0
+    # while i < 100000 { a[i % 4] = a[i % 4] + 1; s = s + a[i % 4]
+    #                     i = i + 1 } s
+    # The index is an otInt32 value (ioModI), exercising the raw-int
+    # index path in array get/set emission.
+    let body = blk(
+      assign2(newTree(nkBracket, newIdent("a"),
+          binOp("%", newIdent("i"), newIntLit(4))),
+        binOp("+", newTree(nkBracket, newIdent("a"),
+          binOp("%", newIdent("i"), newIntLit(4))), newIntLit(1))),
+      assign("s", binOp("+", newIdent("s"),
+        newTree(nkBracket, newIdent("a"),
+          binOp("%", newIdent("i"), newIntLit(4))))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let res = runProg(@[
+      declVar("a", newTree(nkArray,
+        newIntLit(0), newIntLit(0), newIntLit(0), newIntLit(0))),
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(100_000)), body),
+      newIdent("s")])
+    check asNumber(res) == 1_250_050_000.0
+
+  test "length-conditioned loop stays exact under bounds elimination":
+    # a = [0,1,2,3]; s = 0; k = 0
+    # while k < 20000 { i = 0
+    #   while i < a.length { s = s + a[i]; a[i] = a[i] + 1; i = i + 1 }
+    #   k = k + 1 }
+    # s == 800080000 (pass p adds 6 + 4p)
+    let innerBody = blk(
+      assign("s", binOp("+", newIdent("s"),
+        newTree(nkBracket, newIdent("a"), newIdent("i")))),
+      assign2(newTree(nkBracket, newIdent("a"), newIdent("i")),
+        binOp("+", newTree(nkBracket, newIdent("a"), newIdent("i")),
+          newIntLit(1))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let outerBody = blk(
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile,
+        binOp("<", newIdent("i"),
+          newTree(nkDot, newIdent("a"), newIdent("length"))),
+        innerBody),
+      assign("k", binOp("+", newIdent("k"), newIntLit(1))))
+    let res = runProg(@[
+      declVar("a", newTree(nkArray,
+        newIntLit(0), newIntLit(1), newIntLit(2), newIntLit(3))),
+      declVar("s", newIntLit(0)),
+      declVar("k", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("k"), newIntLit(20_000)),
+        outerBody),
+      newIdent("s")])
+    check asNumber(res) == 800_080_000.0
+
   test "round/trunc intrinsics stay exact in a hot loop and at edges":
     # s = 0.0; i = 0
     # while i < 100000 { s = s + round(2.5) + trunc(-2.7); i = i + 1 }

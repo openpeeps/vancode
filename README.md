@@ -307,7 +307,8 @@ ship; unchecked items are ordered roughly by priority within each group.
 - [x] Extension opcodes in the optimizing tier as deopt barriers: the conventional operand slots (a/b, plus an `imm`-encoded slot when in range) are recorded as uses, and Baseline executes the op at the exact pc
 - [x] CSE and LICM for pure arithmetic operations (dominator-ordered common-subexpression elimination; loop-invariant hoisting into the unique entry predecessor for dominated uses)
 - [x] Int32 specialization in the optimizing tier: feedback-gated guarded int arithmetic/comparison ops (`otInt32`) with overflow exits to Baseline, integral-double loop values included via a non-integral poison flag; disabled inside inlined bodies and self-recursive fast-entry functions
-- [ ] Bounds- and check-elimination and induction strength reduction in loops
+- [x] Bounds- and check-elimination in loops: raw-int index paths for integral-typed indices, and length-compare elimination when the loop condition proves `phi < ioGetLength(base)` for a nonneg induction phi (kind/hole checks retained)
+- [ ] Induction strength reduction in loops
 - [ ] Broader inlining: multi-block callees, callees with loops, and nesting depth above 1
 - [x] Optimizing-tier call coverage: unlearned call sites resolve dynamically and learn their monomorphic IC at runtime (instead of declining the whole function), receiver-`this` calls compile in the optimizing tier, and host-function cells invoke directly from the dynamic helper
 - [ ] Polymorphic inline-cache stubs for multi-target call sites
