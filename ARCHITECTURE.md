@@ -465,7 +465,17 @@ so layout changes fail at compile time, never silently miscompile).
   loops (binary_search 0.05s -> 0.18s when enabled) despite being
   correctness-clean. Int specialization is off inside inlined bodies
   (same conversion-overhead reason; collatz 0.16s -> 0.22s when
-  lifted) and self-recursive functions (fast-entry ABI).
+  lifted). Self-recursive functions keep number ops on the double
+  path (promoting a tail accumulator overflows int32 mid-loop,
+  deopts to Baseline, and Baseline's nested calls grow the C stack
+  without bound); typed int ops still emit int ops directly, and
+  fast-entry analysis accepts otInt32 self-call args from those
+  bodies (loaded via cvtsi2sd to the double fast-entry ABI),
+  declining to the normal entry when shapes do not fit. `emitDeopt` jumps to
+  the shared epilogue forward from blocks and backward from
+  restart/OSR sections (`ctx.epiDefined`); a forward jump after the
+  epilogue label targets a nonexistent next definition and fails
+  dynasm commit with unknown-label.
   `ioGuardInt32` accepts integral double-tagged sources as well as
   int32-tagged ones, so tagged-source operands of int arith do not
   deopt-churn.

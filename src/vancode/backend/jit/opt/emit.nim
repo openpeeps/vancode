@@ -90,6 +90,9 @@ type
     inlineGuardIdx: int32
     labelSeq: int
     failed: bool
+    epiDefined: bool
+      ## True once the shared epilogue label has been emitted; deopt
+      ## jumps must go backward from then on (see emitDeopt).
 
 proc newLabel(ctx: var EmitCtx, prefix: string): LabelName =
   result = makeLabelName(prefix, ctx.labelSeq)
@@ -515,7 +518,6 @@ proc emitDeopt(ctx: var EmitCtx, resumePc: int32,
         mov r9d, int32(kind)
         movabs rax, fnAddr
         call rax
-        jmp fwd("optEpi")
     else:
       dynasm ctx.a:
         arch x64
@@ -525,7 +527,6 @@ proc emitDeopt(ctx: var EmitCtx, resumePc: int32,
         mov ecx, int32(kind)
         movabs rax, fnAddr
         call rax
-        jmp fwd("optEpi")
   elif defined(arm64):
     dynasm ctx.a:
       arch aarch64
@@ -540,7 +541,28 @@ proc emitDeopt(ctx: var EmitCtx, resumePc: int32,
     dynasm ctx.a:
       arch aarch64
       blr x16
-      b fwd("optEpi")
+  # The epilogue label is defined after the blocks; deopt sites in
+  # blocks jump forward to it, sites in the restart/OSR sections
+  # (emitted after the epilogue) must jump backward -- a forward
+  # reference there targets a nonexistent next definition.
+  if ctx.epiDefined:
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        jmp bwd("optEpi")
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        b bwd("optEpi")
+  else:
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        jmp fwd("optEpi")
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        b fwd("optEpi")
 
 proc emitOsrFail(a: var Assembler, failLbl: LabelName) =
   when defined(amd64):
@@ -703,6 +725,22 @@ proc defInstOf(fn: ptr IrFunction, v: int32): int32 =
   for i in 0 ..< fn.insts.len:
     if fn.insts.data[i].result == v:
       return int32(i)
+  -1
+
+proc fastArgIntSrc(fn: ptr IrFunction, v: int32): int32 =
+  ## Raw otInt32 spill feeding fast-entry arg `v`: the value itself
+  ## when otInt32-typed, else the source of its ioBoxInt32 conv.
+  ## Returns -1 when the arg has neither a double box source nor an
+  ## int source.
+  if v < 0 or int(v) >= int(fn.numValues):
+    return -1
+  if fn.valType.data[int(v)] == uint8(otInt32):
+    return v
+  let di = defInstOf(fn, v)
+  if di >= 0:
+    let inst = fn.insts.data[int(di)]
+    if inst.op == ioBoxInt32:
+      return inst.a
   -1
 
 proc buildSafepointRoots(fn: ptr IrFunction,
@@ -1403,13 +1441,21 @@ proc emitGuardInt32(ctx: var EmitCtx, inst: IrInst, osrMode: bool,
       mov rcx, rax
       movabs rdx, numTagBits
       `and` rcx, rdx
-      test ecx, ecx
+      test rcx, rcx
       jz fwd(failLbl2)
       movabs rdx, offBits
       sub rax, rdx
       movq xmm0, rax
       cvttsd2si rax, xmm0
-      cvtsi2sd xmm1, rax
+    # cvtsi2sd xmm1, rax (REX.W), manual: the dynasm DSL form is
+    # rejected at encode time (dekCheckFailed at commit).
+    ctx.a.push(0xF2'u8)
+    ctx.a.push(0x48'u8)
+    ctx.a.push(0x0F'u8)
+    ctx.a.push(0x2A'u8)
+    ctx.a.push(0xC8'u8)
+    dynasm ctx.a:
+      arch x64
       ucomisd xmm0, xmm1
       jp fwd(failLbl2)
       jne fwd(failLbl2)
@@ -1426,6 +1472,7 @@ proc emitGuardInt32(ctx: var EmitCtx, inst: IrInst, osrMode: bool,
       `shl` rax, 32
       `sar` rax, 32
       mov [rbp + outOff], rax
+      jmp fwd(doneLbl)
     if not osrMode:
       ctx.a.localLabel(failLbl2)
       emitDeopt(ctx, inst.resumePc, exitBadType)
@@ -1468,6 +1515,7 @@ proc emitGuardInt32(ctx: var EmitCtx, inst: IrInst, osrMode: bool,
       lsl x9, x9, 32
       asr x9, x9, 32
       str x9, [x24, outOff]
+      b fwd(doneLbl)
     if not osrMode:
       ctx.a.localLabel(failLbl2)
       emitDeopt(ctx, int32(inst.resumePc), exitBadType)
@@ -5352,10 +5400,33 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
           ctx.failed = true
           return
         let src = ctx.boxSrc[int(v)]
-        if src < 0:
+        let intSrc = if src >= 0: -1'i32 else: fastArgIntSrc(fn, v)
+        if src >= 0:
+          loadDoubleToReg(ctx, src, i)
+        elif intSrc >= 0:
+          # Int32 arg: convert spill to the double fast-entry ABI.
+          let off = spillOff(intSrc)
+          when defined(amd64):
+            dynasm ctx.a:
+              arch x64
+              mov rax, [rbp + off]
+            # cvtsi2sd xmm_i, rax (REX.W); encoded manually because
+            # the dynasm DSL form is rejected at encode time
+            # (dekCheckFailed at commit).
+            ctx.a.push(0xF2'u8)
+            ctx.a.push(0x48'u8 or (if i >= 8: 4'u8 else: 0'u8))
+            ctx.a.push(0x0F'u8)
+            ctx.a.push(0x2A'u8)
+            ctx.a.push(uint8(0xC0 or ((i and 7) shl 3)))
+          elif defined(arm64):
+            dynasm ctx.a:
+              arch aarch64
+              ldr x9, [x24, off]
+              scvtf d0, x9
+            armFmovRR(ctx.a, i, 0)
+        else:
           ctx.failed = true
           return
-        loadDoubleToReg(ctx, src, i)
       if ctx.tailCall[int(idx)]:
         when defined(amd64):
           dynasm ctx.a:
@@ -6725,7 +6796,9 @@ proc analyzeFastEntry(fn: ptr IrFunction, boxSrc: ptr UncheckedArray[int32],
         let argOff = int(inst.aux)
         for k in 0 ..< argc:
           let v = fn.callArgs.data[argOff + k]
-          if v < 0 or v >= nv or boxSrc[int(v)] < 0:
+          if v < 0 or v >= nv:
+            return false
+          if boxSrc[int(v)] < 0 and fastArgIntSrc(fn, v) < 0:
             return false
       of ioReturn:
         if inst.a < 0 or inst.a >= nv:
@@ -6770,6 +6843,9 @@ proc analyzeFastEntry(fn: ptr IrFunction, boxSrc: ptr UncheckedArray[int32],
         continue
       if nextInst.op == ioReturn:
         if nextInst.a < 0 or nextInst.a >= nv:
+          continue
+        if nextInst.a == callInst.result:
+          tailCall[int(callIdx)] = true
           continue
         let dsrc = boxSrc[int(nextInst.a)]
         if dsrc < 0:
@@ -7163,6 +7239,7 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
   if not ctx.failed:
     # Shared epilogue.
     ctx.a.localLabel("optEpi")
+    ctx.epiDefined = true
     when defined(amd64):
       dynasm ctx.a:
         arch x64

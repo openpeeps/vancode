@@ -372,9 +372,7 @@ proc constValueOf(fn: var IrFunction, v: int32,
   false
 
 proc hasSelfCallSite(cb: CodeBlock): bool =
-  ## True when any site's learned call IC targets `cb` itself. Such
-  ## functions are unboxed-fast-entry candidates (double ABI), so int32
-  ## specialization is disabled for them in this layer.
+  ## True when any site's learned call IC targets `cb` itself.
   if cb == nil or cb.unlinked == nil:
     return false
   for pc in 0 ..< int(cb.unlinked.instrCount):
@@ -3733,6 +3731,13 @@ proc buildOptimizedIr*(cb: CodeBlock, exec: JitExec = nil):
     changes: initRawVec[tuple[slot: int32, old: int32]](),
     blockAtPc: blockAtPc, slotMap: slotMap, exec: exec, failed: false,
     handlerDepthAt: handlerDepthAt,
+    # Number-op int promotion stays off for self-recursive
+    # functions: promoting a tail accumulator (e.g. acc + n over
+    # 200k tail calls) overflows int32 mid-loop, deopts to Baseline,
+    # and Baseline's ordinary nested calls then grow the C stack
+    # without bound (segfault). Typed int ops (opAddInt32 etc.)
+    # still emit int ops directly, and fast-entry analysis accepts
+    # otInt32 self-call args from those bodies.
     allowIntSpec: not hasSelfCallSite(cb))
   renameBlock(rc, fn.entryBlock)
   let failed = rc.failed
