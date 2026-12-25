@@ -267,9 +267,15 @@ proc resolveAnnotation(gen: VanCodeCodeGen,
         # (and not declared locally) must not silently resolve to
         # whichever layer merged first.
         if s.owner == nil or s.owner != gen.module:
+          # Count distinct declaring syms, not layers: the same
+          # underlying module (e.g. `system`) can be merged under
+          # several layer paths and is still one provider.
+          var providerSyms: seq[Sym] = @[]
           var providers: seq[string] = @[]
           for layer in gen.module.importedTypes:
-            if normName(name) in layer.types:
+            let cand = layer.types.getOrDefault(normName(name))
+            if cand != nil and cand notin providerSyms:
+              providerSyms.add(cand)
               providers.add(layer.path)
           if providers.len > 1:
             raise newException(ValueError, "ambiguous type '" & name &
@@ -702,7 +708,7 @@ proc declareVar(gen: VanCodeCodeGen, name: string, init: Node,
       if created and annTy == nil:
         sym.varTy = initTy
       elif sym.varTy == nil:
-        sym.varTy = annTy
+        sym.varTy = if annTy != nil: annTy else: initTy
       if init != nil:
         sym.varSet = true
     gen.emit(opStoreGlobal, int32(valueSlot), int32(slot), -1, 0, gkey)
@@ -1691,6 +1697,31 @@ proc isExprStatement(node: Node): bool =
     nkCall, nkIf, nkAssign, nkDynOp, nkPatOp, nkTuple, nkArray,
     nkObjectStorage, nkAwait}
 
+proc preRegisterVar(gen: VanCodeCodeGen, node: Node, declKind: SymKind) =
+  ## Forward-reference pass for top-level variables (module mode
+  ## only): register each declared name's module sym (kind, owner,
+  ## global slot, mutability, exported) before any proc body
+  ## compiles, so bodies can read/write module globals declared
+  ## anywhere at top level in strict mode. `declareVar` adopts the
+  ## registration and fills in the type (annotation or initializer)
+  ## when the declaration itself compiles.
+  if gen.module == nil or node.len < 2:
+    return
+  let parts = identDefsParts(node)
+  for i in 0 ..< parts.count:
+    let name = identOf(node[i])
+    if name.len == 0:
+      continue
+    if gen.module.sym(name) != nil:
+      continue
+    let slot = int(moduleGlobalSlot(gen.module, name))
+    let sym = newSym(declKind, name)
+    sym.owner = gen.module
+    sym.exported = exportedIdent(node[i])
+    sym.varSlot = int32(slot)
+    sym.varMutable = declKind == skVar
+    discard gen.module.addVariable(sym, name)
+
 proc preRegisterProc(gen: VanCodeCodeGen, node: Node,
     scriptLevel: bool) =
   ## Forward-reference pass: register every proc's name/signature
@@ -1739,6 +1770,23 @@ proc compileStmtList(gen: VanCodeCodeGen, stmts: seq[Node], scriptLevel: bool = 
   for stmt in stmts:
     if stmt.kind in {nkImport, nkInclude, nkTypeDef}:
       gen.compileStmt(stmt, scriptLevel)
+  if scriptLevel and gen.module != nil:
+    # Top-level variables next, for the same reason procs are
+    # pre-registered below: bodies compile before the statements
+    # that declare module globals, and strict-mode identifier
+    # resolution needs those syms to already exist.
+    for stmt in stmts:
+      if stmt.kind in {nkVar, nkLet, nkConst}:
+        let declKind = if stmt.kind == nkVar: skVar
+          elif stmt.kind == nkLet: skLet else: skConst
+        if stmt.len > 0 and stmt[0].kind == nkBlock:
+          for child in stmt[0].children:
+            if child.kind == nkIdentDefs:
+              gen.preRegisterVar(child, declKind)
+        elif stmt.len > 0 and stmt[0].kind == nkIdentDefs:
+          gen.preRegisterVar(stmt[0], declKind)
+      elif stmt.kind == nkIdentDefs:
+        gen.preRegisterVar(stmt, skVar)
   for stmt in stmts:
     if stmt.kind in {nkProc, nkCoroutine}:
       gen.preRegisterProc(stmt, scriptLevel)

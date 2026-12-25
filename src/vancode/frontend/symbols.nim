@@ -601,6 +601,10 @@ proc mergeModule*(module: Module, other: Module, fromOtherModule: bool,
   true
 
 ## Merge `other` into `module` once (deduped by source path), honoring `fromOtherModule` export filtering.
+## Transitive: modules `other` itself imported are merged too, so
+## names brought into `other`'s scope stay visible to the importer
+## (single-namespace hosts rely on this). Dedup by source path in
+## `module.modules` terminates import cycles.
 proc load*(module: Module, other: Module,
     fromOtherModule: bool = false, alias: string = ""): bool {.discardable.} =
   if module == nil or other == nil:
@@ -608,7 +612,14 @@ proc load*(module: Module, other: Module,
   let otherPath = if other.src.isSome: other.src.get() else: other.name
   if otherPath in module.modules:
     return false
-  module.mergeModule(other, fromOtherModule, alias, otherPath)
+  result = module.mergeModule(other, fromOtherModule, alias, otherPath)
+  if result:
+    var transit: seq[Module] = @[]
+    for m in other.modules.values:
+      if m != nil and m != module and m != other:
+        transit.add(m)
+    for m in transit:
+      discard module.load(m, true)
 
 ## Merge `other` into `module` under `alias` (or its name), always keeping exports visible.
 proc importModule*(module: Module, other: Module,
