@@ -78,7 +78,11 @@ const
 
 static:
   assert sizeof(Value) == 8
-  assert sizeof(pointer) == 8
+  # 8-byte pointers on native targets; wasm32 pointers are 32-bit
+  # linear-memory offsets that zero-extend into the value word (the
+  # heap never allocates at or above 2^32 there), so the same
+  # encoding works with the assert relaxed to admit 4-byte pointers.
+  assert sizeof(pointer) == 8 or sizeof(pointer) == 4
   assert ((pureNaNBits + doubleEncodeOffset) and numberTag) != 0
   assert ((pureNaNBits + doubleEncodeOffset) and numberTag) != numberTag
   assert sizeof(CellHeader) <= 32

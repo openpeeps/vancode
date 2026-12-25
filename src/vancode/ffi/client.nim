@@ -4,7 +4,7 @@
 ## loads `libvancode.dylib` / `.so` / `.dll` and exposes Nim-friendly wrappers
 ## around the C ABI. The backend implementation is not imported.
 
-import std/[os, unicode]
+import std/[macros, os, unicode]
 import ../abi/value, ../abi/types, ../abi/instr
 
 const
@@ -18,6 +18,26 @@ const
     else:
       currentSourcePath().parentDir.parentDir.parentDir.parentDir /
         "dist/libvancode.so"
+
+## Link-mode pragma for the C ABI imports below. Default: each import
+## carries `vcLib` (shared backend library loaded at
+## runtime). `-d:vancodeStaticLink`: the pragma expands to nothing and
+## the symbols resolve from the main executable, for hosts that compile
+## `vancode/backend/embed` in-process (single binary, no sidecar). A
+## Nim `--app:staticlib` backend cannot link into a Nim host (duplicate
+## Nim runtime symbols), so in-process is the static shape for Nim
+## embedders; `ensureInit` below skips the library entry point there.
+when defined(vancodeStaticLink):
+  macro vcLib(node: untyped): untyped =
+    result = node
+else:
+  macro vcLib(node: untyped): untyped =
+    result = node
+    for i in 0 ..< result.len:
+      if result[i].kind == nnkPragma:
+        result[i].add(newTree(nnkExprColonExpr,
+          ident("dynlib"), ident("vancodeLibPath")))
+        break
 
 type
   Runtime* = pointer
@@ -82,233 +102,238 @@ const
 proc `==`*(a, b: HostIntrinsic): bool {.inline.} =
   int32(a) == int32(b)
 
-proc vancodeNimMain() {.importc, cdecl, dynlib: vancodeLibPath, raises: [].}
-proc vancodeNimDestroyGlobals() {.importc, cdecl, dynlib: vancodeLibPath,
+proc vancodeNimMain() {.importc, cdecl, vcLib, raises: [].}
+proc vancodeNimDestroyGlobals() {.importc, cdecl, vcLib,
   raises: [].}
 
 proc vancodeCreateRuntime(): pointer {.importc: "vancode_create_runtime",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeDestroyRuntime(rt: pointer) {.importc: "vancode_destroy_runtime",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeCreateRunState(rt: pointer): pointer {.importc: "vancode_create_run_state",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeSetHostIntrinsic(state: pointer, fn: pointer) {.importc: "vancode_set_host_intrinsic",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeSetHostResolve2(state: pointer, fn: pointer) {.importc: "vancode_set_host_resolve2",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeSetStringAddConcat(state: pointer, enabled: cint) {.importc: "vancode_set_string_add_concat",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeDestroyRunState(state: pointer) {.importc: "vancode_destroy_run_state",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeExecuteRaw(state, cb, hookCtx, ext, host, resolve: pointer,
   outResult: ptr uint64): int32 {.importc: "vancode_execute", cdecl,
-  dynlib: vancodeLibPath, raises: [].}
+  vcLib, raises: [].}
 proc vancodeCurrentContext(rt: pointer): pointer {.importc: "vancode_current_context",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeCallFunction(ctxPtr: pointer, fnBits: uint64,
   argsBits: pointer, argc: int64, thisBits: uint64,
   maxSteps: int64, outResult: ptr uint64): int32 {.importc: "vancode_call_function",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeExecuteFunction(state: pointer, fnBits: uint64,
   argsBits: pointer, argc: int64, thisBits: uint64,
   maxSteps: int64, hookCtx: pointer,
   ext: ExtensionProc, host: HostCallProc, resolve: HostResolveProc,
   outResult: ptr uint64): int32 {.importc: "vancode_execute_function",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeExecuteFunctionSuspended(state: pointer, fnBits: uint64,
   argsBits: pointer, argc: int64, thisBits: uint64,
   maxSteps: int64, hookCtx: pointer,
   ext: ExtensionProc, host: HostCallProc, resolve: HostResolveProc,
   outResult: ptr uint64, outHandle: ptr uint64): int32 {.importc: "vancode_execute_function_suspended",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeResumeSuspended(state: pointer, handle: uint64,
   mode: int64, valueBits: uint64, maxSteps: int64, hookCtx: pointer,
   ext: ExtensionProc, host: HostCallProc, resolve: HostResolveProc,
   outResult: ptr uint64, outHandle: ptr uint64): int32 {.importc: "vancode_resume_suspended",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeDestroySuspended(handle: uint64): cint {.importc: "vancode_destroy_suspended",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeSetAsyncHooks(state: pointer, hookCtx: pointer,
   mint: pointer, settle: pointer, suspended: pointer): cint {.importc: "vancode_set_async_hooks",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 
 proc vancodeCreateUnlinked(instrs: pointer, count, paramCount, frameSize: int64,
   nameKey: uint64, isAsync: int64): pointer {.importc: "vancode_create_unlinked", cdecl,
-  dynlib: vancodeLibPath, raises: [].}
+  vcLib, raises: [].}
 proc vancodeDestroyUnlinked(code: pointer) {.importc: "vancode_destroy_unlinked",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeCreateCodeBlock(rt: pointer, id: uint64, unlinked: pointer,
   constants: pointer, constantCount: int64): pointer {.importc: "vancode_create_codeblock",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeDestroyCodeBlock(rt: pointer, cb: pointer) {.importc: "vancode_destroy_codeblock",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeCreateModule(rt: pointer, moduleId: uint64,
   globalCount: int64): cint {.importc: "vancode_create_module",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeModuleGetGlobal(rt: pointer, moduleId: uint64, idx: int64,
   outValue: ptr uint64): cint {.importc: "vancode_module_get_global",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeModuleSetGlobal(rt: pointer, moduleId: uint64, idx: int64,
   value: uint64): cint {.importc: "vancode_module_set_global",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeModuleNamespace(rt: pointer, moduleId: uint64): uint64 {.importc: "vancode_module_namespace",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeSetModuleNamespace(rt: pointer, moduleId: uint64,
   value: uint64): cint {.importc: "vancode_set_module_namespace",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeModuleInitState(rt: pointer, moduleId: uint64): cint {.importc: "vancode_module_init_state",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeSetModuleInitState(rt: pointer, moduleId: uint64,
   state: cint): cint {.importc: "vancode_set_module_init_state",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeCreateCodeBlockInModule(rt: pointer, moduleId: uint64,
   id: uint64, unlinked: pointer, constants: pointer,
   constantCount: int64): pointer {.importc: "vancode_create_codeblock_in_module",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 
 proc vancodeStringFromCstr(rt: pointer, s: cstring): uint64 {.importc: "vancode_string_from_cstr",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeStringFromBytes(rt: pointer, data: pointer, length: int64): uint64 {.importc: "vancode_string_from_bytes",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeStringFromUtf16(rt: pointer, units: pointer, length: int64): uint64 {.importc: "vancode_string_from_utf16",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeStringLength(v: uint64): int64 {.importc: "vancode_string_length",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeStringUnitAt(v: uint64, idx: int64): cint {.importc: "vancode_string_unit_at",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeStringEncoding(v: uint64): cint {.importc: "vancode_string_encoding",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeStringEquals(a, b: uint64): cint {.importc: "vancode_string_equals",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeStringConcat(rt: pointer, a, b: uint64): uint64 {.importc: "vancode_string_concat",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeStringFlatten(rt: pointer, v: uint64): uint64 {.importc: "vancode_string_flatten",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeStringChar(rt: pointer, unit: int32): uint64 {.importc: "vancode_string_char",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeStringCharCodeAt(rt: pointer, v: uint64, idx: int64): cint {.importc: "vancode_string_char_code_at",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeStringCharAt(rt: pointer, v: uint64, idx: int64): uint64 {.importc: "vancode_string_char_at",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeFrameSlots(ctx: pointer): pointer {.importc: "vancode_frame_slots",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 
 proc vancodePushRoot(rt: pointer, v: uint64): int64 {.importc: "vancode_push_root",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodePopRoot(rt: pointer): uint64 {.importc: "vancode_pop_root",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeCollect(rt: pointer): int64 {.importc: "vancode_collect",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 
 proc vancodeInternKeyBytes(rt: pointer, data: pointer, length: int64): uint64 {.importc: "vancode_intern_key_bytes",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeEmptyShape(rt: pointer): uint64 {.importc: "vancode_empty_shape",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeTransitionShape(rt: pointer, parent: uint64, key: uint64): uint64 {.importc: "vancode_transition_shape",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeNewObject(rt: pointer, shapeId: uint64): uint64 {.importc: "vancode_new_object",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeObjectAddProperty(rt: pointer, obj, key, value: uint64): uint64 {.importc: "vancode_object_add_property",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeObjectLookup(rt: pointer, obj, key: uint64, outValue: ptr uint64): cint {.importc: "vancode_object_lookup",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeObjectLookupOwn(rt: pointer, obj, key: uint64, outValue: ptr uint64): cint {.importc: "vancode_object_lookup_own",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeObjectGet(obj: uint64, idx: int64): uint64 {.importc: "vancode_object_get",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeObjectSet(obj: uint64, idx: int64, val: uint64): cint {.importc: "vancode_object_set",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeSetObjectPrototype(rt: pointer, obj, proto: uint64): cint {.importc: "vancode_set_object_prototype",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeObjectShapeId(obj: uint64): uint64 {.importc: "vancode_object_shape_id",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeObjectSlotCount(obj: uint64): int64 {.importc: "vancode_object_slot_count",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeObjectOffsetOfKey(rt: pointer, obj, key: uint64): int64 {.importc: "vancode_object_offset_of_key",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeShapePrototype(rt: pointer, shapeId: uint64): uint64 {.importc: "vancode_shape_prototype",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeShapeKeyCount(rt: pointer, shapeId: uint64): int64 {.importc: "vancode_shape_key_count",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeShapeKeyAt(rt: pointer, shapeId: uint64, idx: int64): uint64 {.importc: "vancode_shape_key_at",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeKeyLength(rt: pointer, key: uint64): int64 {.importc: "vancode_key_length",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeKeyByteAt(rt: pointer, key: uint64, idx: int64): cint {.importc: "vancode_key_byte_at",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 
 proc vancodeNewArray(rt: pointer, capacity: int64): uint64 {.importc: "vancode_new_array",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeArrayLength(v: uint64): int64 {.importc: "vancode_array_length",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeArrayGet(v: uint64, idx: int64): uint64 {.importc: "vancode_array_get",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeArraySet(v: uint64, idx: int64, val: uint64): cint {.importc: "vancode_array_set",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeArrayPush(v: uint64, val: uint64): cint {.importc: "vancode_array_push",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeArrayPop(v: uint64): uint64 {.importc: "vancode_array_pop",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeArraySetLength(v: uint64, newLen: int64): cint {.importc: "vancode_array_set_length",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 
 proc vancodeNewArrayBuffer(rt: pointer, byteLen: int64): uint64 {.importc: "vancode_new_array_buffer",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeNewUint8Array(rt: pointer, buffer: uint64, byteOffset: int64,
   length: int64, clamped: cint): uint64 {.importc: "vancode_new_uint8_array",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeNewUint8ArrayFromBytes(rt: pointer, data: pointer, len: int64,
   clamped: cint): uint64 {.importc: "vancode_new_uint8_array_from_bytes",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeArrayBufferLength(v: uint64): int64 {.importc: "vancode_array_buffer_length",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeBytesLength(v: uint64): int64 {.importc: "vancode_bytes_length",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeBytesGet(v: uint64, idx: int64): int64 {.importc: "vancode_bytes_get",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeBytesSet(v: uint64, idx: int64, val: cint): cint {.importc: "vancode_bytes_set",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeBytesBuffer(v: uint64): uint64 {.importc: "vancode_bytes_buffer",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeBytesByteOffset(v: uint64): int64 {.importc: "vancode_bytes_byte_offset",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeBytesClamped(v: uint64): cint {.importc: "vancode_bytes_clamped",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeBytesCopyTo(v: uint64, dst: pointer, len: int64): cint {.importc: "vancode_bytes_copy_to",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeBytesCopyFrom(v: uint64, src: pointer, len: int64): cint {.importc: "vancode_bytes_copy_from",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeNewRegExp(rt: pointer, pattern: uint64,
   flags: cint): uint64 {.importc: "vancode_new_regexp",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeRegexPattern(v: uint64): uint64 {.importc: "vancode_regex_pattern",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeRegexFlags(v: uint64): int64 {.importc: "vancode_regex_flags",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeRegexLastIndex(v: uint64): int64 {.importc: "vancode_regex_last_index",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeSetRegexLastIndex(v: uint64, n: int64): cint {.importc: "vancode_set_regex_last_index",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeNewDataView(rt: pointer, buffer: uint64, byteOffset: int64,
   byteLength: int64): uint64 {.importc: "vancode_new_data_view",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeDataviewBuffer(v: uint64): uint64 {.importc: "vancode_dataview_buffer",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeDataviewByteOffset(v: uint64): int64 {.importc: "vancode_dataview_byte_offset",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeDataviewByteLength(v: uint64): int64 {.importc: "vancode_dataview_byte_length",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 
 proc vancodeFrameSlot(ctx: pointer, idx: int64): uint64 {.importc: "vancode_frame_slot",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeSetFrameSlot(ctx: pointer, idx: int64, v: uint64): cint {.importc: "vancode_set_frame_slot",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 
 var initialized = false
 
 proc ensureInit() =
   if not initialized:
-    vancodeNimMain()
+    when not defined(vancodeStaticLink):
+      # In-process hosts (`-d:vancodeStaticLink` with
+      # `vancode/backend/embed` compiled into the main program) get
+      # Nim module initialization from their own main; there is no
+      # separate library entry point to call.
+      vancodeNimMain()
     initialized = true
 
 ## Create a native runtime (initializes the library on first use).
@@ -438,9 +463,9 @@ proc frameSlots*(ctx: pointer): ptr UncheckedArray[Value] =
   cast[ptr UncheckedArray[Value]](vancodeFrameSlots(ctx))
 
 proc vancodeSuspendContext(ctx: pointer, dstSlot: int64): cint {.importc: "vancode_suspend_context",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeContextAsyncPromise(ctx: pointer): uint64 {.importc: "vancode_context_async_promise",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 
 proc suspendContext*(ctx: pointer, dstSlot: int32): bool =
   ## Park `ctx` at an await point (see backend `vancode_suspend_context`).
@@ -452,13 +477,13 @@ proc contextAsyncPromise*(ctx: pointer): Value =
   if ctx == nil: emptyValue() else: fromBits(vancodeContextAsyncPromise(ctx))
 
 proc vancodeContextThis(ctx: pointer): uint64 {.importc: "vancode_context_this",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeNewObjectWithPrototype(rt: pointer,
   protoBits: uint64): uint64 {.importc: "vancode_new_object_with_prototype",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeNewHostFunction(rt: pointer, hostCtx: pointer,
   hostFn: pointer): uint64 {.importc: "vancode_new_host_function",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 
 proc contextThis*(ctx: pointer): Value =
   ## The `this` value of the context's current call.
@@ -478,9 +503,9 @@ proc newHostFunctionValue*(rt: Runtime, hostCtx: pointer,
   else: fromBits(vancodeNewHostFunction(rt, hostCtx, hostFn))
 
 proc vancodeContextArgc(ctx: pointer): int64 {.importc: "vancode_context_argc",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 proc vancodeFrameCount(ctx: pointer): int64 {.importc: "vancode_frame_count",
-  cdecl, dynlib: vancodeLibPath, raises: [].}
+  cdecl, vcLib, raises: [].}
 
 proc contextArgc*(ctx: pointer): int =
   ## Actual argument count of the context's call (`arguments.length`).

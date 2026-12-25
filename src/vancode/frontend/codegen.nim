@@ -263,6 +263,18 @@ proc resolveAnnotation(gen: VanCodeCodeGen,
     if gen.module != nil:
       let s = gen.module.sym(name)
       if s != nil and s.kind in {skType, skGenericParam}:
+        # Ambiguity: a name provided by several imported type layers
+        # (and not declared locally) must not silently resolve to
+        # whichever layer merged first.
+        if s.owner == nil or s.owner != gen.module:
+          var providers: seq[string] = @[]
+          for layer in gen.module.importedTypes:
+            if normName(name) in layer.types:
+              providers.add(layer.path)
+          if providers.len > 1:
+            raise newException(ValueError, "ambiguous type '" & name &
+              "': more than one imported file declares it (" &
+              providers.join(", ") & ")")
         return (s, true)
     (nil, false)
   of nkBracket:
@@ -761,7 +773,7 @@ proc compileProcDecl(gen: VanCodeCodeGen, node: Node, scriptLevel: bool) =
     let slot = int(moduleGlobalSlot(gen.module, name))
     var sym: Sym = nil
     let existing = gen.module.sym(name)
-    if existing != nil and existing.kind == skProc and
+    if existing != nil and existing.kind in {skProc, skCoroutine} and
         int(existing.varSlot) == slot and existing.procId == 0:
       # Pre-registered by `preRegisterProc` (forward-reference pass
       # in compileStmtList): adopt it, keeping its signature.
@@ -819,11 +831,11 @@ proc selectVarSym(module: Module, name: string): Sym =
     return nil
   if s.kind in skVars:
     return s
-  if s.kind == skProc and s.varSlot >= 0:
+  if s.kind in {skProc, skCoroutine} and s.varSlot >= 0:
     return s
   if s.kind == skChoice:
     for ch in s.choices:
-      if ch.kind in skVars or (ch.kind == skProc and ch.varSlot >= 0):
+      if ch.kind in skVars or (ch.kind in {skProc, skCoroutine} and ch.varSlot >= 0):
         return ch
   nil
 
@@ -1372,7 +1384,7 @@ proc compileExpr(gen: VanCodeCodeGen, node: Node): int =
       gen.emitLoadNamed(node.ident, result)
       if sym != nil and sym.kind in skVars:
         gen.exprType = sym.varTy
-      elif sym != nil and sym.kind == skProc:
+      elif sym != nil and sym.kind in {skProc, skCoroutine}:
         gen.exprType = sym
       else:
         gen.exprType = gen.anyType()
@@ -1692,7 +1704,8 @@ proc preRegisterProc(gen: VanCodeCodeGen, node: Node,
     if gen.module.sym(name) != nil:
       return
     let slot = int(moduleGlobalSlot(gen.module, name))
-    let sym = newSym(skProc, name)
+    let sym = newSym(if node.kind == nkCoroutine: skCoroutine
+      else: skProc, name)
     sym.owner = gen.module
     sym.exported = node.len > 0 and exportedIdent(node[0])
     sym.varSlot = int32(slot)
@@ -1717,6 +1730,15 @@ proc preRegisterProc(gen: VanCodeCodeGen, node: Node,
     gen.envMutable[key] = true
 
 proc compileStmtList(gen: VanCodeCodeGen, stmts: seq[Node], scriptLevel: bool = false) =
+  # Imports first: proc bodies compile in the next pass, and they must
+  # already see the imported modules' symbols (a fn near the top of a
+  # file calling an imported helper is the common shape). Import
+  # statements only register/merge symbols at compile time; module
+  # init execution order is the loader's initOrder, not source order
+  # interleaved with declarations, so hoisting them is safe.
+  for stmt in stmts:
+    if stmt.kind in {nkImport, nkInclude, nkTypeDef}:
+      gen.compileStmt(stmt, scriptLevel)
   for stmt in stmts:
     if stmt.kind in {nkProc, nkCoroutine}:
       gen.preRegisterProc(stmt, scriptLevel)
@@ -1724,7 +1746,7 @@ proc compileStmtList(gen: VanCodeCodeGen, stmts: seq[Node], scriptLevel: bool = 
     if stmt.kind in {nkProc, nkCoroutine}:
       gen.compileProcDecl(stmt, scriptLevel)
   for stmt in stmts:
-    if stmt.kind in {nkProc, nkCoroutine}:
+    if stmt.kind in {nkProc, nkCoroutine, nkImport, nkInclude, nkTypeDef}:
       continue
     if isExprStatement(stmt):
       let slot = gen.compileExpr(stmt)

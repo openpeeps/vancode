@@ -772,7 +772,7 @@ proc growKeyTable(rt: Runtime) =
   let newTable = cast[ptr UncheckedArray[int32]](mem)
   let mask = newCap - 1
   for i in 0 ..< rt.keyLen:
-    var idx = int(rt.keys[i].hash) and mask
+    var idx = int(rt.keys[i].hash and uint32(mask))
     while newTable[idx] != 0:
       idx = (idx + 1) and mask
     newTable[idx] = int32(i + 1)
@@ -806,7 +806,7 @@ proc findKey*(rt: Runtime, data: ptr UncheckedArray[char], len: int): KeyId =
     return KeyId(0)
   let hash = hashBytes(data, len).hash
   let mask = rt.keyTableCap - 1
-  var idx = int(hash) and mask
+  var idx = int(hash and uint32(mask))
   while true:
     let stored = rt.keyTable[idx]
     if stored == 0:
@@ -840,7 +840,7 @@ proc internKey*(rt: Runtime, data: ptr UncheckedArray[char], len: int): KeyId =
   rt.keys[entryIdx].hash = hash
   inc rt.keyLen
   let mask = rt.keyTableCap - 1
-  var idx = int(hash) and mask
+  var idx = int(hash and uint32(mask))
   while rt.keyTable[idx] != 0:
     idx = (idx + 1) and mask
   rt.keyTable[idx] = int32(entryIdx + 1)
