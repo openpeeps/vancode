@@ -790,12 +790,12 @@ Builds (also nimble tasks `buildShared`/`buildStatic`):
 
 ```sh
 # Shared library (macOS example; .so/.dll on Linux/Windows)
-clue build src/vancode_embed.nim --app:lib --mm:none --release \
-  --nimMainPrefix:vancode --out:dist/libvancode.dylib
+nim c --path:src --app:lib --mm:none -d:release \
+  --nimMainPrefix:vancode --out:dist/libvancode.dylib src/vancode_embed.nim
 
 # Static library
-clue build src/vancode_embed.nim --app:staticlib --mm:none --release \
-  --nimMainPrefix:vancode --out:dist/libvancode.a
+nim c --path:src --app:staticlib --mm:none -d:release \
+  --nimMainPrefix:vancode --out:dist/libvancode.a src/vancode_embed.nim
 ```
 
 The `--nimMainPrefix:vancode` flag matters: it namespaces the Nim
@@ -826,48 +826,49 @@ segment contract above and that suspended context trees stay alive
 
 ## 12. Build and test workflow
 
-Everything goes through `clue` (no raw `nim c` / nimble builds):
+Everything builds with plain `nim c` (the nimble tasks `buildShared` /
+`buildStatic` / `testNone` wrap the same commands):
 
 ```sh
 # Backend shared library (rebuild after ANY backend/abi change, before
 # testing anything that loads it through ffi/client, e.g. downstream
 # hosts: a stale dylib silently tests old backend code)
-clue build src/vancode_embed.nim --app:lib --mm:none --release \
-  --nimMainPrefix:vancode --out:dist/libvancode.dylib
+nim c --path:src --app:lib --mm:none -d:release \
+  --nimMainPrefix:vancode --out:dist/libvancode.dylib src/vancode_embed.nim
 
 # ARM64 cross-check of the same library
-clue build src/vancode_embed.nim --app:lib --mm:none --release \
+nim c --path:src --app:lib --mm:none -d:release \
   --nimMainPrefix:vancode --cpu:arm64 --os:macosx \
-  --out:/tmp/libvancode_arm64.dylib
+  --out:/tmp/libvancode_arm64.dylib src/vancode_embed.nim
 
-# Tests: bare names only, one suite per invocation
-clue test test_vancode        # facade + basic execution
-clue test test_codegen        # frontend lowering scenarios
-clue test test_typed          # typed-mode frontend checks
-clue test test_bindings       # bindFn tier
-clue test test_jit            # Baseline tier
-clue test test_jit_scenarios  # tier-crossing exactness scenarios
-clue test test_try_except     # handlers across tiers
-clue test test_modules        # sessions, host procs, module isolation
-clue test test_custom_opcode  # extension opcodes and barriers
-clue test test_addvar         # host variables
-clue test test_rope           # string ropes/builders
-clue test test_core_none --mm:none   # standalone core guard
+# Tests: one suite per invocation
+nim c -r --path:src tests/test_vancode.nim         # facade + basic execution
+nim c -r --path:src tests/test_codegen.nim         # frontend lowering scenarios
+nim c -r --path:src tests/test_typed.nim           # typed-mode frontend checks
+nim c -r --path:src tests/test_bindings.nim        # bindFn tier
+nim c -r --path:src tests/test_jit.nim             # Baseline tier
+nim c -r --path:src tests/test_jit_scenarios.nim   # tier-crossing exactness scenarios
+nim c -r --path:src tests/test_try_except.nim      # handlers across tiers
+nim c -r --path:src tests/test_modules.nim         # sessions, host procs, module isolation
+nim c -r --path:src tests/test_custom_opcode.nim   # extension opcodes and barriers
+nim c -r --path:src tests/test_addvar.nim          # host variables
+nim c -r --path:src tests/test_rope.nim            # string ropes/builders
+nim c -r --path:src --mm:none tests/test_core_none.nim  # standalone core guard
 
 # Typed frontend modes: same test file must pass under both
-clue test test_typed --define:features.vancode.dynamic \
-  --define:features.vancode.caseSensitive
+nim c -r --path:src --define:features.vancode.dynamic \
+  --define:features.vancode.caseSensitive tests/test_typed.nim
 
 # Examples (each is a self-contained host program)
-clue build examples/miniscript.nim --release --out:/tmp/miniscript
-clue build examples/calculator.nim --release --out:/tmp/calculator
-clue build examples/typed_calc.nim --release --out:/tmp/typed_calc
-clue build examples/bindings.nim  --release --out:/tmp/bindings
+nim c --path:src -d:release --out:/tmp/miniscript examples/miniscript.nim
+nim c --path:src -d:release --out:/tmp/calculator examples/calculator.nim
+nim c --path:src -d:release --out:/tmp/typed_calc examples/typed_calc.nim
+nim c --path:src -d:release --out:/tmp/bindings examples/bindings.nim
 ```
 
 Notes:
 
-- Fast type checking without codegen: `clue check <file>`.
+- Fast type checking without codegen: `nim check --path:src <file>`.
 - `tests/bench_tiers.nim` and `tests/test_vancode.nim` include
   session-based tier-timing scenarios; treat timing outputs as
   diagnostics, not gates.

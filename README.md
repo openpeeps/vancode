@@ -120,8 +120,8 @@ if total == 55 {
 ```
 
 ```sh
-clue build examples/miniscript.nim && ./miniscript            # embedded demo
-clue build examples/miniscript.nim && ./miniscript examples/fizzbuzz.ms
+nim c -r --path:src examples/miniscript.nim            # embedded demo
+nim c -r --path:src examples/miniscript.nim examples/fizzbuzz.ms
 ```
 
 👉 Check the [examples/miniscript.nim](examples/miniscript.nim) for the lexer, parser, AST lowering, FFI builtins (`print`, `len`) and CLI, plus the [examples/fizzbuzz.ms](examples/fizzbuzz.ms) sample script.
@@ -131,7 +131,7 @@ clue build examples/miniscript.nim && ./miniscript examples/fizzbuzz.ms
 Not every embedder wants a scripting language. [examples/imgfilter.c](examples/imgfilter.c) and [examples/imgfilter.nim](examples/imgfilter.nim) show the C embedding API (`include/vancode.h`, mirrored by the Nim FFI client) used directly: the host hand-builds one bytecode kernel (contrast plus brightness plus clamp over an RGB framebuffer), links it once, and re-runs it per frame. The host owns the pixel buffer and verifies the first frame against its own reference implementation, writes `imgfilter.ppm`, and the per-frame timings show the kernel tiering up from the interpreter through Baseline to the optimizing JIT. Both examples build the identical instruction stream and produce byte-identical output.
 
 ```sh
-clue build examples/imgfilter.nim && ./imgfilter
+nim c -r --path:src examples/imgfilter.nim
 cc -Iinclude -O2 examples/imgfilter.c dist/libvancode.dylib -o imgfilter_c && ./imgfilter_c
 ```
 
@@ -223,11 +223,15 @@ the interpreter refuses to nest past `maxInterpreterDepth` activations,
 unwinding as a catchable `call stack overflow` throw instead of
 exhausting the C stack on cold call chains.
 
-Tests: `clue test test_vancode`, `clue test test_jit`, `clue test
-test_codegen`, `clue test test_modules`, `clue test test_typed`
-(typed and dynamic modes: retry with
-`--define:features.vancode.dynamic --define:features.vancode.caseSensitive`),
-and `clue test test_core_none` for the `--mm:none` embed build.
+Tests: `nim c -r --path:src tests/test_vancode.nim`,
+`nim c -r --path:src tests/test_jit.nim`,
+`nim c -r --path:src tests/test_codegen.nim`,
+`nim c -r --path:src tests/test_modules.nim`,
+`nim c -r --path:src tests/test_typed.nim` (typed and dynamic modes: retry
+the last with `--define:features.vancode.dynamic
+--define:features.vancode.caseSensitive`), and
+`nim c -r --path:src --mm:none tests/test_core_none.nim` for the
+`--mm:none` embed build.
 
 ### Embedding and native addons
 
@@ -242,8 +246,8 @@ Two ways to drive the runtime from a host:
   any C library:
 
   ```sh
-  clue build src/vancode_embed.nim --app:lib --mm:none --release \
-    --nimMainPrefix:vancode --out:dist/libvancode.dylib
+  nim c --path:src --app:lib --mm:none -d:release \
+    --nimMainPrefix:vancode --out:dist/libvancode.dylib src/vancode_embed.nim
   ```
 
   C hosts call `vancodeNimMain()` once, then create runtimes, load compiled
