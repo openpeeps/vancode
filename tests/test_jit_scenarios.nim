@@ -360,6 +360,45 @@ suite "jit scenarios (tier-up correctness)":
       binOp("+", newIdent("s"), newIdent("n"))])
     check asNumber(minRes) == 21474836480000.0
 
+  test "allocation in call-free blocks stays exact":
+    # proc helper(x) { return x + 1 }
+    # s:float = 0; i:int = 0;
+    # while i < 2000 { s = s + helper(i);
+    #   acc:float = 0; j:int = 0;
+    #   while j < 500 { acc = acc + j * 0.5; j = j + 1 }
+    #   s = s + acc; i = i + 1 } s == 126751000.0
+    # The outer body calls helper (ioCall/inline guard) while the
+    # inner loop is call-free: block-local register allocation is
+    # enabled per block, so the inner blocks allocate while the
+    # calling blocks stay spill-only. Exactness across tiers pins
+    # both halves (no clobbered doubles across the call).
+    let helperBody = blk(newTree(nkReturn,
+      binOp("+", newIdent("x"), newIntLit(1))))
+    let innerBody = blk(
+      assign("acc", binOp("+", newIdent("acc"),
+        binOp("*", newIdent("j"), newFloatLit(0.5)))),
+      assign("j", binOp("+", newIdent("j"), newIntLit(1))))
+    let outerBody = blk(
+      assign("s", binOp("+", newIdent("s"),
+        newCall(newIdent("helper"), newIdent("i")))),
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("acc")], newIdent("float"),
+          newFloatLit(0.0)))),
+      declVar("j", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("j"), newIntLit(500)), innerBody),
+      assign("s", binOp("+", newIdent("s"), newIdent("acc"))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let allocRes = runProg(@[
+      newTree(nkProc, newIdent("helper"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())), helperBody),
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("s")], newIdent("float"), newFloatLit(0.0)))),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(2000)), outerBody),
+      newIdent("s")])
+    check asNumber(allocRes) == 126751000.0
+
   # Raw-bytecode helpers for the typed int32 opcodes: no frontend
   # emits them today (the bare frontend lowers + - * / % to NUMBER
   # ops and the optimizing tier re-specializes), so they are

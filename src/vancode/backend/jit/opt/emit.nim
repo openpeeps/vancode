@@ -77,6 +77,15 @@ type
     valReg: ptr UncheckedArray[int8]
     regOwner: array[16, int32]
     regAllocOn: bool
+    blockAlloc: ptr UncheckedArray[bool]
+      ## Per-block allocation gate: false for blocks containing a
+      ## safepoint op (isSafepointOp, except ioInlineGuard), whose
+      ## helper/host calls may clobber caller-saved xmm registers.
+      ## Allocation is block-local, so call-free blocks of a
+      ## function that has calls elsewhere still allocate.
+      ## ioInlineGuard keeps the historical treatment (allocation
+      ## was already on in such blocks): its mismatch path goes
+      ## through the dynamic helper like other slow paths.
     crossBlock: ptr UncheckedArray[bool]
     emitBlock: ptr UncheckedArray[int32]
     defPos: ptr UncheckedArray[int32]
@@ -371,7 +380,8 @@ proc clearBlockRegs(ctx: var EmitCtx) =
 proc prepareBlockRegs(ctx: var EmitCtx, blkId: int32) =
   clearBlockRegs(ctx)
   ctx.curBlock = blkId
-  if not ctx.regAllocOn:
+  if not ctx.regAllocOn or ctx.blockAlloc == nil or
+      not ctx.blockAlloc[int(blkId)]:
     return
   let fn = ctx.fn
   let nv = int(fn.numValues)
@@ -6770,20 +6780,26 @@ proc markConvUses(fn: ptr IrFunction, bi: int32,
 
 proc analyzeRegisterAllocation(fn: ptr IrFunction,
     emitBlock: ptr UncheckedArray[int32],
-    crossBlock: ptr UncheckedArray[bool]): bool =
+    crossBlock: ptr UncheckedArray[bool],
+    blockAlloc: ptr UncheckedArray[bool]): bool =
   let nv = int(fn.numValues)
   for v in 0 ..< nv:
     emitBlock[v] = -1
     crossBlock[v] = false
-  var hasHostCall = false
+  # Per-block allocation gate: blocks containing a safepoint/call op
+  # stay spill-only (their helper/host calls may clobber the
+  # caller-saved xmm pool); every other block allocates block-local
+  # doubles even when the function has calls in other blocks.
+  for bi in 0 ..< fn.blocks.len:
+    blockAlloc[int(bi)] = true
   # First pass: definition block for every value and phi/edge constraints.
   for bi in 0 ..< fn.blocks.len:
     let b = fn.blocks.data[bi]
     for ii in 0 ..< b.insts.len:
       let idx = b.insts.data[ii]
       let inst = fn.insts.data[int(idx)]
-      if inst.op == ioHostCall or inst.op == ioCall:
-        hasHostCall = true
+      if isSafepointOp(inst.op) and inst.op != ioInlineGuard:
+        blockAlloc[int(bi)] = false
       if inst.result >= 0:
         emitBlock[int(inst.result)] = int32(bi)
         if inst.op == ioPhi:
@@ -6796,6 +6812,8 @@ proc analyzeRegisterAllocation(fn: ptr IrFunction,
               crossBlock[int(v)] = true
         markConvDefs(fn, int32(bi), emitBlock, inst.result)
   # Second pass: mark values used outside their defining block.
+  # (Cross-block values stay spill-resident in every block, so a
+  # call in another block can never observe a stale spill.)
   for bi in 0 ..< fn.blocks.len:
     let b = fn.blocks.data[bi]
     for ii in 0 ..< b.insts.len:
@@ -6819,7 +6837,7 @@ proc analyzeRegisterAllocation(fn: ptr IrFunction,
               crossBlock[int(v)] = true
       if inst.result >= 0:
         markConvUses(fn, int32(bi), emitBlock, crossBlock, inst.result)
-  not hasHostCall
+  true
 
 proc analyzeFastEntry(fn: ptr IrFunction, boxSrc: ptr UncheckedArray[int32],
     tailCall: ptr UncheckedArray[bool]): bool =
@@ -7070,13 +7088,16 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
     alloc0(max(nvAlloc, 1) * sizeof(int32)))
   let lastUseArr = cast[ptr UncheckedArray[int32]](
     alloc0(max(nvAlloc, 1) * sizeof(int32)))
+  let blockAllocArr = cast[ptr UncheckedArray[bool]](
+    alloc0(max(int(fn.blocks.len), 1) * sizeof(bool)))
   if emitBlockArr == nil or crossBlockArr == nil or valRegArr == nil or
-      defPosArr == nil or lastUseArr == nil:
+      defPosArr == nil or lastUseArr == nil or blockAllocArr == nil:
     if emitBlockArr != nil: dealloc(cast[pointer](emitBlockArr))
     if crossBlockArr != nil: dealloc(cast[pointer](crossBlockArr))
     if valRegArr != nil: dealloc(cast[pointer](valRegArr))
     if defPosArr != nil: dealloc(cast[pointer](defPosArr))
     if lastUseArr != nil: dealloc(cast[pointer](lastUseArr))
+    if blockAllocArr != nil: dealloc(cast[pointer](blockAllocArr))
     return
   for i in 0 ..< nvAlloc:
     valRegArr[i] = -1'i8
@@ -7093,12 +7114,20 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
   ctx.valReg = valRegArr
   ctx.emitBlock = emitBlockArr
   ctx.crossBlock = crossBlockArr
+  ctx.blockAlloc = blockAllocArr
   ctx.defPos = defPosArr
   ctx.lastUse = lastUseArr
   for i in 0 ..< 16:
     ctx.regOwner[i] = optNoValue
   ctx.regAllocOn = analyzeRegisterAllocation(addr fn, emitBlockArr,
-    crossBlockArr)
+    crossBlockArr, blockAllocArr)
+  when defined(features.vancode.jitLog):
+    var allocBlocks = 0
+    for bi in 0 ..< fn.blocks.len:
+      if blockAllocArr[int(bi)]:
+        inc allocBlocks
+    stderr.writeLine("opt regalloc cb=" & $fn.cb.id & " blocks=" &
+      $allocBlocks & "/" & $fn.blocks.len)
   var rootBase: pointer = nil
   var rootOffs: ptr UncheckedArray[int32] = nil
   buildSafepointRoots(addr fn, rootOffs, rootBase)
@@ -7538,6 +7567,7 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
 
   dealloc(cast[pointer](emitBlockArr))
   dealloc(cast[pointer](crossBlockArr))
+  dealloc(cast[pointer](blockAllocArr))
   dealloc(cast[pointer](valRegArr))
   dealloc(cast[pointer](defPosArr))
   dealloc(cast[pointer](lastUseArr))

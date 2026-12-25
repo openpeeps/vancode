@@ -507,6 +507,16 @@ so layout changes fail at compile time, never silently miscompile).
   register-allocated (`markConvUses` forces spill residency): conv
   emitters read the source spill directly, and a register-resident
   source would leave it stale.
+- **Register allocation gate:** block-local double allocation is
+  per-block (`blockAlloc` in `emit.nim`): blocks containing a
+  safepoint op (`isSafepointOp`, except `ioInlineGuard`) stay
+  spill-only because their helper/host calls may clobber
+  caller-saved xmm registers, but call-free blocks of a function
+  that has calls elsewhere (inner loops of sieve/mat_mul shaped
+  code) now allocate. Cross-block values remain spill-resident in
+  every block. (Excluding `ioInlineGuard` blocks regressed collatz
+  0.16s -> 0.20s: its hot block inlines `isEven` behind a guard
+  whose mismatch path is as rare as the other slow paths.)
 - **Guards:** kind/shape/index guards exit to Baseline at the failing
   instruction’s pc with an exit kind recorded per site
   (`exit*` constants in `feedback.nim`).
