@@ -83,9 +83,9 @@ type
       ## helper/host calls may clobber caller-saved xmm registers.
       ## Allocation is block-local, so call-free blocks of a
       ## function that has calls elsewhere still allocate.
-      ## ioInlineGuard keeps the historical treatment (allocation
-      ## was already on in such blocks): its mismatch path goes
-      ## through the dynamic helper like other slow paths.
+      ## ioInlineGuard blocks keep allocation: the guard mismatch
+      ## dynamic call spills/reloads allocated doubles around the
+      ## call (see the inline pop section in block emission).
     crossBlock: ptr UncheckedArray[bool]
     emitBlock: ptr UncheckedArray[int32]
     defPos: ptr UncheckedArray[int32]
@@ -93,10 +93,15 @@ type
     regFirst: int
     regCount: int
     curBlock: int32
-    inlineEnd: int32
-    inlineDynLbl: LabelName
-    inlineDoneLbl: LabelName
-    inlineGuardIdx: int32
+    inlineStack: array[4, tuple[endPos: int32, guardIdx: int32,
+        dynLbl: LabelName, doneLbl: LabelName]]
+      ## Active inline guards, innermost last (nesting depth is
+      ## bounded by optMaxInlineDepth; sequential inlines in one
+      ## block push/pop in order). endPos is the block-local inst
+      ## position just past the inlined body (guard.flags, recorded
+      ## at translation time), where the dynamic-call fallback
+      ## section for that guard is emitted.
+    inlineDepth: int
     labelSeq: int
     failed: bool
     epiDefined: bool
@@ -5009,19 +5014,42 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
     let dynLbl = ctx.newLabel("iDyn")
     let doneLbl = ctx.newLabel("iDone")
     let b = fn.blocks.data[int(blkId)]
+    # End position from the completing ioMove recorded at translation
+    # time (fn.inlineEnds): block-local position just past that move,
+    # by global inst index order (passes preserve in-block order and
+    # may compact the list, so guard.flags recorded during
+    # translation goes stale, and a pc-scan cannot survive nesting:
+    # inner-body insts carry the inner call pc, stopping the outer
+    # scan early). If the move itself was compacted away, the count
+    # of surviving insts up to its index is still the right spot.
     var endPos = int32(b.insts.len)
-    for p in 0 ..< b.insts.len:
-      if b.insts.data[p] == idx:
-        var q = p + 1
-        while q < b.insts.len and
-            fn.insts.data[int(b.insts.data[q])].pc == inst.pc:
-          inc q
-        endPos = int32(q)
+    var foundEnd = false
+    for e in 0 ..< fn.inlineEnds.len:
+      let entry = fn.inlineEnds.data[e]
+      if entry.guardIdx == idx:
+        foundEnd = true
+        endPos = 0
+        for p in 0 ..< b.insts.len:
+          if b.insts.data[p] <= entry.moveIdx:
+            endPos = int32(p + 1)
+          else:
+            break
         break
-    ctx.inlineEnd = endPos
-    ctx.inlineDynLbl = dynLbl
-    ctx.inlineDoneLbl = doneLbl
-    ctx.inlineGuardIdx = idx
+    if not foundEnd:
+      endPos = int32(b.insts.len)
+      for p in 0 ..< b.insts.len:
+        if b.insts.data[p] == idx:
+          var q = p + 1
+          while q < b.insts.len and
+              fn.insts.data[int(b.insts.data[q])].pc == inst.pc:
+            inc q
+          endPos = int32(q)
+          break
+    if ctx.inlineDepth >= ctx.inlineStack.len:
+      ctx.failed = true
+      return
+    ctx.inlineStack[ctx.inlineDepth] = (endPos, idx, dynLbl, doneLbl)
+    inc ctx.inlineDepth
     when defined(amd64):
       dynasm ctx.a:
         arch x64
@@ -7050,8 +7078,6 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
     maxHostArgc: maxScratchArgc,
     rootBase: nil,
     rootOffs: nil,
-    inlineEnd: -1,
-    inlineGuardIdx: -1,
     labelSeq: 0,
     failed: false)
   let boxSrcArr = cast[ptr UncheckedArray[int32]](
@@ -7330,26 +7356,57 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
       emitInstWithConvs(ctx, blkId, b.insts.data[ii])
       if ctx.failed:
         break
-      if ctx.inlineEnd >= 0 and ii + 1 == int(ctx.inlineEnd):
+      while ctx.inlineDepth > 0 and
+          ii + 1 == int(ctx.inlineStack[ctx.inlineDepth - 1].endPos):
+        let top = ctx.inlineStack[ctx.inlineDepth - 1]
+        dec ctx.inlineDepth
         when defined(amd64):
           dynasm ctx.a:
             arch x64
-            jmp fwd(ctx.inlineDoneLbl)
+            jmp fwd(top.doneLbl)
         elif defined(arm64):
           dynasm ctx.a:
             arch aarch64
-            b fwd(ctx.inlineDoneLbl)
-        ctx.a.localLabel(ctx.inlineDynLbl)
-        let guard = fn.insts.data[int(ctx.inlineGuardIdx)]
+            b fwd(top.doneLbl)
+        ctx.a.localLabel(top.dynLbl)
+        let guard = fn.insts.data[int(top.guardIdx)]
         var fake = guard
         fake.result = guard.b
         let convLbl = ctx.newLabel("iCnv")
-        emitDynamicCall(ctx, fake, convLbl, ctx.inlineGuardIdx)
+        # The dynamic helper and the callee it invokes clobber
+        # caller-saved xmm registers, including block-local
+        # allocated doubles live across the call. Spill them before
+        # the call and reload the pre-guard values after it (values
+        # defined by the conversion chain below keep their fresh
+        # register writes and are not reloaded from spill).
+        for v in 0 ..< int(fn.numValues):
+          let vr = valRegOf(ctx, int32(v))
+          if vr >= 0 and fn.valType.data[v] == uint8(otDouble):
+            let off = spillOff(int32(v))
+            when defined(amd64):
+              x64StoreSpillXmm(ctx.a, vr, off)
+            elif defined(arm64):
+              armFmovXFromD(ctx.a, 9, vr)
+              dynasm ctx.a:
+                arch aarch64
+                str x9, [x24, off]
+        emitDynamicCall(ctx, fake, convLbl, top.guardIdx)
         ctx.a.localLabel(convLbl)
         emitConversionChain(ctx, guard.b, false, default(LabelName))
-        ctx.a.localLabel(ctx.inlineDoneLbl)
-        ctx.inlineEnd = -1
-        ctx.inlineGuardIdx = -1
+        for v in 0 ..< int(fn.numValues):
+          let vr = valRegOf(ctx, int32(v))
+          if vr >= 0 and fn.valType.data[v] == uint8(otDouble):
+            let defIdx = defInstOf(addr fn, int32(v))
+            if defIdx >= 0 and defIdx < top.guardIdx:
+              let off = spillOff(int32(v))
+              when defined(amd64):
+                x64LoadSpillXmm(ctx.a, vr, off)
+              elif defined(arm64):
+                dynasm ctx.a:
+                  arch aarch64
+                  ldr x9, [x24, off]
+                armFmovDFromX(ctx.a, vr, 9)
+        ctx.a.localLabel(top.doneLbl)
     if ctx.failed:
       break
 

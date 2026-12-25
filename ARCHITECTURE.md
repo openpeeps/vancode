@@ -516,7 +516,13 @@ so layout changes fail at compile time, never silently miscompile).
   code) now allocate. Cross-block values remain spill-resident in
   every block. (Excluding `ioInlineGuard` blocks regressed collatz
   0.16s -> 0.20s: its hot block inlines `isEven` behind a guard
-  whose mismatch path is as rare as the other slow paths.)
+  whose mismatch path is as rare as the other slow paths.) Inline
+  guards may nest to depth 2 (`optMaxInlineDepth`); the emitter
+  tracks them on a stack with end positions derived from the
+  completing move recorded at translation time (`inlineEnds`),
+  and spills/reloads allocated doubles around the guard-mismatch
+  dynamic call, whose helper and callee clobber caller-saved xmm
+  registers live across it.
 - **Guards:** kind/shape/index guards exit to Baseline at the failing
   instruction’s pc with an exit kind recorded per site
   (`exit*` constants in `feedback.nim`).

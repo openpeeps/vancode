@@ -22,7 +22,7 @@ const
   optNoBlock* = -1'i32 ## No IR block (sentinel).
   optMaxInlineInstrs* = 32 ## Inline budget: max callee instructions.
   optMaxInlineFrame* = 32 ## Inline budget: max callee frame slots.
-  optMaxInlineDepth* = 1 ## Inline budget: max nesting depth (1 = leaf-only).
+  optMaxInlineDepth* = 2 ## Inline budget: max nesting depth (2 = one nested leaf call).
   irFlagForceTagged* = 1'u32 ## Instruction flag: force tagged (boxed) representation.
   irFlagInlined* = 2'u32 ## Instruction flag: produced by inlining.
   irFlagNoBoundsCheck* = 4'u32
@@ -248,6 +248,10 @@ type
       ## An unsupported opcode was seen (decline optimization).
     inlineCount*: int32
       ## Inlined instruction budget consumed.
+    inlineEnds*: RawVec[tuple[guardIdx: int32, moveIdx: int32]]
+      ## Per-inline-guard completing ioMove index (global inst id).
+      ## The emitter derives block-local end positions from these
+      ## after compaction passes have run.
     numValues*: int32
       ## SSA value count (high-water id + 1).
 
@@ -267,6 +271,7 @@ proc freeIrFunction*(fn: var IrFunction) =
   freeRawVec(fn.callArgs)
   freeRawVec(fn.callTargets)
   freeRawVec(fn.entrySlots)
+  freeRawVec(fn.inlineEnds)
   if fn.slotMap != nil:
     dealloc(cast[pointer](fn.slotMap))
     fn.slotMap = nil
@@ -385,7 +390,13 @@ proc hasSelfCallSite(cb: CodeBlock): bool =
         return true
   false
 
-proc findInlineReturn(callee: CodeBlock, endPc: var int32): bool =
+proc findInlineReturn(callee: CodeBlock, endPc: var int32,
+    allowCalls: bool = false): bool =
+  ## Shape check for an inlineable callee: straight-line body ending
+  ## in opReturn. With allowCalls (one nesting level remaining), a
+  ## nested opCall is accepted when its site IC is learned,
+  ## monomorphic, and its target is itself a leaf (checked with
+  ## allowCalls=false), so depth budgets hold by construction.
   if callee == nil or callee.unlinked == nil:
     return false
   let n = callee.unlinked.instrCount
@@ -404,6 +415,22 @@ proc findInlineReturn(callee: CodeBlock, endPc: var int32): bool =
        opBitAnd, opBitOr, opBitXor, opShl, opShr, opUShr, opBitNot,
        opEq, opLt, opLe, opGt, opGe, opCallHost:
       discard
+    of opCall:
+      if not allowCalls or ins.a < 0 or ins.imm < 0 or
+          int(ins.site) < 0 or int(ins.site) >= callee.feedbackCount:
+        return false
+      let nfb = feedbackAt(callee, int(ins.site))
+      if nfb.callIcCode == nil or nfb.callIcRootIdx < 0 or
+          nfb.call.megamorphic or nfb.call.variantCount > 1:
+        return false
+      let nested = cast[CodeBlock](nfb.callIcCode)
+      if nested == nil or nested.unlinked == nil or
+          not codeBlockValid(nested) or nested.id != nfb.callIcCodeId or
+          nested == callee:
+        return false
+      var nestedEnd = -1'i32
+      if not findInlineReturn(nested, nestedEnd):
+        return false
     of opReturn:
       endPc = int32(pc)
       return true
@@ -587,7 +614,8 @@ proc tryInlineCall(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
   if fb.call.megamorphic or fb.call.variantCount > 1:
     return
   var endPc: int32 = -1
-  if not findInlineReturn(calleeCb, endPc):
+  if not findInlineReturn(calleeCb, endPc,
+      ctx.depth + 1 < optMaxInlineDepth):
     return
 
   let callPc = pc
@@ -660,7 +688,7 @@ proc tryInlineCall(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
   dealloc(cast[pointer](localSlots))
 
   inc fn.inlineCount
-  discard addInst(fn, ctx.blockId, IrInst(op: ioMove, result: res,
+  let moveIdx = addInst(fn, ctx.blockId, IrInst(op: ioMove, result: res,
     a: retVal, b: optNoValue, imm: 0, pc: callPc,
     resumePc: callPc + 1, syncSlot: (if ins.dst >= 0: ins.dst else: -1'i32),
     site: int32(ins.site), aux: optNoValue, aux2: 0,
@@ -669,6 +697,7 @@ proc tryInlineCall(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     slots[int(ins.dst)] = res
   fn.insts.data[int(guardIdx)].flags =
     uint32(fn.blocks.data[int(ctx.blockId)].insts.len)
+  fn.inlineEnds.add((guardIdx, moveIdx))
   outcome = trOk
 
 proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,

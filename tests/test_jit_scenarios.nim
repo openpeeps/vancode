@@ -399,6 +399,80 @@ suite "jit scenarios (tier-up correctness)":
       newIdent("s")])
     check asNumber(allocRes) == 126751000.0
 
+  test "depth-2 inlining stays exact":
+    # proc leaf(x) { return x + 1 }
+    # proc mid(x) { return leaf(x) * 2 }
+    # s = 0; i = 0; while i < 10000 { s = s + mid(i); i = i + 1 }
+    # s == sum (i+1)*2 == 100010000. mid inlines into the loop body
+    # and leaf inlines inside mid (nesting depth 2); both guards hit.
+    let leafBody = blk(newTree(nkReturn,
+      binOp("+", newIdent("x"), newIntLit(1))))
+    let midBody = blk(newTree(nkReturn,
+      binOp("*", newCall(newIdent("leaf"), newIdent("x")),
+        newIntLit(2))))
+    let d2Body = blk(
+      assign("s", binOp("+", newIdent("s"),
+        newCall(newIdent("mid"), newIdent("i")))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let d2Res = runProg(@[
+      newTree(nkProc, newIdent("leaf"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())), leafBody),
+      newTree(nkProc, newIdent("mid"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())), midBody),
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(10000)), d2Body),
+      newIdent("s")])
+    check asNumber(d2Res) == 100010000.0
+
+  test "depth-2 inlining with callee flip stays exact":
+    # proc leaf(x) { return x + 1 }
+    # proc dbl(x) { return x * 2 }
+    # proc mid(fn, x) { return fn(x) * 2 }
+    # proc apply(fn, n) { s = 0; i = 0;
+    #   while i < n { s = s + mid(fn, i); i = i + 1 } return s }
+    # apply(leaf, 5000) + apply(dbl, 5000) == 74995000.
+    # First activation inlines mid and leaf (depth 2, inner guard
+    # hits); the second flips the inner callee to dbl, so the inner
+    # guard mismatches and the dynamic-call fallback must produce
+    # the exact result while the outer inline stays in place.
+    let leafBody2 = blk(newTree(nkReturn,
+      binOp("+", newIdent("x"), newIntLit(1))))
+    let dblBody2 = blk(newTree(nkReturn,
+      binOp("*", newIdent("x"), newIntLit(2))))
+    let midBody2 = blk(newTree(nkReturn,
+      binOp("*", newCall(newIdent("fn"), newIdent("x")),
+        newIntLit(2))))
+    let applyBody2 = blk(
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIdent("n")), blk(
+        assign("s", binOp("+", newIdent("s"),
+          newCall(newIdent("mid"), newIdent("fn"), newIdent("i")))),
+        assign("i", binOp("+", newIdent("i"), newIntLit(1))))),
+      newTree(nkReturn, newIdent("s")))
+    let flip2Res = runProg(@[
+      newTree(nkProc, newIdent("leaf"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())), leafBody2),
+      newTree(nkProc, newIdent("dbl"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())), dblBody2),
+      newTree(nkProc, newIdent("mid"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("fn")], newEmpty()),
+          newIdentDefs(@[newIdent("x")], newEmpty())), midBody2),
+      newTree(nkProc, newIdent("apply"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("fn")], newEmpty()),
+          newIdentDefs(@[newIdent("n")], newEmpty())), applyBody2),
+      binOp("+",
+        newCall(newIdent("apply"), newIdent("leaf"), newIntLit(5000)),
+        newCall(newIdent("apply"), newIdent("dbl"), newIntLit(5000)))])
+    check asNumber(flip2Res) == 74995000.0
+
   # Raw-bytecode helpers for the typed int32 opcodes: no frontend
   # emits them today (the bare frontend lowers + - * / % to NUMBER
   # ops and the optimizing tier re-specializes), so they are
