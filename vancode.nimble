@@ -1,6 +1,6 @@
 # Package
 
-version       = "0.5.2"
+version       = "0.5.3"
 author        = "George Lemon"
 description   = "Language-agnostic dynamic VM/JIT core: owned heap, values, roots, GC, and C embed ABI"
 license       = "MIT"
