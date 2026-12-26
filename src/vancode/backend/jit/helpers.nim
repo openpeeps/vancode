@@ -184,6 +184,10 @@ proc jitEnterHook*(jitThread: pointer, rt: Runtime, cb: CodeBlock,
     when defined(features.vancode.jitLog):
       stderr.writeLine("opt invalidate cb=" & $cb.id & " feedback=" &
         $cb.feedbackVersion)
+  # Entry-called functions (server handlers invoked by host code) never
+  # pass a JS call site, so drive tier promotion here like jitCallHook
+  # does; otherwise they stay Baseline forever.
+  maybeOptimizeOnCall(exec, cb)
   var jitCode = cast[JitCode](cb.jitCode)
   let opt = activeOptimizingCode(cb)
   if opt != nil:
