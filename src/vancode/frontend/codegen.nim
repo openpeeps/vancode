@@ -776,20 +776,48 @@ proc compileProcDecl(gen: VanCodeCodeGen, node: Node, scriptLevel: bool) =
   let name = procNameOf(node)
   if scriptLevel and gen.module != nil:
     let key = gen.internName(name)
-    let slot = int(moduleGlobalSlot(gen.module, name))
     var sym: Sym = nil
-    let existing = gen.module.sym(name)
-    if existing != nil and existing.kind in {skProc, skCoroutine} and
-        int(existing.varSlot) == slot and existing.procId == 0:
-      # Pre-registered by `preRegisterProc` (forward-reference pass
-      # in compileStmtList): adopt it, keeping its signature.
-      sym = existing
+    block findAdoptable:
+      # Adopt the pre-registered sym for THIS overload: an
+      # unadopted (procId == 0) candidate whose signature matches
+      # this declaration. Overloads carry distinct global slots
+      # (see preRegisterProc), so identity is by signature, not
+      # by name slot.
+      let existing = gen.module.sym(name)
+      var cands: seq[Sym] = @[]
+      if existing != nil:
+        if existing.kind == skChoice:
+          cands = existing.choices
+        else:
+          cands = @[existing]
+      if cands.len > 0:
+        let sig = gen.resolveProcSig(node)
+        for cand in cands:
+          if cand.kind notin {skProc, skCoroutine} or cand.procId != 0:
+            continue
+          if cand.params.len != sig.paramTys.len:
+            continue
+          var matches = sameType(cand.returnTy, sig.retTy)
+          if matches:
+            for i in 0 ..< sig.paramTys.len:
+              if not sameType(cand.params[i].ty, sig.paramTys[i]):
+                matches = false
+                break
+          if matches:
+            sym = cand
+            break
+    if sym != nil:
       sym.exported = node.len > 0 and exportedIdent(node[0])
     else:
-      sym = newSym(skProc, name)
+      sym = newSym(if node.kind == nkCoroutine: skCoroutine
+        else: skProc, name)
       sym.owner = gen.module
       sym.exported = node.len > 0 and exportedIdent(node[0])
-      sym.varSlot = int32(slot)
+      if gen.module.sym(name) == nil:
+        sym.varSlot = moduleGlobalSlot(gen.module, name)
+      else:
+        sym.varSlot = gen.module.globalCount
+        inc gen.module.globalCount
       let sig = gen.resolveProcSig(node)
       for i, pname in sig.paramNames:
         sym.params.add(ProcParam(name: pname, ty: sig.paramTys[i],
@@ -797,6 +825,7 @@ proc compileProcDecl(gen: VanCodeCodeGen, node: Node, scriptLevel: bool) =
           hasDefault: sig.paramOpts[i]))
       sym.returnTy = sig.retTy
       discard gen.module.addCallable(sym, name)
+    let slot = int(sym.varSlot)
     var fnId: uint32 = 0
     let tmp = gen.emitNewFunction(node, addr fnId)
     sym.procId = fnId
@@ -1732,14 +1761,22 @@ proc preRegisterProc(gen: VanCodeCodeGen, node: Node,
   if name.len == 0:
     return
   if scriptLevel and gen.module != nil:
-    if gen.module.sym(name) != nil:
-      return
-    let slot = int(moduleGlobalSlot(gen.module, name))
+    # Each overload gets its own global slot: same-name script procs
+    # must not share a slot (bodies would clobber each other and
+    # every call would run the last-compiled body, whatever
+    # pickOverload selected). The first overload takes the named
+    # slot; later ones take fresh slots from the same counter.
+    var slot: int32
+    if gen.module.sym(name) == nil:
+      slot = moduleGlobalSlot(gen.module, name)
+    else:
+      slot = gen.module.globalCount
+      inc gen.module.globalCount
     let sym = newSym(if node.kind == nkCoroutine: skCoroutine
       else: skProc, name)
     sym.owner = gen.module
     sym.exported = node.len > 0 and exportedIdent(node[0])
-    sym.varSlot = int32(slot)
+    sym.varSlot = slot
     let sig = gen.resolveProcSig(node)
     for i, pname in sig.paramNames:
       sym.params.add(ProcParam(name: pname, ty: sig.paramTys[i],
