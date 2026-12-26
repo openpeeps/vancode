@@ -71,6 +71,19 @@ when defined(arm64):
       movk x11, p2, lsl, 32
       movk x11, p3, lsl, 48
 
+  proc armLoadImm64X12(a: var Assembler, bits: uint64) =
+    let u = bits
+    let p0 = int(u and 0xFFFF'u64)
+    let p1 = int((u shr 16) and 0xFFFF'u64)
+    let p2 = int((u shr 32) and 0xFFFF'u64)
+    let p3 = int((u shr 48) and 0xFFFF'u64)
+    dynasm a:
+      arch aarch64
+      movz x12, p0
+      movk x12, p1, lsl, 16
+      movk x12, p2, lsl, 32
+      movk x12, p3, lsl, 48
+
   proc armLoadImm64X16(a: var Assembler, bits: uint64) =
     let u = bits
     let p0 = int(u and 0xFFFF'u64)
@@ -571,10 +584,10 @@ proc emitCallHostFast(a: var Assembler, instr: Instr, pc: int) =
     emitCallHostOp(a, pc32)
     a.localLabel(doneLbl)
   elif defined(arm64):
+    armLoadImm64X11(a, uint64(siteOff))
     dynasm a:
       arch aarch64
       ldr x10, [x20, offCodeFeedback]
-      mov x11, siteOff
       add x10, x10, x11
       ldr x11, [x19, dCallee]
       ldr x12, [x10, offSiteFeedbackHostIcCallee]
@@ -1794,6 +1807,7 @@ proc emitGetProperty(a: var Assembler, instr: Instr, pc: int) =
     a.localLabel(doneLbl)
   elif defined(arm64):
     armLoadImm64X10(a, notCellMaskU)
+    armLoadImm64X12(a, uint64(siteOff))
     dynasm a:
       arch aarch64
       ldr x9, [x19, dBase]
@@ -1805,7 +1819,6 @@ proc emitGetProperty(a: var Assembler, instr: Instr, pc: int) =
       b.ne fwd(slowLbl)
       ldr w10, [x9, offCellShapeId]
       ldr x11, [x20, offCodeFeedback]
-      mov x12, siteOff
       add x11, x11, x12
       ldr w12, [x11, offSiteFeedbackPropIcShape]
       cmp w10, w12
@@ -1872,6 +1885,7 @@ proc emitSetProperty(a: var Assembler, instr: Instr, pc: int) =
     a.localLabel(doneLbl)
   elif defined(arm64):
     armLoadImm64X10(a, notCellMaskU)
+    armLoadImm64X12(a, uint64(siteOff))
     dynasm a:
       arch aarch64
       ldr x9, [x19, dBase]
@@ -1883,7 +1897,6 @@ proc emitSetProperty(a: var Assembler, instr: Instr, pc: int) =
       b.ne fwd(slowLbl)
       ldr w10, [x9, offCellShapeId]
       ldr x11, [x20, offCodeFeedback]
-      mov x12, siteOff
       add x11, x11, x12
       ldr w12, [x11, offSiteFeedbackPropIcShape]
       cmp w10, w12

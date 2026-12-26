@@ -5393,10 +5393,10 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         mov [rbp + resOff], rax
         jmp fwd(doneLbl)
     elif defined(arm64):
+      armLoadImm64X11(ctx.a, uint64(siteOff))
       dynasm ctx.a:
         arch aarch64
         ldr x10, [x20, offCodeFeedback]
-        mov x11, siteOff
         add x10, x10, x11
         ldr x12, [x24, calleeOff]
         ldr x13, [x10, offSiteFeedbackHostIcCallee]
