@@ -5560,7 +5560,11 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
   of ioThrow:
     emitDeopt(ctx, inst.pc, exitOther)
   of ioBarrierDeopt:
-    emitDeopt(ctx, inst.pc, exitBarrier)
+    # Planned handler-depth barriers are exempt from backoff;
+    # extension-op barriers are failed specializations and count.
+    emitDeopt(ctx, inst.pc,
+      if (inst.flags and irFlagPlannedBarrier) != 0: exitBarrier
+      else: exitOther)
   of ioBuilderNew:
     emitBuilderNewOp(ctx, idx, inst)
   of ioBuilderAppend:

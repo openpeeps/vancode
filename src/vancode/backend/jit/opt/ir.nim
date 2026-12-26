@@ -26,6 +26,10 @@ const
   irFlagForceTagged* = 1'u32 ## Instruction flag: force tagged (boxed) representation.
   irFlagInlined* = 2'u32 ## Instruction flag: produced by inlining.
   irFlagNoBoundsCheck* = 4'u32
+  irFlagPlannedBarrier* = 8'u32
+    ## Instruction flag: ioBarrierDeopt is planned control flow
+    ## (handler-depth barrier, exempt from backoff counting) rather
+    ## than a failed specialization (extension-op barrier).
     ## Instruction flag: array bounds check proven redundant by the
     ## loop condition (see eliminateBoundsChecks).
 
@@ -967,8 +971,9 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
       # the catch block (only Baseline implements it): barrier like
       # calls instead of letting the helper throw out of opt code.
       # Baked reads load a raw data slot and cannot throw.
-      discard makeInst(ioBarrierDeopt, res, base, optNoValue, 0,
+      let bidx = makeInst(ioBarrierDeopt, res, base, optNoValue, 0,
         syncDst, snapPc, optNoValue, 0)
+      fn.insts.data[int(bidx)].flags = irFlagPlannedBarrier
       slots[int(ins.dst)] = res
       return trOk
     let idx = makeInst(ioPropGet, res, base, optNoValue,
@@ -997,8 +1002,9 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     if offsetAux < 0 and ctx.handlerDepth > 0 and not ctx.inlined:
       # Generic writes invoke user setters: barrier like calls (see
       # the opGetProperty case). Baked writes cannot throw.
-      discard makeInst(ioBarrierDeopt, optNoValue, base, value, 0,
+      let bidx = makeInst(ioBarrierDeopt, optNoValue, base, value, 0,
         -1, snapPc, optNoValue, 0)
+      fn.insts.data[int(bidx)].flags = irFlagPlannedBarrier
       return trOk
     discard makeInst(ioPropSet, optNoValue, base, value,
       shapeImm, -1, snapPc, offsetAux, 0)
