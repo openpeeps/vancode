@@ -466,6 +466,9 @@ proc jitOptPropSet*(rt: Runtime, base: Value, key: KeyId,
     if not done:
       return 0
     return 1
+  let lk = objectLookupSlotKind(rt, base, key)
+  if lk.found and (lk.kind and 1'u8) == 0 and (lk.kind and 4'u8) != 0:
+    return 1
   discard objectAddProperty(rt, base, key, value)
   1
 

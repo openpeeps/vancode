@@ -189,15 +189,22 @@ type
       ## Reserved: dictionary-mode layout flag.
     reserved*: array[3, uint8]
       ## Padding (zero).
+    sealed*: bool
+      ## Sealed shape: no new properties may be added (existing
+      ## slots keep their kind bytes). Guest frontends map this to
+      ## their preventExtensions/seal/freeze state.
     slotKinds*: ptr UncheckedArray[uint8]
       ## Per-slot kind byte parallel to `keyIds`, or nil when every
-      ## slot is a plain enumerable data slot. Bit 0: the slot is an
-      ## accessor (its value is an `AccessorCell`). Bit 1: the slot
-      ## is hidden from host enumeration helpers (guest frontends
-      ## map this to their non-enumerable attribute). Shapes are
-      ## immutable once published, so inline caches keyed by shape id
-      ## stay sound when a slot flips kind: flips transition to a
-      ## cached sibling shape instead of mutating this one.
+      ## slot is a plain enumerable writable configurable data slot.
+      ## Bit 0: the slot is an accessor (its value is an
+      ## `AccessorCell`). Bit 1: hidden from host enumeration
+      ## helpers (guest non-enumerable attribute). Bit 2: data slot
+      ## is not writable through property assignment (guest
+      ## writable:false). Bit 3: slot is not configurable/deletable
+      ## (guest configurable:false). Shapes are immutable once
+      ## published, so inline caches keyed by shape id stay sound
+      ## when a slot flips kind: flips transition to a cached
+      ## sibling shape instead of mutating this one.
 
   FrameObj* = object
     ## One activation frame: GC-scanned slot array linked into the
@@ -953,7 +960,8 @@ proc kindsEqual(a: ptr Shape, b: ptr Shape): bool =
   true
 
 proc allocShape(rt: Runtime, parent: uint32, key: KeyId, prototype: Value,
-    appendKind: uint8 = 0, forceKinds: bool = false): uint32 =
+    appendKind: uint8 = 0, forceKinds: bool = false,
+    sealed: bool = false): uint32 =
   let parentShape = shapeOf(rt, parent)
   assert parent == 0 or parentShape != nil
   let parentCount = if parentShape == nil: 0 else: int(parentShape.count)
@@ -966,6 +974,7 @@ proc allocShape(rt: Runtime, parent: uint32, key: KeyId, prototype: Value,
   shape.prototype = prototype
   shape.version = 1
   shape.dictionary = false
+  shape.sealed = sealed
   shape.count = uint32(count)
   shape.capacity = uint32(count)
   if count > 0:
@@ -1052,6 +1061,7 @@ proc transitionShapeKind(rt: Runtime, parent: uint32, key: KeyId,
     if shape != nil and shape.parent == parent and
         shape.transitionKey == key and
         shape.prototype == parentShape.prototype and
+        shape.sealed == parentShape.sealed and
         slotKindOf(shape, parentCount) == appendKind:
       return uint32(id)
   allocShape(rt, parent, key, parentShape.prototype, appendKind)
@@ -1071,9 +1081,11 @@ proc shapeWithPrototype*(rt: Runtime, parent: uint32, prototype: Value): uint32 
     let shape = rt.shapes[id]
     if shape != nil and shape.parent == parent and
         shape.transitionKey == KeyId(0) and shape.prototype == prototype and
+        shape.sealed == parentShape.sealed and
         shape.count == parentShape.count and kindsEqual(shape, parentShape):
       return uint32(id)
-  allocShape(rt, parent, KeyId(0), prototype)
+  allocShape(rt, parent, KeyId(0), prototype, 0, false,
+    parentShape.sealed)
 
 proc shapeWithSlotKind*(rt: Runtime, shapeId: uint32, offset: int,
     kind: uint8): uint32 =
@@ -1091,6 +1103,7 @@ proc shapeWithSlotKind*(rt: Runtime, shapeId: uint32, offset: int,
     if shape == nil or shape.parent != shapeId or
         shape.transitionKey != KeyId(0) or
         shape.prototype != parentShape.prototype or
+        shape.sealed != parentShape.sealed or
         shape.count != parentShape.count:
       continue
     var matches = true
@@ -1103,15 +1116,36 @@ proc shapeWithSlotKind*(rt: Runtime, shapeId: uint32, offset: int,
     if matches:
       return uint32(id)
   let made = allocShape(rt, shapeId, KeyId(0), parentShape.prototype,
-    0, forceKinds = true)
+    0, forceKinds = true, sealed = parentShape.sealed)
   let madeShape = shapeOf(rt, made)
   assert madeShape != nil and madeShape.slotKinds != nil
   madeShape.slotKinds[offset] = kind
   made
 
+proc shapeWithSealed*(rt: Runtime, shapeId: uint32, sealed: bool): uint32 =
+  ## Return the cached sibling shape of `shapeId` with the sealed
+  ## flag replaced (same keys, kinds, prototype). Returns `shapeId`
+  ## itself when the flag already matches.
+  assert rt != nil
+  let parentShape = shapeOf(rt, shapeId)
+  assert parentShape != nil
+  if parentShape.sealed == sealed:
+    return shapeId
+  for id in 1 ..< rt.shapeLen:
+    let shape = rt.shapes[id]
+    if shape != nil and shape.parent == shapeId and
+        shape.transitionKey == KeyId(0) and
+        shape.prototype == parentShape.prototype and
+        shape.sealed == sealed and
+        shape.count == parentShape.count and
+        kindsEqual(shape, parentShape):
+      return uint32(id)
+  allocShape(rt, shapeId, KeyId(0), parentShape.prototype, 0, false, sealed)
+
 proc shapeSlotKind*(rt: Runtime, shapeId: uint32, offset: int): uint8 =
   ## Kind byte of slot `offset` in `shapeId` (0 = plain data;
-  ## bit 0 accessor, bit 1 hidden from host enumeration).
+  ## bit 0 accessor, bit 1 hidden, bit 2 non-writable, bit 3
+  ## non-configurable).
   let shape = shapeOf(rt, shapeId)
   if shape == nil:
     0
@@ -2527,8 +2561,15 @@ proc objectDefineAccessor*(rt: Runtime, obj: Value, key: KeyId,
   ## accessor transition. Returns `obj`.
   assert rt != nil
   assert isCell(obj) and kindOfCell(obj) == cellObject
-  let accVal = newAccessorValue(rt, getter, setter)
   let existing = objectOffsetOfKey(rt, obj, key)
+  if existing < 0:
+    # Sealed objects reject new properties (raw-store semantics:
+    # silently ignored here; hosts implementing descriptor rules
+    # check sealedness first and throw).
+    let curShape = shapeOf(rt, objectShapeId(obj))
+    if curShape != nil and curShape.sealed:
+      return obj
+  let accVal = newAccessorValue(rt, getter, setter)
   let cell = objectCell(obj)
   if existing >= 0:
     let shapeId = objectShapeId(obj)
@@ -2631,6 +2672,69 @@ proc objectSetSlotHidden*(rt: Runtime, obj: Value, key: KeyId,
       shapeWithSlotKind(rt, shapeId, existing, want)
   true
 
+proc objectLookupSlotKind*(rt: Runtime, obj: Value, key: KeyId):
+    tuple[found: bool, kind: uint8] =
+  ## Prototype-walking slot-kind lookup: the kind byte of the first
+  ## found property decides (own shadows prototype). Non-object
+  ## starts report not-found.
+  assert rt != nil
+  if not isCell(obj) or kindOfCell(obj) != cellObject:
+    return (false, 0'u8)
+  var current = obj
+  for step in 0 ..< 10000:
+    if not isCell(current) or kindOfCell(current) != cellObject:
+      break
+    let offset = objectOffsetOfKey(rt, current, key)
+    if offset >= 0:
+      return (true, shapeSlotKind(rt, objectShapeId(current), offset))
+    current = shapePrototype(rt, objectShapeId(current))
+  (false, 0'u8)
+
+proc objectSetSlotKind*(rt: Runtime, obj: Value, key: KeyId,
+    kind: uint8): bool =
+  ## Replace the kind byte of an own property via a sibling-shape
+  ## transition. False when the key is absent.
+  assert rt != nil
+  assert isCell(obj) and kindOfCell(obj) == cellObject
+  let existing = objectOffsetOfKey(rt, obj, key)
+  if existing < 0:
+    return false
+  let shapeId = objectShapeId(obj)
+  if shapeSlotKind(rt, shapeId, existing) != kind:
+    objectCell(obj).cell.shapeId =
+      shapeWithSlotKind(rt, shapeId, existing, kind)
+  true
+
+proc objectIsSealed*(rt: Runtime, obj: Value): bool =
+  ## Whether `obj`'s shape is sealed (no new properties).
+  if not isCell(obj) or kindOfCell(obj) != cellObject:
+    return false
+  let shape = shapeOf(rt, objectShapeId(obj))
+  shape != nil and shape.sealed
+
+proc objectSetSealed*(rt: Runtime, obj: Value, sealed: bool): bool =
+  ## Set or clear the sealed flag on `obj`'s shape via a sibling
+  ## transition. False for non-objects.
+  assert rt != nil
+  if not isCell(obj) or kindOfCell(obj) != cellObject:
+    return false
+  let shapeId = objectShapeId(obj)
+  objectCell(obj).cell.shapeId = shapeWithSealed(rt, shapeId, sealed)
+  true
+
+proc objectIsFrozen*(rt: Runtime, obj: Value): bool =
+  ## Whether every own slot is non-configurable and every data slot
+  ## is non-writable, on a sealed shape (guest freeze state).
+  if not objectIsSealed(rt, obj):
+    return false
+  let shapeId = objectShapeId(obj)
+  for i in 0 ..< objectSlotCount(obj):
+    let kind = shapeSlotKind(rt, shapeId, i)
+    if (kind and 8'u8) == 0 or
+        ((kind and 1'u8) == 0 and (kind and 4'u8) == 0):
+      return false
+  true
+
 proc objectAddProperty*(rt: Runtime, obj: Value, key: KeyId, value: Value): Value =
   ## Add or replace an own property, transitioning the object's shape and
   ## growing its separate slot storage when needed. The object cell address
@@ -2651,6 +2755,11 @@ proc objectAddProperty*(rt: Runtime, obj: Value, key: KeyId, value: Value): Valu
     return obj
 
   let oldShapeId = objectShapeId(obj)
+  let curShape = shapeOf(rt, oldShapeId)
+  if curShape != nil and curShape.sealed:
+    # Sealed objects reject new properties (raw-store semantics:
+    # silently ignored; assignment paths in the VM check first).
+    return obj
   let newShapeId = transitionShape(rt, oldShapeId, key)
   let newShape = shapeOf(rt, newShapeId)
   assert newShape != nil

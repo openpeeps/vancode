@@ -1504,10 +1504,17 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
               objectOffsetOfKey(ctx.rt, base, instr.key))
             inc ctx.pc
         else:
-          discard objectAddProperty(ctx.rt, base, instr.key, slotValue(ctx, instr.dst))
-          recordPropertyHitAt(ctx.code, int(instr.site), objectShapeId(base),
-            objectOffsetOfKey(ctx.rt, base, instr.key))
-          inc ctx.pc
+          let lk = objectLookupSlotKind(ctx.rt, base, instr.key)
+          if lk.found and (lk.kind and 1'u8) == 0 and
+              (lk.kind and 4'u8) != 0:
+            # Non-writable data slot: the write is dropped (sloppy
+            # guest semantics; strict frontends check beforehand).
+            inc ctx.pc
+          else:
+            discard objectAddProperty(ctx.rt, base, instr.key, slotValue(ctx, instr.dst))
+            recordPropertyHitAt(ctx.code, int(instr.site), objectShapeId(base),
+              objectOffsetOfKey(ctx.rt, base, instr.key))
+            inc ctx.pc
       else:
         let extRes = dispatchExtension(ctx, instr, false)
         if extRes == 1:

@@ -412,9 +412,31 @@ int vancode_object_set_slot_hidden(VanCodeRuntime *rt, uint64_t obj,
                                    uint64_t key, int hidden);
 
 /* Slot kind byte of a shape slot: 0 = plain data, bit 0 = accessor,
- * bit 1 = hidden. Returns -1 when invalid. */
+ * bit 1 = hidden, bit 2 = non-writable data, bit 3 =
+ * non-configurable. Returns -1 when invalid. */
 int64_t vancode_shape_slot_kind(VanCodeRuntime *rt, uint64_t shape_id,
                                 int64_t idx);
+
+/* Prototype-walking slot-kind lookup for a key (-1 when absent). */
+int64_t vancode_object_lookup_slot_kind(VanCodeRuntime *rt, uint64_t obj,
+                                        uint64_t key);
+
+/* Replace an own property's slot kind byte. Returns 1 when the key
+ * exists, 0 otherwise. */
+int vancode_object_set_slot_kind(VanCodeRuntime *rt, uint64_t obj,
+                                 uint64_t key, int64_t kind);
+
+/* Set/clear the sealed flag on an object's shape (sealed shapes
+ * reject new properties). Returns 1 on objects, 0 otherwise. */
+int vancode_object_set_sealed(VanCodeRuntime *rt, uint64_t obj,
+                              int sealed);
+
+/* Whether the object's shape is sealed (0 for non-objects). */
+int vancode_object_is_sealed(VanCodeRuntime *rt, uint64_t obj);
+
+/* Whether the object is frozen: sealed, every slot
+ * non-configurable, every data slot non-writable. */
+int vancode_object_is_frozen(VanCodeRuntime *rt, uint64_t obj);
 
 /* Shape id of an object (0 when `obj` is not an object cell). */
 uint64_t vancode_object_shape_id(uint64_t obj);

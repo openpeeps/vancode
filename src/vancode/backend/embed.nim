@@ -1166,6 +1166,72 @@ proc vancodeObjectSetSlotHidden*(rt: pointer, obj: uint64, key: uint64,
   except CatchableError:
     0
 
+## C ABI: prototype-walking slot-kind lookup (-1 when absent,
+## else the kind byte: bit 0 accessor, bit 1 hidden, bit 2
+## non-writable, bit 3 non-configurable).
+proc vancodeObjectLookupSlotKind*(rt: pointer, obj: uint64,
+    key: uint64): int64 {.cdecl, exportc: "vancode_object_lookup_slot_kind", dynlib, raises: [].} =
+  if rt == nil:
+    return -1
+  try:
+    let value = fromBits(obj)
+    if not isCell(value) or kindOfCell(value) != cellObject:
+      return -1
+    let found = objectLookupSlotKind(toRuntime(rt), value,
+      KeyId(uint32(key)))
+    if found.found: int64(found.kind) else: -1
+  except CatchableError:
+    -1
+
+## C ABI: replace an own property's slot kind byte (1 when the key
+## exists, 0 otherwise).
+proc vancodeObjectSetSlotKind*(rt: pointer, obj: uint64, key: uint64,
+    kind: int64): cint {.cdecl, exportc: "vancode_object_set_slot_kind", dynlib, raises: [].} =
+  if rt == nil:
+    return 0
+  try:
+    let value = fromBits(obj)
+    if not isCell(value) or kindOfCell(value) != cellObject:
+      return 0
+    if objectSetSlotKind(toRuntime(rt), value, KeyId(uint32(key)),
+        uint8(kind)): 1
+    else: 0
+  except CatchableError:
+    0
+
+## C ABI: set/clear the sealed flag of an object's shape (1 on
+## objects, 0 otherwise).
+proc vancodeObjectSetSealed*(rt: pointer, obj: uint64,
+    sealed: cint): cint {.cdecl, exportc: "vancode_object_set_sealed", dynlib, raises: [].} =
+  if rt == nil:
+    return 0
+  try:
+    let value = fromBits(obj)
+    if objectSetSealed(toRuntime(rt), value, sealed != 0): 1 else: 0
+  except CatchableError:
+    0
+
+## C ABI: whether the object's shape is sealed (0 for non-objects).
+proc vancodeObjectIsSealed*(rt: pointer, obj: uint64): cint {.cdecl, exportc: "vancode_object_is_sealed", dynlib, raises: [].} =
+  if rt == nil:
+    return 0
+  try:
+    let value = fromBits(obj)
+    if objectIsSealed(toRuntime(rt), value): 1 else: 0
+  except CatchableError:
+    0
+
+## C ABI: whether the object is frozen (sealed with every slot
+## non-configurable and every data slot non-writable).
+proc vancodeObjectIsFrozen*(rt: pointer, obj: uint64): cint {.cdecl, exportc: "vancode_object_is_frozen", dynlib, raises: [].} =
+  if rt == nil:
+    return 0
+  try:
+    let value = fromBits(obj)
+    if objectIsFrozen(toRuntime(rt), value): 1 else: 0
+  except CatchableError:
+    0
+
 ## C ABI: slot kind byte of a shape slot (0 = plain data, bit 0
 ## accessor, bit 1 hidden; -1 when invalid).
 proc vancodeShapeSlotKind*(rt: pointer, shapeId: uint64, idx: int64): int64 {.cdecl, exportc: "vancode_shape_slot_kind", dynlib, raises: [].} =

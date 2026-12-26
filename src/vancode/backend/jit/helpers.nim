@@ -492,10 +492,14 @@ proc jitSetPropertySlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
       return invokeAccessorBaseline(exec, cb, frame, pc, acc.set,
         cast[ptr UncheckedArray[Value]](addr argArr), 1, base,
         entryArgsPtr, ignored)
+    let lk = objectLookupSlotKind(exec.rt, base, instr.key)
+    if lk.found and (lk.kind and 1'u8) == 0 and (lk.kind and 4'u8) != 0:
+      return 0
     discard objectAddProperty(exec.rt, base, instr.key, value)
     let shapeId = objectShapeId(base)
     let offset = objectOffsetOfKey(exec.rt, base, instr.key)
-    if offset >= 0 and not shapeSlotIsAccessor(exec.rt, shapeId, offset):
+    if offset >= 0 and not shapeSlotIsAccessor(exec.rt, shapeId, offset) and
+        (shapeSlotKind(exec.rt, shapeId, offset) and 4'u8) == 0:
       let siteFb = feedbackAt(cb, int(instr.site))
       siteFb.propIcShape = shapeId
       siteFb.propIcOffset = int32(offset)

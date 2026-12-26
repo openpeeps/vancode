@@ -253,6 +253,18 @@ proc vancodeObjectSetSlotHidden(rt: pointer, obj, key: uint64,
   cdecl, vcLib, raises: [].}
 proc vancodeShapeSlotKind(rt: pointer, shapeId: uint64, idx: int64): int64 {.importc: "vancode_shape_slot_kind",
   cdecl, vcLib, raises: [].}
+proc vancodeObjectLookupSlotKind(rt: pointer, obj, key: uint64): int64 {.importc: "vancode_object_lookup_slot_kind",
+  cdecl, vcLib, raises: [].}
+proc vancodeObjectSetSlotKind(rt: pointer, obj, key: uint64,
+    kind: int64): cint {.importc: "vancode_object_set_slot_kind",
+  cdecl, vcLib, raises: [].}
+proc vancodeObjectSetSealed(rt: pointer, obj: uint64,
+    sealed: cint): cint {.importc: "vancode_object_set_sealed",
+  cdecl, vcLib, raises: [].}
+proc vancodeObjectIsSealed(rt: pointer, obj: uint64): cint {.importc: "vancode_object_is_sealed",
+  cdecl, vcLib, raises: [].}
+proc vancodeObjectIsFrozen(rt: pointer, obj: uint64): cint {.importc: "vancode_object_is_frozen",
+  cdecl, vcLib, raises: [].}
 proc vancodeSetObjectPrototype(rt: pointer, obj, proto: uint64): cint {.importc: "vancode_set_object_prototype",
   cdecl, vcLib, raises: [].}
 proc vancodeObjectShapeId(obj: uint64): uint64 {.importc: "vancode_object_shape_id",
@@ -791,9 +803,35 @@ proc objectSetSlotHidden*(rt: Runtime, obj: Value, key: KeyId,
     if hidden: 1.cint else: 0.cint) != 0
 
 ## Slot kind byte of a shape slot (0 = plain data, bit 0 accessor,
-## bit 1 hidden; -1 when invalid).
+## bit 1 hidden, bit 2 non-writable, bit 3 non-configurable;
+## -1 when invalid).
 proc shapeSlotKind*(rt: Runtime, shapeId: uint32, idx: int): int =
   int(vancodeShapeSlotKind(rt, uint64(shapeId), int64(idx)))
+
+## Prototype-walking slot-kind lookup (-1 when absent, else the
+## kind byte of the first found property).
+proc objectLookupSlotKind*(rt: Runtime, obj: Value, key: KeyId): int =
+  int(vancodeObjectLookupSlotKind(rt, bitsOf(obj), uint64(uint32(key))))
+
+## Replace an own property's slot kind byte; false when absent.
+proc objectSetSlotKind*(rt: Runtime, obj: Value, key: KeyId,
+    kind: int): bool =
+  vancodeObjectSetSlotKind(rt, bitsOf(obj), uint64(uint32(key)),
+    int64(kind)) != 0
+
+## Set/clear the sealed flag on an object's shape.
+proc objectSetSealed*(rt: Runtime, obj: Value, sealed: bool): bool =
+  vancodeObjectSetSealed(rt, bitsOf(obj),
+    if sealed: 1.cint else: 0.cint) != 0
+
+## Whether the object's shape is sealed (no new properties).
+proc objectIsSealed*(rt: Runtime, obj: Value): bool =
+  vancodeObjectIsSealed(rt, bitsOf(obj)) != 0
+
+## Whether the object is frozen (sealed, all slots
+## non-configurable, all data slots non-writable).
+proc objectIsFrozen*(rt: Runtime, obj: Value): bool =
+  vancodeObjectIsFrozen(rt, bitsOf(obj)) != 0
 
 ## Raw object slot by offset (empty when out of range).
 proc objectGet*(v: Value, idx: int): Value =

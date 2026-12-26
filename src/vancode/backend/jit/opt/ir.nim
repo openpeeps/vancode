@@ -977,10 +977,11 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
       let fb = feedbackAt(ctx.srcCb, int(ins.site))
       if fb.propIcShape != 0 and fb.propIcOffset >= 0 and
           not (ctx.exec != nil and ctx.exec.rt != nil and
-            shapeSlotIsAccessor(ctx.exec.rt, fb.propIcShape,
-              int(fb.propIcOffset))):
-        # Accessor slots never take the baked fast path (a raw store
-        # would clobber the descriptor): generic helper invokes.
+            ((shapeSlotKind(ctx.exec.rt, fb.propIcShape,
+              int(fb.propIcOffset)) and 5'u8) != 0)):
+        # Accessor (bit 0) slots never take the baked fast path (a
+        # raw store would clobber the descriptor), and neither do
+        # non-writable (bit 2) slots: the generic helper enforces.
         shapeImm = uint64(fb.propIcShape)
         offsetAux = fb.propIcOffset
     discard makeInst(ioPropSet, optNoValue, base, value,
