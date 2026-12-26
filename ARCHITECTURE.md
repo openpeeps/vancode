@@ -432,7 +432,12 @@ context per activation (code, frame, pc, handler stack, child link for
 nested calls). It handles core opcodes directly, property ICs warmed per
 site, extension opcodes via the extension hook, and host calls via
 `callHost`. Interpreter code also records all feedback (profiles, ICs,
-exit accounting); JIT tiers mostly read it.
+exit accounting); JIT tiers mostly read it. Numeric array index reads
+and writes at holes (and out-of-bounds reads) consult the extension
+hook before the core fallback (undefined / store): extensions can
+supply virtual elements at hole indices, while dense accesses never
+reached the hook. Baseline and optimizing tiers mirror this by
+slowing/deopting hole stores and reads of empty elements.
 
 ### 6.2 Baseline JIT
 

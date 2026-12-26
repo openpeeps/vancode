@@ -1274,6 +1274,19 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
         recordArrayAccessAt(ctx.code, int(instr.site), base, idx, found)
         if found:
           computed = arrayGet(base, idx)
+        else:
+          # Hole / out-of-bounds reads consult the extension first:
+          # it may supply a virtual element (e.g. an accessor
+          # defined at a hole index). Declined means the core
+          # fallback below (undefined).
+          let extRes = dispatchExtension(ctx, instr, true)
+          if extRes == 1:
+            inc ctx.pc
+            continue
+          elif extRes == 2:
+            if ctx.status == runRunning:
+              continue
+            break
       elif isCell(base) and kindOfCell(base) == cellString and idxOk:
         let idx = int(idx32)
         recordArrayAccessAt(ctx.code, int(instr.site), base, idx,
@@ -1311,9 +1324,23 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
         let idx = int(idx32)
         let found = idx >= 0 and idx < arrayLength(base)
         recordArrayAccessAt(ctx.code, int(instr.site), base, idx, found)
-        if found:
+        if found and not isEmpty(arrayGet(base, idx)):
           arraySet(base, idx, value)
           inc ctx.pc
+        elif found:
+          # Hole slot: the extension may intercept the write (e.g.
+          # an accessor setter defined at this index); declined
+          # means the plain core store.
+          let extRes = dispatchExtension(ctx, instr, false)
+          if extRes == 1:
+            inc ctx.pc
+          elif extRes == 2:
+            if ctx.status == runRunning:
+              continue
+            break
+          else:
+            arraySet(base, idx, value)
+            inc ctx.pc
         else:
           let extRes = dispatchExtension(ctx, instr, false)
           if extRes == 1:

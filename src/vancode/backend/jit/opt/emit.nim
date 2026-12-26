@@ -3381,6 +3381,9 @@ proc emitArrayGetOp(ctx: var EmitCtx, inst: IrInst) =
   emitDeopt(ctx, inst.pc, exitBadIndexing)
   ctx.a.localLabel(doneLbl)
 
+## Stores only over a non-empty existing element: writing a hole
+## deopts so the extension can intercept (accessor setters at hole
+## indices); dense stores keep the guard-free fast path.
 proc emitArraySetOp(ctx: var EmitCtx, inst: IrInst) =
   let baseOff = spillOff(inst.a)
   let idxOff = spillOff(inst.b)
@@ -3416,6 +3419,9 @@ proc emitArraySetOp(ctx: var EmitCtx, inst: IrInst) =
       dynasm ctx.a:
         arch x64
         mov rdx, [rax + offArrayElems]
+        mov r8, [rdx + rcx*8]
+        test r8, r8
+        jz fwd(slowLbl)
         mov r8, [rbp + valOff]
         mov [rdx + rcx*8], r8
         jmp fwd(doneLbl)
@@ -3448,6 +3454,8 @@ proc emitArraySetOp(ctx: var EmitCtx, inst: IrInst) =
         ldr x14, [x24, valOff]
         lsl x13, x13, 3
         add x12, x12, x13
+        ldr x13, [x12]
+        cbz x13, fwd(slowLbl)
         str x14, [x12]
         b fwd(doneLbl)
     ctx.a.localLabel(slowLbl)
@@ -3509,6 +3517,9 @@ proc emitArraySetOp(ctx: var EmitCtx, inst: IrInst) =
     dynasm ctx.a:
       arch x64
       mov rdx, [rax + offArrayElems]
+      mov r8, [rdx + rcx*8]
+      test r8, r8
+      jz fwd(slowLbl)
       mov r8, [rbp + valOff]
       mov [rdx + rcx*8], r8
       jmp fwd(doneLbl)
@@ -3573,6 +3584,8 @@ proc emitArraySetOp(ctx: var EmitCtx, inst: IrInst) =
       ldr x14, [x24, valOff]
       lsl x13, x13, 3
       add x12, x12, x13
+      ldr x13, [x12]
+      cbz x13, fwd(slowLbl)
       str x14, [x12]
       b fwd(doneLbl)
   ctx.a.localLabel(slowLbl)

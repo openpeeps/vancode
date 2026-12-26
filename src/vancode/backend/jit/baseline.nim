@@ -1649,6 +1649,9 @@ proc emitGetIndex(a: var Assembler, instr: Instr, pc: int) =
     emitGetIndexSlow(a, pc32)
     a.localLabel(doneLbl)
 
+## Fast store only over a non-empty existing element: writing a
+## hole slows so the extension can intercept (accessor setters at
+## hole indices); the interpreter core-stores when it declines.
 proc emitSetIndex(a: var Assembler, instr: Instr, pc: int) =
   let pc32 = int32(pc)
   let slowLbl = makeLabelName("siS", pc)
@@ -1703,6 +1706,9 @@ proc emitSetIndex(a: var Assembler, instr: Instr, pc: int) =
     dynasm a:
       arch x64
       mov rdx, [rax + offArrayElems]
+      mov r8, [rdx + rcx*8]
+      test r8, r8
+      jz fwd(slowLbl)
       mov r8, [rbx + dVal]
       mov [rdx + rcx*8], r8
       jmp fwd(doneLbl)
@@ -1755,9 +1761,11 @@ proc emitSetIndex(a: var Assembler, instr: Instr, pc: int) =
     dynasm a:
       arch aarch64
       ldr x12, [x9, offArrayElems]
-      ldr x13, [x19, dVal]
       lsl x11, x11, 3
       add x12, x12, x11
+      ldr x13, [x12]
+      cbz x13, fwd(slowLbl)
+      ldr x13, [x19, dVal]
       str x13, [x12]
       b fwd(doneLbl)
     a.localLabel(slowLbl)

@@ -551,12 +551,22 @@ proc jitGetIndexSlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
   let (idx32, idxOk) = indexFromValue(index)
   if isCell(base) and kindOfCell(base) == cellArray and idxOk:
     let idx = int(idx32)
-    var result = undefinedValue()
     if idx >= 0 and idx < arrayLength(base):
       let elem = arrayGet(base, idx)
       if not isEmpty(elem):
-        result = elem
-    frame.slots[int(instr.dst)] = result
+        frame.slots[int(instr.dst)] = elem
+        return 0
+    # Hole / out-of-bounds: the extension may supply a virtual
+    # element (e.g. an accessor at a hole index, mirroring the
+    # interpreter). A throwing hook falls back so the interpreter
+    # replay routes the throw through the handler stack.
+    let res = execExtensionOp(exec, cb, frame, pc, instr)
+    if res.ok and not res.threw:
+      frame.slots[int(instr.dst)] = res.value
+      return 0
+    if res.threw:
+      return runUnhandledOp
+    frame.slots[int(instr.dst)] = undefinedValue()
     return 0
   if isCell(base) and kindOfCell(base) == cellString and idxOk:
     let idx = int(idx32)
