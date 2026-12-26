@@ -185,6 +185,7 @@ proc targetSlot(gen: VanCodeCodeGen): int =
   if gen.exprTargets.len > 0: gen.exprTargets[^1] else: gen.resultSlot
 
 proc compileExpr(gen: VanCodeCodeGen, node: Node): int
+proc preRegisterProc(gen: VanCodeCodeGen, node: Node, scriptLevel: bool)
 proc isExprStatement(node: Node): bool
 proc compileStmt(gen: VanCodeCodeGen, node: Node, scriptLevel: bool = false)
 proc compileStmtList(gen: VanCodeCodeGen, stmts: seq[Node], scriptLevel: bool = false)
