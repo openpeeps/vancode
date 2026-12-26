@@ -507,12 +507,54 @@ proc childNodesOf(n: Node): seq[Node] =
   else:
     n.children
 
+proc classGeneratedNames(n: Node): seq[string] =
+  ## Proc names a class declaration's lowering declares in the
+  ## enclosing scope (ctor, `__new` maker, member procs and their
+  ## dispatch wrappers), derived from the declaration position.
+  ## Capture/scope analysis must treat these as declared names:
+  ## generated procs reference each other (and the class binding)
+  ## across nested-proc boundaries invisible to a plain AST walk.
+  result = @[]
+  if n.len < 4:
+    return
+  let baseP = "__cls" & $n[2].intVal & "_" & $n[3].intVal
+  addName(result, baseP & "_ctor")
+  addName(result, baseP & "_new")
+  for i in 4 ..< n.len:
+    let m = n[i]
+    let mn = if m.kind in {nkClassMethod, nkClassAccessor}:
+      (if m[0].kind == nkBracket: "computed" & $i else: m[0].ident)
+    else: ""
+    case m.kind
+    of nkClassMethod:
+      let pfx = baseP & (if m[1].boolVal: "_s_" else: "_m_") & mn
+      addName(result, pfx)
+      addName(result, pfx & "_w")
+    of nkClassAccessor:
+      let pfx = baseP & (if m[1].boolVal: "_s" else: "_m") &
+        (if m[3].boolVal: "g" else: "set") & "_" & mn
+      addName(result, pfx)
+      addName(result, pfx & "_w")
+    else: discard
+
 proc walkDeclared(n: Node, acc: var seq[string]) =
   case n.kind
   of nkProc, nkCoroutine:
     let name = procNameOf(n)
     if name.len > 0:
       addName(acc, name)
+  of nkClassDef:
+    # Class declarations bind their name (and the lowering's
+    # generated member procs) in the enclosing scope; capture
+    # analysis must see them as declared here or nested member
+    # procs cannot capture them. Anonymous classes bind the
+    # lowering's gensym name derived from the declaration position.
+    if n.len > 0 and n[0].kind == nkIdent:
+      addName(acc, n[0].ident)
+    elif n.len > 3:
+      addName(acc, "__clsAnon" & $n[2].intVal & "_" & $n[3].intVal)
+    for gn in classGeneratedNames(n):
+      addName(acc, gn)
   of nkIdentDefs:
     let parts = identDefsParts(n)
     for i in 0 ..< parts.count:
@@ -594,6 +636,21 @@ proc walkNestedFree(n: Node, bound: Table[string, bool], acc: var seq[string]) =
     let freeInner = referencedFree(procBodyOf(n), inner)
     for name in freeInner:
       addName(acc, name)
+  of nkClassDef:
+    # Member bodies (and generated procs: __new maker, wrappers,
+    # invisible to this static walk) reference the class binding
+    # and each other's proc names from the enclosing scope: count
+    # them as referenced so enclosing capture analysis stores them
+    # in the env object, then descend into members for their other
+    # free references.
+    if n.len > 0 and n[0].kind == nkIdent:
+      addName(acc, n[0].ident)
+    elif n.len > 3:
+      addName(acc, "__clsAnon" & $n[2].intVal & "_" & $n[3].intVal)
+    for gn in classGeneratedNames(n):
+      addName(acc, gn)
+    for i in 4 ..< n.len:
+      walkNestedFree(n[i], bound, acc)
   of nkTry:
     if n.len > 0:
       walkNestedFree(n[0], bound, acc)
@@ -2077,6 +2134,11 @@ proc collectTopNames(program: Ast): seq[string] =
       let name = procNameOf(stmt)
       if name.len > 0:
         addName(result, name)
+    elif stmt.kind == nkClassDef and stmt.len > 0:
+      if stmt[0].kind == nkIdent:
+        addName(result, stmt[0].ident)
+      for gn in classGeneratedNames(stmt):
+        addName(result, gn)
 
 proc scriptCapturesOf(program: Ast, topNames: seq[string]): seq[string] =
   result = @[]

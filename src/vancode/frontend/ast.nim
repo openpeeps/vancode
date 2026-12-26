@@ -137,6 +137,22 @@ type
     # Appended last (FBE ordinals).
     nkObjDefineAccessor
 
+    # Class declarations (generic engine: scope/capture analysis
+    # walks these; lowering lives in language wires). Children:
+    # - nkClassDef: [nameIdent|Empty, baseIdent|Empty, lineInt,
+    #   colInt, member...] (member names imply the lowering's
+    #   generated proc names from line/col)
+    # - nkClassMethod: [nameIdent|nkBracket, staticBool,
+    #   formalParams, body, privateBool]
+    # - nkClassAccessor: [nameIdent|nkBracket, staticBool,
+    #   privateBool, isGetBool, formalParams, body]
+    # - nkClassStaticBlock: [bodyBlock]
+    # Appended last (FBE ordinals).
+    nkClassDef
+    nkClassMethod
+    nkClassAccessor
+    nkClassStaticBlock
+
   ## Kind of HTML attribute in template-style ASTs (`class`, `id`, generic ident, or raw).
   HtmlAttributeType* = enum
     htmlAttrClass, htmlAttrId, htmlAttrIdent, htmlAttr
