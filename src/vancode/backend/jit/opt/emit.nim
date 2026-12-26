@@ -5457,8 +5457,10 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
     emitPushHandlerOp(ctx, idx, inst)
   of ioPopHandler:
     emitPopHandlerOp(ctx, idx, inst)
-  of ioThrow, ioBarrierDeopt:
+  of ioThrow:
     emitDeopt(ctx, inst.pc, exitOther)
+  of ioBarrierDeopt:
+    emitDeopt(ctx, inst.pc, exitBarrier)
   of ioBuilderNew:
     emitBuilderNewOp(ctx, idx, inst)
   of ioBuilderAppend:
@@ -5480,6 +5482,7 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
       emitBoxValueToScratch(ctx, v, argBase + j * 8)
     let dynHelper = cast[int64](cast[pointer](jitOptHostCallDynamic))
     let dynLbl = ctx.newLabel("hcDyn")
+    let throwLbl = ctx.newLabel("hcTh")
     let failLbl = ctx.newLabel("hcF")
     let doneLbl = ctx.newLabel("hcD")
     let statusOff = ctx.callOutOff
@@ -5567,11 +5570,24 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         mov eax, dword [rbp + statusOff]
         test eax, eax
         jz fwd(failLbl)
-        cmp eax, 2 # hostCallThrow: deopt so Baseline propagates it
-        je fwd(failLbl)
+        cmp eax, 2 # hostCallThrow: helper already ran the call, so
+        je fwd(throwLbl) # propagate directly (no deopt re-execution)
         mov rax, [rbp + outScratch]
         mov [rbp + resOff], rax
         jmp fwd(doneLbl)
+      ctx.a.localLabel(throwLbl)
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbp + outScratch]
+        mov rcx, [r15 + offEntryOut]
+        mov [rcx], rax
+        mov dword [rbp + statusOff], runUncaughtThrow
+      if ctx.hasHandlers:
+        emitPopFrameHandlersCall(ctx)
+      dynasm ctx.a:
+        arch x64
+        mov eax, dword [rbp + statusOff]
+        jmp fwd("optEpi")
     elif defined(arm64):
       armLoadImm64X11(ctx.a, uint64(siteOff))
       dynasm ctx.a:
@@ -5621,11 +5637,25 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         arch aarch64
         ldr w0, [x24, statusOff]
         cbz w0, fwd(failLbl)
-        cmp w0, 2 # hostCallThrow: deopt so Baseline propagates it
-        b.eq fwd(failLbl)
+        cmp w0, 2 # hostCallThrow: helper already ran the call
+        b.eq fwd(throwLbl)
         ldr x9, [x24, outScratch]
         str x9, [x24, resOff]
         b fwd(doneLbl)
+      ctx.a.localLabel(throwLbl)
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, outScratch]
+        ldr x10, [x23, offEntryOut]
+        str x9, [x10]
+        mov w9, runUncaughtThrow
+        str w9, [x24, statusOff]
+      if ctx.hasHandlers:
+        emitPopFrameHandlersCall(ctx)
+      dynasm ctx.a:
+        arch aarch64
+        ldr w0, [x24, statusOff]
+        b fwd("optEpi")
     ctx.a.localLabel(failLbl)
     emitDeopt(ctx, inst.pc, exitOther)
     ctx.a.localLabel(doneLbl)

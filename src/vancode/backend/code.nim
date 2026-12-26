@@ -426,7 +426,12 @@ proc recordOptExit*(cb: CodeBlock, pc: int, kind: uint8) =
     let site = feedbackAt(cb, pc)
     inc site.exitTotal
     site.lastExitKind = kind
-  noteOptExit(cb.tier)
+  # Barrier deopts are planned control flow (calls at handler depth
+  # resume in Baseline by design), not failed specializations: they
+  # must not count toward backoff, or any function with a call inside
+  # try{} cycles install/backoff forever.
+  if kind != exitBarrier:
+    noteOptExit(cb.tier)
 
 ## Optimizing-exit count recorded for `pc` (0 when none).
 proc optExitCountAt*(cb: CodeBlock, pc: int): uint32 {.inline.} =

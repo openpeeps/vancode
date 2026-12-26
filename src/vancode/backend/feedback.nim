@@ -61,7 +61,8 @@ const
   exitNegativeZero* = 5'u8 ## Exit kind: -0.0 guard failed.
   exitInvalidation* = 6'u8 ## Exit kind: code was invalidated underfoot.
   exitOther* = 7'u8 ## Exit kind: anything else (default lastKind).
-  exitKindCount* = 8 ## Number of exit kinds (array bound).
+  exitBarrier* = 8'u8 ## Exit kind: planned barrier deopt (call at handler depth).
+  exitKindCount* = 9 ## Number of exit kinds (array bound).
 
   maxCallVariants* = 4'u32 ## Call-site variants tracked before going megamorphic.
 

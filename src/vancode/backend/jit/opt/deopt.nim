@@ -622,7 +622,17 @@ proc jitOptHostCallDynamic*(execPtr, cbPtr: pointer, calleeBits: uint64,
         resolvedFn = cast[HostFastProc2](cast[pointer](hostFast2Trampoline))
         resolvedCtx = cast[pointer](oldFn)
     if resolvedFn == nil:
-      return 0
+      # No fast entry for this callee: run the generic host hook
+      # inline instead of deopting on every call (which would retire
+      # this optimized code at the first such site). Unhandled still
+      # deopts so Baseline reproduces the error path exactly once.
+      if exec.hooks.callHost == nil:
+        return 0
+      let r = exec.hooks.callHost(exec.hookCtx, exec.rt, callee,
+        cast[ptr UncheckedArray[Value]](argsPtr), argc, outPtr)
+      if r == hostCallUnhandled:
+        return 0
+      return r
     fb.hostIcFn = cast[pointer](resolvedFn)
     fb.hostIcCtx = resolvedCtx
     fb.hostIcCallee = callee
