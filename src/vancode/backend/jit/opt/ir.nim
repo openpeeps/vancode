@@ -1240,7 +1240,22 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
       elif constValueOf(fn, vb, bitsB) and
           not isNumber(fromBits(bitsB)):
         constBad = true
-    if not constBad:
+    # Recorded non-numeric operands (string/object compares seen by
+    # the interpreter, Baseline string path, or slow helper) also
+    # force the generic compare: specializing to ioEqD there would
+    # guard-churn on every execution until backoff disables opt.
+    # Unrecorded sites keep the constBad default above (Baseline
+    # numeric fast paths do not record, and they want ioEqD).
+    var specializeDouble = not constBad
+    if int(ins.site) >= 0 and int(ins.site) < ctx.srcCb.feedbackCount:
+      let prof = feedbackAt(ctx.srcCb, int(ins.site)).binaryArith
+      if prof.samples > 0:
+        let numMask = uint32(tmInt32 or tmDouble)
+        let numericOnly =
+          (uint32(prof.lhsTypes) and not numMask) == 0 and
+          (uint32(prof.rhsTypes) and not numMask) == 0
+        specializeDouble = numericOnly and not constBad
+    if specializeDouble:
       let op =
         case ins.op
         of opEq: ioEqD
@@ -2759,6 +2774,31 @@ proc isHoistableOp(op: IrOp): bool {.inline.} =
   isPureArithOp(op) and op notin {ioAddI, ioSubI, ioMulI, ioDivI, ioModI,
     ioCompareGen}
 
+proc hasFailingGuardConv(fn: var IrFunction, v: int32,
+    depth: int = 0): bool =
+  ## Whether value `v`'s conversion chain contains a guard that can
+  ## deopt (ioGuardNumber/Int32/Bool/Value). Guard chains emit right
+  ## after the defining inst and deopt with a snapshot keyed to the
+  ## value's defining pc, so hoisting the definition (LICM or
+  ## hoistConstants) would fire the guard at the entry/preheader
+  ## with a snapshot row describing the original block: successor
+  ## spills read back unwritten. Such values must not be hoisted.
+  if v < 0 or int(v) >= int(fn.numValues) or depth > 16:
+    return false
+  var c = fn.valConvHead.data[int(v)]
+  var steps = 0
+  while c != optNoValue and steps < 64:
+    inc steps
+    let conv = fn.insts.data[int(c)]
+    if conv.op in {ioGuardNumber, ioGuardInt32, ioGuardInt32D,
+        ioGuardBool, ioGuardValue}:
+      return true
+    if conv.result >= 0 and
+        hasFailingGuardConv(fn, conv.result, depth + 1):
+      return true
+    c = conv.nextConv
+  false
+
 type
   CseCtx = object
     fn: ptr IrFunction
@@ -3069,7 +3109,8 @@ proc hoistLoopInvariants(fn: var IrFunction) =
                 fn.valDefBlock.data[int(inst.result)] == entryPred:
               continue
             if inst.op == ioPhi or not isHoistableOp(inst.op) or
-                inst.result < 0:
+                inst.result < 0 or
+                hasFailingGuardConv(fn, inst.result):
               continue
             if not availableAt(inst.a, entryPred):
               continue
@@ -3127,7 +3168,8 @@ proc hoistConstants(fn: var IrFunction) =
     var write = 0
     for i in 0 ..< b.insts.len:
       let idx = b.insts.data[i]
-      if fn.insts.data[int(idx)].op == ioConst:
+      let inst = fn.insts.data[int(idx)]
+      if inst.op == ioConst and not hasFailingGuardConv(fn, inst.result):
         hoisted.add(idx)
       else:
         b.insts.data[write] = idx

@@ -259,6 +259,37 @@ proc jitTruthyHelper*(v: Value): cint {.cdecl.} =
     inc profTruthy
   result = if isTruthyValue(v): 1 else: 0
 
+proc jitStringEqHelper*(rt: Runtime, a, b: Value, cb: CodeBlock,
+    site: int32): cint {.cdecl.} =
+  ## String-content equality for the Baseline `opEq`/`opNe` fast
+  ## path (both operands already checked string cells by the
+  ## caller). Mirrors the VM core fallback (and the optimizing
+  ## tier's generic compare): flatten ropes, compare length and
+  ## units. Returns 1 when equal. Records the compare profile so
+  ## the optimizing tier can fall back to the generic compare at
+  ## string-compare sites instead of guard-churning on ioEqD.
+  if rt == nil:
+    return 0
+  if cb != nil and site >= 0:
+    recordCompareAt(cb, int(site), a, b)
+  if bitsOf(a) == bitsOf(b):
+    return 1
+  let fa = flattenString(rt, a)
+  discard pushRoot(rt, fa)
+  let fb = flattenString(rt, b)
+  discard pushRoot(rt, fb)
+  var r: cint = 1
+  if stringLength(fa) != stringLength(fb):
+    r = 0
+  else:
+    for i in 0 ..< stringLength(fa):
+      if stringUnitAt(fa, i) != stringUnitAt(fb, i):
+        r = 0
+        break
+  discard popRoot(rt)
+  discard popRoot(rt)
+  r
+
 proc execExtensionOp(exec: JitExec, cb: CodeBlock, frame: Frame,
     pc: int32, instr: Instr, callee: Value = emptyValue(),
     thisValue: Value = emptyValue(), argc: int32 = 0):
@@ -328,6 +359,11 @@ proc jitArithSlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
   if pc < 0 or pc >= cb.unlinked.instrCount:
     return runError
   let instr = instrAt(cb.unlinked, int(pc))
+  if instr.op in {opEq, opNe, opLt, opLe, opGt, opGe} and
+      instr.site >= 0 and validSlot(frame, instr.a) and
+      validSlot(frame, instr.b):
+    recordCompareAt(cb, int(instr.site), frame.slots[int(instr.a)],
+      frame.slots[int(instr.b)])
   let res = execExtensionOp(exec, cb, frame, pc, instr)
   if not res.ok:
     # Bare-frontend `&` on two strings concatenates (mirrors the

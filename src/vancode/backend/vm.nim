@@ -1049,8 +1049,11 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
       if not slotOk(ctx, instr.a) or not slotOk(ctx, instr.b):
         ctx.status = runError
         break
-      if isNumber(a) and isNumber(b):
-        recordCompareAt(ctx.code, int(instr.site), a, b)
+      # Record every compare's operand types (not just numeric):
+      # the optimizing tier's specialization gate needs the
+      # string/object observations to avoid guard churn at
+      # string-compare sites.
+      recordCompareAt(ctx.code, int(instr.site), a, b)
       var handled = true
       var cmpResult = false
       if instr.op == opEq or instr.op == opNe:
