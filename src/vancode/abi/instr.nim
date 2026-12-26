@@ -71,6 +71,16 @@ const
     ## `imm` holds the key value. An undefined immediate in the
     ## getter/setter slot means "absent side": on redefinition the
     ## previous side is kept, on a fresh key it stays undefined.
+  opNegNumber* = OpcodeId(44)
+    ## `dst := -number(a)`: numeric negation (int32 negated in int64
+    ## range, double negated directly). Non-numbers are unhandled
+    ## here: the extension hook decides coercion semantics.
+  opNot* = OpcodeId(45)
+    ## `dst := not truthy(a)`: JS-style logical not over every
+    ## value kind (core truthiness, no hook involved).
+  opTypeof* = OpcodeId(46)
+    ## `dst := typeof(a)`: JS typeof result string for every value
+    ## kind (core-defined; no hook involved).
 
   opExtension* = OpcodeId(1000) ## First host-extension opcode id; extension opcodes dispatch to the extension hook.
   opLoadGlobal* = OpcodeId(2100) ## `dst := moduleGlobals[imm]` of the executing code's module.

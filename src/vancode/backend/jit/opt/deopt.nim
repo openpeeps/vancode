@@ -532,6 +532,111 @@ proc jitOptPropSet*(rt: Runtime, base: Value, key: KeyId,
   discard objectAddProperty(rt, base, key, value)
   1
 
+proc jitOptCompareGen*(rt: Runtime, a, b: Value, kind: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## Generic compare for optimizing code (`ioCompareGen`, kind:
+  ## 0 eq, 1 ne, 2 lt, 3 le, 4 gt, 5 ge): both-number compares,
+  ## strict string-content equality, and eq/ne via core
+  ## `valueEquals`, mirroring the VM's opEq-family core semantics
+  ## (including its no-hook string fallback). Relational
+  ## non-number compares return 0 to deopt (the extension hook
+  ## decides those in Baseline). Returns 1 with a bool in
+  ## `outValue`, 0 to deopt.
+  if rt == nil or outValue == nil:
+    return 0
+  if isNumber(a) and isNumber(b):
+    let fa = asNumber(a)
+    let fb = asNumber(b)
+    var r = false
+    case kind
+    of 0: r = fa == fb
+    of 1: r = fa != fb
+    of 2: r = fa < fb
+    of 3: r = fa <= fb
+    of 4: r = fa > fb
+    else: r = fa >= fb
+    outValue[] = boolValue(r)
+    return 1
+  if kind <= 1:
+    if isCell(a) and isCell(b) and kindOfCell(a) == cellString and
+        kindOfCell(b) == cellString:
+      # Strict string equality by content (the VM's own fallback
+      # semantics for core opEq; guests delegating string equality
+      # to their hook implement the same strict comparison).
+      let fa = flattenString(rt, a)
+      let fb = flattenString(rt, b)
+      var eq = stringLength(fa) == stringLength(fb)
+      if eq:
+        for i in 0 ..< stringLength(fa):
+          if stringUnitAt(fa, i) != stringUnitAt(fb, i):
+            eq = false
+            break
+      outValue[] = boolValue(if kind == 0: eq else: not eq)
+      return 1
+    let eq = valueEquals(a, b)
+    outValue[] = boolValue(if kind == 0: eq else: not eq)
+    return 1
+  0
+
+proc jitOptToBool*(bits: uint64): cint {.cdecl.} =
+  ## Tagged truthiness for `ioToBool` on otTagged sources: JS
+  ## branch semantics (false/null/undefined/empty/0/NaN/"" are
+  ## falsy, everything else truthy) via the core predicate.
+  if isTruthyValue(fromBits(bits)): 1'i32 else: 0'i32
+
+proc jitOptNot*(v: Value, outValue: ptr Value): cint {.cdecl.} =
+  ## `ioNotGen` helper: JS logical not over a tagged value (pure
+  ## truthiness via the core predicate; no allocation).
+  if outValue == nil:
+    return 0
+  outValue[] = boolValue(not isTruthyValue(v))
+  1
+
+proc jitOptTypeof*(rt: Runtime, v: Value, outValue: ptr Value): cint {.cdecl.} =
+  ## `ioTypeofGen` helper: JS typeof result cell (allocates the
+  ## result string; callers root operands across the call).
+  if rt == nil or outValue == nil:
+    return 0
+  outValue[] = typeofStringValue(rt, v)
+  1
+
+proc jitOptExtensionCall*(execPtr, cbPtr, framePtr: pointer,
+    pc: int32, thisValue: Value,
+    outPtr: ptr Value): cint {.cdecl.} =
+  ## Generic extension-op execution for optimizing code
+  ## (`ioExtensionCall`): runs the hook on a synthesized exec context
+  ## over the caller's scratch frame (operand slots pre-boxed by the
+  ## emitter). Returns hostCallHandled (1) with `outPtr` holding the
+  ## hook result value, hostCallThrow (2) with the thrown value in
+  ## `outPtr`, or 0 to deopt (no hook / declined — Baseline then
+  ## re-executes the instruction exactly once).
+  if execPtr == nil or cbPtr == nil or framePtr == nil or
+      outPtr == nil:
+    return 0
+  let exec = cast[JitExec](execPtr)
+  let cb = cast[CodeBlock](cbPtr)
+  if exec.rt == nil or cb.unlinked == nil or pc < 0 or
+      int(pc) >= cb.unlinked.instrCount:
+    return 0
+  if exec.hooks.execExtension == nil:
+    return 0
+  let instr = instrAt(cb.unlinked, int(pc))
+  var ctxObj {.noinit.}: ExecContextObj
+  let ctx = cast[ExecContext](addr ctxObj)
+  initExecContext(ctx, exec.rt, cb, cast[Frame](framePtr), pc,
+    emptyValue(), thisValue, 0, -1)
+  ctx.hooks = exec.hooks
+  ctx.hookCtx = exec.hookCtx
+  var outValue = emptyValue()
+  let ok = exec.hooks.execExtension(exec.hookCtx, exec.rt,
+    cast[pointer](ctx), unsafeAddr instr, addr outValue)
+  if ok == 0:
+    return 0
+  outPtr[] = outValue
+  if ok == hostCallThrow:
+    return hostCallThrow
+  hostCallHandled
+
 proc jitOptDefineAccessor*(rt: Runtime, base: Value, key: KeyId,
     packed: ptr UncheckedArray[Value]): cint {.cdecl.} =
   ## Generic `opDefineAccessor` for optimizing code: mirrors the VM

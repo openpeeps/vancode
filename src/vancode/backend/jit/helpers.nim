@@ -54,7 +54,17 @@ when defined(features.vancode.jitLog):
       " optEnter=" & $profOptEnter &
       " optDeopt=" & $optDeoptTotal() &
       " optSlow=" & $optStringSlowTotals() &
-      " optDynCall=" & $optDynCallTotals())
+      " optDynCall=" & $optDynCallTotals() &
+      " cellsAlloc=" & $gcAllocTotal &
+      " cellsSwept=" & $gcSweptTotal &
+      " gc=" & $gcCollectTotal &
+      " allocKinds=" & $gcAllocByKind[
+        int(uint8(cellString))] & "/" &
+      $gcAllocByKind[int(uint8(cellArray))] & "/" &
+      $gcAllocByKind[int(uint8(cellObject))] & "/" &
+      $gcAllocByKind[int(uint8(cellFunction))] & "/" &
+      $gcAllocByKind[int(uint8(cellAccessor))] & "/" &
+      $gcAllocByKind[int(uint8(cellBuilder))])
 
 proc valueTargetId(rt: Runtime, v: Value): uint32 {.inline.} =
   ## Same identity scheme as the interpreter's `callTargetId`:

@@ -969,6 +969,57 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
         ctx.status = runError
         break
       inc ctx.pc
+    of opNegNumber:
+      if not slotOk(ctx, instr.a):
+        ctx.status = runError
+        break
+      let a = slotValue(ctx, instr.a)
+      if isNumber(a):
+        let computed = if isInt32(a):
+          let r = -int64(asInt32(a))
+          if r == 0:
+            # Negated zero is -0.0 (double), never int32 0: JS
+            # Object.is(0, -0) must stay false.
+            doubleValue(cast[float64](0x8000000000000000'u64))
+          elif r >= int64(low(int32)) and r <= int64(high(int32)):
+            int32Value(cast[int32](r))
+          else:
+            doubleValue(float64(r))
+        else:
+          doubleValue(-asDouble(a))
+        if not storeDest(ctx, instr, computed):
+          ctx.status = runError
+          break
+        inc ctx.pc
+      else:
+        let extRes = dispatchExtension(ctx, instr, true)
+        if extRes == 1:
+          inc ctx.pc
+        elif extRes == 2:
+          if ctx.status == runRunning:
+            continue
+          break
+        else:
+          ctx.status = runUnhandledOp
+          break
+    of opNot:
+      if not slotOk(ctx, instr.a):
+        ctx.status = runError
+        break
+      let computed = boolValue(not isTruthyValue(slotValue(ctx, instr.a)))
+      if not storeDest(ctx, instr, computed):
+        ctx.status = runError
+        break
+      inc ctx.pc
+    of opTypeof:
+      if not slotOk(ctx, instr.a):
+        ctx.status = runError
+        break
+      let computed = typeofStringValue(ctx.rt, slotValue(ctx, instr.a))
+      if not storeDest(ctx, instr, computed):
+        ctx.status = runError
+        break
+      inc ctx.pc
     of opBitNot:
       if not slotOk(ctx, instr.a):
         ctx.status = runError

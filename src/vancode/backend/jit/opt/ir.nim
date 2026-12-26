@@ -146,6 +146,13 @@ type
     ioBranchTrue
     ioHalt
     ioDefineAccessor
+    ioCompareGen
+    ioExtensionCall
+    ioNeI
+    ioNeD
+    ioNegD
+    ioNotGen
+    ioTypeofGen
 
   IrInst* = object
     ## One SSA instruction. `a`/`b` are SSA value ids (or frame slots for
@@ -379,7 +386,16 @@ proc constValueOf(fn: var IrFunction, v: int32,
       cur = inst.a
       continue
     return false
-  false
+
+proc isStringConst(fn: var IrFunction, v: int32): bool =
+  ## Whether SSA value `v` is a compile-time string constant (after
+  ## move chains): such operands must never be typed otDouble by
+  ## specialization (materializeTypes cannot represent them).
+  var bits: uint64 = 0
+  if not constValueOf(fn, v, bits):
+    return false
+  let val = fromBits(bits)
+  isCell(val) and kindOfCell(val) == cellString
 
 proc hasSelfCallSite(cb: CodeBlock): bool =
   ## True when any site's learned call IC targets `cb` itself.
@@ -623,6 +639,36 @@ proc tryInlineCall(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
       ctx.depth + 1 < optMaxInlineDepth):
     return
 
+  let calleeFrame = int(calleeCb.unlinked.frameSize)
+  let paramCount = int(calleeCb.unlinked.paramCount)
+  if paramCount > calleeFrame:
+    return
+  let localSlots = cast[ptr UncheckedArray[int32]](
+    alloc0(max(calleeFrame, 1) * sizeof(int32)))
+  if localSlots == nil:
+    return
+
+  # Rollback point: a mid-body trUnsupported (e.g. an extension op in
+  # the callee) must not leave the guard or partial body insts in
+  # the block. Truncate every append-only structure the body
+  # translation may have grown; value-id-indexed arrays are covered
+  # by resetting numValues (later allocations overwrite the slots).
+  let saveInsts = fn.insts.len
+  let saveBlockInsts = fn.blocks.data[int(ctx.blockId)].insts.len
+  let saveCallArgs = fn.callArgs.len
+  let saveCallTargets = fn.callTargets.len
+  let saveValues = fn.numValues
+  let saveInlineEnds = fn.inlineEnds.len
+  let saveInlineCount = fn.inlineCount
+  template rollbackInline() =
+    fn.insts.len = saveInsts
+    fn.blocks.data[int(ctx.blockId)].insts.len = saveBlockInsts
+    fn.callArgs.len = saveCallArgs
+    fn.callTargets.len = saveCallTargets
+    fn.numValues = saveValues
+    fn.inlineEnds.len = saveInlineEnds
+    fn.inlineCount = saveInlineCount
+
   let callPc = pc
   let calleeVal = slots[int(ins.a)]
   let res = newValue(fn, otTagged, ctx.blockId, callPc + 1)
@@ -636,15 +682,6 @@ proc tryInlineCall(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     imm: bitsOf(expectedCallee), pc: callPc, resumePc: callPc,
     syncSlot: -1, site: int32(ins.site), aux: int32(argOff),
     aux2: int32(argc), nextConv: optNoValue, flags: 0))
-
-  let calleeFrame = int(calleeCb.unlinked.frameSize)
-  let paramCount = int(calleeCb.unlinked.paramCount)
-  if paramCount > calleeFrame:
-    return
-  let localSlots = cast[ptr UncheckedArray[int32]](
-    alloc0(max(calleeFrame, 1) * sizeof(int32)))
-  if localSlots == nil:
-    return
   # Shared tagged empty constant for uninitialized / missing-argument slots.
   let emptyVal = newValue(fn, otTagged, ctx.blockId, callPc)
   discard addInst(fn, ctx.blockId, IrInst(op: ioConst, result: emptyVal,
@@ -683,6 +720,7 @@ proc tryInlineCall(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     let calleeIns = calleeCb.unlinked.instrs[int(calleePc)]
     let st = translateBytecode(fn, localCtx, calleePc, calleeIns, localSlots)
     if st == trUnsupported:
+      rollbackInline()
       dealloc(cast[pointer](localSlots))
       return
     if st == trReturn:
@@ -833,7 +871,13 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
         (uint32(prof.lhsTypes) and not numMask) == 0 and
         (uint32(prof.rhsTypes) and not numMask) == 0 and
         (uint32(prof.resultTypes) and not numMask) == 0
-      if not numericOnly:
+      # String concat only on observed non-numeric operands or a
+      # string-constant operand: unobserved sites default to the
+      # numeric path (guard conversions deopt to Baseline for
+      # actual strings), avoiding a permanent concat lowering in
+      # call-free loops that never recompile.
+      if (prof.samples > 0 and not numericOnly) or
+          isStringConst(fn, va) or isStringConst(fn, vb):
         useStringConcat = true
     if useStringConcat:
       let res = newValue(fn, otTagged, blk, snapPc)
@@ -901,6 +945,33 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     if ctx.inlined: fn.insts.data[int(idx)].flags = irFlagInlined
     slots[int(ins.dst)] = res
     return trOk
+  of opNegNumber:
+    if ins.dst < 0 or ins.a < 0:
+      return trUnsupported
+    let v = slots[int(ins.a)]
+    let res = newValue(fn, otDouble, blk, snapPc)
+    discard makeInst(ioNegD, res, v, optNoValue, 0, syncDst, snapPc,
+      optNoValue, 0)
+    slots[int(ins.dst)] = res
+    return trOk
+  of opNot:
+    if ins.dst < 0 or ins.a < 0:
+      return trUnsupported
+    let v = slots[int(ins.a)]
+    let res = newValue(fn, otTagged, blk, snapPc)
+    discard makeInst(ioNotGen, res, v, optNoValue, 0, syncDst, snapPc,
+      optNoValue, 0)
+    slots[int(ins.dst)] = res
+    return trOk
+  of opTypeof:
+    if ins.dst < 0 or ins.a < 0:
+      return trUnsupported
+    let v = slots[int(ins.a)]
+    let res = newValue(fn, otTagged, blk, snapPc)
+    discard makeInst(ioTypeofGen, res, v, optNoValue, 0, syncDst,
+      snapPc, optNoValue, 0)
+    slots[int(ins.dst)] = res
+    return trOk
   of opGetIndex:
     if ins.dst < 0 or ins.a < 0 or ins.b < 0:
       return trUnsupported
@@ -966,18 +1037,18 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
         # the generic helper, which invokes the getter.
         shapeImm = uint64(fb.propIcShape)
         offsetAux = fb.propIcOffset
-    if offsetAux < 0 and ctx.handlerDepth > 0 and not ctx.inlined:
-      # Generic reads invoke user getters, whose throws must enter
-      # the catch block (only Baseline implements it): barrier like
-      # calls instead of letting the helper throw out of opt code.
-      # Baked reads load a raw data slot and cannot throw.
-      let bidx = makeInst(ioBarrierDeopt, res, base, optNoValue, 0,
-        syncDst, snapPc, optNoValue, 0)
-      fn.insts.data[int(bidx)].flags = irFlagPlannedBarrier
-      slots[int(ins.dst)] = res
-      return trOk
+    # Generic reads invoke user getters: at handler depth the
+    # emitter's throw path delivers to the catch block instead of
+    # exiting uncaught (see emitPropGetOp). Baked reads load a raw
+    # data slot and cannot throw.
+    var layoutAux = 0'i32
+    if offsetAux >= 0 and ctx.exec != nil and ctx.exec.rt != nil:
+      # Layout fallback for the baked guard: shapes with the same
+      # layout (per-request wrappers with distinct prototype cells
+      # share one) hit the same slot offset without deopting.
+      layoutAux = int32(shapeLayoutId(ctx.exec.rt, uint32(shapeImm)))
     let idx = makeInst(ioPropGet, res, base, optNoValue,
-      shapeImm, syncDst, snapPc, offsetAux, 0)
+      shapeImm, syncDst, snapPc, offsetAux, layoutAux)
     if ctx.inlined: fn.insts.data[int(idx)].flags = irFlagInlined
     slots[int(ins.dst)] = res
     return trOk
@@ -999,15 +1070,13 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
         # non-writable (bit 2) slots: the generic helper enforces.
         shapeImm = uint64(fb.propIcShape)
         offsetAux = fb.propIcOffset
-    if offsetAux < 0 and ctx.handlerDepth > 0 and not ctx.inlined:
-      # Generic writes invoke user setters: barrier like calls (see
-      # the opGetProperty case). Baked writes cannot throw.
-      let bidx = makeInst(ioBarrierDeopt, optNoValue, base, value, 0,
-        -1, snapPc, optNoValue, 0)
-      fn.insts.data[int(bidx)].flags = irFlagPlannedBarrier
-      return trOk
+    # Generic writes invoke user setters: catch-deopt at handler
+    # depth like reads (see the opGetProperty case).
+    var layoutAux = 0'i32
+    if offsetAux >= 0 and ctx.exec != nil and ctx.exec.rt != nil:
+      layoutAux = int32(shapeLayoutId(ctx.exec.rt, uint32(shapeImm)))
     discard makeInst(ioPropSet, optNoValue, base, value,
-      shapeImm, -1, snapPc, offsetAux, 0)
+      shapeImm, -1, snapPc, offsetAux, layoutAux)
     return trOk
   of opDefineAccessor:
     # a=base, aux=setter (value in bytecode dst), b=getter; baked key
@@ -1135,7 +1204,7 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
       optNoValue, 0)
     slots[int(ins.dst)] = res
     return trOk
-  of opEq, opLt, opLe, opGt, opGe:
+  of opEq, opNe, opLt, opLe, opGt, opGe:
     if ins.dst < 0 or ins.a < 0 or ins.b < 0:
       return trUnsupported
     let va = slots[int(ins.a)]
@@ -1146,6 +1215,7 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
       let iop =
         case ins.op
         of opEq: ioEqI
+        of opNe: ioNeI
         of opLt: ioLtI
         of opLe: ioLeI
         of opGt: ioGtI
@@ -1155,15 +1225,45 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
         optNoValue, 0)
       slots[int(ins.dst)] = res
       return trOk
-    let op =
+    # Double specialization unless an operand is a compile-time
+    # non-number constant (string literals in `x === "GET"`): those
+    # cannot be typed otDouble (materializeTypes would decline the
+    # function), so they take the generic compare. Runtime
+    # non-number operands keep the guarded double path (deopt to
+    # Baseline decides), as before.
+    var constBad = false
+    block:
+      var bitsA: uint64 = 0
+      var bitsB: uint64 = 0
+      if constValueOf(fn, va, bitsA) and not isNumber(fromBits(bitsA)):
+        constBad = true
+      elif constValueOf(fn, vb, bitsB) and
+          not isNumber(fromBits(bitsB)):
+        constBad = true
+    if not constBad:
+      let op =
+        case ins.op
+        of opEq: ioEqD
+        of opNe: ioNeD
+        of opLt: ioLtD
+        of opLe: ioLeD
+        of opGt: ioGtD
+        else: ioGeD
+      let res = newValue(fn, otBool, blk, snapPc)
+      discard makeInst(op, res, va, vb, 0, syncDst, snapPc, optNoValue, 0)
+      slots[int(ins.dst)] = res
+      return trOk
+    let cmpKind =
       case ins.op
-      of opEq: ioEqD
-      of opLt: ioLtD
-      of opLe: ioLeD
-      of opGt: ioGtD
-      else: ioGeD
+      of opEq: 0'u64
+      of opNe: 1'u64
+      of opLt: 2'u64
+      of opLe: 3'u64
+      of opGt: 4'u64
+      else: 5'u64
     let res = newValue(fn, otBool, blk, snapPc)
-    discard makeInst(op, res, va, vb, 0, syncDst, snapPc, optNoValue, 0)
+    discard makeInst(ioCompareGen, res, va, vb, cmpKind, syncDst,
+      snapPc, optNoValue, 0)
     slots[int(ins.dst)] = res
     return trOk
   of opJump:
@@ -1327,30 +1427,50 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     return trOk
   else:
     # Host extension opcode (id >= opExtension) with no core IR shape:
-    # deopt to Baseline before it executes, as with in-try calls. The
-    # conventional operand slots (a/b) are recorded as uses so their
-    # definitions stay live for the snapshot; the result slot (when
-    # the encoding has one) still needs a definition for rename.
+    # lowered to a generic extension call (ioExtensionCall) executing
+    # through the hook on a scratch frame; declined hooks deopt to
+    # Baseline exactly once per activation. Operand values are
+    # recorded in fixed order [a?, b?, dst?, imm-slot?] (the emitter
+    # mirrors this order from the bytecode fields when boxing).
     if uint16(ins.op) < uint16(opExtension):
+      return trUnsupported
+    if ctx.inlined:
+      # The emitter mirrors operand slots from this function's own
+      # bytecode; inlined bodies carry callee pcs, so decline the
+      # inline attempt (the caller stays a dynamic call) rather than
+      # boxing hook operands from the wrong code block.
       return trUnsupported
     var res = optNoValue
     if ins.dst >= 0:
+      if int(ins.dst) >= int(fn.frameSize):
+        return trUnsupported
       res = newValue(fn, otTagged, blk, snapPc)
     let argOff = fn.callArgs.len
     var argc = 0
     if ins.a >= 0:
+      if int(ins.a) >= int(fn.frameSize):
+        return trUnsupported
       fn.callArgs.add(slots[int(ins.a)])
       inc argc
     if ins.b >= 0:
+      if int(ins.b) >= int(fn.frameSize):
+        return trUnsupported
       fn.callArgs.add(slots[int(ins.b)])
       inc argc
+    if ins.dst >= 0:
+      fn.callArgs.add(slots[int(ins.dst)])
+      inc argc
     if ins.imm >= 0 and ins.imm < int64(fn.frameSize):
-      # Some extension encodings carry a third operand slot in `imm`;
-      # recording it is harmless when `imm` is really a literal.
+      # Some extension encodings carry a fourth operand slot in
+      # `imm`; recording it is harmless when `imm` is really a
+      # literal (the scratch slot then holds that frame slot's
+      # current value, unread by the hook).
       fn.callArgs.add(slots[int(ins.imm)])
       inc argc
-    discard makeInst(ioBarrierDeopt, res, optNoValue, optNoValue, 0,
+    let eidx = makeInst(ioExtensionCall, res, optNoValue, optNoValue, 0,
       syncDst, snapPc, int32(argOff), int32(argc))
+    if ctx.inlined:
+      fn.insts.data[int(eidx)].flags = irFlagInlined
     if ins.dst >= 0:
       slots[int(ins.dst)] = res
     return trOk
@@ -1614,6 +1734,12 @@ proc blockDefinesSlot(fn: var IrFunction, blk: int, slot: int): bool =
 proc placePhis(fn: var IrFunction, df: RawVec[uint64]): bool =
   let n = fn.blocks.len
   let fs = int(fn.frameSize)
+  if n > 0 and fn.blocks.data[0].preds.len > 0:
+    # Loop header is the entry block itself: our DF has no virtual
+    # entry predecessor, so loop-carried slots would get no phis
+    # (and DCE would prune the body, miscompiling the loop).
+    # Decline to Baseline, which executes entry loops correctly.
+    return false
   let hasPhi = cast[ptr UncheckedArray[uint8]](
     alloc0(n * fs * sizeof(uint8)))
   let inWork = cast[ptr UncheckedArray[bool]](
@@ -1874,9 +2000,11 @@ proc versionOf(mc: var MatCtx, v: int32, typ: OptType): int32 =
     mc.boolVer[int(res)] = optNoValue
     mc.boxVer[int(res)] = optNoValue
     mc.intVer[int(res)] = optNoValue
-    let op = if bt == uint8(otDouble): ioToBool
-      elif bt == uint8(otInt32): ioIntToBool
-      else: ioGuardBool
+    # Tagged sources take ioToBool (truthiness, never deopts):
+    # ioGuardBool would deopt on every truthy non-bool (the common
+    # JS branch shape) and backoff-disable the function.
+    let op = if bt == uint8(otInt32): ioIntToBool
+      else: ioToBool
     let idx = addInst(fn[], -1, IrInst(op: op, result: res, a: v,
       b: optNoValue, imm: 0, pc: resume, resumePc: resume, syncSlot: -1,
       site: -1, aux: optNoValue, aux2: 0, nextConv: optNoValue,
@@ -1990,15 +2118,15 @@ proc materializeTypes(fn: var IrFunction): bool =
       let inst = fn.insts.data[b.insts.data[ii]]
       case inst.op
       of ioAddD, ioSubD, ioMulD, ioDivD, ioModD, ioBitAnd, ioBitOr,
-          ioBitXor, ioShl, ioShr, ioUShr, ioEqD, ioLtD, ioLeD, ioGtD,
-          ioGeD:
+          ioBitXor, ioShl, ioShr, ioUShr, ioEqD, ioNeD, ioLtD, ioLeD,
+          ioGtD, ioGeD:
         if inst.a >= 0: needD[inst.a] = true
         if inst.b >= 0: needD[inst.b] = true
       of ioIntrinsicFloor, ioIntrinsicCeil, ioIntrinsicAbs,
           ioIntrinsicSqrt, ioIntrinsicRound, ioIntrinsicTrunc, ioBitNot:
         if inst.a >= 0: needD[inst.a] = true
       of ioAddI, ioSubI, ioMulI, ioDivI, ioModI, ioBitAndI, ioBitOrI,
-          ioBitXorI, ioShlI, ioShrI, ioEqI, ioLtI, ioLeI, ioGtI,
+          ioBitXorI, ioShlI, ioShrI, ioEqI, ioNeI, ioLtI, ioLeI, ioGtI,
           ioGeI:
         if inst.a >= 0: needI[inst.a] = true
         if inst.b >= 0: needI[inst.b] = true
@@ -2108,23 +2236,24 @@ proc materializeTypes(fn: var IrFunction): bool =
         baseType[v] = uint8(otTagged)
     of ioEntrySlot, ioLoadGlobal, ioLoadModuleGlobal, ioGetLength,
         ioStringConcat, ioStringIndex, ioStringCharCodeAt, ioArrayGet,
-        ioPropGet, ioNewArray, ioNewObject, ioNewFunction,
-        ioNewEnvScope, ioLoadCapture, ioBarrierDeopt,
+        ioPropGet, ioNotGen, ioTypeofGen, ioNewArray, ioNewObject,
+        ioNewFunction,
+        ioNewEnvScope, ioLoadCapture, ioBarrierDeopt, ioExtensionCall,
         ioBuilderLength, ioBuilderFreeze, ioHostCall, ioCall:
       baseType[v] = uint8(otTagged)
     of ioBuilderNew:
       baseType[v] = uint8(otBuilder)
-    of ioAddD, ioSubD, ioMulD, ioDivD, ioModD, ioBitAnd, ioBitOr,
+    of ioAddD, ioSubD, ioMulD, ioDivD, ioModD, ioNegD, ioBitAnd, ioBitOr,
         ioBitXor, ioShl, ioShr, ioUShr, ioBitNot, ioIntrinsicFloor,
         ioIntrinsicCeil, ioIntrinsicAbs, ioIntrinsicSqrt,
         ioIntrinsicRound, ioIntrinsicTrunc:
       baseType[v] = uint8(otDouble)
-    of ioEqD, ioLtD, ioLeD, ioGtD, ioGeD, ioIsNumber:
+    of ioEqD, ioNeD, ioLtD, ioLeD, ioGtD, ioGeD, ioCompareGen, ioIsNumber:
       baseType[v] = uint8(otBool)
     of ioAddI, ioSubI, ioMulI, ioDivI, ioModI, ioBitAndI, ioBitOrI,
         ioBitXorI, ioShlI, ioShrI, ioBitNotI:
       baseType[v] = uint8(otInt32)
-    of ioEqI, ioLtI, ioLeI, ioGtI, ioGeI:
+    of ioEqI, ioNeI, ioLtI, ioLeI, ioGtI, ioGeI:
       baseType[v] = uint8(otBool)
     of ioPhi:
       discard
@@ -2200,17 +2329,18 @@ proc materializeTypes(fn: var IrFunction): bool =
       var inst = fn.insts.data[idx]
       case inst.op
       of ioAddD, ioSubD, ioMulD, ioDivD, ioModD, ioBitAnd, ioBitOr,
-          ioBitXor, ioShl, ioShr, ioUShr, ioEqD, ioLtD, ioLeD, ioGtD,
-          ioGeD:
+          ioBitXor, ioShl, ioShr, ioUShr, ioEqD, ioNeD, ioLtD, ioLeD,
+          ioGtD, ioGeD:
         inst.a = versionOf(mc, inst.a, otDouble)
         inst.b = versionOf(mc, inst.b, otDouble)
         if inst.a < 0 or inst.b < 0: ok = false
       of ioIntrinsicFloor, ioIntrinsicCeil, ioIntrinsicAbs,
-          ioIntrinsicSqrt, ioIntrinsicRound, ioIntrinsicTrunc, ioBitNot:
+          ioIntrinsicSqrt, ioIntrinsicRound, ioIntrinsicTrunc, ioBitNot,
+          ioNegD:
         inst.a = versionOf(mc, inst.a, otDouble)
         if inst.a < 0: ok = false
       of ioAddI, ioSubI, ioMulI, ioDivI, ioModI, ioBitAndI, ioBitOrI,
-          ioBitXorI, ioShlI, ioShrI, ioEqI, ioLtI, ioLeI, ioGtI,
+          ioBitXorI, ioShlI, ioShrI, ioEqI, ioNeI, ioLtI, ioLeI, ioGtI,
           ioGeI:
         inst.a = versionOf(mc, inst.a, otInt32)
         inst.b = versionOf(mc, inst.b, otInt32)
@@ -2268,7 +2398,7 @@ proc materializeTypes(fn: var IrFunction): bool =
           versionOf(mc, inst.b, otTagged))
         inst.aux = versionOf(mc, inst.aux, otTagged)
         if inst.a < 0 or inst.b < 0 or inst.aux < 0: ok = false
-      of ioPropGet:
+      of ioPropGet, ioNotGen, ioTypeofGen:
         inst.a = versionOf(mc, inst.a, otTagged)
         if inst.a < 0: ok = false
       of ioPropSet:
@@ -2282,6 +2412,10 @@ proc materializeTypes(fn: var IrFunction): bool =
         if inst.aux2 >= 0:
           inst.aux2 = versionOf(mc, inst.aux2, otTagged)
         if inst.a < 0 or inst.b < 0 or inst.aux < 0: ok = false
+      of ioCompareGen:
+        inst.a = versionOf(mc, inst.a, otTagged)
+        inst.b = versionOf(mc, inst.b, otTagged)
+        if inst.a < 0 or inst.b < 0: ok = false
       of ioNewArray:
         let off = int(inst.aux)
         let cnt = int(inst.aux2)
@@ -2308,7 +2442,7 @@ proc materializeTypes(fn: var IrFunction): bool =
       of ioBuilderLength, ioBuilderFreeze:
         inst.a = versionOf(mc, inst.a, otBuilder)
         if inst.a < 0: ok = false
-      of ioHostCall, ioCall, ioBarrierDeopt:
+      of ioHostCall, ioCall, ioBarrierDeopt, ioExtensionCall:
         if inst.a >= 0:
           inst.a = versionOf(mc, inst.a, otTagged)
           if inst.a < 0: ok = false
@@ -2430,7 +2564,7 @@ proc eliminateMoves(fn: var IrFunction) =
           fn.phiIns.data[off + k].value = resolveAlias(alias, v)
     elif inst.op == ioHostCall or inst.op == ioCall or
         inst.op == ioInlineGuard or inst.op == ioNewArray or
-        inst.op == ioBarrierDeopt:
+        inst.op == ioBarrierDeopt or inst.op == ioExtensionCall:
       if inst.op in {ioCall, ioBarrierDeopt, ioHostCall} and inst.a >= 0:
         inst.a = resolveAlias(alias, inst.a)
         if inst.op in {ioCall, ioBarrierDeopt} and inst.b >= 0:
@@ -2513,13 +2647,15 @@ proc pruneDeadCode(fn: var IrFunction) =
     of ioStoreGlobal, ioStoreModuleGlobal, ioGetLength, ioIsNumber,
         ioStringConcat,
         ioStringIndex, ioStringCharCodeAt, ioArrayGet, ioArraySet,
-        ioPropGet, ioPropSet, ioDefineAccessor, ioNewArray, ioNewObject,
+        ioPropGet, ioPropSet, ioDefineAccessor, ioTypeofGen, ioNewArray,
+        ioNewObject,
         ioNewFunction,
         ioNewEnvScope, ioLoadCapture, ioStoreCapture, ioBuilderNew,
         ioBuilderAppend,
         ioBuilderFreeze, ioHostCall, ioCall, ioGuardValue, ioInlineGuard,
         ioReturn, ioReturnEmpty, ioJump, ioBranchFalse, ioBranchTrue,
-        ioHalt, ioPushHandler, ioPopHandler, ioThrow, ioBarrierDeopt:
+        ioHalt, ioPushHandler, ioPopHandler, ioThrow, ioBarrierDeopt,
+        ioExtensionCall:
       markInst(int32(i))
     else:
       discard
@@ -2534,7 +2670,8 @@ proc pruneDeadCode(fn: var IrFunction) =
       let cnt = int(inst.aux2)
       for k in 0 ..< cnt:
         markVal(fn.phiIns.data[off + k].value)
-    of ioHostCall, ioCall, ioInlineGuard, ioNewArray, ioBarrierDeopt:
+    of ioHostCall, ioCall, ioInlineGuard, ioNewArray, ioBarrierDeopt,
+        ioExtensionCall:
       if inst.op in {ioCall, ioInlineGuard, ioBarrierDeopt, ioHostCall} and
           inst.a >= 0:
         markVal(inst.a)
@@ -2601,11 +2738,13 @@ proc isPureArithOp(op: IrOp): bool {.inline.} =
   case op
   of ioMove, ioAddD, ioSubD, ioMulD, ioDivD, ioModD, ioBitAnd, ioBitOr,
       ioBitXor, ioShl, ioShr, ioUShr, ioBitNot, ioEqD, ioLtD, ioLeD,
-      ioGtD, ioGeD, ioIntrinsicFloor, ioIntrinsicCeil, ioIntrinsicAbs,
+      ioGtD, ioGeD, ioNeD, ioCompareGen, ioNegD, ioNotGen,
+      ioIntrinsicFloor, ioIntrinsicCeil,
+      ioIntrinsicAbs,
       ioIntrinsicSqrt, ioIntrinsicRound, ioIntrinsicTrunc, ioToBool,
       ioIsNumber, ioAddI, ioSubI, ioMulI,
       ioDivI, ioModI, ioBitAndI, ioBitOrI, ioBitXorI, ioShlI, ioShrI,
-      ioBitNotI, ioEqI, ioLtI, ioLeI, ioGtI, ioGeI,
+      ioBitNotI, ioEqI, ioNeI, ioLtI, ioLeI, ioGtI, ioGeI,
       ioIntToBool, ioIntToDouble:
     true
   else:
@@ -2617,7 +2756,8 @@ proc isHoistableOp(op: IrOp): bool {.inline.} =
   ## their own pc; hoisting them to the entry predecessor would fire
   ## that exit with a snapshot whose slots describe the loop body,
   ## not the predecessor. Bitwise/shift/compare int ops never exit.
-  isPureArithOp(op) and op notin {ioAddI, ioSubI, ioMulI, ioDivI, ioModI}
+  isPureArithOp(op) and op notin {ioAddI, ioSubI, ioMulI, ioDivI, ioModI,
+    ioCompareGen}
 
 type
   CseCtx = object
@@ -2858,7 +2998,8 @@ proc hoistLoopInvariants(fn: var IrFunction) =
             let uinst = fn.insts.data[int(uidx)]
             var hit = uinst.a == res or uinst.b == res
             if not hit and uinst.op in {ioCall, ioHostCall,
-                ioInlineGuard, ioNewArray, ioBarrierDeopt}:
+                ioInlineGuard, ioNewArray, ioBarrierDeopt,
+                ioExtensionCall}:
               let off = int(uinst.aux)
               let cnt = int(uinst.aux2)
               for k in 0 ..< cnt:
@@ -3217,7 +3358,7 @@ proc tryLowerStringBuilderComp(fn: var IrFunction,
         hasMember = true
       if inst.op == ioCall or inst.op == ioHostCall or
           inst.op == ioInlineGuard or inst.op == ioNewArray or
-          inst.op == ioBarrierDeopt:
+          inst.op == ioBarrierDeopt or inst.op == ioExtensionCall:
         let off = int(inst.aux)
         let cnt = int(inst.aux2)
         for k in 0 ..< cnt:
@@ -3289,7 +3430,7 @@ proc tryLowerStringBuilderComp(fn: var IrFunction,
       var argCnt = 0
       if inst.op == ioCall or inst.op == ioHostCall or
           inst.op == ioInlineGuard or inst.op == ioNewArray or
-          inst.op == ioBarrierDeopt:
+          inst.op == ioBarrierDeopt or inst.op == ioExtensionCall:
         argStart = int(inst.aux)
         argCnt = int(inst.aux2)
         for k in 0 ..< argCnt:
@@ -3708,8 +3849,8 @@ proc eliminateBoundsChecks(fn: var IrFunction) =
           let inst = fn.insts.data[b.insts.data[ii]]
           let op = inst.op
           if op in {ioCall, ioHostCall, ioInlineGuard, ioPropGet,
-              ioPropSet, ioDefineAccessor, ioStringConcat, ioBarrierDeopt,
-              ioThrow}:
+              ioPropSet, ioDefineAccessor, ioExtensionCall,
+              ioStringConcat, ioBarrierDeopt, ioThrow}:
             safe = false
             break
           # A same-slot global store could swap the array cell.

@@ -294,7 +294,7 @@ Operand conventions worth memorizing (full per-opcode list is in
 
 | Range | Meaning |
 |---|---|
-| 0–43 | Core opcodes (`opNop` … `opDefineAccessor`): loads, int32/number arithmetic, comparison, jumps, return/throw, loop hint, halt, host call, index/property access, script call, bitwise ops, `opNe`, `opIsNumber`, `opDefineAccessor` (accessor definition, section 3.3) |
+| 0–46 | Core opcodes (`opNop` … `opTypeof`): loads, int32/number arithmetic, comparison, jumps, return/throw, loop hint, halt, host call, index/property access, script call, bitwise ops, `opNe`, `opIsNumber`, `opDefineAccessor` (accessor definition, section 3.3), `opNegNumber` (numeric negation; int32 zero negates to double `-0.0`, non-numbers delegate to the extension hook), `opNot` (core truthiness negation), `opTypeof` (core typeof result string) |
 | 1000+ | Host-extension opcodes (`opExtension`): dispatch to the extension hook; declined everywhere yields `runUnhandledOp` |
 | 2100–2111 | Named extension ops used by the generic frontend: module globals (2100/2101, 2110/2111 cross-module), array/object/function construction (2102/2103/2106), handlers (2104/2105), captures (2107/2108), env scopes (2109) |
 
@@ -702,16 +702,23 @@ pattern. Casts in this chain must be pointer casts
 fields and fails silently (wrong classification, occasional crashes).
 This has bitten in practice; treat it as a standing invariant.
 
-**Extension barriers in the optimizing tier.** Because extension ops
-have no IR translation, the optimizing compiler lowers unknown ops at
-or above `opExtension` (and host/script calls lexically inside try
-bodies) to barrier deopts: record the conventional operand slots (plus
-the immediate when it is a valid slot index), deopt to Baseline at the
-exact pc, and let Baseline/interpreter execute the op once. Cold
-guard-fallback blocks never fire the barrier, so guarded loops still
-optimize fully. Hot extension ops therefore deopt per execution, like
-in-try calls; this is deliberate: correctness of handler/snapshot
-semantics first, coverage second.
+**Extension ops in the optimizing tier.** Unknown ops at or above
+`opExtension` lower to a generic extension call (`ioExtensionCall`):
+operand values (recorded in `[a?, b?, dst?, imm-slot?]` order, the
+imm only when it is a valid slot index) are boxed into a scratch
+frame at their bytecode slot indices, the hook runs through
+`jitOptExtensionCall` on a synthesized exec context, and the result
+arrives via the out slot. Declined hooks (0) deopt once to Baseline,
+which re-executes the op exactly once; throws deliver to the
+enclosing catch when present, else propagate uncaught. Host/script
+calls inside try bodies use throw-to-handler exits (section 7
+snapshot rules apply unchanged). Translation-time specialization
+choices also matter here: compares and `+` specialize to typed
+double/int forms unless an operand is a compile-time non-number
+constant, unobserved `+` sites default to the numeric path (guard
+conversions deopt for actual strings), and entry-slot conversion
+chains emit only after every entry load in the block has executed,
+because all entry slots share snapshot pc 0.
 
 **Frontend extension points** are compile-time, not hooks: Voodoo guard
 anchors (section 5.4) plus extensible `NodeKind` and opcode ids. A

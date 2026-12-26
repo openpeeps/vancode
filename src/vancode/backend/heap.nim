@@ -193,6 +193,12 @@ type
       ## Sealed shape: no new properties may be added (existing
       ## slots keep their kind bytes). Guest frontends map this to
       ## their preventExtensions/seal/freeze state.
+    layoutId*: uint32
+      ## Interned layout identity: key sequence + slot kinds +
+      ## sealed flag, ignoring the prototype cell. Shapes minted
+      ## per distinct prototype cell (capture envs, per-request
+      ## wrappers) share a layout id, so compiled guards can key on
+      ## layout instead of exact shape id (see `internLayout`).
     slotKinds*: ptr UncheckedArray[uint8]
       ## Per-slot kind byte parallel to `keyIds`, or nil when every
       ## slot is a plain enumerable writable configurable data slot.
@@ -205,6 +211,25 @@ type
       ## published, so inline caches keyed by shape id stay sound
       ## when a slot flips kind: flips transition to a cached
       ## sibling shape instead of mutating this one.
+
+  LayoutEntry* = object
+    ## One interned shape layout: the recursive signature shared by
+    ## every shape with the same key sequence, slot kinds, and
+    ## sealed flag, regardless of prototype cell.
+    parentLayout*: uint32
+      ## Layout id of the parent shape (0 for the empty root).
+    transitionKey*: uint32
+      ## Key added from the parent (0 for root/sibling layouts).
+    sealed*: bool
+      ## Sealed flag of shapes with this layout.
+    reserved*: array[3, uint8]
+      ## Padding (zero).
+    kindsHash*: uint64
+      ## Hash of the full slot-kind sequence (bucket key only;
+      ## verification compares kinds against `repShape` directly).
+    repShape*: uint32
+      ## Representative shape id whose key/kind arrays define this
+      ## layout (verification reads them; shapes are immortal).
 
   FrameObj* = object
     ## One activation frame: GC-scanned slot array linked into the
@@ -356,6 +381,14 @@ type
       ## Registered code blocks.
     codeCap*: int
       ## Registry capacity.
+    codeById*: ptr UncheckedArray[pointer]
+      ## Open-addressing index from code id to registered block
+      ## pointer (first registration wins per id, matching the
+      ## linear registry scan this replaces).
+    codeByIdCap*: int
+      ## Code-id hash table capacity (power of two).
+    codeByIdUsed*: int
+      ## Occupied code-id hash slots.
     keys*: ptr UncheckedArray[KeyEntry]
       ## Interned key entries (index = KeyId - 1).
     keyLen*: int
@@ -385,6 +418,18 @@ type
       ## Hash table capacity (power of two).
     shapeTableUsed*: int
       ## Occupied hash slots.
+    layouts*: ptr UncheckedArray[LayoutEntry]
+      ## Interned shape layouts by layout id (index 0 reserved).
+    layoutLen*: int
+      ## Layouts created (high-water id + 1).
+    layoutCap*: int
+      ## Layout array capacity.
+    layoutTable*: ptr UncheckedArray[int32]
+      ## Open-addressing hash index into `layouts`.
+    layoutTableCap*: int
+      ## Layout hash table capacity (power of two).
+    layoutTableUsed*: int
+      ## Occupied layout hash slots.
 
     # Internal accounting kept explicit because this module intentionally
     # contains no managed containers.
@@ -467,7 +512,22 @@ proc carveBlock(rt: Runtime, idx: int): ptr CellHeader =
   result = cast[ptr CellHeader](bytePtr(cast[pointer](page), offset))
   inc page.used
 
+var gcAllocTotal* {.global.}: int64
+  ## Lifetime cell allocations through the Nim allocator paths
+  ## (`allocCell`/`allocRopeCell`); generated-code rope pops bypass
+  ## this counter, so `gcSweptTotal` is the authoritative measure
+  ## over a measurement window.
+var gcSweptTotal* {.global.}: int64
+  ## Lifetime swept cells across all collections (all paths).
+var gcCollectTotal* {.global.}: int64
+  ## Lifetime collections across all runtimes.
+var gcAllocByKind* {.global.}: array[12, int64]
+  ## Lifetime allocations by cell kind (index = CellKind byte) through
+  ## the Nim allocator paths; generated-code rope pops are not counted
+  ## here (they are string-builder cells, swept-counted only).
+
 proc allocRawBlock(rt: Runtime, size: int): ptr CellHeader =
+  inc gcAllocTotal
   let rounded = roundedAllocSize(size)
   if rounded <= maxSmallSize:
     let idx = sizeClassFor(rounded)
@@ -669,6 +729,8 @@ proc collectGarbage*(rt: Runtime): GcStats =
 
   rt.liveBytes = result.liveBytes
   rt.sweptCells += result.sweptCells
+  gcSweptTotal += result.sweptCells
+  inc gcCollectTotal
   inc rt.collections
   result.heapBytes = rt.heapBytes
   result.collections = rt.collections
@@ -678,6 +740,8 @@ proc collectGarbage*(rt: Runtime): GcStats =
 ## Allocate a cell of `kind` with at least `size` bytes (auto-collects past the GC threshold when needed).
 proc allocCell*(rt: Runtime, kind: CellKind, size: int,
     shapeId: uint32 = 0): ptr CellHeader =
+  if int(uint8(kind)) < gcAllocByKind.len:
+    inc gcAllocByKind[int(uint8(kind))]
   assert rt != nil
   assert size >= sizeof(CellHeader)
   if rt.heapBytes + roundedAllocSize(size) > rt.nextGcBytes:
@@ -692,6 +756,8 @@ proc allocCell*(rt: Runtime, kind: CellKind, size: int,
 proc allocRopeCell*(rt: Runtime): ptr CellHeader =
   ## Fast path for fixed-size rope cells. Pops a 64-byte block from the
   ## size-class free list without zeroing; callers initialize every field.
+  inc gcAllocTotal
+  inc gcAllocByKind[int(uint8(cellString))]
   assert rt != nil
   static:
     assert sizeof(StringCell) + 2 * sizeof(Value) <= ropeCellSize
@@ -1037,6 +1103,96 @@ proc kindsEqual(a: ptr Shape, b: ptr Shape): bool =
       return false
   true
 
+proc kindsHashOf(shape: ptr Shape): uint64 =
+  ## Bucket hash over the full slot-kind sequence (verification at
+  ## intern time compares kinds directly against the representative).
+  var h = 0xCBF29CE484222325'u64 xor
+    (uint64(shape.count) * 0x100000001B3'u64)
+  for i in 0 ..< int(shape.count):
+    h = (h xor uint64(slotKindOf(shape, i))) * 0x100000001B3'u64
+  h
+
+proc layoutHashOf(parentLayout: uint32, key: uint32, sealed: bool,
+    kindsHash: uint64): uint64 {.inline.} =
+  var h = kindsHash + 0x9E3779B97F4A7C15'u64
+  h = h xor (uint64(parentLayout) * 0xBF58476D1CE4E5B9'u64)
+  h = h xor (uint64(key) + 0x94D049BB133111EB'u64)
+  if sealed:
+    h = h xor 0xA0761D6478BD642F'u64
+  h = (h xor (h shr 30)) * 0xBF58476D1CE4E5B9'u64
+  h = (h xor (h shr 27)) * 0x94D049BB133111EB'u64
+  h xor (h shr 31)
+
+proc growLayoutTable(rt: Runtime) =
+  let newCap = if rt.layoutTableCap == 0: 256 else: rt.layoutTableCap * 2
+  let mem = alloc0(newCap * sizeof(int32))
+  checkAlloc(mem)
+  let table = cast[ptr UncheckedArray[int32]](mem)
+  let mask = uint32(newCap - 1)
+  for id in 1 ..< rt.layoutLen:
+    let e = rt.layouts[id]
+    var idx = int(uint32(layoutHashOf(e.parentLayout, e.transitionKey,
+      e.sealed, e.kindsHash)) and mask)
+    while table[idx] != 0:
+      idx = int((uint32(idx) + 1) and mask)
+    table[idx] = int32(id)
+  if rt.layoutTable != nil:
+    dealloc(cast[pointer](rt.layoutTable))
+  rt.layoutTable = table
+  rt.layoutTableCap = newCap
+
+proc internLayout(rt: Runtime, parentLayout: uint32, key: uint32,
+    sealed: bool, cand: ptr Shape, candId: uint32): uint32 =
+  ## Return the interned layout id for a shape with the given parent
+  ## layout / transition key / sealed flag / slot kinds, allocating a
+  ## new layout when absent. Verification compares the full kind
+  ## sequence against the representative shape (the hash only picks
+  ## the bucket), so same-layout shapes share key offsets and slot
+  ## kinds by construction.
+  let kh = kindsHashOf(cand)
+  if rt.layoutTable == nil or
+      (rt.layoutTableUsed + 1) * 10 > rt.layoutTableCap * 7:
+    growLayoutTable(rt)
+  let mask = uint32(rt.layoutTableCap - 1)
+  var idx = int(uint32(layoutHashOf(parentLayout, key, sealed, kh)) and mask)
+  while true:
+    let entryId = rt.layoutTable[idx]
+    if entryId == 0:
+      break
+    let e = rt.layouts[int(entryId)]
+    if e.parentLayout == parentLayout and e.transitionKey == key and
+        e.sealed == sealed and e.kindsHash == kh:
+      let rep = shapeOf(rt, e.repShape)
+      if rep != nil and int(rep.count) == int(cand.count) and
+          kindsEqual(rep, cand):
+        return uint32(entryId)
+    idx = int((uint32(idx) + 1) and mask)
+  if rt.layoutLen >= rt.layoutCap:
+    let newCap = if rt.layoutCap == 0: 64 else: rt.layoutCap * 2
+    let mem = if rt.layouts == nil:
+      alloc0(newCap * sizeof(LayoutEntry))
+    else:
+      realloc(cast[pointer](rt.layouts), newCap * sizeof(LayoutEntry))
+    checkAlloc(mem)
+    rt.layouts = cast[ptr UncheckedArray[LayoutEntry]](mem)
+    rt.layoutCap = newCap
+  result = uint32(rt.layoutLen)
+  rt.layouts[int(result)] = LayoutEntry(parentLayout: parentLayout,
+    transitionKey: key, sealed: sealed, kindsHash: kh, repShape: candId)
+  inc rt.layoutLen
+  let insMask = uint32(rt.layoutTableCap - 1)
+  var insIdx = int(uint32(layoutHashOf(parentLayout, key, sealed, kh)) and
+    insMask)
+  while rt.layoutTable[insIdx] != 0:
+    insIdx = int((uint32(insIdx) + 1) and insMask)
+  rt.layoutTable[insIdx] = int32(result)
+  inc rt.layoutTableUsed
+
+proc shapeLayoutId*(rt: Runtime, shapeId: uint32): uint32 =
+  ## Interned layout id of a shape (0 when the shape is absent).
+  let shape = shapeOf(rt, shapeId)
+  if shape == nil: 0 else: shape.layoutId
+
 proc allocShape(rt: Runtime, parent: uint32, key: KeyId, prototype: Value,
     appendKind: uint8 = 0, forceKinds: bool = false,
     sealed: bool = false): uint32 =
@@ -1079,6 +1235,9 @@ proc allocShape(rt: Runtime, parent: uint32, key: KeyId, prototype: Value,
   rt.shapes[int(result)] = shape
   inc rt.shapeLen
   shapeTableInsert(rt, result, shape)
+  shape.layoutId = internLayout(rt,
+    if parentShape != nil: parentShape.layoutId else: 0'u32,
+    uint32(key), sealed, shape, result)
 
 proc initMetadata(rt: Runtime) =
   rt.keyCap = 128
@@ -1121,6 +1280,10 @@ proc destroyMetadata(rt: Runtime) =
     dealloc(cast[pointer](rt.shapes))
   if rt.shapeTable != nil:
     dealloc(cast[pointer](rt.shapeTable))
+  if rt.layouts != nil:
+    dealloc(cast[pointer](rt.layouts))
+  if rt.layoutTable != nil:
+    dealloc(cast[pointer](rt.layoutTable))
 
 ## Id of the runtime's empty (no-properties) shape.
 proc emptyShape*(rt: Runtime): uint32 {.inline.} =
@@ -1213,6 +1376,11 @@ proc shapeWithSlotKind*(rt: Runtime, shapeId: uint32, offset: int,
   let madeShape = shapeOf(rt, made)
   assert madeShape != nil and madeShape.slotKinds != nil
   madeShape.slotKinds[offset] = kind
+  # Kinds changed after allocation: re-intern under the final kinds.
+  let madeParent = shapeOf(rt, madeShape.parent)
+  madeShape.layoutId = internLayout(rt,
+    if madeParent != nil: madeParent.layoutId else: 0'u32,
+    0, madeShape.sealed, madeShape, made)
   made
 
 proc shapeWithSealed*(rt: Runtime, shapeId: uint32, sealed: bool): uint32 =
@@ -1420,6 +1588,8 @@ proc destroyRuntime*(rt: Runtime) =
     range = nextRange
   if rt.codeBlocks != nil:
     dealloc(cast[pointer](rt.codeBlocks))
+  if rt.codeById != nil:
+    dealloc(cast[pointer](rt.codeById))
 
   var cell = rt.allocated
   while cell != nil:
@@ -1628,6 +1798,28 @@ proc newStringValueZ*(rt: Runtime, s: cstring): Value =
     while cast[ptr UncheckedArray[char]](s)[len] != '\0':
       inc len
   newStringValue(rt, cast[ptr UncheckedArray[char]](s), len)
+
+proc typeofStringValue*(rt: Runtime, v: Value): Value =
+  ## JS `typeof` result cell for `opTypeof` (shared by the VM case
+  ## and the optimizing-tier helper): core-defined for every value
+  ## kind this engine has.
+  if isUndefined(v) or isEmpty(v):
+    return newStringValueZ(rt, "undefined".cstring)
+  if isNull(v):
+    return newStringValueZ(rt, "object".cstring)
+  if isBool(v):
+    return newStringValueZ(rt, "boolean".cstring)
+  if isNumber(v):
+    return newStringValueZ(rt, "number".cstring)
+  if isCell(v):
+    case kindOfCell(v)
+    of cellString:
+      return newStringValueZ(rt, "string".cstring)
+    of cellFunction:
+      return newStringValueZ(rt, "function".cstring)
+    else:
+      return newStringValueZ(rt, "object".cstring)
+  newStringValueZ(rt, "object".cstring)
 
 ## String cell header behind a string value (unchecked cast).
 proc stringCell*(v: Value): ptr StringCell {.inline.} =

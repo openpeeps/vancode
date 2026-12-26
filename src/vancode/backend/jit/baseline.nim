@@ -1305,6 +1305,149 @@ proc emitBitNot(a: var Assembler, instr: Instr, pc: int) =
     emitArithSlow(a, pc32)
     a.localLabel(doneLbl)
 
+proc emitNegNumber(a: var Assembler, instr: Instr, pc: int) =
+  ## Baseline `opNegNumber`: int32 negated in int64 range (tagged
+  ## int32 result, double on overflow), doubles sign-flipped;
+  ## non-numbers slow to the arith helper (VM delegates coercion
+  ## to the extension hook there).
+  let pc32 = int32(pc)
+  let slowLbl = makeLabelName("ngSlow", pc)
+  let doneLbl = makeLabelName("ngDone", pc)
+  let intLbl = makeLabelName("ngInt", pc)
+  let ovfLbl = makeLabelName("ngOvf", pc)
+  let dblLbl = makeLabelName("ngDbl", pc)
+  let nzLbl = makeLabelName("ngNz", pc)
+  let dA = int(instr.a) * 8
+  let dDst = int(instr.dst) * 8
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov rax, [rbx + dA]
+      mov rcx, rax
+      `shr` rcx, 49
+      test ecx, ecx
+      jz fwd(slowLbl)
+      cmp ecx, 0x7fff
+      je fwd(intLbl)
+      movabs rcx, doubleOffsetU
+      sub rax, rcx
+      movq xmm0, rax
+      jmp fwd(dblLbl)
+    a.localLabel(intLbl)
+    dynasm a:
+      arch x64
+      `shl` rax, 32
+      `sar` rax, 32
+      neg rax
+      cmp rax, 2147483647
+      jg fwd(ovfLbl)
+      cmp rax, -2147483648
+      jl fwd(ovfLbl)
+      test rax, rax
+      jz fwd(nzLbl)
+      mov eax, eax
+      movabs rcx, numberTagU
+      `or` rax, rcx
+      mov [rbx + dDst], rax
+      jmp fwd(doneLbl)
+    a.localLabel(nzLbl)
+    # Negated int32 zero is -0.0 (double), never int32 0.
+    let nzBits = cast[int64](0x8000000000000000'u64 + doubleOffsetU)
+    dynasm a:
+      arch x64
+      movabs rax, nzBits
+      mov [rbx + dDst], rax
+      jmp fwd(doneLbl)
+    a.localLabel(ovfLbl)
+    # cvtsi2sd xmm0, rax (REX.W), manual: the dynasm DSL form is
+    # rejected at encode time (dekCheckFailed at commit).
+    a.push(0xF2'u8)
+    a.push(0x48'u8)
+    a.push(0x0F'u8)
+    a.push(0x2A'u8)
+    a.push(0xC0'u8)
+    dynasm a:
+      arch x64
+      movq rax, xmm0
+      movabs rcx, doubleOffsetU
+      add rax, rcx
+      mov [rbx + dDst], rax
+      jmp fwd(doneLbl)
+    a.localLabel(dblLbl)
+    dynasm a:
+      arch x64
+      movq rax, xmm0
+      movabs rcx, 0x8000000000000000'i64
+      `xor` rax, rcx
+      movabs rcx, doubleOffsetU
+      add rax, rcx
+      mov [rbx + dDst], rax
+      jmp fwd(doneLbl)
+    a.localLabel(slowLbl)
+    emitArithSlow(a, pc32)
+    a.localLabel(doneLbl)
+  elif defined(arm64):
+    let doneNumLbl = makeLabelName("ngDoneN", pc)
+    emitLoadNumberArm(a, instr.a, 0, slowLbl, intLbl, doneNumLbl)
+    a.localLabel(intLbl)
+    a.localLabel(doneNumLbl)
+    dynasm a:
+      arch aarch64
+      fmov x9, d0
+    armLoadImm64X10(a, 0x8000000000000000'u64)
+    dynasm a:
+      arch aarch64
+      eor x9, x9, x10
+    armLoadImm64X10(a, doubleOffsetU)
+    dynasm a:
+      arch aarch64
+      add x9, x9, x10
+      str x9, [x19, dDst]
+      b fwd(doneLbl)
+    a.localLabel(slowLbl)
+    emitArithSlow(a, pc32)
+    a.localLabel(doneLbl)
+
+proc emitLogicalNot(a: var Assembler, instr: Instr, pc: int) =
+  ## Baseline `opNot`: truthiness (1/0 in eax/w0 from
+  ## emitTruthyResult) inverted and boxed as a bool value.
+  let trueLbl = makeLabelName("lnT", pc)
+  let doneLbl = makeLabelName("lnD", pc)
+  let dDst = int(instr.dst) * 8
+  emitTruthyResult(a, instr.a, pc)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      `xor` eax, 1
+      test eax, eax
+      jnz fwd(trueLbl)
+      mov eax, falseBitsU
+      mov [rbx + dDst], rax
+      jmp fwd(doneLbl)
+    a.localLabel(trueLbl)
+    dynasm a:
+      arch x64
+      mov eax, trueBitsU
+      mov [rbx + dDst], rax
+    a.localLabel(doneLbl)
+  elif defined(arm64):
+    dynasm a:
+      arch aarch64
+      eor w0, w0, 1
+      cmp w0, 0
+      b.ne fwd(trueLbl)
+    armLoadImm64X11(a, falseBitsU)
+    dynasm a:
+      arch aarch64
+      str x11, [x19, dDst]
+      b fwd(doneLbl)
+    a.localLabel(trueLbl)
+    armLoadImm64X11(a, trueBitsU)
+    dynasm a:
+      arch aarch64
+      str x11, [x19, dDst]
+    a.localLabel(doneLbl)
+
 proc emitIsNumber(a: var Assembler, instr: Instr, pc: int) =
   let trueLbl = makeLabelName("isnT", pc)
   let doneLbl = makeLabelName("isnD", pc)
@@ -2371,6 +2514,18 @@ proc emitInstr(a: var Assembler, cb: CodeBlock, pc: int, instr: Instr,
       emitFallback(a, pc32)
     else:
       emitBitNot(a, instr, pc)
+  of opNegNumber:
+    if instr.dst < 0 or instr.a < 0:
+      emitFallback(a, pc32)
+    else:
+      emitNegNumber(a, instr, pc)
+  of opNot:
+    if instr.dst < 0 or instr.a < 0:
+      emitFallback(a, pc32)
+    else:
+      emitLogicalNot(a, instr, pc)
+  of opTypeof:
+    emitFallback(a, pc32)
   of opEq, opLt, opLe, opGt, opGe:
     if instr.dst < 0 or instr.a < 0 or instr.b < 0:
       emitFallback(a, pc32)

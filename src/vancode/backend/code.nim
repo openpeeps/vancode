@@ -252,6 +252,75 @@ proc newCodeBlock*(id: uint32, unlinked: ptr UnlinkedCode,
       result.optExitSites[i].lastKind = exitOther
   result.feedbackVersion = 1
 
+proc codeIdHash(id: uint32): uint32 {.inline.} =
+  var h = uint64(id) + 0x9E3779B97F4A7C15'u64
+  h = (h xor (h shr 30)) * 0xBF58476D1CE4E5B9'u64
+  h = (h xor (h shr 27)) * 0x94D049BB133111EB'u64
+  uint32((h xor (h shr 31)) shr 32) xor uint32(h)
+
+proc codeByIdProbeInsert(rt: Runtime, cb: CodeBlock) =
+  ## Insert `cb` into the code-id index unless an entry with the same
+  ## id is already present (first registration wins, matching the
+  ## registry-scan semantics `findCodeBlock` had).
+  let mask = uint32(rt.codeByIdCap - 1)
+  var idx = int(codeIdHash(cb.id) and mask)
+  while true:
+    let cur = rt.codeById[idx]
+    if cur == nil:
+      rt.codeById[idx] = cast[pointer](cb)
+      inc rt.codeByIdUsed
+      return
+    if cast[CodeBlock](cur).id == cb.id:
+      return
+    idx = int((uint32(idx) + 1) and mask)
+
+proc growCodeById(rt: Runtime) =
+  ## Rebuild the code-id index at double capacity from the registry
+  ## (registration order, so first-wins survives growth).
+  let newCap = if rt.codeByIdCap == 0: 256 else: rt.codeByIdCap * 2
+  let mem = alloc0(newCap * sizeof(pointer))
+  if mem == nil:
+    quit(1)
+  let table = cast[ptr UncheckedArray[pointer]](mem)
+  let old = rt.codeById
+  rt.codeById = table
+  rt.codeByIdCap = newCap
+  rt.codeByIdUsed = 0
+  for i in 0 ..< rt.codeLen:
+    let cb = cast[CodeBlock](rt.codeBlocks[i])
+    if cb != nil:
+      codeByIdProbeInsert(rt, cb)
+  if old != nil:
+    dealloc(cast[pointer](old))
+
+proc codeByIdInsert(rt: Runtime, cb: CodeBlock) =
+  if rt.codeById == nil or
+      (rt.codeByIdUsed + 1) * 10 > rt.codeByIdCap * 7:
+    growCodeById(rt)
+  codeByIdProbeInsert(rt, cb)
+
+proc codeByIdRemove(rt: Runtime, cb: CodeBlock) =
+  ## Remove a block from the code-id index, reinserting the rest of
+  ## its probe cluster so surviving entries stay reachable.
+  if rt.codeById == nil or rt.codeByIdCap == 0:
+    return
+  let mask = uint32(rt.codeByIdCap - 1)
+  var idx = int(codeIdHash(cb.id) and mask)
+  while rt.codeById[idx] != nil:
+    if rt.codeById[idx] == cast[pointer](cb):
+      rt.codeById[idx] = nil
+      dec rt.codeByIdUsed
+      var j = int((uint32(idx) + 1) and mask)
+      while rt.codeById[j] != nil:
+        let moved = cast[CodeBlock](rt.codeById[j])
+        rt.codeById[j] = nil
+        dec rt.codeByIdUsed
+        codeByIdProbeInsert(rt, moved)
+        j = int((uint32(j) + 1) and mask)
+      return
+    idx = int((uint32(idx) + 1) and mask)
+
+
 proc destroyCodeBlock*(cb: CodeBlock, rt: Runtime = nil) =
   ## Release mutable metadata. Does not release the unlinked program. When
   ## the block was created or registered with a runtime, pass the same
@@ -265,6 +334,7 @@ proc destroyCodeBlock*(cb: CodeBlock, rt: Runtime = nil) =
     if cb.icRootRange != nil:
       unregisterRootRange(rt, cb.icRootRange)
       cb.icRootRange = nil
+    codeByIdRemove(rt, cb)
     unregisterCodeBlock(rt, cast[pointer](cb))
   else:
     assert cb.constantRoot == nil
@@ -571,12 +641,29 @@ proc registerCodeBlockWithRuntime*(rt: Runtime, cb: CodeBlock): int =
   ## Register a code block in the runtime code registry.
   assert rt != nil
   assert cb != nil
-  registerCodeBlock(rt, cast[pointer](cb))
+  result = registerCodeBlock(rt, cast[pointer](cb))
+  codeByIdInsert(rt, cb)
 
 proc findCodeBlock*(rt: Runtime, id: uint32): CodeBlock =
   ## Find a registered code block by id. Returns nil when absent.
+  ## Hash-index probe first (first-registration-wins); on a miss the
+  ## index may simply not hold this id (duplicate registrations
+  ## shadowed by an earlier block, blocks from before the index
+  ## existed), so fall back to the registry scan, which stays
+  ## authoritative.
   if rt == nil:
     return nil
+  if rt.codeById != nil and rt.codeByIdCap > 0:
+    let mask = uint32(rt.codeByIdCap - 1)
+    var idx = int(codeIdHash(id) and mask)
+    while true:
+      let cur = rt.codeById[idx]
+      if cur == nil:
+        break
+      let cb = cast[CodeBlock](cur)
+      if cb.id == id:
+        return cb
+      idx = int((uint32(idx) + 1) and mask)
   for i in 0 ..< rt.codeLen:
     let cb = cast[CodeBlock](rt.codeBlocks[i])
     if cb != nil and cb.id == id:

@@ -242,6 +242,9 @@ enum {
    * key value lives in slot `imm`. An undefined getter/setter slot
    * means "absent side" (redefinition keeps the previous side). */
   VANCODE_OP_DEFINE_ACCESSOR = 43,
+  VANCODE_OP_NEG_NUMBER = 44,
+  VANCODE_OP_NOT = 45,
+  VANCODE_OP_TYPEOF = 46,
 
   /* marker: first host-extension opcode id */
   VANCODE_OP_EXTENSION = 1000

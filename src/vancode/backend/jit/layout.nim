@@ -205,6 +205,8 @@ const
   offRuntimeHeapBytes* = offsetof(RuntimeObj, heapBytes)
   offRuntimeNextGcBytes* = offsetof(RuntimeObj, nextGcBytes)
   offRuntimeCharStrings* = offsetof(RuntimeObj, charStrings)
+  offRuntimeShapes* = offsetof(RuntimeObj, shapes)
+  offShapeLayoutId* = offsetof(Shape, layoutId)
 
   offCodeJitCode* = offsetof(CodeBlockObj, jitCode)
   offCodeOptCode* = offsetof(CodeBlockObj, optCode)
