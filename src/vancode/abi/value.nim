@@ -55,6 +55,10 @@ const
     ## mutable lastIndex stored in the cell).
   cellDataView*: CellKind = CellKind(10'u8)
     ## DataView over an ArrayBuffer cell (buffer + offset + length).
+  cellAccessor*: CellKind = CellKind(11'u8)
+    ## Accessor descriptor stored in an object slot (getter/setter
+    ## pair); never a plain JS-visible value: property reads/writes
+    ## through the slot invoke the accessor instead.
 
   numberTag*: uint64 = 0xfffe000000000000'u64
     ## If all mask bits are set the value is int32. If any high bit is set

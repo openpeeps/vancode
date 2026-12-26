@@ -64,6 +64,13 @@ const
   opNe* = OpcodeId(41)
     ## Negated equality (numbers by value, strings by content).
   opIsNumber* = OpcodeId(42) ## `dst := isNumber(a)` (int32 or double immediate test).
+  opDefineAccessor* = OpcodeId(43)
+    ## `a.key := accessor{get: b, set: dst}`: define an accessor
+    ## property on the object in `a`. The key is the baked `key`
+    ## when flag bit 0 (`instrFlagHasKey`) is set, else the slot in
+    ## `imm` holds the key value. An undefined immediate in the
+    ## getter/setter slot means "absent side": on redefinition the
+    ## previous side is kept, on a fresh key it stays undefined.
 
   opExtension* = OpcodeId(1000) ## First host-extension opcode id; extension opcodes dispatch to the extension hook.
   opLoadGlobal* = OpcodeId(2100) ## `dst := moduleGlobals[imm]` of the executing code's module.

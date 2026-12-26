@@ -5,6 +5,8 @@
 ## data. The public types are raw pointers and fixed-layout objects so the
 ## same core can be compiled standalone with --mm:none.
 
+import std/math
+
 import ../abi/value
 import ../abi/types
 
@@ -148,6 +150,19 @@ type
     capacity*: uint32
       ## Allocated slot capacity.
 
+  AccessorCell* = object
+    ## Accessor descriptor stored in an object slot whose shape
+    ## slot-kind byte marks it as an accessor (bit 0). Reads/writes
+    ## through the slot invoke `get`/`set` instead of returning or
+    ## replacing the cell (VM + JIT slow paths). Either side may be
+    ## the undefined immediate (absent).
+    cell*: CellHeader
+      ## Common cell header.
+    get*: Value
+      ## Getter callable value (or undefined).
+    set*: Value
+      ## Setter callable value (or undefined).
+
   KeyEntry = object
     bytes*: ptr UncheckedArray[char]
     length*: uint32
@@ -174,6 +189,15 @@ type
       ## Reserved: dictionary-mode layout flag.
     reserved*: array[3, uint8]
       ## Padding (zero).
+    slotKinds*: ptr UncheckedArray[uint8]
+      ## Per-slot kind byte parallel to `keyIds`, or nil when every
+      ## slot is a plain enumerable data slot. Bit 0: the slot is an
+      ## accessor (its value is an `AccessorCell`). Bit 1: the slot
+      ## is hidden from host enumeration helpers (guest frontends
+      ## map this to their non-enumerable attribute). Shapes are
+      ## immutable once published, so inline caches keyed by shape id
+      ## stay sound when a slot flips kind: flips transition to a
+      ## cached sibling shape instead of mutating this one.
 
   FrameObj* = object
     ## One activation frame: GC-scanned slot array linked into the
@@ -540,6 +564,10 @@ proc traceCell(rt: Runtime, cell: ptr CellHeader) =
   of cellDataView:
     let dv = cast[ptr DataViewCell](cell)
     markValue(rt, dv.buffer)
+  of cellAccessor:
+    let acc = cast[ptr AccessorCell](cell)
+    markValue(rt, acc.get)
+    markValue(rt, acc.set)
   of cellBuilder, cellArrayBuffer:
     discard
   of cellObject:
@@ -904,7 +932,28 @@ proc shapeFind*(shape: ptr Shape, key: KeyId): int =
       return i
   -1
 
-proc allocShape(rt: Runtime, parent: uint32, key: KeyId, prototype: Value): uint32 =
+proc slotKindOf(shape: ptr Shape, idx: int): uint8 {.inline.} =
+  ## Kind byte of slot `idx` (0 = plain data when no kinds array).
+  if shape == nil or shape.slotKinds == nil or idx < 0 or
+      idx >= int(shape.count):
+    0
+  else:
+    shape.slotKinds[idx]
+
+proc kindsEqual(a: ptr Shape, b: ptr Shape): bool =
+  ## Whether two shapes carry identical per-slot kind bytes
+  ## (nil arrays read as all-zero).
+  if a == nil or b == nil:
+    return a == b
+  if int(a.count) != int(b.count):
+    return false
+  for i in 0 ..< int(a.count):
+    if slotKindOf(a, i) != slotKindOf(b, i):
+      return false
+  true
+
+proc allocShape(rt: Runtime, parent: uint32, key: KeyId, prototype: Value,
+    appendKind: uint8 = 0, forceKinds: bool = false): uint32 =
   let parentShape = shapeOf(rt, parent)
   assert parent == 0 or parentShape != nil
   let parentCount = if parentShape == nil: 0 else: int(parentShape.count)
@@ -928,6 +977,16 @@ proc allocShape(rt: Runtime, parent: uint32, key: KeyId, prototype: Value): uint
         shape.keyIds[i] = parentShape.keyIds[i]
     if key != KeyId(0):
       shape.keyIds[parentCount] = key
+    if forceKinds or appendKind != 0 or
+        (parentShape != nil and parentShape.slotKinds != nil):
+      let kindsMem = alloc0(count * sizeof(uint8))
+      checkAlloc(kindsMem)
+      shape.slotKinds = cast[ptr UncheckedArray[uint8]](kindsMem)
+      if parentShape != nil:
+        for i in 0 ..< parentCount:
+          shape.slotKinds[i] = slotKindOf(parentShape, i)
+      if key != KeyId(0):
+        shape.slotKinds[parentCount] = appendKind
   growShapes(rt)
   result = uint32(rt.shapeLen)
   rt.shapes[int(result)] = shape
@@ -964,6 +1023,8 @@ proc destroyMetadata(rt: Runtime) =
       if shape != nil:
         if shape.keyIds != nil:
           dealloc(cast[pointer](shape.keyIds))
+        if shape.slotKinds != nil:
+          dealloc(cast[pointer](shape.slotKinds))
         dealloc(cast[pointer](shape))
     dealloc(cast[pointer](rt.shapes))
 
@@ -972,21 +1033,34 @@ proc emptyShape*(rt: Runtime): uint32 {.inline.} =
   assert rt != nil
   rt.emptyShapeId
 
-proc transitionShape*(rt: Runtime, parent: uint32, key: KeyId): uint32 =
-  ## Return the cached dense shape for adding `key` to `parent`, creating
-  ## it when absent. Adding an existing key returns the parent unchanged.
+proc transitionShapeKind(rt: Runtime, parent: uint32, key: KeyId,
+    accessor: bool): uint32 =
+  ## Return the cached dense shape for adding `key` to `parent` as a
+  ## data slot (`accessor=false`) or accessor slot, creating it when
+  ## absent. Adding an existing key returns the parent unchanged
+  ## (kind flips go through `shapeWithSlotKind`).
   assert rt != nil
   assert key != KeyId(0)
   let parentShape = shapeOf(rt, parent)
   assert parentShape != nil
   if shapeFind(parentShape, key) >= 0:
     return parent
+  let parentCount = int(parentShape.count)
+  let appendKind = if accessor: 1'u8 else: 0'u8
   for id in 1 ..< rt.shapeLen:
     let shape = rt.shapes[id]
     if shape != nil and shape.parent == parent and
-        shape.transitionKey == key and shape.prototype == parentShape.prototype:
+        shape.transitionKey == key and
+        shape.prototype == parentShape.prototype and
+        slotKindOf(shape, parentCount) == appendKind:
       return uint32(id)
-  allocShape(rt, parent, key, parentShape.prototype)
+  allocShape(rt, parent, key, parentShape.prototype, appendKind)
+
+proc transitionShape*(rt: Runtime, parent: uint32, key: KeyId): uint32 =
+  ## Return the cached dense shape for adding `key` to `parent` as a
+  ## data slot, creating it when absent. Adding an existing key
+  ## returns the parent unchanged.
+  transitionShapeKind(rt, parent, key, false)
 
 proc shapeWithPrototype*(rt: Runtime, parent: uint32, prototype: Value): uint32 =
   ## Return the cached shape with `parent` keys and the given prototype.
@@ -997,9 +1071,56 @@ proc shapeWithPrototype*(rt: Runtime, parent: uint32, prototype: Value): uint32 
     let shape = rt.shapes[id]
     if shape != nil and shape.parent == parent and
         shape.transitionKey == KeyId(0) and shape.prototype == prototype and
-        shape.count == parentShape.count:
+        shape.count == parentShape.count and kindsEqual(shape, parentShape):
       return uint32(id)
   allocShape(rt, parent, KeyId(0), prototype)
+
+proc shapeWithSlotKind*(rt: Runtime, shapeId: uint32, offset: int,
+    kind: uint8): uint32 =
+  ## Return the cached sibling shape of `shapeId` with the kind byte
+  ## at `offset` replaced by `kind` (same keys, same prototype).
+  ## Returns `shapeId` itself when the byte already matches.
+  assert rt != nil
+  let parentShape = shapeOf(rt, shapeId)
+  assert parentShape != nil
+  assert offset >= 0 and offset < int(parentShape.count)
+  if slotKindOf(parentShape, offset) == kind:
+    return shapeId
+  for id in 1 ..< rt.shapeLen:
+    let shape = rt.shapes[id]
+    if shape == nil or shape.parent != shapeId or
+        shape.transitionKey != KeyId(0) or
+        shape.prototype != parentShape.prototype or
+        shape.count != parentShape.count:
+      continue
+    var matches = true
+    for i in 0 ..< int(parentShape.count):
+      let want = if i == offset: kind else: slotKindOf(parentShape, i)
+      if slotKindOf(shape, i) != want or
+          shape.keyIds[i] != parentShape.keyIds[i]:
+        matches = false
+        break
+    if matches:
+      return uint32(id)
+  let made = allocShape(rt, shapeId, KeyId(0), parentShape.prototype,
+    0, forceKinds = true)
+  let madeShape = shapeOf(rt, made)
+  assert madeShape != nil and madeShape.slotKinds != nil
+  madeShape.slotKinds[offset] = kind
+  made
+
+proc shapeSlotKind*(rt: Runtime, shapeId: uint32, offset: int): uint8 =
+  ## Kind byte of slot `offset` in `shapeId` (0 = plain data;
+  ## bit 0 accessor, bit 1 hidden from host enumeration).
+  let shape = shapeOf(rt, shapeId)
+  if shape == nil:
+    0
+  else:
+    slotKindOf(shape, offset)
+
+proc shapeSlotIsAccessor*(rt: Runtime, shapeId: uint32, offset: int): bool {.inline.} =
+  ## Whether slot `offset` of `shapeId` is an accessor slot.
+  (shapeSlotKind(rt, shapeId, offset) and 1'u8) != 0
 
 ## Slot count of a shape (0 for nil).
 proc shapeSlotCount*(shape: ptr Shape): int {.inline.} =
@@ -1249,6 +1370,35 @@ proc setGlobalSlot*(rt: Runtime, idx: int, v: Value) {.inline.} =
   assert module != nil
   assert idx >= 0 and idx < int(module.globalCount)
   module.globals[idx] = v
+
+proc callFrameAllocSize*(frameSize: int32, paramCount: int32,
+    argc: int32): int {.inline.} =
+  ## Slot count for a callee frame: the canonical `frameSize` slots
+  ## plus room for argument extras beyond `paramCount`, stashed
+  ## after the canonical slots (see `fillCallArgs`).
+  int(frameSize) + max(0, int(argc) - int(paramCount))
+
+proc fillCallArgs*(frame: Frame, frameSize: int32, paramCount: int32,
+    args: ptr UncheckedArray[Value], argc: int32) =
+  ## Fill a fresh callee frame from call arguments: declared params
+  ## into slots `[0, min(argc, paramCount))`, missing params as
+  ## undefined, and extras beyond `paramCount` into slots
+  ## `[frameSize, frameSize + (argc - paramCount))`. Extras cannot
+  ## live at `[paramCount, argc)` because codegen places locals and
+  ## temps from `paramCount` upward; past the canonical frame they
+  ## stay untouched by ordinary execution, so `arguments`
+  ## materialization reads them verbatim in every tier. The frame
+  ## must have `callFrameAllocSize` slots.
+  let fs = int(frameSize)
+  let pc = int(paramCount)
+  let ac = int(argc)
+  if args != nil:
+    for i in 0 ..< min(ac, pc):
+      frame.slots[i] = args[i]
+    for i in pc ..< ac:
+      frame.slots[fs + (i - pc)] = args[i]
+  for i in ac ..< pc:
+    frame.slots[i] = undefinedValue()
 
 proc allocFrame*(rt: Runtime, slotCount: int): Frame =
   ## Allocate and register one GC-scanned frame slot array.
@@ -2192,6 +2342,79 @@ proc regexLastIndex*(v: Value): int64 {.inline.} =
 proc setRegexLastIndex*(v: Value, n: int64) {.inline.} =
   regExpCell(v).lastIndex = n
 
+proc internKeyFromValue*(rt: Runtime, v: Value): KeyId =
+  ## Interned key for a computed property-name value: string cells
+  ## (UTF-8 encoded), int32 immediates, and integral doubles in the
+  ## exact-integer range (decimal form, so `[0]` and `["0"]` agree).
+  ## `KeyId(0)` for anything else.
+  assert rt != nil
+  if isCell(v) and kindOfCell(v) == cellString:
+    let flat = flattenString(rt, v)
+    let n = stringLength(flat)
+    if n == 0:
+      return internKeyZ(rt, "".cstring)
+    let buf = cast[ptr UncheckedArray[char]](alloc0(max(1, n * 3)))
+    checkAlloc(buf)
+    var bi = 0
+    var i = 0
+    while i < n:
+      var u = uint32(stringUnitAt(flat, i))
+      inc i
+      if u >= 0xD800 and u <= 0xDBFF and i < n:
+        let u2 = uint32(stringUnitAt(flat, i))
+        if u2 >= 0xDC00 and u2 <= 0xDFFF:
+          u = 0x10000'u32 + (((u - 0xD800'u32) shl 10) + (u2 - 0xDC00'u32))
+          inc i
+      if u < 0x80'u32:
+        buf[bi] = char(u)
+        inc bi
+      elif u < 0x800'u32:
+        buf[bi] = char(0xC0'u32 or (u shr 6))
+        buf[bi + 1] = char(0x80'u32 or (u and 0x3F'u32))
+        bi += 2
+      elif u < 0x10000'u32:
+        buf[bi] = char(0xE0'u32 or (u shr 12))
+        buf[bi + 1] = char(0x80'u32 or ((u shr 6) and 0x3F'u32))
+        buf[bi + 2] = char(0x80'u32 or (u and 0x3F'u32))
+        bi += 3
+      else:
+        buf[bi] = char(0xF0'u32 or (u shr 18))
+        buf[bi + 1] = char(0x80'u32 or ((u shr 12) and 0x3F'u32))
+        buf[bi + 2] = char(0x80'u32 or ((u shr 6) and 0x3F'u32))
+        buf[bi + 3] = char(0x80'u32 or (u and 0x3F'u32))
+        bi += 4
+    result = internKey(rt, buf, bi)
+    dealloc(cast[pointer](buf))
+    return
+  var num = 0'i64
+  var isNum = false
+  if isInt32(v):
+    num = int64(asInt32(v))
+    isNum = true
+  elif isDouble(v):
+    let d = asDouble(v)
+    if d == d and d == trunc(d) and d >= -9007199254740992.0 and
+        d <= 9007199254740992.0:
+      num = int64(d)
+      isNum = true
+  if not isNum:
+    return KeyId(0)
+  var tmp: array[24, char]
+  var tp = tmp.len
+  var mag = if num < 0: uint64(-(num + 1)) + 1'u64 else: uint64(num)
+  if mag == 0:
+    dec tp
+    tmp[tp] = '0'
+  while mag > 0:
+    dec tp
+    tmp[tp] = char(int('0') + int(mag mod 10'u64))
+    mag = mag div 10'u64
+  if num < 0:
+    dec tp
+    tmp[tp] = '-'
+  internKey(rt, cast[ptr UncheckedArray[char]](addr tmp[tp]),
+    tmp.len - tp)
+
 proc newObjectValue*(rt: Runtime, shapeId: uint32 = 0): Value =
   ## Create an object cell with the dense slots implied by `shapeId`.
   ## Zero selects the runtime empty shape.
@@ -2269,14 +2492,161 @@ proc objectLookup*(rt: Runtime, obj: Value,
     current = shapePrototype(rt, objectShapeId(current))
   (emptyValue(), false)
 
+## Accessor cells (stored in slots whose shape kind byte has bit 0).
+
+proc isAccessorValue*(v: Value): bool {.inline.} =
+  ## Whether `v` is an accessor descriptor cell.
+  isCell(v) and kindOfCell(v) == cellAccessor
+
+proc newAccessorValue*(rt: Runtime, getter: Value, setter: Value): Value =
+  ## Create an accessor descriptor cell holding the getter/setter pair
+  ## (either side may be the undefined immediate).
+  assert rt != nil
+  let cell = cast[ptr AccessorCell](
+    allocCell(rt, cellAccessor, sizeof(AccessorCell)))
+  cell.get = getter
+  cell.set = setter
+  cellValue(cast[pointer](cell))
+
+proc accessorGet*(v: Value): Value {.inline.} =
+  ## Getter side of an accessor cell.
+  assert isAccessorValue(v)
+  cast[ptr AccessorCell](asCell(v)).get
+
+proc accessorSet*(v: Value): Value {.inline.} =
+  ## Setter side of an accessor cell.
+  assert isAccessorValue(v)
+  cast[ptr AccessorCell](asCell(v)).set
+
+proc objectDefineAccessor*(rt: Runtime, obj: Value, key: KeyId,
+    getter: Value, setter: Value): Value =
+  ## Define (or replace) the accessor descriptor for `key` on `obj`,
+  ## transitioning the shape so the slot's kind byte marks it as an
+  ## accessor (shape-keyed inline caches therefore miss and fall back
+  ## to the invoking slow paths). A missing key is added through an
+  ## accessor transition. Returns `obj`.
+  assert rt != nil
+  assert isCell(obj) and kindOfCell(obj) == cellObject
+  let accVal = newAccessorValue(rt, getter, setter)
+  let existing = objectOffsetOfKey(rt, obj, key)
+  let cell = objectCell(obj)
+  if existing >= 0:
+    let shapeId = objectShapeId(obj)
+    let kind = shapeSlotKind(rt, shapeId, existing)
+    if (kind and 1'u8) == 0:
+      cell.cell.shapeId = shapeWithSlotKind(rt, shapeId, existing,
+        kind or 1'u8)
+    objectSet(obj, existing, accVal)
+    return obj
+  let newShapeId = transitionShapeKind(rt, objectShapeId(obj), key, true)
+  let newShape = shapeOf(rt, newShapeId)
+  assert newShape != nil
+  let newCount = int(newShape.count)
+  let oldCount = int(cell.slotCount)
+  if newCount > int(cell.capacity):
+    let mem = if cell.slots == nil:
+      alloc0(newCount * sizeof(Value))
+    else:
+      realloc(cast[pointer](cell.slots), newCount * sizeof(Value))
+    checkAlloc(mem)
+    cell.slots = cast[ptr UncheckedArray[Value]](mem)
+    for i in int(cell.capacity) ..< newCount:
+      cell.slots[i] = emptyValue()
+    cell.capacity = uint32(newCount)
+  cell.cell.shapeId = newShapeId
+  cell.slotCount = uint32(newCount)
+  assert oldCount < newCount
+  cell.slots[oldCount] = accVal
+  obj
+
+proc objectClearAccessor*(rt: Runtime, obj: Value, key: KeyId): bool =
+  ## Convert an own accessor property back to a data property holding
+  ## undefined (the hidden bit is preserved). False when the key is
+  ## absent or is a data property already.
+  assert rt != nil
+  assert isCell(obj) and kindOfCell(obj) == cellObject
+  let existing = objectOffsetOfKey(rt, obj, key)
+  if existing < 0:
+    return false
+  let shapeId = objectShapeId(obj)
+  let kind = shapeSlotKind(rt, shapeId, existing)
+  if (kind and 1'u8) == 0:
+    return false
+  objectCell(obj).cell.shapeId =
+    shapeWithSlotKind(rt, shapeId, existing, kind and not 1'u8)
+  objectSet(obj, existing, undefinedValue())
+  true
+
+proc objectOwnAccessor*(rt: Runtime, obj: Value, key: KeyId):
+    tuple[get: Value, set: Value, found: bool, isAccessor: bool] =
+  ## Own-property accessor descriptor for `key`: `found` reports key
+  ## presence, `isAccessor` whether the own slot is an accessor
+  ## (get/set valid then; a corrupted non-cell slot reads undefined).
+  assert rt != nil
+  assert isCell(obj) and kindOfCell(obj) == cellObject
+  let offset = objectOffsetOfKey(rt, obj, key)
+  if offset < 0:
+    return (emptyValue(), emptyValue(), false, false)
+  if not shapeSlotIsAccessor(rt, objectShapeId(obj), offset):
+    return (emptyValue(), emptyValue(), true, false)
+  let v = objectGet(obj, offset)
+  if isAccessorValue(v):
+    (accessorGet(v), accessorSet(v), true, true)
+  else:
+    (undefinedValue(), undefinedValue(), true, true)
+
+proc objectLookupAccessor*(rt: Runtime, obj: Value, key: KeyId):
+    tuple[get: Value, set: Value, found: bool, isAccessor: bool] =
+  ## Prototype-walking accessor lookup: the first found property
+  ## decides (an own data property shadows a prototype accessor).
+  ## Non-object starts report not-found.
+  assert rt != nil
+  if not isCell(obj) or kindOfCell(obj) != cellObject:
+    return (emptyValue(), emptyValue(), false, false)
+  var current = obj
+  for step in 0 ..< 10000:
+    if not isCell(current) or kindOfCell(current) != cellObject:
+      break
+    let own = objectOwnAccessor(rt, current, key)
+    if own.found:
+      return own
+    current = shapePrototype(rt, objectShapeId(current))
+  (emptyValue(), emptyValue(), false, false)
+
+proc objectSetSlotHidden*(rt: Runtime, obj: Value, key: KeyId,
+    hidden: bool): bool =
+  ## Set or clear the hidden-from-host-enumeration bit (bit 1) of an
+  ## own property's slot kind via a sibling-shape transition. False
+  ## when the key is absent.
+  assert rt != nil
+  assert isCell(obj) and kindOfCell(obj) == cellObject
+  let existing = objectOffsetOfKey(rt, obj, key)
+  if existing < 0:
+    return false
+  let shapeId = objectShapeId(obj)
+  let kind = shapeSlotKind(rt, shapeId, existing)
+  let want = if hidden: kind or 2'u8 else: kind and not 2'u8
+  if want != kind:
+    objectCell(obj).cell.shapeId =
+      shapeWithSlotKind(rt, shapeId, existing, want)
+  true
+
 proc objectAddProperty*(rt: Runtime, obj: Value, key: KeyId, value: Value): Value =
   ## Add or replace an own property, transitioning the object's shape and
   ## growing its separate slot storage when needed. The object cell address
   ## is stable, so existing references observe the transition.
+  ## Replacing an accessor slot converts it back to a data slot (raw
+  ## store semantics; invoking setters is the caller's layer, see the
+  ## VM/JIT property paths).
   assert rt != nil
   assert isCell(obj) and kindOfCell(obj) == cellObject
   let existing = objectOffsetOfKey(rt, obj, key)
   if existing >= 0:
+    let shapeId = objectShapeId(obj)
+    let kind = shapeSlotKind(rt, shapeId, existing)
+    if (kind and 1'u8) != 0:
+      objectCell(obj).cell.shapeId =
+        shapeWithSlotKind(rt, shapeId, existing, kind and not 1'u8)
     objectSet(obj, existing, value)
     return obj
 

@@ -238,6 +238,21 @@ proc vancodeObjectGet(obj: uint64, idx: int64): uint64 {.importc: "vancode_objec
   cdecl, vcLib, raises: [].}
 proc vancodeObjectSet(obj: uint64, idx: int64, val: uint64): cint {.importc: "vancode_object_set",
   cdecl, vcLib, raises: [].}
+proc vancodeObjectDefineAccessor(rt: pointer, obj, key, getter, setter: uint64): uint64 {.importc: "vancode_object_define_accessor",
+  cdecl, vcLib, raises: [].}
+proc vancodeObjectClearAccessor(rt: pointer, obj, key: uint64): cint {.importc: "vancode_object_clear_accessor",
+  cdecl, vcLib, raises: [].}
+proc vancodeObjectAccessor(rt: pointer, obj, key: uint64,
+    outGet, outSet: ptr uint64): cint {.importc: "vancode_object_accessor",
+  cdecl, vcLib, raises: [].}
+proc vancodeObjectLookupAccessor(rt: pointer, obj, key: uint64,
+    outGet, outSet: ptr uint64): cint {.importc: "vancode_object_lookup_accessor",
+  cdecl, vcLib, raises: [].}
+proc vancodeObjectSetSlotHidden(rt: pointer, obj, key: uint64,
+    hidden: cint): cint {.importc: "vancode_object_set_slot_hidden",
+  cdecl, vcLib, raises: [].}
+proc vancodeShapeSlotKind(rt: pointer, shapeId: uint64, idx: int64): int64 {.importc: "vancode_shape_slot_kind",
+  cdecl, vcLib, raises: [].}
 proc vancodeSetObjectPrototype(rt: pointer, obj, proto: uint64): cint {.importc: "vancode_set_object_prototype",
   cdecl, vcLib, raises: [].}
 proc vancodeObjectShapeId(obj: uint64): uint64 {.importc: "vancode_object_shape_id",
@@ -504,12 +519,31 @@ proc newHostFunctionValue*(rt: Runtime, hostCtx: pointer,
 
 proc vancodeContextArgc(ctx: pointer): int64 {.importc: "vancode_context_argc",
   cdecl, vcLib, raises: [].}
+proc vancodeFunctionParamCount(rt: pointer, fn: uint64): int64 {.importc: "vancode_function_param_count",
+  cdecl, vcLib, raises: [].}
+proc vancodeContextParamCount(ctx: pointer): int64 {.importc: "vancode_context_param_count",
+  cdecl, vcLib, raises: [].}
+proc vancodeContextFrameSize(ctx: pointer): int64 {.importc: "vancode_context_frame_size",
+  cdecl, vcLib, raises: [].}
 proc vancodeFrameCount(ctx: pointer): int64 {.importc: "vancode_frame_count",
   cdecl, vcLib, raises: [].}
 
 proc contextArgc*(ctx: pointer): int =
   ## Actual argument count of the context's call (`arguments.length`).
   if ctx == nil: 0 else: int(vancodeContextArgc(ctx))
+
+proc contextParamCount*(ctx: pointer): int =
+  ## Declared parameter count of the context's code (-1 without).
+  if ctx == nil: -1 else: int(vancodeContextParamCount(ctx))
+
+proc functionParamCount*(rt: Runtime, fn: Value): int =
+  ## Declared parameter count of a script function value
+  ## (-1 when not a script function cell).
+  if rt == nil: -1 else: int(vancodeFunctionParamCount(rt, bitsOf(fn)))
+
+proc contextFrameSize*(ctx: pointer): int =
+  ## Canonical frame size of the context's code (-1 without).
+  if ctx == nil: -1 else: int(vancodeContextFrameSize(ctx))
 
 proc frameCount*(ctx: pointer): int =
   ## Slot count of the context's frame.
@@ -715,6 +749,51 @@ proc objectLookupOwn*(rt: Runtime, obj: Value,
   let ok = vancodeObjectLookupOwn(rt, bitsOf(obj), uint64(uint32(key)),
     addr outBits)
   (fromBits(outBits), ok != 0)
+
+## Define (or replace) an accessor property with the given
+## getter/setter pair (either may be undefined); returns the object
+## (empty when `obj` is not an object cell).
+proc objectDefineAccessor*(rt: Runtime, obj: Value, key: KeyId,
+    getter: Value, setter: Value): Value =
+  fromBits(vancodeObjectDefineAccessor(rt, bitsOf(obj),
+    uint64(uint32(key)), bitsOf(getter), bitsOf(setter)))
+
+## Convert an own accessor property back to a data property holding
+## undefined; true when converted.
+proc objectClearAccessor*(rt: Runtime, obj: Value, key: KeyId): bool =
+  vancodeObjectClearAccessor(rt, bitsOf(obj), uint64(uint32(key))) != 0
+
+## Own-property accessor descriptor: code 0 = absent, 1 = data,
+## 2 = accessor (the getter/setter are valid for 2).
+proc objectAccessorOwn*(rt: Runtime, obj: Value,
+    key: KeyId): tuple[code: int32, get: Value, set: Value] =
+  var g: uint64 = 0
+  var s: uint64 = 0
+  let code = vancodeObjectAccessor(rt, bitsOf(obj), uint64(uint32(key)),
+    addr g, addr s)
+  (code, fromBits(g), fromBits(s))
+
+## Prototype-walking accessor descriptor (same codes as the own
+## variant; the first found property decides).
+proc objectLookupAccessor*(rt: Runtime, obj: Value,
+    key: KeyId): tuple[code: int32, get: Value, set: Value] =
+  var g: uint64 = 0
+  var s: uint64 = 0
+  let code = vancodeObjectLookupAccessor(rt, bitsOf(obj),
+    uint64(uint32(key)), addr g, addr s)
+  (code, fromBits(g), fromBits(s))
+
+## Set/clear the hidden-from-host-enumeration bit of an own
+## property; false when the key is absent.
+proc objectSetSlotHidden*(rt: Runtime, obj: Value, key: KeyId,
+    hidden: bool): bool =
+  vancodeObjectSetSlotHidden(rt, bitsOf(obj), uint64(uint32(key)),
+    if hidden: 1.cint else: 0.cint) != 0
+
+## Slot kind byte of a shape slot (0 = plain data, bit 0 accessor,
+## bit 1 hidden; -1 when invalid).
+proc shapeSlotKind*(rt: Runtime, shapeId: uint32, idx: int): int =
+  int(vancodeShapeSlotKind(rt, uint64(shapeId), int64(idx)))
 
 ## Raw object slot by offset (empty when out of range).
 proc objectGet*(v: Value, idx: int): Value =

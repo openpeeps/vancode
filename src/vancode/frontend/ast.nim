@@ -124,6 +124,19 @@ type
     # `arrTail`, `objRest`, `objSpread`. Appended last (FBE ordinals).
     nkPatOp
 
+    # object-literal accessor entry (generic engine). Children:
+    # [key, getterExprOrEmpty, setterExprOrEmpty]; only valid inside
+    # nkObjectStorage. The key is metadata like nkColon keys (ident /
+    # string / int literal) unless it is an nkBracket holding the
+    # computed key expression. Appended last (FBE ordinals).
+    nkObjAccessor
+
+    # standalone accessor definition (generic engine). Children:
+    # [objectExpr, keyExpr, getterExprOrEmpty, setterExprOrEmpty];
+    # defines the accessor on the evaluated object and yields it.
+    # Appended last (FBE ordinals).
+    nkObjDefineAccessor
+
   ## Kind of HTML attribute in template-style ASTs (`class`, `id`, generic ident, or raw).
   HtmlAttributeType* = enum
     htmlAttrClass, htmlAttrId, htmlAttrIdent, htmlAttr

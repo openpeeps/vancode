@@ -523,6 +523,38 @@ proc vancodeContextArgc*(ctxPtr: pointer): int64 {.cdecl, exportc: "vancode_cont
     return 0
   int64(toContext(ctxPtr).argc)
 
+## C ABI: declared parameter count of a script function value
+## (-1 when not a script function cell).
+proc vancodeFunctionParamCount*(rt: pointer, fnBits: uint64): int64 {.cdecl, exportc: "vancode_function_param_count", dynlib, raises: [].} =
+  if rt == nil:
+    return -1
+  try:
+    let runtime = toRuntime(rt)
+    let cb = codeBlockOfFunction(runtime, fromBits(fnBits))
+    if cb == nil or cb.unlinked == nil:
+      return -1
+    int64(cb.unlinked.paramCount)
+  except CatchableError:
+    -1
+
+proc vancodeContextParamCount*(ctxPtr: pointer): int64 {.cdecl, exportc: "vancode_context_param_count", dynlib, raises: [].} =
+  ## Declared parameter count of the context's code (-1 without).
+  if ctxPtr == nil:
+    return -1
+  let ctx = toContext(ctxPtr)
+  if ctx.code == nil or ctx.code.unlinked == nil:
+    return -1
+  int64(ctx.code.unlinked.paramCount)
+
+proc vancodeContextFrameSize*(ctxPtr: pointer): int64 {.cdecl, exportc: "vancode_context_frame_size", dynlib, raises: [].} =
+  ## Canonical frame size of the context's code (-1 without).
+  if ctxPtr == nil:
+    return -1
+  let ctx = toContext(ctxPtr)
+  if ctx.code == nil or ctx.code.unlinked == nil:
+    return -1
+  int64(ctx.code.unlinked.frameSize)
+
 proc vancodeFrameCount*(ctxPtr: pointer): int64 {.cdecl, exportc: "vancode_frame_count", dynlib, raises: [].} =
   ## Slot count of the context's frame (0 without a frame).
   if ctxPtr == nil:
@@ -1054,6 +1086,95 @@ proc vancodeObjectSet*(obj: uint64, idx: int64, val: uint64): cint {.cdecl, expo
     return 0
   objectSet(value, int(idx), fromBits(val))
   1
+
+## C ABI: define (or replace) an accessor property. Returns the
+## object bits (0 when `obj` is not an object cell).
+proc vancodeObjectDefineAccessor*(rt: pointer, obj: uint64, key: uint64,
+    getter: uint64, setter: uint64): uint64 {.cdecl, exportc: "vancode_object_define_accessor", dynlib, raises: [].} =
+  if rt == nil:
+    return 0
+  try:
+    let value = fromBits(obj)
+    if not isCell(value) or kindOfCell(value) != cellObject:
+      return 0
+    bitsOf(objectDefineAccessor(toRuntime(rt), value, KeyId(uint32(key)),
+      fromBits(getter), fromBits(setter)))
+  except CatchableError:
+    0
+
+## C ABI: convert an own accessor property back to a data property
+## holding undefined (1 when converted, 0 otherwise).
+proc vancodeObjectClearAccessor*(rt: pointer, obj: uint64, key: uint64): cint {.cdecl, exportc: "vancode_object_clear_accessor", dynlib, raises: [].} =
+  if rt == nil:
+    return 0
+  try:
+    let value = fromBits(obj)
+    if not isCell(value) or kindOfCell(value) != cellObject:
+      return 0
+    if objectClearAccessor(toRuntime(rt), value, KeyId(uint32(key))): 1 else: 0
+  except CatchableError:
+    0
+
+proc accessorQuery(rt: pointer, obj: uint64, key: uint64,
+    outGet: ptr uint64, outSet: ptr uint64, walk: bool): cint =
+  if rt == nil or outGet == nil or outSet == nil:
+    return 0
+  try:
+    let runtime = toRuntime(rt)
+    let value = fromBits(obj)
+    if not isCell(value) or kindOfCell(value) != cellObject:
+      return 0
+    let desc = if walk:
+        objectLookupAccessor(runtime, value, KeyId(uint32(key)))
+      else:
+        objectOwnAccessor(runtime, value, KeyId(uint32(key)))
+    if not desc.found:
+      return 0
+    if desc.isAccessor:
+      outGet[] = bitsOf(desc.get)
+      outSet[] = bitsOf(desc.set)
+      return 2
+    outGet[] = bitsOf(undefinedValue())
+    outSet[] = bitsOf(undefinedValue())
+    1
+  except CatchableError:
+    0
+
+## C ABI: own-property accessor descriptor (0 absent, 1 data,
+## 2 accessor; the out params are written for 1 and 2).
+proc vancodeObjectAccessor*(rt: pointer, obj: uint64, key: uint64,
+    outGet: ptr uint64, outSet: ptr uint64): cint {.cdecl, exportc: "vancode_object_accessor", dynlib, raises: [].} =
+  accessorQuery(rt, obj, key, outGet, outSet, false)
+
+## C ABI: prototype-walking accessor descriptor (same codes).
+proc vancodeObjectLookupAccessor*(rt: pointer, obj: uint64, key: uint64,
+    outGet: ptr uint64, outSet: ptr uint64): cint {.cdecl, exportc: "vancode_object_lookup_accessor", dynlib, raises: [].} =
+  accessorQuery(rt, obj, key, outGet, outSet, true)
+
+## C ABI: set/clear the hidden-from-host-enumeration bit of an own
+## property (1 when the key exists, 0 otherwise).
+proc vancodeObjectSetSlotHidden*(rt: pointer, obj: uint64, key: uint64,
+    hidden: cint): cint {.cdecl, exportc: "vancode_object_set_slot_hidden", dynlib, raises: [].} =
+  if rt == nil:
+    return 0
+  try:
+    let value = fromBits(obj)
+    if not isCell(value) or kindOfCell(value) != cellObject:
+      return 0
+    if objectSetSlotHidden(toRuntime(rt), value, KeyId(uint32(key)),
+        hidden != 0): 1 else: 0
+  except CatchableError:
+    0
+
+## C ABI: slot kind byte of a shape slot (0 = plain data, bit 0
+## accessor, bit 1 hidden; -1 when invalid).
+proc vancodeShapeSlotKind*(rt: pointer, shapeId: uint64, idx: int64): int64 {.cdecl, exportc: "vancode_shape_slot_kind", dynlib, raises: [].} =
+  if rt == nil:
+    return -1
+  try:
+    result = int64(shapeSlotKind(toRuntime(rt), uint32(shapeId), int(idx)))
+  except CatchableError:
+    result = -1
 
 proc vancodeSetObjectPrototype*(rt: pointer, obj: uint64,
     proto: uint64): cint {.cdecl, exportc: "vancode_set_object_prototype",

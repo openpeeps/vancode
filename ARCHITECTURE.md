@@ -194,6 +194,7 @@ Every heap allocation starts with a `CellHeader` (≤ 32 bytes, asserted):
 | 8 | `cellUint8Array` | typed-array view (buffer + offset + length; clamped flag) |
 | 9 | `cellRegExp` | pattern cell, flag bits, mutable `lastIndex` |
 | 10 | `cellDataView` | buffer + offset + length over an `ArrayBuffer` |
+| 11 | `cellAccessor` | getter/setter pair stored in an object slot |
 
 Cell addresses are stable: the collector never moves objects. That
 stability is what makes raw `Value` bits usable as identity in tables
@@ -210,6 +211,20 @@ dangerous if a value was not rooted (see 3.4).
   key list plus a prototype link. Adding a property transitions the shape;
   `objectLookup` walks own slots then the prototype chain (capped walk),
   `objectLookupOwn` does not. Shape ids drive property ICs (section 7).
+  Shapes also carry an optional per-slot kind byte array (bit 0:
+  accessor slot, bit 1: hidden from host enumeration). An accessor
+  slot holds a `cellAccessor` descriptor (getter/setter values);
+  reads and writes through the slot invoke the callable with the
+  receiver as `this` in every tier (interpreter direct,
+  `vm.invokeCallableValue`; Baseline and optimizing slow helpers
+  likewise, with throws routed through the normal handler machinery).
+  Kind flips transition to a cached sibling shape, so shape-keyed
+  inline caches stay sound: accessor slots are never learned or
+  baked into fast paths. `opDefineAccessor` defines accessors from
+  bytecode (undefined side slots merge on redefinition); the C ABI
+  exposes define/clear/query plus the hidden bit for hosts
+  implementing descriptor semantics (`Object.defineProperty` and
+  friends live in the guest layer, not the core).
 - **Strings** are ropes: concatenation is O(1) structure sharing
   (`vancode_string_concat`), materialized on demand by
   `flattenString`. Encodings are Latin-1 bytes (id 1) or UTF-16 units
@@ -272,7 +287,7 @@ Operand conventions worth memorizing (full per-opcode list is in
 
 | Range | Meaning |
 |---|---|
-| 0–42 | Core opcodes (`opNop` … `opIsNumber`): loads, int32/number arithmetic, comparison, jumps, return/throw, loop hint, halt, host call, index/property access, script call, bitwise ops, `opNe`, `opIsNumber` |
+| 0–43 | Core opcodes (`opNop` … `opDefineAccessor`): loads, int32/number arithmetic, comparison, jumps, return/throw, loop hint, halt, host call, index/property access, script call, bitwise ops, `opNe`, `opIsNumber`, `opDefineAccessor` (accessor definition, section 3.3) |
 | 1000+ | Host-extension opcodes (`opExtension`): dispatch to the extension hook; declined everywhere yields `runUnhandledOp` |
 | 2100–2111 | Named extension ops used by the generic frontend: module globals (2100/2101, 2110/2111 cross-module), array/object/function construction (2102/2103/2106), handlers (2104/2105), captures (2107/2108), env scopes (2109) |
 
@@ -581,7 +596,11 @@ Per-site record contents:
   polymorphism, `property` shape/offset polymorphism. Profiles store
   primitive facts only, never sampled values (section 3.4).
 - **Property IC:** `propIcShape` + `propIcOffset` (own-property fast
-  path; offset -1 unlearned or inherited), hit/miss counters.
+  path; offset -1 unlearned or inherited), hit/miss counters. ICs are
+  only learned and baked for data slots: when the learned shape's
+  slot is an accessor slot (shape kind bit 0), learning is skipped
+  and the optimizing tier keeps the generic helper, which invokes
+  the accessor (section 3.3).
 - **Call IC:** `callIcCodeId`/`callIcCode` (learned script target,
   validated by id plus IC root slot), hit/miss counters. Sites whose IC
   is unlearned at compile time emit a dynamic-only call: the runtime

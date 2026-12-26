@@ -234,6 +234,14 @@ enum {
   VANCODE_OP_SHR = 38,
   VANCODE_OP_USHR = 39,
   VANCODE_OP_BIT_NOT = 40,
+  VANCODE_OP_NE = 41,
+  VANCODE_OP_IS_NUMBER = 42,
+
+  /* define an accessor property: a.key := {get: b, set: dst}; the key
+   * is the baked `key` when instruction flag bit 0 is set, else the
+   * key value lives in slot `imm`. An undefined getter/setter slot
+   * means "absent side" (redefinition keeps the previous side). */
+  VANCODE_OP_DEFINE_ACCESSOR = 43,
 
   /* marker: first host-extension opcode id */
   VANCODE_OP_EXTENSION = 1000
@@ -373,6 +381,40 @@ int vancode_object_lookup_own(VanCodeRuntime *rt, uint64_t obj, uint64_t key,
  * 0; writes return 1 on success, 0 when out of range. */
 uint64_t vancode_object_get(uint64_t obj, int64_t idx);
 int vancode_object_set(uint64_t obj, int64_t idx, uint64_t val);
+
+/* Define (or replace) an accessor property with the given
+ * getter/setter pair (either may be the undefined value). Returns
+ * the object value (0 when `obj` is not an object cell). Reads and
+ * writes through the property invoke the accessor in every tier. */
+uint64_t vancode_object_define_accessor(VanCodeRuntime *rt, uint64_t obj,
+                                        uint64_t key, uint64_t getter,
+                                        uint64_t setter);
+
+/* Convert an own accessor property back to a data property holding
+ * undefined. Returns 1 when converted, 0 otherwise. */
+int vancode_object_clear_accessor(VanCodeRuntime *rt, uint64_t obj,
+                                  uint64_t key);
+
+/* Accessor descriptor queries. Return 0 = absent, 1 = data property,
+ * 2 = accessor (then *out_get / *out_set hold the pair; written for
+ * 1 as well, as undefined values). The lookup variant walks the
+ * prototype chain; the first found property decides. */
+int vancode_object_accessor(VanCodeRuntime *rt, uint64_t obj, uint64_t key,
+                            uint64_t *out_get, uint64_t *out_set);
+int vancode_object_lookup_accessor(VanCodeRuntime *rt, uint64_t obj,
+                                   uint64_t key, uint64_t *out_get,
+                                   uint64_t *out_set);
+
+/* Set/clear the hidden-from-host-enumeration bit of an own property
+ * (guest frontends map this to their non-enumerable attribute).
+ * Returns 1 when the key exists, 0 otherwise. */
+int vancode_object_set_slot_hidden(VanCodeRuntime *rt, uint64_t obj,
+                                   uint64_t key, int hidden);
+
+/* Slot kind byte of a shape slot: 0 = plain data, bit 0 = accessor,
+ * bit 1 = hidden. Returns -1 when invalid. */
+int64_t vancode_shape_slot_kind(VanCodeRuntime *rt, uint64_t shape_id,
+                                int64_t idx);
 
 /* Shape id of an object (0 when `obj` is not an object cell). */
 uint64_t vancode_object_shape_id(uint64_t obj);
@@ -674,6 +716,23 @@ uint64_t vancode_frame_slot(VanCodeExecContext *ctx, int64_t idx);
  * destroyed or resizes; hooks use it to read argument blocks in place
  * without copying). */
 uint64_t *vancode_frame_slots(VanCodeExecContext *ctx);
+
+/* Actual argument count of the context's call, its declared
+ * parameter count, and its code's canonical frame size (for
+ * `arguments` materialization: extras beyond the parameter count
+ * live in frame slots [frame_size, frame_size + argc - param_count)).
+ * Param count / frame size are -1 without a linked code block. */
+/* Declared parameter count of a script function value (-1 when the
+ * value is not a script function cell). */
+int64_t vancode_function_param_count(VanCodeRuntime *rt, uint64_t fn);
+
+int64_t vancode_context_argc(VanCodeExecContext *ctx);
+int64_t vancode_context_param_count(VanCodeExecContext *ctx);
+int64_t vancode_context_frame_size(VanCodeExecContext *ctx);
+
+/* Slot count of the context's frame allocation (canonical frame
+ * size plus any argument extras; 0 without a frame). */
+int64_t vancode_frame_count(VanCodeExecContext *ctx);
 
 /* Attach the host's opaque hook context and callbacks to a context.
  * NULL clears/unsets the respective hook. */

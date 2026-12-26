@@ -38,7 +38,8 @@ proc invokeCompiled*(exec: JitExec, cb: CodeBlock, callee: Value,
   let paramCount = int(cb.unlinked.paramCount)
   if frameSize < 0 or paramCount < 0 or paramCount > frameSize:
     return runError
-  let allocSize = max(frameSize, int(argc))
+  let allocSize = callFrameAllocSize(int32(frameSize), int32(paramCount),
+    argc)
   let bytes = frameObjSize + allocSize * valueSize
   let mem = alloca(csize_t(bytes))
   if mem == nil:
@@ -53,13 +54,10 @@ proc invokeCompiled*(exec: JitExec, cb: CodeBlock, callee: Value,
       frame.slots[i] = emptyValue()
   else:
     frame.slots = nil
-  if args != nil and argc > 0:
-    for i in 0 ..< min(int(argc), allocSize):
-      frame.slots[i] = args[i]
-  # Missing parameters read as `undefined`, not the empty sentinel
-  # the frame was zero-filled with (see vm.startNestedCallWithCode).
-  for i in int(argc) ..< paramCount:
-    frame.slots[i] = undefinedValue()
+  # Params, missing-param undefined fills, and extras past the
+  # canonical frame (see heap.fillCallArgs).
+  if allocSize > 0:
+    fillCallArgs(frame, int32(frameSize), int32(paramCount), args, argc)
   linkFrame(exec.rt, frame)
   var entryArgs = JitEntryArgs(
     exec: cast[pointer](exec),

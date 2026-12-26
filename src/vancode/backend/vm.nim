@@ -454,6 +454,11 @@ proc chargeTier(ctx: ExecContext, amount: int32): bool {.inline.} =
 
 proc raiseThrown(ctx: ExecContext, thrown: Value): bool
 
+proc invokeCallableValue*(ctx: ExecContext, fn: Value,
+  args: ptr UncheckedArray[Value], argc: int32, thisValue: Value,
+  outValue: var Value): tuple[completed: bool, threw: bool]
+  ## Forward declaration: defined after `callFunctionValue` below.
+
 proc jitEnterIfCompiled(ctx: ExecContext, pc: int32): bool =
   ## Enter the compiled Baseline tier on the current canonical frame.
   ## Returns false when no compiled entry is available.
@@ -665,18 +670,20 @@ proc startNestedCallWithCode(ctx: ExecContext, instr: Instr, callee: Value,
   if argc > 0 and (not slotOk(ctx, instr.b) or
       int(instr.b) + argc > ctx.frame.count):
     return false
-  # Allocate for the actual argc (not just frameSize) and copy every
-  # argument: `arguments` materialization reads callee frame slots
-  # for all argc entries, including extras beyond paramCount.
-  let allocSize = max(frameSize, argc)
+  # Extras beyond paramCount stash past the canonical frame (see
+  # heap.fillCallArgs) so `arguments` materialization stays correct
+  # without colliding with locals. Missing parameters read as
+  # `undefined` (JS semantics), not the frame's empty sentinel.
+  let allocSize = callFrameAllocSize(int32(frameSize), int32(paramCount),
+    int32(argc))
   let childFrame = allocFrame(ctx.rt, allocSize)
-  for i in 0 ..< min(argc, allocSize):
-    childFrame.slots[i] = ctx.frame.slots[int(instr.b) + i]
-  # Missing parameters read as `undefined` (JS semantics), not the
-  # frame's empty sentinel: `typeof` masked the difference, but
-  # `=== undefined` did not.
-  for i in argc ..< paramCount:
-    childFrame.slots[i] = undefinedValue()
+  fillCallArgs(childFrame, int32(frameSize), int32(paramCount),
+    if argc > 0:
+      cast[ptr UncheckedArray[Value]](
+        addr ctx.frame.slots[int(instr.b)])
+    else:
+      cast[ptr UncheckedArray[Value]](nil),
+    int32(argc))
   let child = newExecContext(ctx.rt, cb, childFrame, 0, callee,
     callThisValue(ctx, instr), int32(argc), ctx.pc + 1)
   child.hooks = ctx.hooks
@@ -1340,7 +1347,9 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
         var completed = false
         if shapeId != 0 and siteFb.propIcShape == shapeId:
           let icOffset = int(siteFb.propIcOffset)
-          if icOffset >= 0 and icOffset < objectSlotCount(base):
+          if icOffset >= 0 and icOffset < objectSlotCount(base) and
+              not shapeSlotIsAccessor(ctx.rt, shapeId, icOffset) and
+              not isAccessorValue(objectGet(base, icOffset)):
             inc siteFb.propIcHits
             recordPropertyHitAt(ctx.code, int(instr.site), shapeId, icOffset)
             if not storeDest(ctx, instr, objectGet(base, icOffset)):
@@ -1353,17 +1362,62 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           inc siteFb.propIcMisses
         if not completed:
           let foundOwn = objectLookupOwn(ctx.rt, base, instr.key)
-          if foundOwn.found:
+          if foundOwn.found and isAccessorValue(foundOwn.value):
+            # Accessor read: invoke the getter with the receiver as
+            # `this` (never the holder object). The IC is not learned
+            # for accessor slots: fast paths must stay data-only.
+            let getter = accessorGet(foundOwn.value)
+            if isUndefined(getter) or isEmpty(getter):
+              if not storeDest(ctx, instr, undefinedValue()):
+                ctx.status = runError
+                break
+            else:
+              var outV = emptyValue()
+              let (done, threw) = invokeCallableValue(ctx, getter, nil, 0,
+                base, outV)
+              if threw:
+                if raiseThrown(ctx, outV):
+                  continue
+                break
+              if not done:
+                ctx.status = runError
+                break
+              if not storeDest(ctx, instr, outV):
+                ctx.status = runError
+                break
+          elif foundOwn.found:
             let offset = objectOffsetOfKey(ctx.rt, base, instr.key)
-            siteFb.propIcShape = shapeId
-            siteFb.propIcOffset = int32(offset)
+            if not shapeSlotIsAccessor(ctx.rt, shapeId, offset):
+              siteFb.propIcShape = shapeId
+              siteFb.propIcOffset = int32(offset)
             recordPropertyHitAt(ctx.code, int(instr.site), shapeId, offset)
             if not storeDest(ctx, instr, foundOwn.value):
               ctx.status = runError
               break
           else:
             let inherited = objectLookup(ctx.rt, base, instr.key)
-            if inherited.found:
+            if inherited.found and isAccessorValue(inherited.value):
+              let getter = accessorGet(inherited.value)
+              recordPropertyHitAt(ctx.code, int(instr.site), shapeId, -1)
+              if isUndefined(getter) or isEmpty(getter):
+                if not storeDest(ctx, instr, undefinedValue()):
+                  ctx.status = runError
+                  break
+              else:
+                var outV = emptyValue()
+                let (done, threw) = invokeCallableValue(ctx, getter, nil, 0,
+                  base, outV)
+                if threw:
+                  if raiseThrown(ctx, outV):
+                    continue
+                  break
+                if not done:
+                  ctx.status = runError
+                  break
+                if not storeDest(ctx, instr, outV):
+                  ctx.status = runError
+                  break
+            elif inherited.found:
               recordPropertyHitAt(ctx.code, int(instr.site), shapeId, -1)
               if not storeDest(ctx, instr, inherited.value):
                 ctx.status = runError
@@ -1387,16 +1441,73 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
         else:
           ctx.status = runUnhandledOp
           break
+    of opDefineAccessor:
+      # a.key := accessor{get: b, set: dst}; baked key when flag 0 is
+      # set, else the key value lives in slot `imm`. An undefined
+      # getter/setter slot means "absent side": redefinition keeps
+      # the previous side, a fresh key leaves it undefined.
+      if not slotOk(ctx, instr.a) or not slotOk(ctx, instr.b) or
+          not slotOk(ctx, instr.dst):
+        ctx.status = runError
+        break
+      let base = slotValue(ctx, instr.a)
+      if not (isCell(base) and kindOfCell(base) == cellObject):
+        ctx.status = runError
+        break
+      var key = instr.key
+      if (instr.flags and instrFlagHasKey) == 0:
+        if not slotOk(ctx, int32(instr.imm)):
+          ctx.status = runError
+          break
+        key = internKeyFromValue(ctx.rt, slotValue(ctx, int32(instr.imm)))
+        if uint32(key) == 0:
+          ctx.status = runError
+          break
+      var getter = slotValue(ctx, instr.b)
+      var setter = slotValue(ctx, instr.dst)
+      let existing = objectOwnAccessor(ctx.rt, base, key)
+      if existing.found and existing.isAccessor:
+        if isUndefined(getter) or isEmpty(getter):
+          getter = existing.get
+        if isUndefined(setter) or isEmpty(setter):
+          setter = existing.set
+      discard objectDefineAccessor(ctx.rt, base, key, getter, setter)
+      inc ctx.pc
     of opSetProperty:
       if not slotOk(ctx, instr.a) or not slotOk(ctx, instr.dst):
         ctx.status = runError
         break
       let base = slotValue(ctx, instr.a)
       if isCell(base) and kindOfCell(base) == cellObject:
-        discard objectAddProperty(ctx.rt, base, instr.key, slotValue(ctx, instr.dst))
-        recordPropertyHitAt(ctx.code, int(instr.site), objectShapeId(base),
-          objectOffsetOfKey(ctx.rt, base, instr.key))
-        inc ctx.pc
+        let acc = objectLookupAccessor(ctx.rt, base, instr.key)
+        if acc.found and acc.isAccessor:
+          # Accessor write: invoke the setter with the receiver as
+          # `this`; a missing setter silently drops the write
+          # (sloppy-mode guest semantics live in the frontend).
+          if isUndefined(acc.set) or isEmpty(acc.set):
+            inc ctx.pc
+          else:
+            var argArr: array[1, Value]
+            argArr[0] = slotValue(ctx, instr.dst)
+            var outV = emptyValue()
+            let (done, threw) = invokeCallableValue(ctx, acc.set,
+              cast[ptr UncheckedArray[Value]](addr argArr), 1, base, outV)
+            if threw:
+              if raiseThrown(ctx, outV):
+                continue
+              break
+            if not done:
+              ctx.status = runError
+              break
+            recordPropertyHitAt(ctx.code, int(instr.site),
+              objectShapeId(base),
+              objectOffsetOfKey(ctx.rt, base, instr.key))
+            inc ctx.pc
+        else:
+          discard objectAddProperty(ctx.rt, base, instr.key, slotValue(ctx, instr.dst))
+          recordPropertyHitAt(ctx.code, int(instr.site), objectShapeId(base),
+            objectOffsetOfKey(ctx.rt, base, instr.key))
+          inc ctx.pc
       else:
         let extRes = dispatchExtension(ctx, instr, false)
         if extRes == 1:
@@ -1469,6 +1580,26 @@ proc callFunctionValue*(parent: ExecContext, fn: Value,
   ## also return in `status`. `maxSteps <= 0` means 100M steps.
   if parent == nil or parent.rt == nil:
     return (emptyValue(), runError)
+  if isCell(fn) and kindOfCell(fn) == cellFunction:
+    # Host-function cells have no code block: invoke their C entry
+    # directly (mirrors the interpreter `opCall` host branch), so
+    # host reentrancy (`f.call(...)` on builtin methods, callback
+    # trampolines) works for native callees too.
+    let fc = functionCell(fn)
+    if fc.hostFn != nil:
+      var hout = emptyValue()
+      let hok = cast[HostFunctionProc](fc.hostFn)(fc.hostCtx, parent.rt,
+        thisValue,
+        if args.len > 0:
+          cast[ptr UncheckedArray[Value]](unsafeAddr args[0])
+        else:
+          cast[ptr UncheckedArray[Value]](nil),
+        int32(args.len), addr hout)
+      if hok == hostCallThrow:
+        return (hout, runUncaughtThrow)
+      if hok == hostCallUnhandled:
+        return (emptyValue(), runError)
+      return (hout, runReturn)
   let cb = codeBlockOfFunction(parent.rt, fn)
   if cb == nil or not codeBlockValid(cb) or cb.unlinked == nil:
     return (emptyValue(), runError)
@@ -1478,12 +1609,15 @@ proc callFunctionValue*(parent: ExecContext, fn: Value,
     return (emptyValue(), runError)
   let budget = if maxSteps > 0: maxSteps else: 100_000_000
   let argc = args.len
-  let allocSize = max(frameSize, argc)
+  let allocSize = callFrameAllocSize(int32(frameSize), int32(paramCount),
+    int32(argc))
   let frame = allocFrame(parent.rt, allocSize)
-  for i in 0 ..< min(argc, allocSize):
-    frame.slots[i] = args[i]
-  for i in argc ..< paramCount:
-    frame.slots[i] = undefinedValue()
+  fillCallArgs(frame, int32(frameSize), int32(paramCount),
+    if argc > 0:
+      cast[ptr UncheckedArray[Value]](unsafeAddr args[0])
+    else:
+      cast[ptr UncheckedArray[Value]](nil),
+    int32(argc))
   let child = newExecContext(parent.rt, cb, frame, 0, fn, thisValue,
     int32(argc), -1)
   child.hooks = parent.hooks
@@ -1531,3 +1665,43 @@ proc callFunctionValue*(parent: ExecContext, fn: Value,
   if childFrame != nil:
     freeFrame(parent.rt, childFrame)
   (res, status)
+
+proc invokeCallableValue*(ctx: ExecContext, fn: Value,
+    args: ptr UncheckedArray[Value], argc: int32, thisValue: Value,
+    outValue: var Value): tuple[completed: bool, threw: bool] =
+  ## Invoke a callable value (script function cell or host-function
+  ## cell) reentrantly on `ctx`, for accessor get/set across tiers.
+  ## `completed` (with `outValue` set) on normal return (an async
+  ## callee yields its promise), `threw` (with the thrown value in
+  ## `outValue`) on an uncaught throw, and neither for non-callables,
+  ## host-declined calls, and infrastructure failures.
+  if ctx == nil or ctx.rt == nil or not isCell(fn) or
+      kindOfCell(fn) != cellFunction:
+    return (false, false)
+  let fc = functionCell(fn)
+  if fc.hostFn != nil:
+    var hout = emptyValue()
+    let hok = cast[HostFunctionProc](fc.hostFn)(fc.hostCtx, ctx.rt,
+      thisValue, args, argc, addr hout)
+    if hok == hostCallThrow:
+      outValue = hout
+      return (false, true)
+    if hok == hostCallUnhandled:
+      return (false, false)
+    outValue = hout
+    return (true, false)
+  var noArgs: array[0, Value]
+  let (res, status) =
+    if argc > 0:
+      callFunctionValue(ctx, fn, toOpenArray(args, 0, int(argc) - 1),
+        thisValue)
+    else:
+      callFunctionValue(ctx, fn, noArgs, thisValue)
+  if isRunOkOrSuspended(status):
+    outValue = res
+    (true, false)
+  elif status == runUncaughtThrow:
+    outValue = res
+    (false, true)
+  else:
+    (false, false)

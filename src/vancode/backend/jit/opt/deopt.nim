@@ -407,24 +407,65 @@ proc jitOptPropGet*(rt: Runtime, base: Value, key: KeyId,
     outValue: ptr Value): cint {.cdecl.} =
   ## Generic property read for optimizing code when no shape IC is
   ## learned yet: own/prototype lookup with core semantics (missing
-  ## property reads as undefined). Returns 0 to deopt for non-objects.
+  ## property reads as undefined, accessor slots invoke the getter).
+  ## Returns 0 to deopt for non-objects and when no exec context is
+  ## current (Baseline then invokes), `runUncaughtThrow` with the
+  ## thrown value in `outValue` when the getter throws.
   if rt == nil or outValue == nil:
     return 0
   if not isCell(base) or kindOfCell(base) != cellObject:
     return 0
+  let acc = objectLookupAccessor(rt, base, key)
+  if acc.found and acc.isAccessor:
+    if isUndefined(acc.get) or isEmpty(acc.get):
+      outValue[] = undefinedValue()
+      return 1
+    let ctx = currentExecContext(rt)
+    if ctx == nil:
+      return 0
+    var outV = emptyValue()
+    let (done, threw) = invokeCallableValue(ctx, acc.get, nil, 0, base,
+      outV)
+    if threw:
+      outValue[] = outV
+      return runUncaughtThrow
+    if not done:
+      return 0
+    outValue[] = outV
+    return 1
   let found = objectLookup(rt, base, key)
   outValue[] = if found.found: found.value else: undefinedValue()
   1
 
 proc jitOptPropSet*(rt: Runtime, base: Value, key: KeyId,
-    value: Value): cint {.cdecl.} =
+    value: Value, outValue: ptr Value): cint {.cdecl.} =
   ## Generic property write for optimizing code when no shape IC is
-  ## learned yet: full shape-transition semantics via the heap.
-  ## Returns 0 to deopt for non-objects.
-  if rt == nil:
+  ## learned yet: full shape-transition semantics via the heap
+  ## (accessor slots invoke the setter). Returns 0 to deopt for
+  ## non-objects and when no exec context is current,
+  ## `runUncaughtThrow` with the thrown value in `outValue`.
+  if rt == nil or outValue == nil:
     return 0
   if not isCell(base) or kindOfCell(base) != cellObject:
     return 0
+  let acc = objectLookupAccessor(rt, base, key)
+  if acc.found and acc.isAccessor:
+    if isUndefined(acc.set) or isEmpty(acc.set):
+      return 1
+    let ctx = currentExecContext(rt)
+    if ctx == nil:
+      return 0
+    var argArr: array[1, Value]
+    argArr[0] = value
+    var outV = emptyValue()
+    let (done, threw) = invokeCallableValue(ctx, acc.set,
+      cast[ptr UncheckedArray[Value]](addr argArr), 1, base, outV)
+    if threw:
+      outValue[] = outV
+      return runUncaughtThrow
+    if not done:
+      return 0
+    return 1
   discard objectAddProperty(rt, base, key, value)
   1
 

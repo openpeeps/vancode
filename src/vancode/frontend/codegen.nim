@@ -210,6 +210,26 @@ proc emitLoadStringConst(gen: VanCodeCodeGen, dst: int, s: string) =
   let idx = gen.addConstant(ConstDesc(kind: ckString, str: s))
   gen.emit(opLoadConst, int32(dst), -1, -1, int64(idx))
 
+proc compileAccessorSide(gen: VanCodeCodeGen, node: Node): int =
+  ## Slot for a getter/setter expression, or an undefined slot when
+  ## the side is absent (empty node). The caller owns the slot.
+  if node == nil or node.kind == nkEmpty:
+    result = gen.allocSlot()
+    gen.emitLoadConst(result, undefinedValue())
+  else:
+    result = gen.compileExpr(node)
+
+proc emitDefineAccessor(gen: VanCodeCodeGen, objSlot: int, key: KeyId,
+    keySlot: int, getSlot: int, setSlot: int) =
+  ## Emit `opDefineAccessor` on `objSlot`: baked `key` when
+  ## `keySlot < 0`, else the computed key value sits in `keySlot`.
+  if keySlot >= 0:
+    gen.emit(opDefineAccessor, int32(setSlot), int32(objSlot),
+      int32(getSlot), int64(keySlot))
+  else:
+    gen.emit(opDefineAccessor, int32(setSlot), int32(objSlot),
+      int32(getSlot), 0, key, instrFlagHasKey)
+
 # --- Static typing helpers (strict mode; see symbols.vancodeStrict) ---
 # Everything here is nil-safe and permissive in dynamic builds: failed
 # resolution degrades to `any`, and every raise sits behind
@@ -564,8 +584,12 @@ proc walkNestedFree(n: Node, bound: Table[string, bool], acc: var seq[string]) =
       inner[p] = true
     for d in declaredInScope(bodyNodesOf(procBodyOf(n))):
       inner[d] = true
-    if n.len > 0 and n[0].kind == nkIdent:
-      inner[n[0].ident] = true
+    # The proc's own name is deliberately NOT bound here: references
+    # to it inside the body (self-recursion as a value, e.g. passing
+    # `next` onward) must surface as free references so enclosing
+    # capture analysis stores the function value into the capture
+    # env like any sibling reference. Binding it hid the reference
+    # and left the env slot empty.
     let freeInner = referencedFree(procBodyOf(n), inner)
     for name in freeInner:
       addName(acc, name)
@@ -620,8 +644,10 @@ proc compileFunctionCode(gen: VanCodeCodeGen, node: Node): uint32 =
     boundInner[p] = true
   for d in declaredInner:
     boundInner[d] = true
-  if procNameOf(node).len > 0:
-    boundInner[procNameOf(node)] = true
+  # The proc's own name stays unbound so self-references become
+  # captures below (the enclosing scope pre-registers the name's
+  # slot, see preRegisterProc). At module level the capture gate
+  # fails and the name resolves through the module symbol instead.
   let freeInner = referencedFree(body, boundInner)
   var capturesCreation: seq[string] = @[]
   for name in freeInner:
@@ -1550,12 +1576,40 @@ proc compileExpr(gen: VanCodeCodeGen, node: Node): int =
     result = gen.allocSlot()
     gen.emit(opNewObject, int32(result), -1, -1)
     for child in node.children:
-      if child.kind != nkColon or child.len < 2:
+      if child.kind == nkObjAccessor and child.len >= 3:
+        var key = KeyId(0)
+        var keySlot = -1
+        if child[0].kind == nkBracket and child[0].len >= 1:
+          keySlot = gen.compileExpr(child[0][0])
+        else:
+          key = gen.internName(keyNameOf(child[0]))
+        let getSlot = gen.compileAccessorSide(child[1])
+        let setSlot = gen.compileAccessorSide(child[2])
+        gen.emitDefineAccessor(result, key, keySlot, getSlot, setSlot)
+        gen.freeSlot(setSlot)
+        gen.freeSlot(getSlot)
+        if keySlot >= 0:
+          gen.freeSlot(keySlot)
+      elif child.kind == nkColon and child.len >= 2:
+        let valueSlot = gen.compileExpr(child[1])
+        let key = gen.internName(keyNameOf(child[0]))
+        gen.emit(opSetProperty, int32(valueSlot), int32(result), -1, 0, key)
+        gen.freeSlot(valueSlot)
+      else:
         unsupported(child, "object literal entry")
-      let valueSlot = gen.compileExpr(child[1])
-      let key = gen.internName(keyNameOf(child[0]))
-      gen.emit(opSetProperty, int32(valueSlot), int32(result), -1, 0, key)
-      gen.freeSlot(valueSlot)
+    gen.exprType = gen.typeSym(ttyObject)
+  of nkObjDefineAccessor:
+    if node.len < 4:
+      unsupported(node, "define accessor")
+    let objSlot = gen.compileExpr(node[0])
+    let keySlot = gen.compileExpr(node[1])
+    let getSlot = gen.compileAccessorSide(node[2])
+    let setSlot = gen.compileAccessorSide(node[3])
+    gen.emitDefineAccessor(objSlot, KeyId(0), keySlot, getSlot, setSlot)
+    gen.freeSlot(setSlot)
+    gen.freeSlot(getSlot)
+    gen.freeSlot(keySlot)
+    result = objSlot
     gen.exprType = gen.typeSym(ttyObject)
   of nkTuple:
     if node.len == 0:
@@ -1724,7 +1778,7 @@ proc isExprStatement(node: Node): bool =
   node.kind in {nkEmpty, nkNil, nkBool, nkInt, nkFloat, nkString, nkIdent,
     nkVarTy, nkPrefix, nkPostfix, nkInfix, nkDot, nkBracket, nkIndex,
     nkCall, nkIf, nkAssign, nkDynOp, nkPatOp, nkTuple, nkArray,
-    nkObjectStorage, nkAwait}
+    nkObjectStorage, nkObjDefineAccessor, nkAwait}
 
 proc preRegisterVar(gen: VanCodeCodeGen, node: Node, declKind: SymKind) =
   ## Forward-reference pass for top-level variables (module mode

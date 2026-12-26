@@ -432,10 +432,15 @@ proc executeFunctionSuspended*(state: VanCodeRunState, fn: Value,
         isEmpty(promise):
       return (emptyValue(), runError, 0'u64)
   let argc = args.len
-  let allocSize = max(frameSize, argc)
+  let allocSize = callFrameAllocSize(int32(frameSize), int32(paramCount),
+    int32(argc))
   let frame = allocFrame(state.rt, allocSize)
-  for i in 0 ..< min(argc, allocSize):
-    frame.slots[i] = args[i]
+  fillCallArgs(frame, int32(frameSize), int32(paramCount),
+    if argc > 0:
+      cast[ptr UncheckedArray[Value]](unsafeAddr args[0])
+    else:
+      cast[ptr UncheckedArray[Value]](nil),
+    int32(argc))
   result = runTopLevelEx(state, cb, frame, fn, thisValue, int32(argc),
     languageExt, languageHost, languageHostResolve, externalHookCtx,
     maxSteps, promise)

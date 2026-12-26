@@ -1799,7 +1799,7 @@ proc emitGetProperty(a: var Assembler, instr: Instr, pc: int) =
       mov [rbx + dDst], rdx
       jmp fwd(doneLbl)
     a.localLabel(slowLbl)
-    emitCall4(a, cast[pointer](jitGetPropertySlowHelper), pc32)
+    emitCall5(a, cast[pointer](jitGetPropertySlowHelper), pc32)
     dynasm a:
       arch x64
       test eax, eax
@@ -1836,7 +1836,7 @@ proc emitGetProperty(a: var Assembler, instr: Instr, pc: int) =
       str x13, [x19, dDst]
       b fwd(doneLbl)
     a.localLabel(slowLbl)
-    emitCall4(a, cast[pointer](jitGetPropertySlowHelper), pc32)
+    emitCall5(a, cast[pointer](jitGetPropertySlowHelper), pc32)
     dynasm a:
       arch aarch64
       cbnz w0, fwd("jitEpi")
@@ -1877,7 +1877,7 @@ proc emitSetProperty(a: var Assembler, instr: Instr, pc: int) =
       mov [rdx + rcx*8], r10
       jmp fwd(doneLbl)
     a.localLabel(slowLbl)
-    emitCall4(a, cast[pointer](jitSetPropertySlowHelper), pc32)
+    emitCall5(a, cast[pointer](jitSetPropertySlowHelper), pc32)
     dynasm a:
       arch x64
       test eax, eax
@@ -1914,7 +1914,7 @@ proc emitSetProperty(a: var Assembler, instr: Instr, pc: int) =
       str x14, [x13]
       b fwd(doneLbl)
     a.localLabel(slowLbl)
-    emitCall4(a, cast[pointer](jitSetPropertySlowHelper), pc32)
+    emitCall5(a, cast[pointer](jitSetPropertySlowHelper), pc32)
     dynasm a:
       arch aarch64
       cbnz w0, fwd("jitEpi")

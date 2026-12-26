@@ -4083,6 +4083,7 @@ proc emitPropGetOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
     let fnAddr = cast[int64](cast[pointer](jitOptPropGet))
     let deoptLbl = ctx.newLabel("pgDp")
     let doneLbl = ctx.newLabel("pgDn")
+    let throwLbl = ctx.newLabel("pgTh")
     emitPushRoots(ctx, idx)
     when defined(amd64):
       when defined(windows):
@@ -4110,11 +4111,26 @@ proc emitPropGetOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
       dynasm ctx.a:
         arch x64
         mov eax, dword [rbp + statusOff]
+        cmp eax, runUncaughtThrow
+        je fwd(throwLbl)
         test eax, eax
         jz fwd(deoptLbl)
         mov rax, [rbp + outScratch]
         mov [rbp + resOff], rax
         jmp fwd(doneLbl)
+      ctx.a.localLabel(throwLbl)
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbp + outScratch]
+        mov rcx, [r15 + offEntryOut]
+        mov [rcx], rax
+        mov dword [rbp + statusOff], runUncaughtThrow
+      if ctx.hasHandlers:
+        emitPopFrameHandlersCall(ctx)
+      dynasm ctx.a:
+        arch x64
+        mov eax, dword [rbp + statusOff]
+        jmp fwd("optEpi")
     elif defined(arm64):
       dynasm ctx.a:
         arch aarch64
@@ -4131,10 +4147,26 @@ proc emitPropGetOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
       dynasm ctx.a:
         arch aarch64
         ldr w0, [x24, statusOff]
+        cmp w0, runUncaughtThrow
+        b.eq fwd(throwLbl)
         cbz w0, fwd(deoptLbl)
         ldr x9, [x24, outScratch]
         str x9, [x24, resOff]
         b fwd(doneLbl)
+      ctx.a.localLabel(throwLbl)
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, outScratch]
+        ldr x10, [x23, offEntryOut]
+        str x9, [x10]
+        mov w9, runUncaughtThrow
+        str w9, [x24, statusOff]
+      if ctx.hasHandlers:
+        emitPopFrameHandlersCall(ctx)
+      dynasm ctx.a:
+        arch aarch64
+        ldr w0, [x24, statusOff]
+        b fwd("optEpi")
     ctx.a.localLabel(deoptLbl)
     emitDeopt(ctx, inst.pc, exitBadCache)
     ctx.a.localLabel(doneLbl)
@@ -4205,8 +4237,10 @@ proc emitPropSetOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
     let statusOff = ctx.callOutOff
     let keyId = int32(inst.imm)
     let fnAddr = cast[int64](cast[pointer](jitOptPropSet))
+    let outScratch = ctx.hostOutBase
     let deoptLbl = ctx.newLabel("psetDp")
     let doneLbl = ctx.newLabel("psetDn")
+    let throwLbl = ctx.newLabel("psetTh")
     emitPushRoots(ctx, idx)
     when defined(amd64):
       when defined(windows):
@@ -4216,6 +4250,8 @@ proc emitPropSetOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
           mov rdx, [rbp + baseOff]
           mov r8d, keyId
           mov r9, [rbp + valOff]
+          lea rax, [rbp + outScratch]
+          mov [rsp + 32], rax
           movabs rax, fnAddr
           call rax
       else:
@@ -4225,6 +4261,7 @@ proc emitPropSetOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
           mov rsi, [rbp + baseOff]
           mov edx, keyId
           mov rcx, [rbp + valOff]
+          lea r8, [rbp + outScratch]
           movabs rax, fnAddr
           call rax
       dynasm ctx.a:
@@ -4234,9 +4271,24 @@ proc emitPropSetOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
       dynasm ctx.a:
         arch x64
         mov eax, dword [rbp + statusOff]
+        cmp eax, runUncaughtThrow
+        je fwd(throwLbl)
         test eax, eax
         jz fwd(deoptLbl)
         jmp fwd(doneLbl)
+      ctx.a.localLabel(throwLbl)
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbp + outScratch]
+        mov rcx, [r15 + offEntryOut]
+        mov [rcx], rax
+        mov dword [rbp + statusOff], runUncaughtThrow
+      if ctx.hasHandlers:
+        emitPopFrameHandlersCall(ctx)
+      dynasm ctx.a:
+        arch x64
+        mov eax, dword [rbp + statusOff]
+        jmp fwd("optEpi")
     elif defined(arm64):
       dynasm ctx.a:
         arch aarch64
@@ -4244,6 +4296,7 @@ proc emitPropSetOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
         ldr x1, [x24, baseOff]
         mov w2, keyId
         ldr x3, [x24, valOff]
+        add x4, x24, outScratch
       armLoadImm64X16(ctx.a, cast[uint64](fnAddr))
       dynasm ctx.a:
         arch aarch64
@@ -4253,8 +4306,24 @@ proc emitPropSetOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
       dynasm ctx.a:
         arch aarch64
         ldr w0, [x24, statusOff]
+        cmp w0, runUncaughtThrow
+        b.eq fwd(throwLbl)
         cbz w0, fwd(deoptLbl)
         b fwd(doneLbl)
+      ctx.a.localLabel(throwLbl)
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, outScratch]
+        ldr x10, [x23, offEntryOut]
+        str x9, [x10]
+        mov w9, runUncaughtThrow
+        str w9, [x24, statusOff]
+      if ctx.hasHandlers:
+        emitPopFrameHandlersCall(ctx)
+      dynasm ctx.a:
+        arch aarch64
+        ldr w0, [x24, statusOff]
+        b fwd("optEpi")
     ctx.a.localLabel(deoptLbl)
     emitDeopt(ctx, inst.pc, exitBadCache)
     ctx.a.localLabel(doneLbl)
@@ -5475,6 +5544,17 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
       return
     let frameSize = int(targetCb.unlinked.frameSize)
     let paramCount = int(targetCb.unlinked.paramCount)
+    if argc > paramCount:
+      # Extras beyond declared params live past the callee's
+      # canonical frame (heap.fillCallArgs); the scratch frame
+      # below has no room for them, so route through the dynamic
+      # helper, which allocates a full frame. Keeps `arguments`
+      # correct in the callee at a rare-path cost.
+      let xtraLbl = ctx.newLabel("cXtra")
+      emitDynamicCall(ctx, inst, xtraLbl, idx)
+      ctx.a.localLabel(xtraLbl)
+      emitSyncSlot(ctx, inst.syncSlot, res, uint8(otTagged))
+      return
     let copyArgs = min(argc, paramCount)
     let targetAddr = cast[int64](cast[int](target.cb))
     let calleeBits = cast[int64](target.calleeBits)

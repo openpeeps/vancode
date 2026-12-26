@@ -79,13 +79,12 @@ proc runInterpreted(exec: JitExec, cb: CodeBlock, callee: Value,
     inc profRunInterpreted
   if exec == nil or exec.rt == nil or cb == nil or cb.unlinked == nil:
     return runError
-  let allocSize = max(int(cb.unlinked.frameSize), int(argc))
+  let allocSize = callFrameAllocSize(int32(cb.unlinked.frameSize),
+    int32(cb.unlinked.paramCount), argc)
   let frame = allocFrame(exec.rt, allocSize)
-  if args != nil and argc > 0:
-    for i in 0 ..< min(int(argc), allocSize):
-      frame.slots[i] = args[i]
-  for i in int(argc) ..< int(cb.unlinked.paramCount):
-    frame.slots[i] = undefinedValue()
+  fillCallArgs(frame, int32(cb.unlinked.frameSize),
+    int32(cb.unlinked.paramCount),
+    args, argc)
   let ctx = newExecContext(exec.rt, cb, frame, 0, callee, thisValue, argc, -1)
   ctx.hooks = exec.hooks
   ctx.hookCtx = exec.hookCtx
@@ -121,13 +120,12 @@ proc runAsyncInterpreted(exec: JitExec, cb: CodeBlock, callee: Value,
   if exec.hooks.asyncMint(exec.hookCtx, exec.rt, addr promise) == 0 or
       isEmpty(promise):
     return runError
-  let allocSize = max(int(cb.unlinked.frameSize), int(argc))
+  let allocSize = callFrameAllocSize(int32(cb.unlinked.frameSize),
+    int32(cb.unlinked.paramCount), argc)
   let frame = allocFrame(exec.rt, allocSize)
-  if args != nil and argc > 0:
-    for i in 0 ..< min(int(argc), allocSize):
-      frame.slots[i] = args[i]
-  for i in int(argc) ..< int(cb.unlinked.paramCount):
-    frame.slots[i] = undefinedValue()
+  fillCallArgs(frame, int32(cb.unlinked.frameSize),
+    int32(cb.unlinked.paramCount),
+    args, argc)
   let ctx = newExecContext(exec.rt, cb, frame, 0, callee, thisValue,
     argc, -1)
   ctx.hooks = exec.hooks
@@ -366,9 +364,35 @@ proc jitCmpSlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     inc profCmpSlow
   jitArithSlowHelper(execPtr, cb, frame, pc)
 
+proc invokeAccessorBaseline(exec: JitExec, cb: CodeBlock, frame: Frame,
+    pc: int32, fn: Value, args: ptr UncheckedArray[Value], argc: int32,
+    thisValue: Value, entryArgsPtr: pointer,
+    outValue: var Value): cint =
+  ## Invoke an accessor side from a Baseline slow helper on a
+  ## temporary exec context carrying the JitExec hooks. Returns 0 on
+  ## completion (`outValue` set), `runUncaughtThrow` on a throw (the
+  ## entry out slot is written; the Baseline epilogue routes it
+  ## through the compiled handler stack), `runUnhandledOp` when the
+  ## callable cannot run (the interpreter re-encounters the access).
+  var ctxObj {.noinit.}: ExecContextObj
+  let ctx = cast[ExecContext](addr ctxObj)
+  initExecContext(ctx, exec.rt, cb, frame, pc, emptyValue(),
+    emptyValue(), 0, -1)
+  ctx.hooks = exec.hooks
+  ctx.hookCtx = exec.hookCtx
+  let (done, threw) = invokeCallableValue(ctx, fn, args, argc,
+    thisValue, outValue)
+  if threw:
+    if entryArgsPtr != nil:
+      let ea = cast[ptr JitEntryArgs](entryArgsPtr)
+      if ea.outResult != nil:
+        ea.outResult[] = outValue
+    return runUncaughtThrow
+  if done: 0 else: runUnhandledOp
+
 ## Property-read slow path for compiled code (own/prototype/hooks).
 proc jitGetPropertySlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
-    pc: int32): cint {.cdecl.} =
+    pc: int32, entryArgsPtr: pointer): cint {.cdecl.} =
   when defined(features.vancode.jitLog):
     inc profGetPropSlow
   if execPtr == nil or cb == nil or cb.unlinked == nil or frame == nil:
@@ -381,6 +405,18 @@ proc jitGetPropertySlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     return runError
   let base = frame.slots[int(instr.a)]
   if isCell(base) and kindOfCell(base) == cellObject:
+    let acc = objectLookupAccessor(exec.rt, base, instr.key)
+    if acc.found and acc.isAccessor:
+      var result = undefinedValue()
+      if not isUndefined(acc.get) and not isEmpty(acc.get):
+        let stAcc = invokeAccessorBaseline(exec, cb, frame, pc, acc.get,
+          nil, 0, base, entryArgsPtr, result)
+        if stAcc != 0:
+          return stAcc
+      let st = storeHelperResult(cb, frame, instr, result)
+      if st != 0:
+        return st
+      return 0
     let siteFb = feedbackAt(cb, int(instr.site))
     let shapeId = objectShapeId(base)
     var completed = false
@@ -388,10 +424,14 @@ proc jitGetPropertySlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     if shapeId != 0 and siteFb.propIcShape == shapeId:
       let icOffset = int(siteFb.propIcOffset)
       if icOffset >= 0 and icOffset < objectSlotCount(base):
-        inc siteFb.propIcHits
-        recordPropertyHitAt(cb, int(instr.site), shapeId, icOffset)
-        result = objectGet(base, icOffset)
-        completed = true
+        let icVal = objectGet(base, icOffset)
+        if isAccessorValue(icVal):
+          inc siteFb.propIcMisses
+        else:
+          inc siteFb.propIcHits
+          recordPropertyHitAt(cb, int(instr.site), shapeId, icOffset)
+          result = icVal
+          completed = true
       else:
         inc siteFb.propIcMisses
     else:
@@ -400,8 +440,9 @@ proc jitGetPropertySlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
       let foundOwn = objectLookupOwn(exec.rt, base, instr.key)
       if foundOwn.found:
         let offset = objectOffsetOfKey(exec.rt, base, instr.key)
-        siteFb.propIcShape = shapeId
-        siteFb.propIcOffset = int32(offset)
+        if not shapeSlotIsAccessor(exec.rt, shapeId, offset):
+          siteFb.propIcShape = shapeId
+          siteFb.propIcOffset = int32(offset)
         recordPropertyHitAt(cb, int(instr.site), shapeId, offset)
         result = foundOwn.value
       else:
@@ -427,7 +468,7 @@ proc jitGetPropertySlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
 
 ## Property-write slow path for compiled code.
 proc jitSetPropertySlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
-    pc: int32): cint {.cdecl.} =
+    pc: int32, entryArgsPtr: pointer): cint {.cdecl.} =
   when defined(features.vancode.jitLog):
     inc profSetPropSlow
   if execPtr == nil or cb == nil or cb.unlinked == nil or frame == nil:
@@ -441,12 +482,23 @@ proc jitSetPropertySlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
   let base = frame.slots[int(instr.a)]
   let value = frame.slots[int(instr.dst)]
   if isCell(base) and kindOfCell(base) == cellObject:
+    let acc = objectLookupAccessor(exec.rt, base, instr.key)
+    if acc.found and acc.isAccessor:
+      if isUndefined(acc.set) or isEmpty(acc.set):
+        return 0
+      var argArr: array[1, Value]
+      argArr[0] = value
+      var ignored = emptyValue()
+      return invokeAccessorBaseline(exec, cb, frame, pc, acc.set,
+        cast[ptr UncheckedArray[Value]](addr argArr), 1, base,
+        entryArgsPtr, ignored)
     discard objectAddProperty(exec.rt, base, instr.key, value)
     let shapeId = objectShapeId(base)
     let offset = objectOffsetOfKey(exec.rt, base, instr.key)
-    let siteFb = feedbackAt(cb, int(instr.site))
-    siteFb.propIcShape = shapeId
-    siteFb.propIcOffset = int32(offset)
+    if offset >= 0 and not shapeSlotIsAccessor(exec.rt, shapeId, offset):
+      let siteFb = feedbackAt(cb, int(instr.site))
+      siteFb.propIcShape = shapeId
+      siteFb.propIcOffset = int32(offset)
     recordPropertyHitAt(cb, int(instr.site), shapeId, offset)
     return 0
   if exec.hooks.execExtension != nil:

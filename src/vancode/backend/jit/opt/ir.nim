@@ -952,7 +952,13 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     var offsetAux = -1'i32
     if int(ins.site) >= 0 and int(ins.site) < ctx.srcCb.feedbackCount:
       let fb = feedbackAt(ctx.srcCb, int(ins.site))
-      if fb.propIcShape != 0 and fb.propIcOffset >= 0:
+      if fb.propIcShape != 0 and fb.propIcOffset >= 0 and
+          not (ctx.exec != nil and ctx.exec.rt != nil and
+            shapeSlotIsAccessor(ctx.exec.rt, fb.propIcShape,
+              int(fb.propIcOffset))):
+        # Accessor slots never take the baked fast path (the raw
+        # slot holds the descriptor cell, not the value): they keep
+        # the generic helper, which invokes the getter.
         shapeImm = uint64(fb.propIcShape)
         offsetAux = fb.propIcOffset
     let idx = makeInst(ioPropGet, res, base, optNoValue,
@@ -969,7 +975,12 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     var offsetAux = -1'i32
     if int(ins.site) >= 0 and int(ins.site) < ctx.srcCb.feedbackCount:
       let fb = feedbackAt(ctx.srcCb, int(ins.site))
-      if fb.propIcShape != 0 and fb.propIcOffset >= 0:
+      if fb.propIcShape != 0 and fb.propIcOffset >= 0 and
+          not (ctx.exec != nil and ctx.exec.rt != nil and
+            shapeSlotIsAccessor(ctx.exec.rt, fb.propIcShape,
+              int(fb.propIcOffset))):
+        # Accessor slots never take the baked fast path (a raw store
+        # would clobber the descriptor): generic helper invokes.
         shapeImm = uint64(fb.propIcShape)
         offsetAux = fb.propIcOffset
     discard makeInst(ioPropSet, optNoValue, base, value,

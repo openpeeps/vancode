@@ -865,6 +865,71 @@ suite "jit scenarios (tier-up correctness)":
       newIdent("s")])
     check asNumber(res) == 5_050_050_000.0
 
+  test "accessor get/set hot loop stays exact across tiers":
+    # var store = 0
+    # proc accGet() { return store }
+    # proc accSet(v) { store = v }
+    # o = { get x: accGet, set x: accSet }
+    # s = 0; i = 0; while i < 20000 { o.x = i; s = s + o.x; i = i + 1 } s
+    # Accessor reads/writes invoke the getter/setter in every tier
+    # (interpreter, Baseline slow helper, optimizing generic helper);
+    # shape-keyed fast paths must never return/store the descriptor.
+    let getBody = blk(newTree(nkReturn, newIdent("store")))
+    let setBody = blk(assign("store", newIdent("v")))
+    let loopBody = blk(
+      assign2(newTree(nkDot, newIdent("o"), newIdent("x")),
+        newIdent("i")),
+      assign("s", binOp("+", newIdent("s"),
+        newTree(nkDot, newIdent("o"), newIdent("x")))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let res = runProg(@[
+      declVar("store", newIntLit(0)),
+      newTree(nkProc, newIdent("accGet"), newEmpty(),
+        newTree(nkFormalParams, newEmpty()), getBody),
+      newTree(nkProc, newIdent("accSet"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("v")], newEmpty())), setBody),
+      declVar("o", newTree(nkObjectStorage,
+        newTree(nkObjAccessor, newIdent("x"), newIdent("accGet"),
+          newEmpty()),
+        newTree(nkObjAccessor, newIdent("x"), newEmpty(),
+          newIdent("accSet")))),
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(20_000)),
+        loopBody),
+      newIdent("s")])
+    check asNumber(res) == 199990000.0
+
+  test "throwing getter stays catchable across tiers":
+    # proc boomGet() { throw 7 }
+    # o = { get x: boomGet }
+    # s = 0; i = 0
+    # while i < 20000 { try { s = s + o.x } catch e { s = s + 1 } i = i + 1 }
+    # s == 20000 (every read throws and is caught)
+    let boomBody = blk(newTree(nkThrow, newIntLit(7)))
+    let readTry = newTree(nkTry,
+      blk(assign("s", binOp("+", newIdent("s"),
+        newTree(nkDot, newIdent("o"), newIdent("x"))))),
+      newIdent("e"),
+      blk(assign("s", binOp("+", newIdent("s"), newIntLit(1)))),
+      newEmpty())
+    let loopBody2 = blk(
+      readTry,
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let res2 = runProg(@[
+      newTree(nkProc, newIdent("boomGet"), newEmpty(),
+        newTree(nkFormalParams, newEmpty()), boomBody),
+      declVar("o", newTree(nkObjectStorage,
+        newTree(nkObjAccessor, newIdent("x"), newIdent("boomGet"),
+          newEmpty()))),
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(20_000)),
+        loopBody2),
+      newIdent("s")])
+    check asNumber(res2) == 20000.0
+
   test "hot loop inside try stays exact":
     # s = 0; i = 0; try { while i < 100000 { s = s + 1; i = i + 1 } }
     # catch e { s = -1 } s
