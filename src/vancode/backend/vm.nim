@@ -443,7 +443,14 @@ proc slotValue(ctx: ExecContext, idx: int32): Value {.inline.} =
   else:
     emptyValue()
 
-proc callTargetId(v: Value): uint32 {.inline.} =
+proc callTargetId(rt: Runtime, v: Value): uint32 {.inline.} =
+  ## Call-profile target identity: the callee's code block id for
+  ## script functions (fresh closures of one proc are monomorphic),
+  ## matching the id the optimizing dynamic-call helper records;
+  ## value-bits hash for everything else (host cells).
+  let cb = codeBlockOfFunction(rt, v)
+  if cb != nil and cb.id != 0:
+    return cb.id
   let bits = bitsOf(v)
   result = uint32(bits xor (bits shr 32))
   if result == 0:
@@ -691,7 +698,7 @@ proc startNestedCallWithCode(ctx: ExecContext, instr: Instr, callee: Value,
   ctx.child = child
   ctx.pendingDst = instr.dst
   ctx.pendingSite = instr.site
-  ctx.pendingTarget = callTargetId(callee)
+  ctx.pendingTarget = callTargetId(ctx.rt, callee)
   true
 
 proc runInterpreter*(ctx: ExecContext, maxSteps: int = 1000000): int32
@@ -1113,7 +1120,7 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
             recordSiteExit(ctx.code, int(instr.site), exitOther)
             ctx.status = runError
             break
-          recordCallAt(ctx.code, int(instr.site), callTargetId(callee))
+          recordCallAt(ctx.code, int(instr.site), callTargetId(ctx.rt, callee))
           if not storeDest(ctx, instr, hout):
             ctx.status = runError
             break
@@ -1170,7 +1177,7 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
             break
           ctx.frame.slots[int(instr.dst)] = outValue
           recordSiteValue(ctx.code, int(instr.site), outValue)
-          recordCallAt(ctx.code, int(instr.site), callTargetId(callee))
+          recordCallAt(ctx.code, int(instr.site), callTargetId(ctx.rt, callee))
           inc ctx.pc
           if chargeTier(ctx, 15):
             if tierUpAtBoundary(ctx):
@@ -1219,7 +1226,7 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
         recordSiteExit(ctx.code, int(instr.site), exitOther)
         ctx.status = runError
         break
-      recordCallAt(ctx.code, int(instr.site), callTargetId(callee))
+      recordCallAt(ctx.code, int(instr.site), callTargetId(ctx.rt, callee))
       if not storeDest(ctx, instr, outValue):
         ctx.status = runError
         break

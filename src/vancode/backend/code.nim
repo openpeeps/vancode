@@ -304,13 +304,17 @@ proc constantAt*(cb: CodeBlock, idx: int): Value {.inline.} =
   assert idx >= 0 and idx < cb.constantCount
   cb.constants[idx]
 
-## Record a value flowing through `pc`; bumps `feedbackVersion` when type/shape facts change.
+## Record a value flowing through `pc`; bumps `feedbackVersion` when
+## type facts change. Shape identity alone does not bump: workloads
+## minting fresh shapes per activation (per-request wrapper objects,
+## capture envs with distinct prototype cells) would otherwise retire
+## optimizing code on every request, and every shape-sensitive
+## optimized guard rechecks shape at runtime anyway.
 proc recordSiteValue*(cb: CodeBlock, pc: int, v: Value) =
   let fb = feedbackAt(cb, pc)
   let oldTypes = fb.value.types
-  let oldShape = fb.value.lastShapeId
   recordValue(fb.value, v)
-  if fb.value.types != oldTypes or fb.value.lastShapeId != oldShape:
+  if fb.value.types != oldTypes:
     inc cb.feedbackVersion
 
 ## Record a tier exit of `kind` at `pc` (site and block counters).
@@ -379,31 +383,33 @@ proc recordCallAt*(cb: CodeBlock, site: int, targetId: uint32) =
       fb.call.megamorphic != oldMega:
     inc cb.feedbackVersion
 
-## Record a property hit (shape+offset) at `site`; bumps `feedbackVersion` on fact change.
+## Record a property hit (shape+offset) at `site`; bumps
+## `feedbackVersion` on fact change. A bare shape-id change does not
+## bump (see `recordSiteValue`): baked property offsets are guarded
+## by an exact shape compare at runtime, and fresh-shape workloads
+## (per-request objects) would otherwise churn recompilation.
 proc recordPropertyHitAt*(cb: CodeBlock, site: int, shapeId: uint32,
     offset: int) =
   let fb = feedbackAt(cb, site)
-  let oldShape = fb.property.lastShapeId
   let oldOffset = fb.property.lastOffset
   let oldVariants = fb.property.variantCount
   let oldMega = fb.property.megamorphic
   recordPropertyHit(fb.property, shapeId, offset)
-  if fb.property.lastShapeId != oldShape or
-      fb.property.lastOffset != oldOffset or
+  if fb.property.lastOffset != oldOffset or
       fb.property.variantCount != oldVariants or
       fb.property.megamorphic != oldMega:
     inc cb.feedbackVersion
 
-## Record a property miss (shape) at `site`; bumps `feedbackVersion` on fact change.
+## Record a property miss (shape) at `site`; bumps `feedbackVersion`
+## on fact change (bare shape-id changes excluded, as in
+## `recordPropertyHitAt`).
 proc recordPropertyMissAt*(cb: CodeBlock, site: int, shapeId: uint32) =
   let fb = feedbackAt(cb, site)
-  let oldShape = fb.property.lastShapeId
   let oldOffset = fb.property.lastOffset
   let oldVariants = fb.property.variantCount
   let oldMega = fb.property.megamorphic
   recordPropertyMiss(fb.property, shapeId)
-  if fb.property.lastShapeId != oldShape or
-      fb.property.lastOffset != oldOffset or
+  if fb.property.lastOffset != oldOffset or
       fb.property.variantCount != oldVariants or
       fb.property.megamorphic != oldMega:
     inc cb.feedbackVersion
@@ -514,11 +520,16 @@ proc learnCallIc*(cb: CodeBlock, site: int, callee: Value, code: CodeBlock): boo
     rootIdx = firstEmpty
   if rootIdx < 0:
     return false
+  let prevCode = cast[CodeBlock](fb.callIcCode)
   cb.icRoots[rootIdx] = callee
   fb.callIcRootIdx = int32(rootIdx)
   fb.callIcCodeId = code.id
   fb.callIcCode = cast[pointer](code)
-  inc cb.feedbackVersion
+  # Relearning the same code for a fresh closure cell must not bump
+  # the feedback version: per-request closures would otherwise
+  # retire optimizing code (and force recompilation) on every call.
+  if prevCode != code:
+    inc cb.feedbackVersion
   true
 
 proc callIcLookup*(cb: CodeBlock, site: int, callee: Value): CodeBlock =
@@ -530,15 +541,25 @@ proc callIcLookup*(cb: CodeBlock, site: int, callee: Value): CodeBlock =
   if fb.callIcRootIdx < 0 or fb.callIcCode == nil:
     return nil
   let idx = int(fb.callIcRootIdx)
-  if idx < 0 or idx >= cb.icRootCount or cb.icRoots[idx] != callee:
-    inc fb.callIcMisses
+  if idx < 0 or idx >= cb.icRootCount:
     return nil
   let cand = cast[CodeBlock](fb.callIcCode)
   if cand == nil or not codeBlockValid(cand) or cand.id != fb.callIcCodeId:
     inc fb.callIcMisses
     return nil
-  inc fb.callIcHits
-  cand
+  if cb.icRoots[idx] == callee:
+    inc fb.callIcHits
+    return cand
+  # Fresh closure, same code: the IC is keyed by code block, not cell
+  # identity, so a new closure cell for the learned code still hits
+  # (the root slot is refreshed without a feedback-version bump).
+  if isCell(callee) and kindOfCell(callee) == cellFunction and
+      cast[CodeBlock](functionCode(callee)) == cand:
+    cb.icRoots[idx] = callee
+    inc fb.callIcHits
+    return cand
+  inc fb.callIcMisses
+  nil
 
 proc registerCodeBlockWithRuntime*(rt: Runtime, cb: CodeBlock): int =
   ## Register a code block in the runtime code registry.

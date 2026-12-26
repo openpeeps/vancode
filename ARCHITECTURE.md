@@ -224,7 +224,14 @@ dangerous if a value was not rooted (see 3.4).
   bytecode (undefined side slots merge on redefinition); the C ABI
   exposes define/clear/query plus the hidden bit for hosts
   implementing descriptor semantics (`Object.defineProperty` and
-  friends live in the guest layer, not the core).
+  friends live in the guest layer, not the core). Transition lookups
+  go through an open-addressing hash index over shapes keyed by
+  (parent, transition key, prototype cell, sealed, count): shapes
+  are minted per distinct prototype cell (capture envs, per-request
+  wrapper objects), so the previous linear scans were quadratic in
+  closures created. The optimizing tier lowers `opDefineAccessor`
+  to a generic helper call (`ioDefineAccessor`) instead of declining
+  whole functions that define accessors.
 - **Strings** are ropes: concatenation is O(1) structure sharing
   (`vancode_string_concat`), materialized on demand by
   `flattenString`. Encodings are Latin-1 bytes (id 1) or UTF-16 units
@@ -593,6 +600,14 @@ Feedback is the contract between tiers. One `SiteFeedback` record per pc
 (`backend/code.nim`), mutated only through `record*At` procs which bump
 the block’s `feedbackVersion` whenever observed facts change. Compiled
 code stamps the version it was built against; a mismatch retires it.
+Bare shape-id changes do not bump: workloads minting fresh shapes per
+activation (per-request wrapper objects, capture envs whose prototype
+is a distinct cell) would otherwise retire optimizing code on every
+request, and every shape-sensitive optimized guard rechecks the exact
+shape at runtime. Call targets are recorded by code-block id, and the
+call IC also hits for fresh closure cells of the learned code (the IC
+root slot is refreshed without a bump), so per-request closures of one
+proc stay monomorphic.
 
 Per-site record contents:
 

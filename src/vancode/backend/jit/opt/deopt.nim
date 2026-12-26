@@ -472,6 +472,34 @@ proc jitOptPropSet*(rt: Runtime, base: Value, key: KeyId,
   discard objectAddProperty(rt, base, key, value)
   1
 
+proc jitOptDefineAccessor*(rt: Runtime, base: Value, key: KeyId,
+    packed: ptr UncheckedArray[Value]): cint {.cdecl.} =
+  ## Generic `opDefineAccessor` for optimizing code: mirrors the VM
+  ## case including merge with an existing accessor (an absent side
+  ## keeps the previous one). `packed` is `[keyValue, getter, setter]`
+  ## (keyValue used only when `key` is 0). Returns 0 to deopt for
+  ## non-objects and unresolvable computed keys (the interpreter then
+  ## reproduces the error); 1 when defined.
+  if rt == nil or packed == nil:
+    return 0
+  if not isCell(base) or kindOfCell(base) != cellObject:
+    return 0
+  var k = key
+  if uint32(k) == 0:
+    k = internKeyFromValue(rt, packed[0])
+    if uint32(k) == 0:
+      return 0
+  var getter = packed[1]
+  var setter = packed[2]
+  let existing = objectOwnAccessor(rt, base, k)
+  if existing.found and existing.isAccessor:
+    if isUndefined(getter) or isEmpty(getter):
+      getter = existing.get
+    if isUndefined(setter) or isEmpty(setter):
+      setter = existing.set
+  discard objectDefineAccessor(rt, base, k, getter, setter)
+  1
+
 proc jitOptNewFunction*(rt: Runtime, codeId: int32, env: Value,
     callee: Value, useEnv: int32, outValue: ptr Value): cint {.cdecl.} =
   ## Generic function allocation for optimizing code (`ioNewFunction`):

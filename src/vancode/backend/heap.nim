@@ -376,6 +376,15 @@ type
       ## Shape array capacity.
     emptyShapeId*: uint32
       ## Id of the empty (no-properties) shape.
+    shapeTable*: ptr UncheckedArray[int32]
+      ## Open-addressing hash index into `shapes` for transition
+      ## lookups (shape id 0 = empty slot). Replaces linear scans:
+      ## shape counts grow with distinct prototype cells (capture
+      ## envs, per-request objects), so scans were quadratic.
+    shapeTableCap*: int
+      ## Hash table capacity (power of two).
+    shapeTableUsed*: int
+      ## Occupied hash slots.
 
     # Internal accounting kept explicit because this module intentionally
     # contains no managed containers.
@@ -930,6 +939,75 @@ proc growShapes(rt: Runtime) =
   rt.shapes = newShapes
   rt.shapeCap = newCap
 
+proc shapeHashOf(parent: uint32, key: uint32, protoBits: uint64,
+    sealed: bool, count: uint32): uint64 {.inline.} =
+  ## Uniform shape-cache hash from the fields every transition
+  ## lookup can derive before verification. Slot kinds are excluded
+  ## (shapeWithSlotKind mutates them after allocation); verification
+  ## predicates distinguish entries sharing a bucket.
+  var h = protoBits + 0x9E3779B97F4A7C15'u64
+  h = h xor (uint64(parent) * 0xBF58476D1CE4E5B9'u64)
+  h = h xor (uint64(key) + 0x94D049BB133111EB'u64)
+  h = h xor (uint64(count) * 0x2545F4914F6CDD1D'u64)
+  if sealed:
+    h = h xor 0xA0761D6478BD642F'u64
+  h = (h xor (h shr 30)) * 0xBF58476D1CE4E5B9'u64
+  h = (h xor (h shr 27)) * 0x94D049BB133111EB'u64
+  h xor (h shr 31)
+
+proc shapeOwnHash(shape: ptr Shape): uint64 {.inline.} =
+  shapeHashOf(shape.parent, uint32(shape.transitionKey),
+    bitsOf(shape.prototype), shape.sealed, shape.count)
+
+proc shapeTableInsertRaw(rt: Runtime, table: ptr UncheckedArray[int32],
+    cap: int, id: uint32, hash: uint64) =
+  let mask = uint32(cap - 1)
+  var idx = int(uint32(hash) and mask)
+  while table[idx] != 0:
+    idx = int((uint32(idx) + 1) and mask)
+  table[idx] = int32(id)
+
+proc growShapeTable(rt: Runtime) =
+  let newCap = if rt.shapeTableCap == 0: 256 else: rt.shapeTableCap * 2
+  let mem = alloc0(newCap * sizeof(int32))
+  checkAlloc(mem)
+  let table = cast[ptr UncheckedArray[int32]](mem)
+  for id in 1 ..< rt.shapeLen:
+    let shape = rt.shapes[id]
+    if shape != nil:
+      shapeTableInsertRaw(rt, table, newCap, uint32(id), shapeOwnHash(shape))
+  if rt.shapeTable != nil:
+    dealloc(cast[pointer](rt.shapeTable))
+  rt.shapeTable = table
+  rt.shapeTableCap = newCap
+
+proc shapeTableInsert(rt: Runtime, id: uint32, shape: ptr Shape) =
+  if rt.shapeTable == nil or
+      (rt.shapeTableUsed + 1) * 10 > rt.shapeTableCap * 7:
+    growShapeTable(rt)
+  shapeTableInsertRaw(rt, rt.shapeTable, rt.shapeTableCap, id,
+    shapeOwnHash(shape))
+  inc rt.shapeTableUsed
+
+template shapeTableFind(rt: Runtime, hash: uint64, accept: untyped): uint32 =
+  ## Probe the shape hash table for an entry whose shape satisfies
+  ## `accept(shape)`; 0 when absent. `accept` is inlined per call site.
+  block:
+    var foundId: uint32 = 0
+    if rt.shapeTable != nil and rt.shapeTableCap > 0:
+      let mask = uint32(rt.shapeTableCap - 1)
+      var idx = int(uint32(hash) and mask)
+      while true:
+        let entryId = rt.shapeTable[idx]
+        if entryId == 0:
+          break
+        let shape {.inject.} = rt.shapes[int(entryId)]
+        if shape != nil and accept:
+          foundId = uint32(entryId)
+          break
+        idx = int((uint32(idx) + 1) and mask)
+    foundId
+
 proc shapeFind*(shape: ptr Shape, key: KeyId): int =
   ## Return the dense slot offset for `key`, or -1 when absent.
   if shape == nil:
@@ -1000,6 +1078,7 @@ proc allocShape(rt: Runtime, parent: uint32, key: KeyId, prototype: Value,
   result = uint32(rt.shapeLen)
   rt.shapes[int(result)] = shape
   inc rt.shapeLen
+  shapeTableInsert(rt, result, shape)
 
 proc initMetadata(rt: Runtime) =
   rt.keyCap = 128
@@ -1015,6 +1094,10 @@ proc initMetadata(rt: Runtime) =
   checkAlloc(shapesMem)
   rt.shapes = cast[ptr UncheckedArray[ptr Shape]](shapesMem)
   rt.shapeLen = 1
+  rt.shapeTableCap = 256
+  let shapeTableMem = alloc0(rt.shapeTableCap * sizeof(int32))
+  checkAlloc(shapeTableMem)
+  rt.shapeTable = cast[ptr UncheckedArray[int32]](shapeTableMem)
   rt.emptyShapeId = allocShape(rt, 0, KeyId(0), emptyValue())
 
 proc destroyMetadata(rt: Runtime) =
@@ -1036,6 +1119,8 @@ proc destroyMetadata(rt: Runtime) =
           dealloc(cast[pointer](shape.slotKinds))
         dealloc(cast[pointer](shape))
     dealloc(cast[pointer](rt.shapes))
+  if rt.shapeTable != nil:
+    dealloc(cast[pointer](rt.shapeTable))
 
 ## Id of the runtime's empty (no-properties) shape.
 proc emptyShape*(rt: Runtime): uint32 {.inline.} =
@@ -1056,14 +1141,15 @@ proc transitionShapeKind(rt: Runtime, parent: uint32, key: KeyId,
     return parent
   let parentCount = int(parentShape.count)
   let appendKind = if accessor: 1'u8 else: 0'u8
-  for id in 1 ..< rt.shapeLen:
-    let shape = rt.shapes[id]
-    if shape != nil and shape.parent == parent and
-        shape.transitionKey == key and
-        shape.prototype == parentShape.prototype and
-        shape.sealed == parentShape.sealed and
-        slotKindOf(shape, parentCount) == appendKind:
-      return uint32(id)
+  let found = shapeTableFind(rt,
+    shapeHashOf(parent, uint32(key), bitsOf(parentShape.prototype),
+      parentShape.sealed, uint32(parentCount + 1)),
+    shape.parent == parent and shape.transitionKey == key and
+      shape.prototype == parentShape.prototype and
+      shape.sealed == parentShape.sealed and
+      slotKindOf(shape, parentCount) == appendKind)
+  if found != 0:
+    return found
   allocShape(rt, parent, key, parentShape.prototype, appendKind)
 
 proc transitionShape*(rt: Runtime, parent: uint32, key: KeyId): uint32 =
@@ -1077,15 +1163,33 @@ proc shapeWithPrototype*(rt: Runtime, parent: uint32, prototype: Value): uint32 
   assert rt != nil
   let parentShape = shapeOf(rt, parent)
   assert parentShape != nil
-  for id in 1 ..< rt.shapeLen:
-    let shape = rt.shapes[id]
-    if shape != nil and shape.parent == parent and
-        shape.transitionKey == KeyId(0) and shape.prototype == prototype and
-        shape.sealed == parentShape.sealed and
-        shape.count == parentShape.count and kindsEqual(shape, parentShape):
-      return uint32(id)
+  let found = shapeTableFind(rt,
+    shapeHashOf(parent, 0, bitsOf(prototype), parentShape.sealed,
+      parentShape.count),
+    shape.parent == parent and shape.transitionKey == KeyId(0) and
+      shape.prototype == prototype and
+      shape.sealed == parentShape.sealed and
+      shape.count == parentShape.count and kindsEqual(shape, parentShape))
+  if found != 0:
+    return found
   allocShape(rt, parent, KeyId(0), prototype, 0, false,
     parentShape.sealed)
+
+proc slotKindSiblingMatches(shape: ptr Shape, shapeId: uint32,
+    parentShape: ptr Shape, offset: int, kind: uint8): bool =
+  ## Whether `shape` is the `shapeId` sibling with slot `offset`
+  ## carrying `kind` (and every other slot kind/key unchanged).
+  if shape.parent != shapeId or shape.transitionKey != KeyId(0) or
+      shape.prototype != parentShape.prototype or
+      shape.sealed != parentShape.sealed or
+      shape.count != parentShape.count:
+    return false
+  for i in 0 ..< int(parentShape.count):
+    let want = if i == offset: kind else: slotKindOf(parentShape, i)
+    if slotKindOf(shape, i) != want or
+        shape.keyIds[i] != parentShape.keyIds[i]:
+      return false
+  true
 
 proc shapeWithSlotKind*(rt: Runtime, shapeId: uint32, offset: int,
     kind: uint8): uint32 =
@@ -1098,23 +1202,12 @@ proc shapeWithSlotKind*(rt: Runtime, shapeId: uint32, offset: int,
   assert offset >= 0 and offset < int(parentShape.count)
   if slotKindOf(parentShape, offset) == kind:
     return shapeId
-  for id in 1 ..< rt.shapeLen:
-    let shape = rt.shapes[id]
-    if shape == nil or shape.parent != shapeId or
-        shape.transitionKey != KeyId(0) or
-        shape.prototype != parentShape.prototype or
-        shape.sealed != parentShape.sealed or
-        shape.count != parentShape.count:
-      continue
-    var matches = true
-    for i in 0 ..< int(parentShape.count):
-      let want = if i == offset: kind else: slotKindOf(parentShape, i)
-      if slotKindOf(shape, i) != want or
-          shape.keyIds[i] != parentShape.keyIds[i]:
-        matches = false
-        break
-    if matches:
-      return uint32(id)
+  let found = shapeTableFind(rt,
+    shapeHashOf(shapeId, 0, bitsOf(parentShape.prototype),
+      parentShape.sealed, parentShape.count),
+    slotKindSiblingMatches(shape, shapeId, parentShape, offset, kind))
+  if found != 0:
+    return found
   let made = allocShape(rt, shapeId, KeyId(0), parentShape.prototype,
     0, forceKinds = true, sealed = parentShape.sealed)
   let madeShape = shapeOf(rt, made)
@@ -1131,15 +1224,16 @@ proc shapeWithSealed*(rt: Runtime, shapeId: uint32, sealed: bool): uint32 =
   assert parentShape != nil
   if parentShape.sealed == sealed:
     return shapeId
-  for id in 1 ..< rt.shapeLen:
-    let shape = rt.shapes[id]
-    if shape != nil and shape.parent == shapeId and
-        shape.transitionKey == KeyId(0) and
-        shape.prototype == parentShape.prototype and
-        shape.sealed == sealed and
-        shape.count == parentShape.count and
-        kindsEqual(shape, parentShape):
-      return uint32(id)
+  let found = shapeTableFind(rt,
+    shapeHashOf(shapeId, 0, bitsOf(parentShape.prototype), sealed,
+      parentShape.count),
+    shape.parent == shapeId and shape.transitionKey == KeyId(0) and
+      shape.prototype == parentShape.prototype and
+      shape.sealed == sealed and
+      shape.count == parentShape.count and
+      kindsEqual(shape, parentShape))
+  if found != 0:
+    return found
   allocShape(rt, shapeId, KeyId(0), parentShape.prototype, 0, false, sealed)
 
 proc shapeSlotKind*(rt: Runtime, shapeId: uint32, offset: int): uint8 =

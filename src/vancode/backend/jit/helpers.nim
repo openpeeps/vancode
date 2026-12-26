@@ -56,7 +56,12 @@ when defined(features.vancode.jitLog):
       " optSlow=" & $optStringSlowTotals() &
       " optDynCall=" & $optDynCallTotals())
 
-proc valueTargetId(v: Value): uint32 {.inline.} =
+proc valueTargetId(rt: Runtime, v: Value): uint32 {.inline.} =
+  ## Same identity scheme as the interpreter's `callTargetId`:
+  ## code block id for script functions, value-bits hash otherwise.
+  let cb = codeBlockOfFunction(rt, v)
+  if cb != nil and cb.id != 0:
+    return cb.id
   let bits = bitsOf(v)
   result = uint32(bits xor (bits shr 32))
   if result == 0:
@@ -672,7 +677,7 @@ proc jitCallOpHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
       return runError
     frame.slots[int(instr.dst)] = outValue
     recordSiteValue(cb, int(instr.site), outValue)
-    recordCallAt(cb, int(instr.site), valueTargetId(callee))
+    recordCallAt(cb, int(instr.site), valueTargetId(exec.rt, callee))
     return 0
   if status == runUncaughtThrow:
     if entryArgs.outResult != nil:
@@ -748,7 +753,7 @@ proc jitCallHostOpHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
   if ok == hostCallUnhandled:
     recordSiteExit(cb, int(instr.site), exitOther)
     return runError
-  recordCallAt(cb, int(instr.site), valueTargetId(callee))
+  recordCallAt(cb, int(instr.site), valueTargetId(exec.rt, callee))
   if not validSlot(frame, instr.dst):
     return runError
   frame.slots[int(instr.dst)] = outValue

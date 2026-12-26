@@ -141,6 +141,7 @@ type
     ioBranchFalse
     ioBranchTrue
     ioHalt
+    ioDefineAccessor
 
   IrInst* = object
     ## One SSA instruction. `a`/`b` are SSA value ids (or frame slots for
@@ -961,6 +962,15 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
         # the generic helper, which invokes the getter.
         shapeImm = uint64(fb.propIcShape)
         offsetAux = fb.propIcOffset
+    if offsetAux < 0 and ctx.handlerDepth > 0 and not ctx.inlined:
+      # Generic reads invoke user getters, whose throws must enter
+      # the catch block (only Baseline implements it): barrier like
+      # calls instead of letting the helper throw out of opt code.
+      # Baked reads load a raw data slot and cannot throw.
+      discard makeInst(ioBarrierDeopt, res, base, optNoValue, 0,
+        syncDst, snapPc, optNoValue, 0)
+      slots[int(ins.dst)] = res
+      return trOk
     let idx = makeInst(ioPropGet, res, base, optNoValue,
       shapeImm, syncDst, snapPc, offsetAux, 0)
     if ctx.inlined: fn.insts.data[int(idx)].flags = irFlagInlined
@@ -984,8 +994,36 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
         # non-writable (bit 2) slots: the generic helper enforces.
         shapeImm = uint64(fb.propIcShape)
         offsetAux = fb.propIcOffset
+    if offsetAux < 0 and ctx.handlerDepth > 0 and not ctx.inlined:
+      # Generic writes invoke user setters: barrier like calls (see
+      # the opGetProperty case). Baked writes cannot throw.
+      discard makeInst(ioBarrierDeopt, optNoValue, base, value, 0,
+        -1, snapPc, optNoValue, 0)
+      return trOk
     discard makeInst(ioPropSet, optNoValue, base, value,
       shapeImm, -1, snapPc, offsetAux, 0)
+    return trOk
+  of opDefineAccessor:
+    # a=base, aux=setter (value in bytecode dst), b=getter; baked key
+    # in imm with irFlagHasKey semantics mirrored in imm==0+aux2 key
+    # value for computed keys. Lowered to a generic helper call in
+    # emit (side-effecting, never hoisted/CSE'd; see operand walks).
+    if ins.a < 0 or ins.b < 0 or ins.dst < 0:
+      return trUnsupported
+    let base = slots[int(ins.a)]
+    let getter = slots[int(ins.b)]
+    let setter = slots[int(ins.dst)]
+    var keyVal = optNoValue
+    var keyImm = uint64(uint32(ins.key))
+    if (ins.flags and instrFlagHasKey) == 0:
+      if ins.imm < 0 or int(ins.imm) >= int(fn.frameSize):
+        return trUnsupported
+      keyVal = slots[int32(ins.imm)]
+      keyImm = 0
+    let idx = makeInst(ioDefineAccessor, optNoValue, base, getter,
+      keyImm, -1, snapPc, setter, keyVal)
+    if ctx.inlined:
+      fn.insts.data[int(idx)].flags = irFlagInlined
     return trOk
   of opNewArray:
     if ins.dst < 0 or ins.imm < 0:
@@ -2254,6 +2292,13 @@ proc materializeTypes(fn: var IrFunction): bool =
         inst.a = versionOf(mc, inst.a, otTagged)
         inst.b = versionOf(mc, inst.b, otTagged)
         if inst.a < 0 or inst.b < 0: ok = false
+      of ioDefineAccessor:
+        inst.a = versionOf(mc, inst.a, otTagged)
+        inst.b = versionOf(mc, inst.b, otTagged)
+        inst.aux = versionOf(mc, inst.aux, otTagged)
+        if inst.aux2 >= 0:
+          inst.aux2 = versionOf(mc, inst.aux2, otTagged)
+        if inst.a < 0 or inst.b < 0 or inst.aux < 0: ok = false
       of ioNewArray:
         let off = int(inst.aux)
         let cnt = int(inst.aux2)
@@ -2427,6 +2472,11 @@ proc eliminateMoves(fn: var IrFunction) =
         inst.b = resolveAlias(alias, inst.b)
       if inst.op == ioArraySet and inst.aux >= 0:
         inst.aux = resolveAlias(alias, inst.aux)
+      if inst.op == ioDefineAccessor:
+        if inst.aux >= 0:
+          inst.aux = resolveAlias(alias, inst.aux)
+        if inst.aux2 >= 0:
+          inst.aux2 = resolveAlias(alias, inst.aux2)
       fn.insts.data[i] = inst
   # Rewrite snapshot slot maps.
   if fn.slotMap != nil:
@@ -2480,7 +2530,8 @@ proc pruneDeadCode(fn: var IrFunction) =
     of ioStoreGlobal, ioStoreModuleGlobal, ioGetLength, ioIsNumber,
         ioStringConcat,
         ioStringIndex, ioStringCharCodeAt, ioArrayGet, ioArraySet,
-        ioPropGet, ioPropSet, ioNewArray, ioNewObject, ioNewFunction,
+        ioPropGet, ioPropSet, ioDefineAccessor, ioNewArray, ioNewObject,
+        ioNewFunction,
         ioNewEnvScope, ioLoadCapture, ioStoreCapture, ioBuilderNew,
         ioBuilderAppend,
         ioBuilderFreeze, ioHostCall, ioCall, ioGuardValue, ioInlineGuard,
@@ -2514,6 +2565,9 @@ proc pruneDeadCode(fn: var IrFunction) =
       if inst.a >= 0: markVal(inst.a)
       if inst.b >= 0: markVal(inst.b)
       if inst.op == ioArraySet and inst.aux >= 0: markVal(inst.aux)
+      if inst.op == ioDefineAccessor:
+        if inst.aux >= 0: markVal(inst.aux)
+        if inst.aux2 >= 0: markVal(inst.aux2)
   freeRawVec(work)
 
   # Filter block instruction lists and phi counts.
@@ -2697,6 +2751,11 @@ proc eliminateCommonSubexpressions(fn: var IrFunction) =
       inst.b = cseResolve(ctx, inst.b)
     if inst.op == ioArraySet and inst.aux >= 0:
       inst.aux = cseResolve(ctx, inst.aux)
+    if inst.op == ioDefineAccessor:
+      if inst.aux >= 0:
+        inst.aux = cseResolve(ctx, inst.aux)
+      if inst.aux2 >= 0:
+        inst.aux2 = cseResolve(ctx, inst.aux2)
     fn.insts.data[i] = inst
   for i in 0 ..< fn.phiIns.len:
     let v = fn.phiIns.data[i].value
@@ -3666,7 +3725,8 @@ proc eliminateBoundsChecks(fn: var IrFunction) =
           let inst = fn.insts.data[b.insts.data[ii]]
           let op = inst.op
           if op in {ioCall, ioHostCall, ioInlineGuard, ioPropGet,
-              ioPropSet, ioStringConcat, ioBarrierDeopt, ioThrow}:
+              ioPropSet, ioDefineAccessor, ioStringConcat, ioBarrierDeopt,
+              ioThrow}:
             safe = false
             break
           # A same-slot global store could swap the array cell.

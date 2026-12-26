@@ -445,6 +445,9 @@ proc prepareBlockRegs(ctx: var EmitCtx, blkId: int32) =
         markOperandUses(evInst.b)
         if evInst.op == ioArraySet:
           markOperandUses(evInst.aux)
+        if evInst.op == ioDefineAccessor:
+          markOperandUses(evInst.aux)
+          markOperandUses(evInst.aux2)
         if evInst.op == ioHostCall or evInst.op == ioNewArray:
           let evOff = int(evInst.aux)
           let evCnt = int(evInst.aux2)
@@ -638,8 +641,8 @@ proc emitOsrFail(a: var Assembler, failLbl: LabelName) =
 proc isSafepointOp(op: IrOp): bool =
   case op
   of ioGetLength, ioStringConcat, ioStringIndex, ioStringCharCodeAt,
-      ioPropGet, ioPropSet, ioNewArray, ioNewObject, ioNewFunction,
-      ioNewEnvScope, ioLoadCapture, ioStoreCapture,
+      ioPropGet, ioPropSet, ioDefineAccessor, ioNewArray, ioNewObject,
+      ioNewFunction, ioNewEnvScope, ioLoadCapture, ioStoreCapture,
       ioPushHandler, ioPopHandler,
       ioBuilderNew, ioBuilderAppend, ioBuilderFreeze,
       ioHostCall, ioCall, ioInlineGuard:
@@ -669,6 +672,9 @@ proc addInstUsesToSet(fn: ptr IrFunction, inst: IrInst, b: int,
     setBit(inst.b)
     if inst.op == ioArraySet:
       setBit(inst.aux)
+    if inst.op == ioDefineAccessor:
+      setBit(inst.aux)
+      setBit(inst.aux2)
 
 proc addInstUsesToList(fn: ptr IrFunction, inst: IrInst,
     outList: var RawVec[int32]) =
@@ -691,6 +697,9 @@ proc addInstUsesToList(fn: ptr IrFunction, inst: IrInst,
     addVal(inst.b)
     if inst.op == ioArraySet:
       addVal(inst.aux)
+    if inst.op == ioDefineAccessor:
+      addVal(inst.aux)
+      addVal(inst.aux2)
 
 proc addConvUseDef(fn: ptr IrFunction, value: int32, b: int,
     useSet, defSet: ptr UncheckedArray[uint64], words: int) =
@@ -748,6 +757,12 @@ proc collectExplicitSlots(fn: ptr IrFunction, inst: IrInst,
   of ioPropSet:
     addPair(inst.a, bc.a)
     addPair(inst.b, bc.dst)
+  of ioDefineAccessor:
+    addPair(inst.a, bc.a)
+    addPair(inst.b, bc.b)
+    addPair(inst.aux, bc.dst)
+    if inst.aux2 >= 0:
+      addPair(inst.aux2, int32(bc.imm))
   of ioNewFunction, ioLoadCapture:
     if inst.a >= 0:
       addPair(inst.a, bc.a)
@@ -4243,6 +4258,87 @@ proc emitPropGetOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
   emitDeopt(ctx, inst.pc, exitBadCache)
   ctx.a.localLabel(doneLbl)
 
+proc emitDefineAccessorOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
+  ## Generic helper call for `ioDefineAccessor` (no result): packs
+  ## [keyValue, getter, setter] at the host-arg scratch base so the
+  ## helper fits the 4-register Windows ABI, deopts on non-object /
+  ## unresolvable key (Baseline/interpreter reproduces the error).
+  let baseOff = spillOff(inst.a)
+  let getterOff = spillOff(inst.b)
+  let setterOff = spillOff(inst.aux)
+  let keyOff = if inst.aux2 >= 0: spillOff(inst.aux2) else: 0
+  let keyId = int32(inst.imm)
+  let argBase = ctx.hostArgBase
+  let statusOff = ctx.callOutOff
+  let fnAddr = cast[int64](cast[pointer](jitOptDefineAccessor))
+  let deoptLbl = ctx.newLabel("daDp")
+  let doneLbl = ctx.newLabel("daDn")
+  emitPushRoots(ctx, idx)
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov rax, [rbp + keyOff]
+      mov [rbp + argBase], rax
+      mov rax, [rbp + getterOff]
+      mov [rbp + argBase + 8], rax
+      mov rax, [rbp + setterOff]
+      mov [rbp + argBase + 16], rax
+    when defined(windows):
+      dynasm ctx.a:
+        arch x64
+        mov rcx, [r13 + offExecRt]
+        mov rdx, [rbp + baseOff]
+        mov r8d, keyId
+        lea r9, [rbp + argBase]
+        movabs rax, fnAddr
+        call rax
+    else:
+      dynasm ctx.a:
+        arch x64
+        mov rdi, [r13 + offExecRt]
+        mov rsi, [rbp + baseOff]
+        mov edx, keyId
+        lea rcx, [rbp + argBase]
+        movabs rax, fnAddr
+        call rax
+    dynasm ctx.a:
+      arch x64
+      mov dword [rbp + statusOff], eax
+    emitPopRoots(ctx, idx)
+    dynasm ctx.a:
+      arch x64
+      mov eax, dword [rbp + statusOff]
+      test eax, eax
+      jz fwd(deoptLbl)
+      jmp fwd(doneLbl)
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      ldr x9, [x24, keyOff]
+      str x9, [x24, argBase]
+      ldr x9, [x24, getterOff]
+      str x9, [x24, argBase + 8]
+      ldr x9, [x24, setterOff]
+      str x9, [x24, argBase + 16]
+      ldr x0, [x21, offExecRt]
+      ldr x1, [x24, baseOff]
+      mov w2, keyId
+      add x3, x24, argBase
+    armLoadImm64X16(ctx.a, cast[uint64](fnAddr))
+    dynasm ctx.a:
+      arch aarch64
+      blr x16
+      str w0, [x24, statusOff]
+    emitPopRoots(ctx, idx)
+    dynasm ctx.a:
+      arch aarch64
+      ldr w0, [x24, statusOff]
+      cbz w0, fwd(deoptLbl)
+      b fwd(doneLbl)
+  ctx.a.localLabel(deoptLbl)
+  emitDeopt(ctx, inst.pc, exitBadCache)
+  ctx.a.localLabel(doneLbl)
+
 proc emitPropSetOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
   if inst.aux < 0:
     let baseOff = spillOff(inst.a)
@@ -5343,6 +5439,8 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
     emitPropGetOp(ctx, idx, inst)
   of ioPropSet:
     emitPropSetOp(ctx, idx, inst)
+  of ioDefineAccessor:
+    emitDefineAccessorOp(ctx, idx, inst)
   of ioNewArray:
     emitNewArrayOp(ctx, idx, inst)
   of ioNewObject:
@@ -6578,6 +6676,11 @@ proc computeOsrLiveIn(fn: ptr IrFunction, header: int32,
         # ioArraySet carries its value operand in `aux`.
         if inst.op == ioArraySet and inst.aux >= 0 and int(inst.aux) < nv:
           setBit(useSet, bi, int(inst.aux))
+        if inst.op == ioDefineAccessor:
+          if inst.aux >= 0 and int(inst.aux) < nv:
+            setBit(useSet, bi, int(inst.aux))
+          if inst.aux2 >= 0 and int(inst.aux2) < nv:
+            setBit(useSet, bi, int(inst.aux2))
       if inst.result >= 0 and int(inst.result) < nv:
         setBit(defSet, bi, int(inst.result))
         processConvs(bi, inst.result)
@@ -6986,7 +7089,8 @@ proc analyzeFastEntry(fn: ptr IrFunction, boxSrc: ptr UncheckedArray[int32],
       case inst.op
       of ioGetLength, ioIsNumber, ioStringConcat, ioStringIndex,
           ioStringCharCodeAt,
-          ioArrayGet, ioArraySet, ioPropGet, ioPropSet, ioNewArray,
+          ioArrayGet, ioArraySet, ioPropGet, ioPropSet, ioDefineAccessor,
+          ioNewArray,
           ioNewObject, ioNewFunction, ioNewEnvScope, ioLoadCapture,
           ioStoreCapture, ioPushHandler, ioPopHandler, ioThrow,
           ioBarrierDeopt, ioBuilderNew, ioBuilderAppend, ioBuilderLength,
@@ -7134,7 +7238,8 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
       maxHostArgc = int(inst.aux2)
     elif inst.op == ioCall and int(inst.aux2) > maxCallArgc:
       maxCallArgc = int(inst.aux2)
-  let maxScratchArgc = max(maxHostArgc, maxCallArgc)
+  # ioDefineAccessor packs three operands in the host-arg scratch.
+  let maxScratchArgc = max(max(maxHostArgc, maxCallArgc), 3)
   let numValues = int(fn.numValues)
   let callInfoSize = (max(sizeof(OptCallInfo), sizeof(JitEntryArgs)) + 7) and not 7
   let hostOutBaseInit = numValues * 8 + maxPhi * 8 + maxScratchArgc * 8
@@ -7285,6 +7390,7 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
         used[int(inst.pc)] = true
       if inst.op in {ioGetLength, ioStringConcat, ioStringIndex,
           ioStringCharCodeAt, ioArrayGet, ioArraySet, ioPropGet, ioPropSet,
+          ioDefineAccessor,
           ioNewArray, ioNewObject, ioNewFunction, ioNewEnvScope,
           ioLoadCapture, ioStoreCapture, ioThrow, ioBarrierDeopt,
           ioBuilderNew, ioBuilderAppend,
