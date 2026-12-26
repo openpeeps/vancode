@@ -51,27 +51,12 @@ when defined(features.vancode.jitLog):
      optDynCallPolyMiss, optDynCallMegaMiss, optDynCallMonoMiss,
      optDynCallHit)
 
-proc jitOptDeoptHelper*(argsPtr, snapPtr, spillPtr: pointer,
-    kind: cint): cint {.cdecl.} =
-  ## Materialize canonical frame slots from the compact deopt snapshot and
-  ## resume Baseline at the exact bytecode pc.
-  when defined(features.vancode.jitLog):
-    inc optDeoptCount
-  if argsPtr == nil or snapPtr == nil or spillPtr == nil:
-    return runError
-  let args = cast[ptr JitEntryArgs](argsPtr)
-  let cb = args.cb
-  if cb == nil or cb.jitCode == nil or args.frame == nil:
-    return runError
-  let baseCode = cast[JitCode](cb.jitCode)
-  if args.exec == nil:
-    return runError
-  let exec = cast[JitExec](args.exec)
-  let hdr = cast[ptr SnapshotHeader](snapPtr)
-  if hdr.resumePc < 0 or hdr.resumePc >= baseCode.pcCount:
-    return runError
+proc materializeSnapshot(exec: JitExec, args: ptr JitEntryArgs,
+    hdr: ptr SnapshotHeader, spillPtr: pointer): bool =
+  ## Fill canonical frame slots from a compact snapshot (shared by the
+  ## plain deopt helper and the throw-to-handler helper).
   let entries = cast[ptr UncheckedArray[SnapshotEntry]](
-    cast[pointer](cast[int](snapPtr) + sizeof(SnapshotHeader)))
+    cast[pointer](cast[int](hdr) + sizeof(SnapshotHeader)))
   let spills = cast[ptr UncheckedArray[uint64]](spillPtr)
   let frame = args.frame
   let slotCount = min(int(hdr.slotCount), frame.count)
@@ -129,6 +114,44 @@ proc jitOptDeoptHelper*(argsPtr, snapPtr, spillPtr: pointer,
     discard popRoot(exec.rt)
   for _ in 0 ..< rooted:
     discard popRoot(exec.rt)
+  true
+
+proc resumeBaseline(exec: JitExec, args: ptr JitEntryArgs,
+    baseCode: JitCode, resumePc: int32): cint =
+  ## Re-enter Baseline code at the snapshot resume pc and return its
+  ## status (shared deopt tail).
+  var baseArgs = args[]
+  baseArgs.pc = resumePc
+  let entry = cast[JitEntryProc](baseCode.codeBuf.mem)
+  if not baseArgs.frameLinked:
+    linkFrame(exec.rt, args.frame)
+    baseArgs.frameLinked = true
+    result = entry(addr baseArgs)
+    unlinkFrame(exec.rt, args.frame)
+  else:
+    result = entry(addr baseArgs)
+
+proc jitOptDeoptHelper*(argsPtr, snapPtr, spillPtr: pointer,
+    kind: cint): cint {.cdecl.} =
+  ## Materialize canonical frame slots from a compact snapshot and
+  ## resume Baseline at the exact bytecode pc.
+  when defined(features.vancode.jitLog):
+    inc optDeoptCount
+  if argsPtr == nil or snapPtr == nil or spillPtr == nil:
+    return runError
+  let args = cast[ptr JitEntryArgs](argsPtr)
+  let cb = args.cb
+  if cb == nil or cb.jitCode == nil or args.frame == nil:
+    return runError
+  let baseCode = cast[JitCode](cb.jitCode)
+  if args.exec == nil:
+    return runError
+  let exec = cast[JitExec](args.exec)
+  let hdr = cast[ptr SnapshotHeader](snapPtr)
+  if hdr.resumePc < 0 or hdr.resumePc >= baseCode.pcCount:
+    return runError
+  if not materializeSnapshot(exec, args, hdr, spillPtr):
+    return runError
   let exitKind =
     if kind >= 0 and kind < exitKindCount: uint8(kind) else: exitBadType
   let backedOff = noteOptDeopt(cb, int(hdr.resumePc), exitKind)
@@ -137,18 +160,55 @@ proc jitOptDeoptHelper*(argsPtr, snapPtr, spillPtr: pointer,
       stderr.writeLine("opt backoff cb=" & $cb.id & " pc=" & $hdr.resumePc &
         " kind=" & $exitKind & " budget=" & $(-cb.tier.counter) &
         " count=" & $cb.tier.optBackoffCount)
-  var baseArgs = args[]
-  baseArgs.pc = hdr.resumePc
-  let entry = cast[JitEntryProc](baseCode.codeBuf.mem)
-  if not baseArgs.frameLinked:
-    linkFrame(exec.rt, frame)
-    baseArgs.frameLinked = true
-    result = entry(addr baseArgs)
-    unlinkFrame(exec.rt, frame)
-  else:
-    result = entry(addr baseArgs)
+  resumeBaseline(exec, args, baseCode, hdr.resumePc)
 
-
+proc jitOptDeoptCatchHelper*(argsPtr, snapPtr, spillPtr: pointer,
+    kind: cint, catchSlot: cint, catchPc: cint): cint {.cdecl.} =
+  ## Throw delivery for optimizing code: materialize the snapshot at
+  ## the throwing call site (whose slotMap reflects try-body state;
+  ## the catch pc's own snapshot does not, as the CFG has no edge
+  ## into catch blocks), write the thrown value (entry out slot)
+  ## into the catch frame slot, pop this frame's innermost compiled
+  ## handler, and resume Baseline at the catch pc.
+  ## Returns the resumed status, or runError/runUncaughtThrow when the
+  ## delivery cannot be made (callers treat those as ordinary exits).
+  when defined(features.vancode.jitLog):
+    inc optDeoptCount
+  if argsPtr == nil or snapPtr == nil or spillPtr == nil:
+    return runError
+  let args = cast[ptr JitEntryArgs](argsPtr)
+  let cb = args.cb
+  if cb == nil or cb.jitCode == nil or args.frame == nil:
+    return runError
+  let baseCode = cast[JitCode](cb.jitCode)
+  if args.exec == nil or args.outResult == nil:
+    return runUncaughtThrow
+  let exec = cast[JitExec](args.exec)
+  let hdr = cast[ptr SnapshotHeader](snapPtr)
+  if hdr.resumePc < 0 or hdr.resumePc >= baseCode.pcCount:
+    return runError
+  let thrown = args.outResult[]
+  var rootedThrown = false
+  if isCell(thrown):
+    discard pushRoot(exec.rt, thrown)
+    rootedThrown = true
+  if not materializeSnapshot(exec, args, hdr, spillPtr):
+    if rootedThrown:
+      discard popRoot(exec.rt)
+    return runError
+  if catchSlot >= 0 and int(catchSlot) < args.frame.count:
+    args.frame.slots[int(catchSlot)] = thrown
+  if rootedThrown:
+    discard popRoot(exec.rt)
+  # Pop exactly this frame's innermost handler (the catch entered);
+  # outer handlers stay for Baseline execution from the catch pc.
+  if exec.handlerLen > 0:
+    if exec.handlers[int(exec.handlerLen - 1)].frame == args.frame:
+      dec exec.handlerLen
+  recordOptExit(cb, int(hdr.resumePc), exitThrowToHandler)
+  if catchPc < 0 or int(catchPc) >= baseCode.pcCount:
+    return runError
+  resumeBaseline(exec, args, baseCode, catchPc.int32)
 
 proc jitOptPushRoots*(execPtr, spillsPtr, rootHdrPtr: pointer): cint {.cdecl.} =
   ## Push live tagged SSA values onto the runtime root stack for a safepoint.

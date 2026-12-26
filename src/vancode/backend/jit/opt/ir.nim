@@ -1227,8 +1227,8 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     # Receiver-`this` calls carry the receiver in the slot before the
     # argument block. They skip inlining (the inline shapes do not model
     # `this`) and go through the generic fallback with the receiver SSA
-    # value recorded in `ioCall.b` (barrier insts record it too, so the
-    # snapshot keeps the receiver slot's definition live).
+    # value recorded in `ioCall.b` (so snapshots keep the receiver
+    # slot's definition live).
     var thisVal = optNoValue
     let hasThis = (ins.flags and instrFlagThisBeforeArgs) != 0
     if hasThis:
@@ -1237,24 +1237,8 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
       thisVal = slots[int(ins.b) - 1]
       if thisVal < 0:
         return trUnsupported
-    if ctx.handlerDepth > 0 and not ctx.inlined:
-      # A throw escaping this call must enter the catch block, which
-      # only Baseline implements: deopt before the call instead.
-      if ins.a < 0 or ins.imm < 0:
-        return trUnsupported
-      let argc = int(ins.imm)
-      if argc > 0 and (ins.b < 0 or int(ins.b) + argc > fn.frameSize):
-        return trUnsupported
-      let calleeVal = slots[int(ins.a)]
-      let argOff = fn.callArgs.len
-      for i in 0 ..< argc:
-        fn.callArgs.add(slots[int(ins.b) + int32(i)])
-      let res = newValue(fn, otTagged, blk, snapPc)
-      discard makeInst(ioBarrierDeopt, res, calleeVal, thisVal, 0,
-        syncDst, snapPc, int32(argOff), int32(argc))
-      if ins.dst >= 0:
-        slots[int(ins.dst)] = res
-      return trOk
+    # Calls at handler depth emit normally: emitted throw paths
+    # deliver to the enclosing catch via catch-deopt (see emit.nim).
     if hasThis:
       var outcome = trUnsupported
       translateCallFallback(fn, ctx, pc, ins, slots, thisVal, outcome)
@@ -1288,15 +1272,8 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     if argc > 0:
       if ins.b < 0 or int(ins.b) + argc > fn.frameSize:
         return trUnsupported
-    if ctx.handlerDepth > 0 and not ctx.inlined:
-      let argOff = fn.callArgs.len
-      for i in 0 ..< argc:
-        fn.callArgs.add(slots[int(ins.b) + int32(i)])
-      let res = newValue(fn, otTagged, blk, snapPc)
-      discard makeInst(ioBarrierDeopt, res, slots[int(ins.a)],
-        optNoValue, 0, syncDst, snapPc, int32(argOff), int32(argc))
-      slots[int(ins.dst)] = res
-      return trOk
+    # Host calls at handler depth emit normally (catch-deopt on
+    # throw, like opCall above).
     let calleeVal = slots[int(ins.a)]
     var calleeBits: uint64 = 0
     if not constValueOf(fn, calleeVal, calleeBits):

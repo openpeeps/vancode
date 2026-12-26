@@ -63,6 +63,11 @@ type
     tailCall: ptr UncheckedArray[bool]
     hasFastEntry: bool
     hasHandlers: bool
+    catchPcAt: ptr UncheckedArray[int32]
+      ## Per-bytecode-pc innermost enclosing catch pc (-1 = none),
+      ## for throw-to-handler exits from calls at handler depth.
+    catchSlotAt: ptr UncheckedArray[int32]
+      ## Per-bytecode-pc catch frame slot for `catchPcAt`.
     fastModeOff: int
     fastBodyLbl: LabelName
     fastRestartLbl: LabelName
@@ -571,6 +576,95 @@ proc emitDeopt(ctx: var EmitCtx, resumePc: int32,
   # blocks jump forward to it, sites in the restart/OSR sections
   # (emitted after the epilogue) must jump backward -- a forward
   # reference there targets a nonexistent next definition.
+  if ctx.epiDefined:
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        jmp bwd("optEpi")
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        b bwd("optEpi")
+  else:
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        jmp fwd("optEpi")
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        b fwd("optEpi")
+
+proc catchPcFor(ctx: EmitCtx, pc: int32): int32 {.inline.} =
+  ## Innermost enclosing catch pc for a bytecode pc, or -1.
+  if ctx.catchPcAt == nil or pc < 0 or int(pc) >= int(ctx.fn.instrCount):
+    -1
+  else:
+    ctx.catchPcAt[int(pc)]
+
+proc emitCatchDeopt(ctx: var EmitCtx, inst: IrInst) =
+  ## Deliver a thrown value (already in the entry out slot) to the
+  ## catch block enclosing `inst.pc`: spill block-local doubles like
+  ## emitDeopt, then call the catch helper with this inst's snapshot
+  ## (try-body slot state), which resumes Baseline at the catch pc
+  ## with the catch slot set. Terminal (jumps to the epilogue with
+  ## the resume status). Caller guarantees catchPcFor(inst.pc) >= 0.
+  let catchPc = catchPcFor(ctx, inst.pc)
+  let catchSlot = ctx.catchSlotAt[int(inst.pc)]
+  for r in ctx.regFirst ..< ctx.regFirst + ctx.regCount:
+    let owner = ctx.regOwner[r]
+    if owner != optNoValue:
+      let off = spillOff(owner)
+      when defined(amd64):
+        x64StoreSpillXmm(ctx.a, r, off)
+      elif defined(arm64):
+        armFmovXFromD(ctx.a, 9, r)
+        dynasm ctx.a:
+          arch aarch64
+          str x9, [x24, off]
+  # Snapshot at the throwing site (try-body state), resume at catch.
+  let snapAddr = cast[int64](cast[int](ctx.snapBase) +
+    int(inst.pc) * ctx.snapStride)
+  let fnAddr = cast[int64](cast[pointer](jitOptDeoptCatchHelper))
+  when defined(amd64):
+    when defined(windows):
+      dynasm ctx.a:
+        arch x64
+        mov rcx, r15
+        movabs rdx, snapAddr
+        mov r8, rbp
+        mov r9d, int32(exitThrowToHandler)
+        mov dword [rsp + 32], catchSlot
+        mov dword [rsp + 40], catchPc
+        movabs rax, fnAddr
+        call rax
+    else:
+      dynasm ctx.a:
+        arch x64
+        mov rdi, r15
+        movabs rsi, snapAddr
+        mov rdx, rbp
+        mov ecx, int32(exitThrowToHandler)
+        mov r8d, catchSlot
+        mov r9d, catchPc
+        movabs rax, fnAddr
+        call rax
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      mov x0, x23
+      mov w3, int32(exitThrowToHandler)
+      mov w4, catchSlot
+      mov w5, catchPc
+    armLoadImm64X10(ctx.a, cast[uint64](snapAddr))
+    dynasm ctx.a:
+      arch aarch64
+      mov x1, x10
+      mov x2, x24
+    armLoadImm64X16(ctx.a, cast[uint64](fnAddr))
+    dynasm ctx.a:
+      arch aarch64
+      blr x16
   if ctx.epiDefined:
     when defined(amd64):
       dynasm ctx.a:
@@ -2318,12 +2412,15 @@ proc emitDynamicCall(ctx: var EmitCtx, inst: IrInst, finishLbl: LabelName,
       mov rcx, [r15 + offEntryOut]
       mov [rcx], rdx
       mov dword [rbp + statusOff], eax
-    if ctx.hasHandlers:
-      emitPopFrameHandlersCall(ctx)
-    dynasm ctx.a:
-      arch x64
-      mov eax, dword [rbp + statusOff]
-      jmp fwd("optEpi")
+    if catchPcFor(ctx, inst.pc) >= 0:
+      emitCatchDeopt(ctx, inst)
+    else:
+      if ctx.hasHandlers:
+        emitPopFrameHandlersCall(ctx)
+      dynasm ctx.a:
+        arch x64
+        mov eax, dword [rbp + statusOff]
+        jmp fwd("optEpi")
   elif defined(arm64):
     for j in 0 ..< argc:
       let v = fn.callArgs.data[argOff + j]
@@ -2391,12 +2488,15 @@ proc emitDynamicCall(ctx: var EmitCtx, inst: IrInst, finishLbl: LabelName,
       ldr x10, [x23, offEntryOut]
       str x9, [x10]
       str w0, [x24, statusOff]
-    if ctx.hasHandlers:
-      emitPopFrameHandlersCall(ctx)
-    dynasm ctx.a:
-      arch aarch64
-      ldr w0, [x24, statusOff]
-      b fwd("optEpi")
+    if catchPcFor(ctx, inst.pc) >= 0:
+      emitCatchDeopt(ctx, inst)
+    else:
+      if ctx.hasHandlers:
+        emitPopFrameHandlersCall(ctx)
+      dynasm ctx.a:
+        arch aarch64
+        ldr w0, [x24, statusOff]
+        b fwd("optEpi")
 
 proc emitSlowInfoOutPc(ctx: var EmitCtx, pc: int32, outOff: int) =
   when defined(amd64):
@@ -5530,8 +5630,8 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         mov eax, dword [rbp + statusOff]
         test eax, eax
         jz fwd(failLbl)
-        cmp eax, 2 # hostCallThrow: deopt so Baseline propagates it
-        je fwd(failLbl)
+        cmp eax, 2 # hostCallThrow: fast entry already threw; deliver
+        je fwd(throwLbl) # to the enclosing catch when there is one
         mov rax, [rbp + outScratch]
         mov [rbp + resOff], rax
         jmp fwd(doneLbl)
@@ -5582,12 +5682,15 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         mov rcx, [r15 + offEntryOut]
         mov [rcx], rax
         mov dword [rbp + statusOff], runUncaughtThrow
-      if ctx.hasHandlers:
-        emitPopFrameHandlersCall(ctx)
-      dynasm ctx.a:
-        arch x64
-        mov eax, dword [rbp + statusOff]
-        jmp fwd("optEpi")
+      if catchPcFor(ctx, inst.pc) >= 0:
+        emitCatchDeopt(ctx, inst)
+      else:
+        if ctx.hasHandlers:
+          emitPopFrameHandlersCall(ctx)
+        dynasm ctx.a:
+          arch x64
+          mov eax, dword [rbp + statusOff]
+          jmp fwd("optEpi")
     elif defined(arm64):
       armLoadImm64X11(ctx.a, uint64(siteOff))
       dynasm ctx.a:
@@ -5612,8 +5715,8 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         arch aarch64
         ldr w0, [x24, statusOff]
         cbz w0, fwd(failLbl)
-        cmp w0, 2 # hostCallThrow: deopt so Baseline propagates it
-        b.eq fwd(failLbl)
+        cmp w0, 2 # hostCallThrow: fast entry already threw; deliver
+        b.eq fwd(throwLbl) # to the enclosing catch when there is one
         ldr x9, [x24, outScratch]
         str x9, [x24, resOff]
         b fwd(doneLbl)
@@ -5650,12 +5753,15 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         str x9, [x10]
         mov w9, runUncaughtThrow
         str w9, [x24, statusOff]
-      if ctx.hasHandlers:
-        emitPopFrameHandlersCall(ctx)
-      dynasm ctx.a:
-        arch aarch64
-        ldr w0, [x24, statusOff]
-        b fwd("optEpi")
+      if catchPcFor(ctx, inst.pc) >= 0:
+        emitCatchDeopt(ctx, inst)
+      else:
+        if ctx.hasHandlers:
+          emitPopFrameHandlersCall(ctx)
+        dynasm ctx.a:
+          arch aarch64
+          ldr w0, [x24, statusOff]
+          b fwd("optEpi")
     ctx.a.localLabel(failLbl)
     emitDeopt(ctx, inst.pc, exitOther)
     ctx.a.localLabel(doneLbl)
@@ -6019,12 +6125,15 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         mov rcx, [r15 + offEntryOut]
         mov [rcx], rdx
         mov dword [rbp + infoBase + offEntryPc], eax
-      if ctx.hasHandlers:
-        emitPopFrameHandlersCall(ctx)
-      dynasm ctx.a:
-        arch x64
-        mov eax, dword [rbp + infoBase + offEntryPc]
-        jmp fwd("optEpi")
+      if catchPcFor(ctx, inst.pc) >= 0:
+        emitCatchDeopt(ctx, inst)
+      else:
+        if ctx.hasHandlers:
+          emitPopFrameHandlersCall(ctx)
+        dynasm ctx.a:
+          arch x64
+          mov eax, dword [rbp + infoBase + offEntryPc]
+          jmp fwd("optEpi")
       ctx.a.localLabel(doneLbl)
     elif defined(arm64):
       let fNext = offFrameNext
@@ -6158,12 +6267,15 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         ldr x10, [x23, offEntryOut]
         str x9, [x10]
         str w0, [x24, infoBase + offEntryPc]
-      if ctx.hasHandlers:
-        emitPopFrameHandlersCall(ctx)
-      dynasm ctx.a:
-        arch aarch64
-        ldr w0, [x24, infoBase + offEntryPc]
-        b fwd("optEpi")
+      if catchPcFor(ctx, inst.pc) >= 0:
+        emitCatchDeopt(ctx, inst)
+      else:
+        if ctx.hasHandlers:
+          emitPopFrameHandlersCall(ctx)
+        dynasm ctx.a:
+          arch aarch64
+          ldr w0, [x24, infoBase + offEntryPc]
+          b fwd("optEpi")
       ctx.a.localLabel(doneLbl)
     if hasGuard:
       when defined(amd64):
@@ -7325,6 +7437,44 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
       ctx.hasHandlers = true
     elif scanOp in {ioCall, ioHostCall, ioInlineGuard}:
       ctx.hasCallSites = true
+  if ctx.hasHandlers and fn.cb != nil and fn.cb.unlinked != nil:
+    # Innermost enclosing handler per bytecode pc (structured
+    # push/pop scan), for throw-to-handler exits. Allocation
+    # failure declines the whole emission (safe Baseline fallback).
+    let ic = int(fn.cb.unlinked.instrCount)
+    let pcArr = cast[ptr UncheckedArray[int32]](
+      alloc0(max(ic, 1) * sizeof(int32)))
+    let slotArr = cast[ptr UncheckedArray[int32]](
+      alloc0(max(ic, 1) * sizeof(int32)))
+    if pcArr == nil or slotArr == nil:
+      if pcArr != nil: dealloc(cast[pointer](pcArr))
+      if slotArr != nil: dealloc(cast[pointer](slotArr))
+      dealloc(cast[pointer](boxSrcArr))
+      dealloc(cast[pointer](tailCallArr))
+      return
+    var stackPc = initRawVec[int32]()
+    var stackSlot = initRawVec[int32]()
+    for pc in 0 ..< ic:
+      if stackPc.len > 0:
+        pcArr[pc] = stackPc.data[stackPc.len - 1]
+        slotArr[pc] = stackSlot.data[stackSlot.len - 1]
+      else:
+        pcArr[pc] = -1
+        slotArr[pc] = -1
+      case fn.cb.unlinked.instrs[pc].op
+      of opPushHandler:
+        stackPc.add(fn.cb.unlinked.instrs[pc].imm.int32)
+        stackSlot.add(fn.cb.unlinked.instrs[pc].a)
+      of opPopHandler:
+        if stackPc.len > 0:
+          stackPc.len = stackPc.len - 1
+          stackSlot.len = stackSlot.len - 1
+      else:
+        discard
+    freeRawVec(stackPc)
+    freeRawVec(stackSlot)
+    ctx.catchPcAt = pcArr
+    ctx.catchSlotAt = slotArr
   if fn.cb != nil:
     ctx.compiledFeedbackVersion = fn.cb.feedbackVersion
   when defined(features.vancode.jitLog):
@@ -7859,6 +8009,10 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
   dealloc(cast[pointer](lastUseArr))
   dealloc(cast[pointer](boxSrcArr))
   dealloc(cast[pointer](tailCallArr))
+  if ctx.catchPcAt != nil:
+    dealloc(cast[pointer](ctx.catchPcAt))
+  if ctx.catchSlotAt != nil:
+    dealloc(cast[pointer](ctx.catchSlotAt))
   if rootOffs != nil:
     dealloc(cast[pointer](rootOffs))
     rootOffs = nil

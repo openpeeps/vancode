@@ -429,8 +429,9 @@ proc recordOptExit*(cb: CodeBlock, pc: int, kind: uint8) =
   # Barrier deopts are planned control flow (calls at handler depth
   # resume in Baseline by design), not failed specializations: they
   # must not count toward backoff, or any function with a call inside
-  # try{} cycles install/backoff forever.
-  if kind != exitBarrier:
+  # try{} cycles install/backoff forever. Throw-to-handler exits
+  # likewise deliver control flow, not guard failures.
+  if kind != exitBarrier and kind != exitThrowToHandler:
     noteOptExit(cb.tier)
 
 ## Optimizing-exit count recorded for `pc` (0 when none).
