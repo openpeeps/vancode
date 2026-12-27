@@ -657,7 +657,17 @@ so layout changes fail at compile time, never silently miscompile).
   from conversion-source spill residency because their boxing paths
   are register-aware (`emitBox`, `emitBoxValueToScratch`, fast args,
   returns). Loop headers whose loops contain segment blocks are
-  excluded from phi pinning.
+  excluded from phi pinning. Module globals accessed only inside
+  one natural loop (no calls/property ops/returns in the loop, a
+  single outside predecessor, numeric-shaped store operands whose
+  chain contains a double arith op) are promoted to a header phi
+  by `promoteLoopGlobals` before typing: in-loop loads become
+  phi/move reads, stores are deleted, exit edges write back via
+  stub blocks, and deopt snapshots carry kind 9-12 writeback
+  entries so mid-loop deopts restore the global before resuming
+  Baseline. Dominators are refreshed after the transform (new stub
+  blocks would otherwise stall `domNcd` walks). Promotion is
+  default-on, disabled by `-d:features.vancode.globalPromoteDisable`.
   (Excluding `ioInlineGuard` blocks regressed collatz 0.16s -> 0.20s:
   its hot block inlines `isEven` behind a guard whose mismatch path is
   as rare as the other slow paths.) Loop-header `otDouble` phis are

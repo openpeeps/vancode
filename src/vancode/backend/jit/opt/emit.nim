@@ -9077,31 +9077,66 @@ proc findSlotForValue(fn: ptr IrFunction, headerPc: int32, v: int32): int =
 
 proc emitOsrFrameToValue(ctx: var EmitCtx, slot: int, valueId: int32,
     typ: uint8, failLbl: LabelName) =
-  let slotOff = slot * 8
+  # Promoted globals encode slot as 0x80000000 | globalIndex:
+  # load from the module globals array instead of frame slots.
+  let fromGlobal = slot >= 0x80000000
+  let slotOff = (if fromGlobal: slot - 0x80000000 else: slot) * 8
   let outOff = spillOff(valueId)
   if typ == uint8(otTagged):
     when defined(amd64):
-      dynasm ctx.a:
-        arch x64
-        mov rax, [rbx + slotOff]
-        mov [rbp + outOff], rax
+      if fromGlobal:
+        dynasm ctx.a:
+          arch x64
+          mov rcx, [r12 + offCodeModule]
+          mov rcx, [rcx + offModuleGlobals]
+          mov rax, [rcx + slotOff]
+          mov [rbp + outOff], rax
+      else:
+        dynasm ctx.a:
+          arch x64
+          mov rax, [rbx + slotOff]
+          mov [rbp + outOff], rax
     elif defined(arm64):
-      dynasm ctx.a:
-        arch aarch64
-        ldr x9, [x19, slotOff]
-        str x9, [x24, outOff]
+      if fromGlobal:
+        dynasm ctx.a:
+          arch aarch64
+          ldr x9, [x20, offCodeModule]
+          ldr x9, [x9, offModuleGlobals]
+          ldr x9, [x9, slotOff]
+          str x9, [x24, outOff]
+      else:
+        dynasm ctx.a:
+          arch aarch64
+          ldr x9, [x19, slotOff]
+          str x9, [x24, outOff]
   else:
     let tmpOff = ctx.hostOutBase
     when defined(amd64):
-      dynasm ctx.a:
-        arch x64
-        mov rax, [rbx + slotOff]
-        mov [rbp + tmpOff], rax
+      if fromGlobal:
+        dynasm ctx.a:
+          arch x64
+          mov rcx, [r12 + offCodeModule]
+          mov rcx, [rcx + offModuleGlobals]
+          mov rax, [rcx + slotOff]
+          mov [rbp + tmpOff], rax
+      else:
+        dynasm ctx.a:
+          arch x64
+          mov rax, [rbx + slotOff]
+          mov [rbp + tmpOff], rax
     elif defined(arm64):
-      dynasm ctx.a:
-        arch aarch64
-        ldr x9, [x19, slotOff]
-        str x9, [x24, tmpOff]
+      if fromGlobal:
+        dynasm ctx.a:
+          arch aarch64
+          ldr x9, [x20, offCodeModule]
+          ldr x9, [x9, offModuleGlobals]
+          ldr x9, [x9, slotOff]
+          str x9, [x24, tmpOff]
+      else:
+        dynasm ctx.a:
+          arch aarch64
+          ldr x9, [x19, slotOff]
+          str x9, [x24, tmpOff]
     let scratchId = int32(tmpOff div 8)
     if typ == uint8(otDouble):
       var gi = IrInst(op: ioGuardNumber, result: valueId, a: scratchId,
@@ -10321,6 +10356,13 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
   ctx.tailCall = tailCallArr
   ctx.deferBox = deferBoxArr
   ctx.hasFastEntry = analyzeFastEntry(addr fn, boxSrcArr, tailCallArr)
+  if ctx.hasFastEntry and fn.promotedGlobals.len > 0:
+    # Fast-mode deopt returns status without snapshot writeback, so a
+    # promoted global would go stale; decline optimization instead.
+    dealloc(cast[pointer](boxSrcArr))
+    dealloc(cast[pointer](tailCallArr))
+    dealloc(cast[pointer](deferBoxArr))
+    return
   if ctx.hasFastEntry:
     unboxFastCallResults(fn, boxSrcArr, tailCallArr)
     typeFastEntryReturnValues(fn)
@@ -10519,9 +10561,47 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
   ctx.rootBase = rootBase
   ctx.rootOffs = rootOffs
   # Build compact deopt snapshots (one descriptor per bytecode pc).
+  # Promoted globals append kind 9-12 writeback entries (slot = global
+  # index, value = header phi spill) for pcs inside the loop.
   let instrCountI = int(fn.instrCount)
-  let stride = sizeof(SnapshotHeader) + int(fn.frameSize) *
+  let snapEntries = int(fn.frameSize) + fn.promotedGlobals.len
+  let stride = sizeof(SnapshotHeader) + snapEntries *
     sizeof(SnapshotEntry)
+  var promLoopMask: ptr UncheckedArray[bool] = nil
+  var promBlockOfPc: ptr UncheckedArray[int32] = nil
+  if fn.promotedGlobals.len > 0:
+    promLoopMask = cast[ptr UncheckedArray[bool]](
+      alloc0(max(fn.promotedGlobals.len * max(fn.blocks.len, 1), 1) *
+        sizeof(bool)))
+    promBlockOfPc = cast[ptr UncheckedArray[int32]](
+      alloc0(max(instrCountI + 1, 1) * sizeof(int32)))
+    if promLoopMask != nil and promBlockOfPc != nil:
+      for i in 0 ..< instrCountI + 1:
+        promBlockOfPc[i] = -1
+      for bi in 0 ..< fn.blocks.len:
+        let bb = fn.blocks.data[bi]
+        var pc2 = int(bb.startPc)
+        while pc2 >= 0 and pc2 < int(bb.endPc) and
+            pc2 <= instrCountI:
+          promBlockOfPc[pc2] = int32(bi)
+          inc pc2
+      let loopTmp = cast[ptr UncheckedArray[bool]](
+        alloc0(max(fn.blocks.len, 1) * sizeof(bool)))
+      if loopTmp != nil:
+        for pi in 0 ..< fn.promotedGlobals.len:
+          computeLoopBlocks(addr fn,
+            fn.promotedGlobals.data[pi].header, loopTmp)
+          for bi in 0 ..< fn.blocks.len:
+            promLoopMask[pi * fn.blocks.len + bi] = loopTmp[bi]
+        dealloc(cast[pointer](loopTmp))
+      else:
+        dealloc(cast[pointer](promLoopMask))
+        promLoopMask = nil
+    else:
+      if promLoopMask != nil: dealloc(cast[pointer](promLoopMask))
+      if promBlockOfPc != nil: dealloc(cast[pointer](promBlockOfPc))
+      promLoopMask = nil
+      promBlockOfPc = nil
   let snapMem = alloc0(max((instrCountI + 1) * stride, 1))
   if snapMem == nil:
     return
@@ -10571,7 +10651,14 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
     let hdrPtr = cast[ptr SnapshotHeader](
       cast[pointer](cast[int](snapMem) + pc * stride))
     hdrPtr.resumePc = int32(pc)
-    hdrPtr.slotCount = int32(fn.frameSize)
+    var promCount = 0
+    if promLoopMask != nil and promBlockOfPc != nil:
+      let blkAtPc = promBlockOfPc[pc]
+      if blkAtPc >= 0:
+        for pi in 0 ..< fn.promotedGlobals.len:
+          if promLoopMask[pi * fn.blocks.len + int(blkAtPc)]:
+            inc promCount
+    hdrPtr.slotCount = int32(fn.frameSize) + int32(promCount)
     let entries = cast[ptr UncheckedArray[SnapshotEntry]](
       cast[pointer](cast[int](snapMem) + pc * stride +
         sizeof(SnapshotHeader)))
@@ -10595,6 +10682,23 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
           else:
             e.kind = 1'u8
       entries[slot] = e
+    if promCount > 0:
+      var w = int(fn.frameSize)
+      let blkAtPc = promBlockOfPc[pc]
+      for pi in 0 ..< fn.promotedGlobals.len:
+        if blkAtPc >= 0 and
+            promLoopMask[pi * fn.blocks.len + int(blkAtPc)]:
+          let pg = fn.promotedGlobals.data[pi]
+          let pt = fn.valType.data[int(pg.phi)]
+          let kind = if pt == uint8(otDouble): 10'u8
+            elif pt == uint8(otInt32): 11'u8
+            elif pt == uint8(otUInt32): 12'u8
+            else: 9'u8
+          entries[w] = SnapshotEntry(slot: pg.slot, value: pg.phi,
+            kind: kind)
+          inc w
+  if promLoopMask != nil: dealloc(cast[pointer](promLoopMask))
+  if promBlockOfPc != nil: dealloc(cast[pointer](promBlockOfPc))
   dealloc(cast[pointer](used))
   dealloc(cast[pointer](valIsEntry))
   ctx.snapBase = snapMem

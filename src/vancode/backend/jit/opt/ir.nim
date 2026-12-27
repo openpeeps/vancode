@@ -292,6 +292,9 @@ type
       ## Block liveness bitsets (liveInWords per block).
     liveWords*: int32
       ## Words per block in `liveInSet`/`liveOutSet` (0 = none).
+    promotedGlobals*: RawVec[tuple[slot, phi, header: int32]]
+      ## Loop-global promotions applied by promoteLoopGlobals:
+      ## (module global slot, header phi value, loop header block).
     hasUnsupported*: bool
       ## An unsupported opcode was seen (decline optimization).
     inlineCount*: int32
@@ -323,6 +326,7 @@ proc freeIrFunction*(fn: var IrFunction) =
   if fn.slotMap != nil:
     dealloc(cast[pointer](fn.slotMap))
     fn.slotMap = nil
+  freeRawVec(fn.promotedGlobals)
   freeRawVec(fn.liveVal)
   freeRawVec(fn.liveInSet)
   freeRawVec(fn.liveOutSet)
@@ -2851,6 +2855,512 @@ proc versionOf(mc: var MatCtx, v: int32, typ: OptType): int32 =
   mc.boxVer[v] = res
   attachConv(fn[], v, idx)
   res
+
+proc domDominates(fn: ptr IrFunction, d, b: int32): bool
+
+proc promNumericShaped(fn: var IrFunction, v: int32, g: int32,
+    state: ptr UncheckedArray[int8], depth: int32): bool =
+  ## Numeric-shape predicate for promotion store operands: the chain
+  ## consists of numeric constants/arithmetic/conversions/phis and
+  ## loads of the promoted global itself (other loads/calls/cells are
+  ## unshaped). Memoized like intShaped (2 = yes, 3 = no, 1 = visiting).
+  if v < 0 or int(v) >= int(fn.numValues) or depth > 64:
+    return false
+  if fn.valType.data[int(v)] == uint8(otInt32):
+    return true
+  case state[int(v)]
+  of 2: return true
+  of 3: return false
+  of 1: return true
+  else: discard
+  let di = findDefInst(fn, v)
+  if di < 0:
+    state[int(v)] = 3
+    return false
+  let inst = fn.insts.data[int(di)]
+  state[int(v)] = 1
+  var ok = false
+  case inst.op
+  of ioConst:
+    ok = isNumber(fromBits(inst.imm))
+  of ioMove, ioGuardNumber, ioIntToDouble, ioBoxDouble, ioBoxInt32,
+      ioGuardInt32, ioGuardInt32D:
+    ok = promNumericShaped(fn, inst.a, g, state, depth + 1)
+  of ioPhi:
+    let off = int(inst.aux)
+    let cnt = int(inst.aux2)
+    if cnt > 0:
+      ok = true
+      for k in 0 ..< cnt:
+        let iv = fn.phiIns.data[off + k].value
+        if iv < 0 or not promNumericShaped(fn, iv, g, state, depth + 1):
+          ok = false
+          break
+  of ioAddD, ioSubD, ioMulD, ioDivD, ioModD, ioAddI, ioSubI, ioMulI,
+      ioDivI, ioModI, ioNegD:
+    ok = promNumericShaped(fn, inst.a, g, state, depth + 1) and
+      promNumericShaped(fn, inst.b, g, state, depth + 1)
+  of ioLoadGlobal:
+    ok = int32(inst.imm) == g
+  of ioExtensionCall:
+    # Update-op fallback leaves: edge guards convert them at phi
+    # edges, so they do not block numeric typing of the phi.
+    ok = true
+  else:
+    ok = false
+  state[int(v)] = (if ok: 2'i8 else: 3'i8)
+  ok
+
+proc refreshDominators(fn: var IrFunction) =
+  ## Recompute RPO/idom/loop-header flags after CFG-changing passes
+  ## (promotion adds stub blocks; stale idom/rpoIdx would send
+  ## domNcd/domDominates walks into the entry self-loop forever).
+  let n = fn.blocks.len
+  if n == 0:
+    return
+  var rpo = initRawVec[int32]()
+  let rpoIdx = cast[ptr UncheckedArray[int32]](
+    alloc0(n * sizeof(int32)))
+  for i in 0 ..< n:
+    rpoIdx[i] = -1
+  computeRpo(fn, rpo, rpoIdx)
+  if rpo.len != n:
+    freeRawVec(rpo)
+    dealloc(cast[pointer](rpoIdx))
+    return
+  let idom = cast[ptr UncheckedArray[int32]](
+    alloc0(n * sizeof(int32)))
+  for i in 0 ..< n:
+    idom[i] = -1
+  idom[fn.entryBlock] = fn.entryBlock
+  var changed = true
+  while changed:
+    changed = false
+    for ri in 0 ..< rpo.len:
+      let b = int(rpo.data[ri])
+      if int32(b) == fn.entryBlock:
+        continue
+      var newIdom: int32 = -1
+      let preds = fn.blocks.data[b].preds
+      for pi in 0 ..< preds.len:
+        let p = preds.data[pi]
+        if p < 0 or int(p) >= n or idom[int(p)] == -1:
+          continue
+        if newIdom == -1:
+          newIdom = p
+        else:
+          newIdom = intersectDom(p, newIdom, idom, rpoIdx)
+      if idom[b] != newIdom:
+        idom[b] = newIdom
+        changed = true
+  for i in 0 ..< n:
+    fn.blocks.data[i].idom = idom[i]
+    fn.blocks.data[i].rpoIdx = rpoIdx[i]
+  for i in 0 ..< n:
+    let preds = fn.blocks.data[i].preds
+    for pi in 0 ..< preds.len:
+      let p = preds.data[pi]
+      if p >= 0 and int(p) < n and
+          fn.blocks.data[int(p)].startPc > fn.blocks.data[i].startPc:
+        fn.blocks.data[i].isLoopHeader = true
+  dealloc(cast[pointer](idom))
+  dealloc(cast[pointer](rpoIdx))
+  freeRawVec(rpo)
+
+proc promHasDoubleArith(fn: var IrFunction, v: int32,
+    state: ptr UncheckedArray[int8], depth: int32): bool =
+  ## Whether v's chain (through moves/convs/phis/arith) contains a
+  ## double arithmetic op. Promotion requires this so the header phi
+  ## types otDouble from the first install: an otInt32 phi would
+  ## overflow-deopt mid-loop and then ping-pong OSR declines (guard
+  ## exits at site -1 never engage backoff).
+  if v < 0 or int(v) >= int(fn.numValues) or depth > 64:
+    return false
+  case state[int(v)]
+  of 2: return true
+  of 3: return false
+  of 1: return false
+  else: discard
+  let di = findDefInst(fn, v)
+  if di < 0:
+    state[int(v)] = 3
+    return false
+  let inst = fn.insts.data[int(di)]
+  state[int(v)] = 1
+  var ok = inst.op in {ioAddD, ioSubD, ioMulD, ioDivD, ioModD}
+  if not ok:
+    case inst.op
+    of ioMove, ioGuardNumber, ioIntToDouble, ioBoxDouble, ioBoxInt32,
+        ioGuardInt32, ioGuardInt32D, ioNegD:
+      ok = promHasDoubleArith(fn, inst.a, state, depth + 1)
+    of ioPhi:
+      # Stop at phi boundaries: fallback-path incomings of update-op
+      # phis can reach double ops that the main path never takes;
+      # only the store operand's own chain decides the phi type.
+      ok = false
+    of ioAddI, ioSubI, ioMulI, ioDivI, ioModI:
+      ok = promHasDoubleArith(fn, inst.a, state, depth + 1) or
+        promHasDoubleArith(fn, inst.b, state, depth + 1)
+    else:
+      ok = false
+  state[int(v)] = (if ok: 2'i8 else: 3'i8)
+  ok
+
+proc promoteLoopGlobals(fn: var IrFunction) =
+  ## Loop-global promotion (features.vancode.globalPromote): when all
+  ## accesses to a module global are confined to one natural loop with
+  ## no user-code-observing ops, replace in-loop loads/stores with a
+  ## header phi (initial value loaded on the entry edge) and write the
+  ## phi back to the global on each exit edge (stub blocks) and at deopt
+  ## snapshots (kind 9-12 entries, see emit snapshot build). Runs before
+  ## materializeTypes so demand typing sees phi uses directly.
+  when defined(features.vancode.globalPromoteDisable):
+    discard
+  else:
+    let nb = fn.blocks.len
+    let nv = int(fn.numValues)
+    if nb < 3 or nv < 1:
+      return
+    let shapeState = cast[ptr UncheckedArray[int8]](
+      alloc0(max(nv, 1) * sizeof(int8)))
+    if shapeState == nil:
+      return
+    let inLoop = cast[ptr UncheckedArray[bool]](
+      alloc0(max(nb, 1) * sizeof(bool)))
+    let reachH = cast[ptr UncheckedArray[bool]](
+      alloc0(max(nb, 1) * sizeof(bool)))
+    let availIn = cast[ptr UncheckedArray[int32]](
+      alloc0(max(nb, 1) * sizeof(int32)))
+    let availOut = cast[ptr UncheckedArray[int32]](
+      alloc0(max(nb, 1) * sizeof(int32)))
+    let stubFor = cast[ptr UncheckedArray[int32]](
+      alloc0(max(nb, 1) * sizeof(int32)))
+    if inLoop == nil or reachH == nil or availIn == nil or
+        availOut == nil or stubFor == nil:
+      if inLoop != nil: dealloc(cast[pointer](inLoop))
+      if reachH != nil: dealloc(cast[pointer](reachH))
+      if availIn != nil: dealloc(cast[pointer](availIn))
+      if availOut != nil: dealloc(cast[pointer](availOut))
+      if stubFor != nil: dealloc(cast[pointer](stubFor))
+      dealloc(cast[pointer](shapeState))
+      return
+    let promotedBefore = fn.promotedGlobals.len
+    const phiTok = -2'i32
+    const unknownTok = -3'i32
+    for hi in 0 ..< nb:
+      let hb = fn.blocks.data[hi]
+      if not hb.isLoopHeader:
+        continue
+      # Natural loop blocks: dominated by header and can reach it.
+      for i in 0 ..< nb:
+        inLoop[i] = false
+        reachH[i] = false
+      reachH[hi] = true
+      var work = initRawVec[int32]()
+      work.add(int32(hi))
+      while work.len > 0:
+        let x = work.data[work.len - 1]
+        work.len -= 1
+        let pb = fn.blocks.data[int(x)].preds
+        for pi in 0 ..< pb.len:
+          let p = pb.data[pi]
+          if p >= 0 and int(p) < nb and not reachH[int(p)]:
+            reachH[int(p)] = true
+            work.add(p)
+      freeRawVec(work)
+      var loopOk = true
+      for i in 0 ..< nb:
+        if reachH[i] and domDominates(addr fn, int32(hi), int32(i)):
+          inLoop[i] = true
+      inLoop[hi] = true
+      # Exactly one outside predecessor (the entry edge).
+      var entryPred = -1
+      var outsideCount = 0
+      let hpreds = fn.blocks.data[hi].preds
+      for pi in 0 ..< hpreds.len:
+        let p = hpreds.data[pi]
+        if p < 0 or int(p) >= nb or not inLoop[int(p)]:
+          inc outsideCount
+          entryPred = p
+      if outsideCount != 1 or entryPred < 0:
+        continue
+      # Exclusion scan + candidate global slots.
+      var candSlots = initRawVec[int32]()
+      for bi in 0 ..< nb:
+        if not inLoop[bi] or not loopOk:
+          continue
+        let b = fn.blocks.data[bi]
+        for ii in 0 ..< b.insts.len:
+          let inst = fn.insts.data[int(b.insts.data[ii])]
+          if inst.op in {ioCall, ioHostCall, ioInlineGuard,
+              ioPropGet, ioPropSet,
+              ioDefineAccessor, ioThrow, ioReturn, ioReturnEmpty,
+              ioNewFunction, ioNewEnvScope, ioLoadCapture,
+              ioStoreCapture}:
+            loopOk = false
+            break
+          if inst.op in {ioLoadGlobal, ioStoreGlobal} and
+              inst.imm <= 0xffffff'u64:
+            let g = int32(inst.imm)
+            var seen = false
+            for ci in 0 ..< candSlots.len:
+              if candSlots.data[ci] == g:
+                seen = true
+                break
+            if not seen:
+              candSlots.add(g)
+        if not loopOk:
+          break
+      if not loopOk:
+        freeRawVec(candSlots)
+        continue
+      for ci in 0 ..< candSlots.len:
+        let g = candSlots.data[ci]
+        # Availability fixpoint over loop blocks (phiTok = header phi).
+        for i in 0 ..< nb:
+          availIn[i] = unknownTok
+          availOut[i] = unknownTok
+        availIn[hi] = phiTok
+        var stable = false
+        var conflict = false
+        for round in 0 ..< nb + 2:
+          var anyChange = false
+          for bi in 0 ..< nb:
+            if not inLoop[bi]:
+              continue
+            if bi != hi:
+              # Join predecessor availOuts (loop preds only).
+              var joined = unknownTok
+              var joinedSet = false
+              let pb = fn.blocks.data[bi].preds
+              for pi in 0 ..< pb.len:
+                let p = pb.data[pi]
+                if p < 0 or int(p) >= nb or not inLoop[int(p)]:
+                  continue
+                let av = availOut[int(p)]
+                if av == unknownTok:
+                  continue
+                if not joinedSet:
+                  joined = av
+                  joinedSet = true
+                elif av != joined:
+                  conflict = true
+                  break
+              if conflict:
+                break
+              if joinedSet and joined != availIn[bi]:
+                availIn[bi] = joined
+                anyChange = true
+            if availIn[bi] == unknownTok:
+              continue
+            var cur = availIn[bi]
+            let b = fn.blocks.data[bi]
+            for ii in 0 ..< b.insts.len:
+              let inst = fn.insts.data[int(b.insts.data[ii])]
+              if inst.op == ioStoreGlobal and
+                  int32(inst.imm) == g:
+                cur = inst.a
+            if cur != availOut[bi]:
+              availOut[bi] = cur
+              anyChange = true
+          if conflict or not anyChange:
+            stable = not conflict
+            break
+        if not stable:
+          continue
+        var complete = true
+        for bi in 0 ..< nb:
+          if inLoop[bi] and availIn[bi] == unknownTok:
+            complete = false
+            break
+        if not complete:
+          continue
+        # Store operands must be numeric-shaped (phi becomes a typed
+        # numeric phi; cell-valued globals stay on the global path).
+        # Read-only globals gain nothing from promotion (phi copies
+        # replace direct loads), so require at least one store.
+        var shapeOk = false
+        for bi in 0 ..< nb:
+          if not inLoop[bi]:
+            continue
+          let b = fn.blocks.data[bi]
+          for ii in 0 ..< b.insts.len:
+            let inst = fn.insts.data[int(b.insts.data[ii])]
+            if inst.op == ioStoreGlobal and int32(inst.imm) == g:
+              shapeOk = true
+              break
+          if shapeOk:
+            break
+        if not shapeOk:
+          continue
+        shapeOk = true
+        for bi in 0 ..< nb:
+          if not inLoop[bi] or not shapeOk:
+            continue
+          let b = fn.blocks.data[bi]
+          for ii in 0 ..< b.insts.len:
+            let inst = fn.insts.data[int(b.insts.data[ii])]
+            if inst.op == ioStoreGlobal and int32(inst.imm) == g:
+              for si in 0 ..< nv:
+                shapeState[si] = 0
+              if inst.a < 0 or
+                  not promNumericShaped(fn, inst.a, g, shapeState, 0):
+                shapeOk = false
+                break
+              for si in 0 ..< nv:
+                shapeState[si] = 0
+              if not promHasDoubleArith(fn, inst.a, shapeState, 0):
+                shapeOk = false
+                break
+        if not shapeOk:
+          continue
+        # ---- Transform ----
+        let entryBlk = fn.blocks.data[int(entryPred)]
+        let initPc = entryBlk.endPc
+        let initVal = newValue(fn, otTagged, int32(entryPred), initPc)
+        let phiRes = newValue(fn, otTagged, int32(hi),
+          fn.blocks.data[hi].startPc)
+        template mapTok(tok: int32): int32 =
+          if tok == phiTok: phiRes else: tok
+        # Rewrite loads/stores in loop blocks.
+        for bi in 0 ..< nb:
+          if not inLoop[bi]:
+            continue
+          var cur = mapTok(availIn[bi])
+          let bLen = fn.blocks.data[bi].insts.len
+          for ii in 0 ..< bLen:
+            let idx = fn.blocks.data[bi].insts.data[ii]
+            var inst = fn.insts.data[int(idx)]
+            if inst.op == ioLoadGlobal and int32(inst.imm) == g:
+              inst.op = ioMove
+              inst.a = cur
+              inst.b = optNoValue
+              inst.imm = 0
+              fn.insts.data[int(idx)] = inst
+            elif inst.op == ioStoreGlobal and int32(inst.imm) == g:
+              cur = inst.a
+              inst.op = ioNop
+              inst.a = optNoValue
+              inst.b = optNoValue
+              inst.imm = 0
+              inst.syncSlot = -1
+              fn.insts.data[int(idx)] = inst
+        # Header phi (append phiIns entries at the end of the vec).
+        let phiOff = int32(fn.phiIns.len)
+        var phiCnt: int32 = 0
+        let hpreds2 = fn.blocks.data[hi].preds
+        for pi in 0 ..< hpreds2.len:
+          let p = hpreds2.data[pi]
+          var incVal: int32 = -1
+          if p == entryPred:
+            incVal = initVal
+          elif p >= 0 and int(p) < nb and inLoop[int(p)]:
+            incVal = mapTok(availOut[int(p)])
+          if incVal < 0:
+            incVal = phiRes
+          fn.phiIns.add(PhiIncoming(pred: p, value: incVal))
+          inc phiCnt
+        let phiInst = IrInst(op: ioPhi, result: phiRes,
+          a: optNoValue, b: optNoValue,
+          imm: 0x80000000'u64 or uint64(g),
+          pc: fn.blocks.data[hi].startPc,
+          resumePc: fn.blocks.data[hi].startPc, syncSlot: -1, site: -1,
+          aux: phiOff, aux2: phiCnt, nextConv: optNoValue, flags: 0)
+        let phiIdx = int32(fn.insts.len)
+        fn.insts.add(phiInst)
+        # Insert phi at header start (phi prefix).
+        block:
+          var hb2 = fn.blocks.data[hi]
+          hb2.insts.add(phiIdx)
+          for k in countdown(hb2.insts.len - 2, 0):
+            hb2.insts.data[k + 1] = hb2.insts.data[k]
+          hb2.insts.data[0] = phiIdx
+          hb2.phiCount += 1
+          fn.blocks.data[hi] = hb2
+        # Init load at entry predecessor end (before terminator).
+        let initInst = IrInst(op: ioLoadGlobal, result: initVal,
+          a: optNoValue, b: optNoValue, imm: uint64(g), pc: initPc,
+          resumePc: initPc + 1, syncSlot: -1, site: -1, aux: optNoValue,
+          aux2: 0, nextConv: optNoValue, flags: 0)
+        let initIdx = int32(fn.insts.len)
+        fn.insts.add(initInst)
+        block:
+          var eb = fn.blocks.data[int(entryPred)]
+          let at = eb.insts.len - 1
+          eb.insts.add(initIdx)
+          for k in countdown(eb.insts.len - 2, at):
+            eb.insts.data[k + 1] = eb.insts.data[k]
+          eb.insts.data[at] = initIdx
+          fn.blocks.data[int(entryPred)] = eb
+        # Exit stubs: one per loop->outside edge.
+        for i in 0 ..< nb:
+          stubFor[i] = -1
+        for bi in 0 ..< nb:
+          if not inLoop[bi]:
+            continue
+          let bb = fn.blocks.data[bi]
+          for si in 0 ..< int(bb.succCount):
+            let x = bb.succ[si]
+            if x < 0 or (int(x) < nb and inLoop[int(x)]):
+              continue
+            if stubFor[bi] >= 0 and
+                fn.blocks.data[int(stubFor[bi])].succ[0] == x:
+              continue
+            let stubId = int32(fn.blocks.len)
+            let wv = mapTok(availOut[bi])
+            var stub = IrBlock(id: stubId,
+              startPc: fn.blocks.data[int(x)].startPc,
+              endPc: fn.blocks.data[int(x)].startPc,
+              succ: [x, -1'i32], succCount: 1, phiCount: 0,
+              idom: -1, rpoIdx: -1, isLoopHeader: false)
+            stub.insts.add(int32(fn.insts.len))
+            fn.insts.add(IrInst(op: ioStoreGlobal, result: optNoValue,
+              a: wv, b: optNoValue, imm: uint64(g),
+              pc: fn.blocks.data[int(x)].startPc,
+              resumePc: fn.blocks.data[int(x)].startPc, syncSlot: -1,
+              site: -1, aux: optNoValue, aux2: 0,
+              nextConv: optNoValue, flags: 0))
+            stub.insts.add(int32(fn.insts.len))
+            fn.insts.add(IrInst(op: ioJump, result: optNoValue,
+              a: optNoValue, b: optNoValue, imm: 0,
+              pc: fn.blocks.data[int(x)].startPc,
+              resumePc: fn.blocks.data[int(x)].startPc + 1, syncSlot: -1,
+              site: -1, aux: x, aux2: 0, nextConv: optNoValue, flags: 0))
+            stub.preds.add(int32(bi))
+            fn.blocks.add(stub)
+            stubFor[bi] = stubId
+            # Preds of X: swap bi -> stub.
+            var xb = fn.blocks.data[int(x)]
+            for pi in 0 ..< xb.preds.len:
+              if xb.preds.data[pi] == int32(bi):
+                xb.preds.data[pi] = stubId
+            fn.blocks.data[int(x)] = xb
+            # Pred terminator/succ retarget.
+            var pb2 = fn.blocks.data[bi]
+            for sj in 0 ..< int(pb2.succCount):
+              if pb2.succ[sj] == x:
+                pb2.succ[sj] = stubId
+            fn.blocks.data[bi] = pb2
+            if pb2.insts.len > 0:
+              let tIdx = pb2.insts.data[pb2.insts.len - 1]
+              var tInst = fn.insts.data[int(tIdx)]
+              if tInst.op in {ioJump, ioBranchFalse, ioBranchTrue} and
+                  tInst.aux == x:
+                tInst.aux = stubId
+                fn.insts.data[int(tIdx)] = tInst
+        fn.promotedGlobals.add((slot: g, phi: phiRes, header: int32(hi)))
+        when defined(features.vancode.jitLog):
+          stderr.writeLine("opt promote cb=" & $fn.cb.id & " global=" &
+            $g & " phi=" & $phiRes & " header=" & $hi)
+      freeRawVec(candSlots)
+    if fn.promotedGlobals.len > promotedBefore:
+      refreshDominators(fn)
+    dealloc(cast[pointer](shapeState))
+    dealloc(cast[pointer](inLoop))
+    dealloc(cast[pointer](reachH))
+    dealloc(cast[pointer](availIn))
+    dealloc(cast[pointer](availOut))
+    dealloc(cast[pointer](stubFor))
 
 proc materializeTypes(fn: var IrFunction): bool =
   let nv = int(fn.numValues)
@@ -6272,6 +6782,7 @@ proc buildOptimizedIr*(cb: CodeBlock, exec: JitExec = nil):
     return
   fn.slotMap = slotMap
   specializeIntCompares(fn)
+  promoteLoopGlobals(fn)
   if not materializeTypes(fn):
     when defined(features.vancode.jitLog):
       stderr.writeLine("opt ir materialize failed cb=" & $cb.id)

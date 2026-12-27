@@ -59,7 +59,9 @@ proc materializeSnapshot(exec: JitExec, args: ptr JitEntryArgs,
     cast[pointer](cast[int](hdr) + sizeof(SnapshotHeader)))
   let spills = cast[ptr UncheckedArray[uint64]](spillPtr)
   let frame = args.frame
-  let slotCount = min(int(hdr.slotCount), frame.count)
+  # Entries past frame.count are promoted-global writebacks (kinds
+  # 9-12) handled before the frame-slot bounds check below.
+  let slotCount = int(hdr.slotCount)
   # Freezing builder slots allocates, so root every cell-valued snapshot
   # entry before any slot materialization can trigger a collection.
   var rooted = 0
@@ -76,6 +78,17 @@ proc materializeSnapshot(exec: JitExec, args: ptr JitEntryArgs,
   let frameLinked = args.frameLinked
   for i in 0 ..< slotCount:
     let e = entries[i]
+    if e.kind >= 9'u8:
+      # Promoted-global writeback: materialize the header phi spill
+      # into the module globals array (slot = global index).
+      if e.value >= 0 and args.cb != nil and args.cb.module != nil:
+        let wv = case e.kind
+          of 10'u8: doubleValue(cast[float64](spills[int(e.value)]))
+          of 11'u8: int32Value(cast[int32](spills[int(e.value)]))
+          of 12'u8: doubleValue(float64(cast[uint32](spills[int(e.value)])))
+          else: fromBits(spills[int(e.value)])
+        args.cb.module.globals[int(e.slot)] = wv
+      continue
     if e.slot < 0 or e.slot >= frame.count:
       continue
     case e.kind
