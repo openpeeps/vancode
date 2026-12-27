@@ -49,6 +49,17 @@ hyperfine (warmup 2, min-runs 3) unless noted; startup floor is ~24ms.
   `~/.opencode/plan/vancode-jit-priority-plan.md` spike), where the
   accumulator becomes a phi and guard/box vanish. Expected then:
   range_sum ~40ms. Do not retry on the global shape.
+- Retry with promotion (Dec 28, same day): implemented again on top
+  of loop-global promotion (424c912), including the convOps fix from
+  the start and sar-53 range checks. The promoted otInt64 phi loop
+  measured 82.4ms vs 71.4ms for the promoted double loop: otInt64
+  phis get no xmm pinning (spill load/store per iteration), the
+  otInt32 induction variable needs a widening move per iteration,
+  the int64-to-int32 narrowing conversion for the loop compare runs
+  per iteration, and the sar range check costs more than the pinned
+  `addsd`. Reverted again. Revival would need GPR pinning for int64
+  phis plus compare-on-int64 typing; expected gain over the pinned
+  double loop is small. Do not retry without all three.
 
 ## 3. Code-id call guard (pre-Dec 2026)
 
