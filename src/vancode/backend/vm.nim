@@ -194,6 +194,12 @@ type
       ## Destination slot an await instruction suspended on; the
       ## resume path writes the fulfilled value there. -1 when the
       ## context is not suspended on an await.
+    resumeReturn*: bool
+      ## A generator `return(v)` resume is unwinding: catches are
+      ## skipped, finally blocks run, then the context finishes
+      ## with `runReturn`. Cleared by a throw resume.
+    resumeReturnValue*: Value
+      ## Completion value for the pending return unwind.
     status*: int32
       ## Current `VANCODE_RUN_*` status.
     argc*: int32
@@ -220,6 +226,10 @@ type
       ## Value-stack depth at push time (unwind validation).
     codeId*: uint32
       ## Owning code id (cross-function throws do not catch here).
+    isFinally*: bool
+      ## Finally landing pad (catchSlot holds the save slot whose
+      ## trailing rethrow continues an unwind); generator return
+      ## completion skips catch handlers but enters these.
 
   HandlerStackObj = object
     handlers*: ptr UncheckedArray[Handler]
@@ -597,6 +607,30 @@ proc toInt32Value(v: Value): int32 {.inline.} =
 proc raiseThrown(ctx: ExecContext, thrown: Value): bool =
   ## Unwind through the current handler stack. Returns true when a handler
   ## in this code block caught the value.
+  if ctx.resumeReturn:
+    # Generator return completion: skip catch handlers, enter finally
+    # blocks (their trailing rethrow re-enters here with the flag
+    # still set; the rethrown save-slot value is ignored).
+    while ctx.handlers != nil and handlerCount(ctx.handlers) > 0:
+      let handler = popHandler(ctx.handlers)
+      if handler.codeId != 0 and ctx.code != nil and
+          handler.codeId != ctx.code.id:
+        break
+      if handler.isFinally:
+        if handler.catchSlot >= 0:
+          if not slotOk(ctx, handler.catchSlot):
+            ctx.status = runError
+            ctx.resumeReturn = false
+            return false
+          ctx.frame.slots[int(handler.catchSlot)] =
+            ctx.resumeReturnValue
+        ctx.pc = handler.catchPc
+        ctx.status = runRunning
+        return true
+    ctx.result = ctx.resumeReturnValue
+    ctx.resumeReturn = false
+    ctx.status = runReturn
+    return false
   if ctx.handlers == nil or handlerCount(ctx.handlers) == 0:
     ctx.result = thrown
     ctx.status = runUncaughtThrow
@@ -639,10 +673,26 @@ proc resumeWithThrow*(ctx: ExecContext, thrown: Value): bool =
   if ctx == nil:
     return false
   ctx.awaitDst = -1
+  ctx.resumeReturn = false
   if raiseThrown(ctx, thrown):
     ctx.status = runRunning
     return true
   false
+
+proc resumeWithReturn*(ctx: ExecContext, v: Value): bool =
+  ## Resume preparation for a generator `return(v)`: unwind through
+  ## the suspended context's handler stack running finally blocks
+  ## (catches skipped) and finish with `runReturn` holding `v`.
+  ## Returns true when a finally block was entered (`pc` now at the
+  ## finally copy; the caller drives `runInterpreter`); false leaves
+  ## the terminal `runReturn` status on the context.
+  if ctx == nil:
+    return false
+  ctx.awaitDst = -1
+  ctx.resumeReturn = true
+  ctx.resumeReturnValue = v
+  ctx.status = runRunning
+  raiseThrown(ctx, v)
 
 proc settleAsync*(ctx: ExecContext, rejected: bool, val: Value) =
   ## Settle this context's async promise through its hooks, when it
@@ -1087,6 +1137,12 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           # Extension hook decides first (JS strict/loose semantics
           # live there); the fallback below compares by content.
           handled = false
+        elif isCell(a) and isCell(b) and kindOfCell(a) == cellObject and
+            kindOfCell(b) == cellObject:
+          # Plain-object pairs consult the extension hook first (guests
+          # may equate distinct payload objects by value); the bits
+          # fallback below keeps bare-frontend semantics.
+          handled = false
         else:
           let eq = valueEquals(a, b)
           cmpResult = if instr.op == opEq: eq else: not eq
@@ -1114,11 +1170,14 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
             continue
           break
         elif (instr.op == opEq or instr.op == opNe) and
-            isCell(a) and isCell(b) and kindOfCell(a) == cellString and
-            kindOfCell(b) == cellString:
-          # No extension handled it: bare-frontend string equality
-          # by content.
-          let eq = stringEquals(a, b)
+            isCell(a) and isCell(b):
+          # No extension handled it: bare-frontend equality (string
+          # content for string pairs, bits otherwise).
+          let eq = if kindOfCell(a) == cellString and
+              kindOfCell(b) == cellString:
+            stringEquals(a, b)
+          else:
+            valueEquals(a, b)
           if not storeDest(ctx, instr,
               boolValue(if instr.op == opEq: eq else: not eq)):
             ctx.status = runError

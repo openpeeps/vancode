@@ -139,11 +139,11 @@ type
 
     # Class declarations (generic engine: scope/capture analysis
     # walks these; lowering lives in language wires). Children:
-    # - nkClassDef: [nameIdent|Empty, baseIdent|Empty, lineInt,
-    #   colInt, member...] (member names imply the lowering's
-    #   generated proc names from line/col)
+    # - nkClassDef: [nameIdent|Empty, baseIdent|baseExpr|Empty,
+    #   lineInt, colInt, member...] (member names imply the
+    #   lowering's generated proc names from line/col)
     # - nkClassMethod: [nameIdent|nkBracket, staticBool,
-    #   formalParams, body, privateBool]
+    #   formalParams, body, privateBool, asyncBool, generatorBool]
     # - nkClassAccessor: [nameIdent|nkBracket, staticBool,
     #   privateBool, isGetBool, formalParams, body]
     # - nkClassStaticBlock: [bodyBlock]

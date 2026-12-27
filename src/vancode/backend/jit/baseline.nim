@@ -3174,7 +3174,7 @@ proc emitInstr(a: var Assembler, cb: CodeBlock, pc: int, instr: Instr,
         mov w0, runDone
         b fwd("jitEpi")
   of opPushHandler:
-    if instr.a < 0 or instr.imm < 0:
+    if instr.imm < 0 or instr.a == -1:
       emitFallback(a, pc32)
     else:
       emitPushHandler(a, instr)

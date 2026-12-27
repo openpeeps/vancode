@@ -1777,7 +1777,11 @@ proc compileTry(gen: VanCodeCodeGen, node: Node) =
     catchSlot = int32(gen.allocLocal(param.ident))
   if hasFinally and not hasCatch:
     let saveSlot = gen.allocPermanentTemp()
-    let pushPc = gen.emit(opPushHandler, -1, int32(saveSlot), -1, -1)
+    # Finally handlers encode in the catch-slot sign bit (masked back
+    # at push): generator return completion skips catches but must
+    # enter finally blocks.
+    let pushPc = gen.emit(opPushHandler, -1,
+      cast[int32](uint32(saveSlot) or 0x8000_0000'u32), -1, -1)
     gen.compileStmt(tryBody, false)
     gen.emit(opPopHandler, -1, -1, -1)
     gen.compileStmt(finBody, false)
@@ -1793,7 +1797,8 @@ proc compileTry(gen: VanCodeCodeGen, node: Node) =
     gen.emit(opPopHandler, -1, -1, -1)
     let j1 = gen.emit(opJump, -1, -1, -1, -1)
     gen.patchJump(push1, gen.instrs.len)
-    let push2 = gen.emit(opPushHandler, -1, int32(saveSlot), -1, -1)
+    let push2 = gen.emit(opPushHandler, -1,
+      cast[int32](uint32(saveSlot) or 0x8000_0000'u32), -1, -1)
     gen.compileStmt(catchBody, false)
     gen.emit(opPopHandler, -1, -1, -1)
     let j2 = gen.emit(opJump, -1, -1, -1, -1)

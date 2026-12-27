@@ -573,6 +573,11 @@ proc jitOptCompareGen*(rt: Runtime, a, b: Value, kind: int32,
             break
       outValue[] = boolValue(if kind == 0: eq else: not eq)
       return 1
+    if isCell(a) and isCell(b) and kindOfCell(a) == cellObject and
+        kindOfCell(b) == cellObject and uint64(a) != uint64(b):
+      # Distinct plain objects may be value-equal to guests (payload
+      # objects); deopt so the extension hook decides downstream.
+      return 0
     let eq = valueEquals(a, b)
     outValue[] = boolValue(if kind == 0: eq else: not eq)
     return 1
@@ -829,8 +834,12 @@ proc jitPushHandlerHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     return runError
   let exec = cast[JitExec](execPtr)
   ensureJitHandlerCap(exec)
+  let isFin = catchSlot < -1
   exec.handlers[exec.handlerLen] = JitHandler(frame: frame,
-    catchPc: catchPc, catchSlot: catchSlot, reserved: 0)
+    catchPc: catchPc,
+    catchSlot: if isFin:
+      int32(uint32(catchSlot) and 0x7FFF_FFFF'u32) else: catchSlot,
+    reserved: if isFin: 1 else: 0)
   inc exec.handlerLen
   0
 

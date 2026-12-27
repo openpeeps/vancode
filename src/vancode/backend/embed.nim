@@ -1448,7 +1448,8 @@ proc vancodeResumeSuspended*(state: pointer, handle: uint64,
     return runError
   try:
     let res = resumeSuspended(cast[VanCodeRunState](state), handle,
-      if mode != 0: 1'i32 else: 0'i32, fromBits(valueBits), ext, host,
+      if mode == 1 or mode == 2: int32(mode) else: 0'i32,
+      fromBits(valueBits), ext, host,
       resolve, hookCtx, if maxSteps > 0: int(maxSteps) else: 0)
     if outResult != nil:
       outResult[] = bitsOf(res.result)

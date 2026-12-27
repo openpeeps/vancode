@@ -155,9 +155,14 @@ proc genericExtensionHook(state: VanCodeRunState, ctx: ExecContext,
   of opPushHandler:
     if ctx.handlers == nil:
       ctx.handlers = newHandlerStack()
+    let rawSlot = instr.a
+    let isFin = rawSlot < -1
     pushHandler(ctx.handlers, Handler(catchPc: int32(instr.imm),
-      catchSlot: instr.a, frameDepth: 0, stackDepth: 0,
-      codeId: if ctx.code != nil: ctx.code.id else: 0'u32))
+      catchSlot: if isFin:
+        int32(uint32(rawSlot) and 0x7FFF_FFFF'u32) else: rawSlot,
+      frameDepth: 0, stackDepth: 0,
+      codeId: if ctx.code != nil: ctx.code.id else: 0'u32,
+      isFinally: isFin))
     return 1
   of opPopHandler:
     if ctx.handlers != nil and handlerCount(ctx.handlers) > 0:
@@ -495,6 +500,8 @@ proc resumeSuspended*(state: VanCodeRunState, handle: uint64,
   var injectOk = true
   if mode == 1:
     injectOk = resumeWithThrow(ctx, v)
+  elif mode == 2:
+    injectOk = resumeWithReturn(ctx, v)
   else:
     injectOk = resumeWithValue(ctx, v)
   if injectOk:
@@ -504,6 +511,8 @@ proc resumeSuspended*(state: VanCodeRunState, handle: uint64,
       status = runInterpreter(ctx, budget)
   elif ctx.status == runUncaughtThrow:
     status = runUncaughtThrow
+  elif ctx.status == runReturn:
+    status = runReturn
   else:
     status = runError
   if status == runSuspended:

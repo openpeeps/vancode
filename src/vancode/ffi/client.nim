@@ -1100,7 +1100,8 @@ proc resumeSuspended*(state: pointer, handle: uint64,
     host: HostCallProc = nil, resolve: HostResolveProc = nil):
     tuple[result: Value, status: int32, handle: uint64] =
   ## Drive one segment of a parked async root. `mode` 0 delivers
-  ## `v` as the awaited value; 1 unwinds it as the rejection.
+  ## `v` as the awaited value; 1 unwinds it as the rejection;
+  ## 2 unwinds it as a generator return completion.
   ## Re-parks return the (same) handle with `runSuspended`.
   if state == nil or handle == 0:
     return (emptyValue(), runError, 0'u64)

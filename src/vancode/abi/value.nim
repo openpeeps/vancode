@@ -247,7 +247,12 @@ proc asNumber*(v: Value): float64 {.inline.} =
 
 ## Bit-wise value equality (alias of `==` for tables/sets).
 proc valueEquals*(a, b: Value): bool {.inline.} =
-  uint64(a) == uint64(b)
+  ## Bit equality, with the empty sentinel normalized to undefined:
+  ## bare `return;` (and other no-value completions) leak emptyBits as
+  ## program values, and guest projections already read them as
+  ## undefined, so equality must agree.
+  uint64(if isEmpty(a): undefinedValue() else: a) ==
+    uint64(if isEmpty(b): undefinedValue() else: b)
 
 # Friendly host-side constructors/accessors (legacy vancode shape).
 # Pure projections only: no coercion beyond number widening, and no
