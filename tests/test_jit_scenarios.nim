@@ -536,6 +536,77 @@ suite "jit scenarios (tier-up correctness)":
         newCall(newIdent("apply"), newIdent("dbl"), newIntLit(4000)))])
     check asNumber(flipSegRes) == 47996000.0
 
+  test "crossing double reloads after call and throw snapshot exact":
+    # proc risky(x) { if x == 1234 { throw 9 }
+    #   d:float = x*1.5 + 0.25; d = d*2.0 + d*3.0 + d; return x + d*0.0 }
+    # proc f(n) { s:float = 0; base:float = 0; i = 0
+    #   while i < n {
+    #     try { base = i*1.5 + 0.25
+    #           s = s + risky(i) + base + base*2.0 }
+    #     catch e { s = s + base*3.0 + e }
+    #     i = i + 1 }
+    #   return s }
+    # f(5000)
+    # base is defined before the call, used twice after it on the
+    # normal path (phase-6 crossing allocation: pre-spill before
+    # the call, reload after it), and read in catch on the throw
+    # iteration, where the snapshot must materialize the
+    # pre-spilled value instead of the callee-clobbered register.
+    let riskyBody4 = blk(
+      newTree(nkIf, binOp("==", newIdent("x"), newIntLit(1234)),
+        blk(newTree(nkThrow, newIntLit(9)))),
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("d")], newIdent("float"),
+          binOp("+", binOp("*", newIdent("x"), newFloatLit(1.5)),
+            newFloatLit(0.25))))),
+      assign("d", binOp("+",
+        binOp("+", binOp("*", newIdent("d"), newFloatLit(2.0)),
+          binOp("*", newIdent("d"), newFloatLit(3.0))),
+        newIdent("d"))),
+      newTree(nkReturn, binOp("+", newIdent("x"),
+        binOp("*", newIdent("d"), newFloatLit(0.0)))))
+    let tryBody4 = blk(
+      assign("base", binOp("+", binOp("*", newIdent("i"),
+        newFloatLit(1.5)), newFloatLit(0.25))),
+      assign("s", binOp("+",
+        binOp("+", binOp("+", newIdent("s"),
+          newCall(newIdent("risky"), newIdent("i"))),
+          newIdent("base")),
+        binOp("*", newIdent("base"), newFloatLit(2.0)))))
+    let catchBody4 = blk(
+      assign("s", binOp("+",
+        binOp("+", newIdent("s"),
+          binOp("*", newIdent("base"), newFloatLit(3.0))),
+        newIdent("e"))))
+    let fBody4 = blk(
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("s")], newIdent("float"),
+          newFloatLit(0.0)))),
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("base")], newIdent("float"),
+          newFloatLit(0.0)))),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIdent("n")), blk(
+        newTree(nkTry, tryBody4, newIdent("e"), catchBody4, newEmpty()),
+        assign("i", binOp("+", newIdent("i"), newIntLit(1))))),
+      newTree(nkReturn, newIdent("s")))
+    let crossRes = runProg(@[
+      newTree(nkProc, newIdent("risky"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())), riskyBody4),
+      newTree(nkProc, newIdent("f"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("n")], newEmpty())), fBody4),
+      newCall(newIdent("f"), newIntLit(5000))])
+    var expected4 = 0.0
+    for i in 0 ..< 5000:
+      let b4 = float64(i) * 1.5 + 0.25
+      if i == 1234:
+        expected4 = expected4 + b4 * 3.0 + 9.0
+      else:
+        expected4 = (expected4 + float64(i) + b4) + b4 * 2.0
+    check asNumber(crossRes) == expected4
+
   test "unsigned xorshift sequence stays exact":
     # var xs = 123456789;
     # proc xrand() { xs = xs ^ (xs << 13); xs = xs ^ (xs >>> 17);

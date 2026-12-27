@@ -121,6 +121,34 @@ hyperfine (warmup 2, min-runs 3) unless noted; startup floor is ~24ms.
   valid) for extension ops >= 1000 barrier-deopting in the optimizing
   tier.
 
+## 8. Segalloc phase 6: crossing allocation (Dec 2026)
+
+- What: allow segment-block values whose live range crosses a
+  safepoint clobber to take a register when they have at least two
+  distinct uses after their last crossed clobber (tracked via a
+  second-last-use position in prepareBlockRegs); emitSegPreSpill
+  syncs them before the clobber, a new emitSegPostReload reloads
+  them after it, and a clobbered-register mask makes deopt/catch
+  owner stores skip registers whose spills were just synced.
+- Evidence: a dedicated scenario (`crossing double reloads after
+  call and throw snapshot exact` in test_jit_scenarios) and a JS
+  probe of its shape both fire the gate and stay exact, but the
+  gate never fires in any of the 28 Carne benchmarks (jitLog
+  counter over the full suite: zero crossings). All measured
+  benchmarks were flat (collatz 127.0ms, fib_recursive 107.2ms,
+  montecarlo_pi 87.6ms, rot13 85.7ms, fizzbuzz_count 153.6ms,
+  hanoi_count 62.5ms). Crossing doubles in real code are phis
+  (crossBlock, never allocated) or globals (reloaded per use), so
+  same-block locals used twice after a call are rarer than
+  expected.
+- Decision: reverted (emit.nim byte-identical restore, md5
+  verified); the scenario stays as exactness coverage for the
+  shape.
+- Revival condition: a workload profile (lldb/jitLog) showing
+  hot same-block doubles crossing calls with multiple post-call
+  uses. The implementation sketch above is recoverable from git
+  history around this commit if that evidence appears.
+
 ## Standing rules distilled from the above
 
 - Profile with lldb/`sample` first; a plausible mechanism is not
