@@ -405,6 +405,18 @@ proc executeFunction*(session: RuntimeSession, fn: Value,
     cast[pointer](session.hookCtx), session.ext, session.hookHost,
     session.resolve)
 
+proc executeFunctionPtr*(session: RuntimeSession, fn: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    thisValue: Value = emptyValue(), maxSteps: int64 = 0):
+    tuple[result: Value, status: int32] =
+  ## Pointer+argc variant of `executeFunction` (no intermediate
+  ## seq allocation on either side of the FFI boundary).
+  if session == nil or session.rt == nil or session.state == nil:
+    return (emptyValue(), runError)
+  executeFunctionPtr(session.state, fn, args, argc, thisValue, maxSteps,
+    cast[pointer](session.hookCtx), session.ext, session.hookHost,
+    session.resolve)
+
 proc executeFunctionSuspended*(session: RuntimeSession, fn: Value,
     args: openArray[Value], thisValue: Value = emptyValue(),
     maxSteps: int64 = 0): tuple[result: Value, status: int32,

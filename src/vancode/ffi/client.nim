@@ -1043,6 +1043,24 @@ proc executeFunction*(state: pointer, fn: Value, args: openArray[Value],
     host, resolve, addr outBits)
   (fromBits(outBits), status)
 
+proc executeFunctionPtr*(state: pointer, fn: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    thisValue: Value = emptyValue(), maxSteps: int64 = 0,
+    hookCtx: pointer = nil, ext: ExtensionProc = nil,
+    host: HostCallProc = nil, resolve: HostResolveProc = nil):
+    tuple[result: Value, status: int32] =
+  ## Pointer+argc variant of `executeFunction` (no intermediate
+  ## seq allocation; args are read synchronously by the callee
+  ## frame fill, and Value is layout-identical to its bits).
+  if state == nil:
+    return (emptyValue(), runError)
+  var outBits: uint64 = 0
+  let status = vancodeExecuteFunction(state, bitsOf(fn),
+    if argc > 0: cast[pointer](args) else: nil,
+    int64(argc), bitsOf(thisValue), maxSteps, hookCtx, ext,
+    host, resolve, addr outBits)
+  (fromBits(outBits), status)
+
 proc executeFunctionSuspended*(state: pointer, fn: Value,
     args: openArray[Value], thisValue: Value = emptyValue(),
     maxSteps: int64 = 0,
