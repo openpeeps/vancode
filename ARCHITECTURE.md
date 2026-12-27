@@ -250,7 +250,12 @@ dangerous if a value was not rooted (see 3.4).
   rope-builder cells instead of repeated concatenation. Builder SCC
   discovery also absorbs alias phis whose incoming values are all
   builder members, covering duplicate slot-sync phis left by compound
-  assignment such as `out += x`.
+  assignment such as `out += x`. At emission, a sole-use
+  `ioStringIndex` immediately followed by its `ioBuilderAppend`
+  fuses into one append-by-index sequence (latin1 fast path stores
+  the code unit directly; everything else goes to
+  `jitOptBuilderAppendIndex`, which roots builder and base itself
+  because the fused piece spill is never written).
 
 ### 3.4 Roots and mark-sweep GC
 

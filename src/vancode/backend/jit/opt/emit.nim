@@ -131,6 +131,10 @@ type
       ## at translation time), where the dynamic-call fallback
       ## section for that guard is emitted.
     inlineDepth: int
+    fusedAppendIdx: int32
+      ## Block-local instruction index of an ioBuilderAppend already
+      ## emitted fused with its preceding ioStringIndex (skip when
+      ## the emission loop reaches it); -1 outside that window.
     labelSeq: int
     failed: bool
     epiDefined: bool
@@ -448,6 +452,7 @@ proc emitPinReloads(ctx: var EmitCtx, blkId: int32) =
       discard
 
 proc isSafepointOp(op: IrOp): bool
+proc liveValueUseCount(fn: var IrFunction, v: int32): int32
 
 proc emitSegPreSpill(ctx: var EmitCtx, blkId: int32, idx: int32) =
   ## Segment mode: sync every allocated otDouble register defined
@@ -5682,6 +5687,236 @@ proc emitBuilderAppendOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
     emitDeopt(ctx, inst.pc)
   ctx.a.localLabel(doneLbl)
 
+proc emitBuilderAppendIndexOp(ctx: var EmitCtx, appendIdx: int32,
+    indexInst, appendInst: IrInst) =
+  ## Fused ioStringIndex + ioBuilderAppend: append str[idx] without
+  ## materializing the single-character string cell. Fast path needs
+  ## an otInt32 index, a flat latin1 string in bounds, a latin1
+  ## builder with spare capacity; everything else goes to the
+  ## jitOptBuilderAppendIndex helper (which redoes the indexing
+  ## semantics, including OOB -> undefined -> deopt).
+  let bOff = spillOff(appendInst.a)
+  let strOff = spillOff(indexInst.a)
+  let idxOff = spillOff(indexInst.b)
+  let idxScratch = ctx.hostArgBase
+  let outScratch = ctx.hostOutBase
+  let statusOff = ctx.callOutOff
+  let slowLbl = ctx.newLabel("baiS")
+  let flatLbl = ctx.newLabel("baiF")
+  let deoptLbl = ctx.newLabel("baiDp")
+  let doneLbl = ctx.newLabel("baiD")
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov rax, [rbp + strOff]
+      mov edx, [rbp + idxOff]
+      movabs r11, optNotCellMaskU
+      test rax, r11
+      jnz fwd(slowLbl)
+      test rax, rax
+      jz fwd(slowLbl)
+      movzx ecx, byte [rax + offCellKind]
+      cmp ecx, stringKindU
+      jne fwd(slowLbl)
+      movzx ecx, byte [rax + offStringFlags]
+      mov esi, ecx
+      `and` esi, stringRopeFlagU
+      jz fwd(flatLbl)
+      mov esi, ecx
+      `and` esi, stringFlatFlagU
+      jz fwd(slowLbl)
+      mov rax, [rax + offStringPayload]
+    ctx.a.localLabel(flatLbl)
+    dynasm ctx.a:
+      arch x64
+      mov r8d, edx
+      test r8d, r8d
+      js fwd(slowLbl)
+      mov ecx, [rax + offStringLength]
+      cmp r8, rcx
+      jae fwd(slowLbl)
+      cmp byte [rax + offStringEncoding], stringUtf16U
+      je fwd(slowLbl)
+      lea r10, [rax + offStringPayload]
+      movzx r9d, byte [r10 + r8*1]
+      mov rcx, [rbp + bOff]
+      cmp byte [rcx + offBuilderEncoding], stringLatin1U
+      jne fwd(slowLbl)
+      mov r11d, [rcx + offBuilderLength]
+      cmp r11d, [rcx + offBuilderCapacity]
+      jae fwd(slowLbl)
+      mov rdi, [rcx + offBuilderData]
+      add rdi, r11
+      mov [rdi], r9b
+      inc r11d
+      mov [rcx + offBuilderLength], r11d
+      jmp fwd(doneLbl)
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      ldr x9, [x24, strOff]
+      ldr w13, [x24, idxOff]
+    armLoadImm64X11(ctx.a, optNotCellMaskU)
+    dynasm ctx.a:
+      arch aarch64
+      tst x9, x11
+      b.ne fwd(slowLbl)
+      cbz x9, fwd(slowLbl)
+      ldrb w12, [x9, offCellKind]
+      cmp w12, stringKindU
+      b.ne fwd(slowLbl)
+      ldrb w12, [x9, offStringFlags]
+      mov w13, stringRopeFlagU
+      tst w12, w13
+      b.eq fwd(flatLbl)
+      mov w13, stringFlatFlagU
+      tst w12, w13
+      b.eq fwd(slowLbl)
+      ldr x9, [x9, offStringPayload]
+    ctx.a.localLabel(flatLbl)
+    dynasm ctx.a:
+      arch aarch64
+      cmp w13, 0
+      b.lt fwd(slowLbl)
+      ldr w12, [x9, offStringLength]
+      cmp x13, x12
+      b.ge fwd(slowLbl)
+      ldrb w12, [x9, offStringEncoding]
+      cmp w12, stringUtf16U
+      b.eq fwd(slowLbl)
+      add x11, x9, offStringPayload
+      add x11, x11, x13
+      ldrb w12, [x11]
+      ldr x14, [x24, bOff]
+      ldrb w15, [x14, offBuilderEncoding]
+      cmp w15, stringLatin1U
+      b.ne fwd(slowLbl)
+      ldr w15, [x14, offBuilderLength]
+      ldr w16, [x14, offBuilderCapacity]
+      cmp w15, w16
+      b.ge fwd(slowLbl)
+      ldr x16, [x14, offBuilderData]
+      add x16, x16, x15
+      strb w12, [x16]
+      add w15, w15, 1
+      str w15, [x14, offBuilderLength]
+      b fwd(doneLbl)
+  ctx.a.localLabel(slowLbl)
+  if (appendInst.flags and irFlagInlined) != 0:
+    emitDeopt(ctx, appendInst.pc)
+  else:
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbp + bOff]
+        mov [rbp + ctx.callInfoBase + offSlowInfoA], rax
+        mov rax, [rbp + strOff]
+        mov [rbp + ctx.callInfoBase + offSlowInfoB], rax
+        mov rax, [rbp + idxOff]
+        mov ecx, eax
+        movabs rax, optNumberTagU
+        `or` rax, rcx
+        mov [rbp + idxScratch], rax
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, bOff]
+        str x9, [x24, ctx.callInfoBase + offSlowInfoA]
+        ldr x9, [x24, strOff]
+        str x9, [x24, ctx.callInfoBase + offSlowInfoB]
+        ldr x9, [x24, idxOff]
+      armLoadImm64X10(ctx.a, optNumberTagU)
+      dynasm ctx.a:
+        arch aarch64
+        orr x9, x9, x10
+        str x9, [x24, idxScratch]
+    emitSlowInfoSpillRoots(ctx, appendIdx)
+    emitSlowInfoOutPc(ctx, appendInst.pc, outScratch)
+    # No emitPushRoots: the fused piece SSA spill is never written;
+    # the helper roots builder and base itself.
+    let fnAddr = cast[int64](cast[pointer](jitOptBuilderAppendIndex))
+    when defined(amd64):
+      when defined(windows):
+        dynasm ctx.a:
+          arch x64
+          mov rcx, r13
+          lea rdx, [rbp + ctx.callInfoBase]
+          lea r8, [rbp + idxScratch]
+          movabs rax, fnAddr
+          call rax
+      else:
+        dynasm ctx.a:
+          arch x64
+          mov rdi, r13
+          lea rsi, [rbp + ctx.callInfoBase]
+          lea rdx, [rbp + idxScratch]
+          movabs rax, fnAddr
+          call rax
+      dynasm ctx.a:
+        arch x64
+        mov dword [rbp + statusOff], eax
+      dynasm ctx.a:
+        arch x64
+        mov eax, dword [rbp + statusOff]
+        test eax, eax
+        jz fwd(deoptLbl)
+        jmp fwd(doneLbl)
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        mov x0, x21
+        add x1, x24, ctx.callInfoBase
+        add x2, x24, idxScratch
+      armLoadImm64X16(ctx.a, cast[uint64](fnAddr))
+      dynasm ctx.a:
+        arch aarch64
+        blr x16
+        str w0, [x24, statusOff]
+      dynasm ctx.a:
+        arch aarch64
+        ldr w0, [x24, statusOff]
+        cbz w0, fwd(deoptLbl)
+        b fwd(doneLbl)
+    ctx.a.localLabel(deoptLbl)
+    emitDeopt(ctx, appendInst.pc)
+  ctx.a.localLabel(doneLbl)
+
+proc tryEmitFusedAppend(ctx: var EmitCtx, blkId: int32,
+    idx: int32): bool =
+  ## Peephole: ioStringIndex with a sole use by the immediately
+  ## following ioBuilderAppend fuses into one append-by-index
+  ## emission (see emitBuilderAppendIndexOp). Returns true when the
+  ## pair was emitted (append marked consumed).
+  let fn = ctx.fn
+  let inst = fn.insts.data[int(idx)]
+  if inst.op != ioStringIndex or inst.result < 0 or
+      ctx.inlineDepth != 0:
+    return false
+  if int(inst.b) < 0 or int(inst.b) >= int(fn.numValues) or
+      fn.valType.data[int(inst.b)] != uint8(otInt32):
+    return false
+  if fn.valConvHead.data[int(inst.result)] != optNoValue:
+    return false
+  if liveValueUseCount(fn[], inst.result) != 1:
+    return false
+  let b = fn.blocks.data[int(blkId)]
+  var pos = -1
+  for ii in 0 ..< b.insts.len:
+    if b.insts.data[ii] == idx:
+      pos = ii
+      break
+  if pos < 0 or pos + 1 >= b.insts.len:
+    return false
+  let nextIdx = b.insts.data[pos + 1]
+  let nxt = fn.insts.data[int(nextIdx)]
+  if nxt.op != ioBuilderAppend or nxt.b != inst.result:
+    return false
+  emitBuilderAppendIndexOp(ctx, nextIdx, inst, nxt)
+  if ctx.failed:
+    return true
+  ctx.fusedAppendIdx = nextIdx
+  true
+
 proc emitBuilderLengthOp(ctx: var EmitCtx, inst: IrInst) =
   let baseOff = spillOff(inst.a)
   let resOff = spillOff(inst.result)
@@ -6197,8 +6432,6 @@ proc emitIntCompare(ctx: var EmitCtx, inst: IrInst) =
     dynasm ctx.a:
       arch aarch64
       str x9, [x24, resOff]
-
-proc liveValueUseCount(fn: var IrFunction, v: int32): int32
 
 proc doubleCmpResultOnlyBranched(fn: ptr IrFunction, v: int32): bool =
   ## Whether double-compare result `v` is consumed solely by one branch
@@ -8350,7 +8583,11 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
     ctx.failed = true
 
 proc emitInstWithConvs(ctx: var EmitCtx, blkId: int32, idx: int32) =
+  if idx == ctx.fusedAppendIdx:
+    return
   let inst = ctx.fn.insts.data[int(idx)]
+  if tryEmitFusedAppend(ctx, blkId, idx):
+    return
   emitSingleInst(ctx, blkId, idx)
   if ctx.failed:
     return
@@ -10215,6 +10452,7 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
       if ctx.failed:
         break
     var pendingEntryChains = initRawVec[int32]()
+    ctx.fusedAppendIdx = -1
     for ii in int(b.phiCount) ..< b.insts.len:
       let curInst = fn.insts.data[int(b.insts.data[ii])]
       if curInst.op == ioEntrySlot and curInst.result >= 0:

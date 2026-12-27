@@ -419,6 +419,42 @@ proc jitOptBuilderAppend*(execPtr, infoPtr: pointer): cint {.cdecl.} =
     return 0
   1
 
+## String-builder fused append-index slow path: append str[idx] to the
+## builder in `info.a` (idx is a tagged value at `idxPtr`). Returns 0
+## for non-string bases/non-integral indices/OOB (undefined piece) so
+## the caller deopts to Baseline, mirroring ioBuilderAppend decline.
+proc jitOptBuilderAppendIndex*(execPtr, infoPtr, idxPtr: pointer): cint {.cdecl.} =
+  if execPtr == nil or infoPtr == nil or idxPtr == nil:
+    return 0
+  let exec = cast[JitExec](execPtr)
+  if exec.rt == nil:
+    return 0
+  let info = cast[ptr OptSlowInfo](infoPtr)
+  let builder = fromBits(info.a)
+  let base = fromBits(info.b)
+  let index = fromBits(cast[ptr uint64](idxPtr)[])
+  if not isCell(builder) or kindOfCell(builder) != cellBuilder:
+    return 0
+  if not isCell(base) or kindOfCell(base) != cellString:
+    return 0
+  let (idx, ok) = indexFromValue(index)
+  if not ok:
+    return 0
+  if idx < 0 or int(idx) >= stringLength(base):
+    return 0
+  # The fused emission does not call pushRoots (its piece SSA spill
+  # is never written), so root builder and base across allocation.
+  discard pushRoot(exec.rt, builder)
+  discard pushRoot(exec.rt, base)
+  let flat = flattenString(exec.rt, base)
+  let piece = singleCharString(exec.rt, stringUnitAt(flat, int(idx)))
+  let appended = builderAppend(exec.rt, builder, piece)
+  discard popRoot(exec.rt)
+  discard popRoot(exec.rt)
+  if not appended:
+    return 0
+  1
+
 ## String-builder slow path: freeze the builder in `info.a` into a string result (1 = handled).
 proc jitOptBuilderFreeze*(execPtr, infoPtr: pointer): cint {.cdecl.} =
   if execPtr == nil or infoPtr == nil:
