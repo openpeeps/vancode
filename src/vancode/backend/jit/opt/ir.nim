@@ -182,6 +182,10 @@ type
       ## Next conversion in this value's conversion chain.
     flags*: uint32
       ## `irFlag*` bits.
+    thisVal*: int32
+      ## Receiver SSA value + 1 for `ioInlineGuard` (0 = none;
+      ## receiver-threaded inline guards only). `ioCall` carries
+      ## its receiver in `b` instead. Read via `instThisVal`.
 
   PhiIncoming* = object
     ## One phi edge: `value` flowing from predecessor block `pred`.
@@ -358,9 +362,16 @@ type
     depth: int32
     returnValue: int32
     handlerDepth: int32
+    thisValue: int32
+      ## Inlined frames only: call-site receiver SSA bound to
+      ## the callee's entry-this reads (-1 = none/plain call).
     allowIntSpec: bool
       ## False for self-recursive functions: they keep the double path
       ## so the unboxed fast-entry ABI (double registers) stays valid.
+
+proc instThisVal*(inst: IrInst): int32 {.inline.} =
+  ## Receiver SSA value carried by an `ioInlineGuard` (or -1).
+  if inst.thisVal > 0: inst.thisVal - 1 else: -1
 
 proc findDefInst(fn: var IrFunction, v: int32): int32 =
   if v < 0 or v >= fn.numValues:
@@ -433,13 +444,12 @@ proc findInlineReturn(callee: CodeBlock, endPc: var int32,
   while pc < n:
     let ins = callee.unlinked.instrs[pc]
     case ins.op
-    of opNop:
-      discard
-    of opMove, opLoadEmpty, opLoadInt32, opLoadConst, opLoadGlobal,
-       opAddNumber, opSubNumber, opMulNumber, opDivNumber, opModNumber,
-       opBitAnd, opBitOr, opBitXor, opShl, opShr, opUShr, opBitNot,
-       opEq, opLt, opLe, opGt, opGe, opCallHost:
-      discard
+    of opJump, opJumpIfFalse, opJumpIfTrue, opPushHandler, opPopHandler,
+       opThrow, opHalt:
+      # Control flow cannot inline straight-line; everything else
+      # is attempted and declines via translate rollback when the
+      # opt tier cannot represent it in an inlined body.
+      return false
     of opCall:
       if not allowCalls or ins.a < 0 or ins.imm < 0 or
           int(ins.site) < 0 or int(ins.site) >= callee.feedbackCount:
@@ -460,7 +470,7 @@ proc findInlineReturn(callee: CodeBlock, endPc: var int32,
       endPc = int32(pc)
       return true
     else:
-      return false
+      discard
     inc pc
   false
 
@@ -606,7 +616,7 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     ins: Instr, slots: ptr UncheckedArray[int32]): TranslateOutcome
 
 proc tryInlineCall(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
-    ins: Instr, slots: ptr UncheckedArray[int32],
+    ins: Instr, slots: ptr UncheckedArray[int32], thisVal: int32,
     outcome: var TranslateOutcome) =
   outcome = trUnsupported
   if ctx.depth >= optMaxInlineDepth:
@@ -685,7 +695,8 @@ proc tryInlineCall(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     result: optNoValue, a: calleeVal, b: res,
     imm: bitsOf(expectedCallee), pc: callPc, resumePc: callPc,
     syncSlot: -1, site: int32(ins.site), aux: int32(argOff),
-    aux2: int32(argc), nextConv: optNoValue, flags: 0))
+    aux2: int32(argc), nextConv: optNoValue, flags: 0,
+    thisVal: (if thisVal >= 0: thisVal + 1 else: 0)))
   # Shared tagged empty constant for uninitialized / missing-argument slots.
   let emptyVal = newValue(fn, otTagged, ctx.blockId, callPc)
   discard addInst(fn, ctx.blockId, IrInst(op: ioConst, result: emptyVal,
@@ -708,6 +719,7 @@ proc tryInlineCall(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     depth: ctx.depth + 1,
     returnValue: optNoValue,
     handlerDepth: ctx.handlerDepth,
+    thisValue: thisVal,
     # Int32 specialization stays off inside inlined bodies. The
     # status-4 failures that originally motivated this traced to
     # direct-call entry-args (frameLinked), and lifting was
@@ -764,17 +776,26 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
       aux: auxv, aux2: aux2v, nextConv: optNoValue, flags: 0))
 
   # Registered `opCustom` entry-value kinds remap the dst slot to
-  # the single entry-block def with no per-use inst. Inlined
-  # bodies decline (entry values cannot bind to call-site SSA
-  # values yet; the inline attempt rolls back to the dynamic
-  # call). Unregistered identifiers fall through to the generic
-  # extension branch in the case below (opCustom >= opExtension).
+  # the single entry-block def with no per-use inst; inlined
+  # bodies bind to the call-site receiver (ctx.thisValue) when
+  # the call carried one, else decline the inline. Unregistered
+  # identifiers fall through to the generic extension branch in
+  # the case below (opCustom >= opExtension).
   if ins.op == opCustom and ctx.exec != nil and ctx.exec.rt != nil:
     let co = findCustomOp(ctx.exec.rt, ins.key)
     if co.found and co.kind == ckEntryThis:
-      if ins.dst < 0 or ctx.inlined or fn.entryThisValue < 0:
+      if ins.dst < 0:
         return trUnsupported
-      slots[int(ins.dst)] = fn.entryThisValue
+      if ctx.inlined:
+        # Bound to the call-site receiver threaded through
+        # tryInlineCall; plain calls (no receiver) decline.
+        if ctx.thisValue < 0:
+          return trUnsupported
+        slots[int(ins.dst)] = ctx.thisValue
+      elif fn.entryThisValue < 0:
+        return trUnsupported
+      else:
+        slots[int(ins.dst)] = fn.entryThisValue
       return trOk
 
   case ins.op
@@ -1366,10 +1387,9 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     return trOk
   of opCall:
     # Receiver-`this` calls carry the receiver in the slot before the
-    # argument block. They skip inlining (the inline shapes do not model
-    # `this`) and go through the generic fallback with the receiver SSA
-    # value recorded in `ioCall.b` (so snapshots keep the receiver
-    # slot's definition live).
+    # argument block. Inlining threads it through (ctx.thisValue /
+    # guard thisVal); the generic fallback records it in `ioCall.b`
+    # (so snapshots keep the receiver slot's definition live).
     var thisVal = optNoValue
     let hasThis = (ins.flags and instrFlagThisBeforeArgs) != 0
     if hasThis:
@@ -1380,17 +1400,16 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
         return trUnsupported
     # Calls at handler depth emit normally: emitted throw paths
     # deliver to the enclosing catch via catch-deopt (see emit.nim).
-    if hasThis:
-      var outcome = trUnsupported
-      translateCallFallback(fn, ctx, pc, ins, slots, thisVal, outcome)
-      return outcome
+    # Receiver calls attempt inlining too: the receiver SSA is
+    # threaded into the callee (ctx.thisValue) and recorded on
+    # the guard for the dynamic fallback.
     var outcome = trUnsupported
     let savedInsts = fn.insts.len
     let savedBlockInsts = fn.blocks.data[int(blk)].insts.len
     let savedCallArgs = fn.callArgs.len
     let savedCallTargets = fn.callTargets.len
     let savedNumValues = fn.numValues
-    tryInlineCall(fn, ctx, pc, ins, slots, outcome)
+    tryInlineCall(fn, ctx, pc, ins, slots, thisVal, outcome)
     if outcome == trOk:
       return trOk
     # Roll back partial inline state before trying a generic call.
@@ -1404,7 +1423,7 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     fn.valDefPc.len = savedNumValues
     fn.valConvHead.len = savedNumValues
     fn.valConvTail.len = savedNumValues
-    translateCallFallback(fn, ctx, pc, ins, slots, optNoValue, outcome)
+    translateCallFallback(fn, ctx, pc, ins, slots, thisVal, outcome)
     return outcome
   of opCallHost:
     if ins.dst < 0 or ins.a < 0 or ins.imm < 0:
@@ -1880,6 +1899,7 @@ proc renameBlock(rc: var RenameCtx, blk: int32) =
       returnValue: optNoValue,
       handlerDepth: (if rc.handlerDepthAt != nil:
         rc.handlerDepthAt[int(pc)] else: 0'i32),
+      thisValue: -1,
       allowIntSpec: rc.allowIntSpec)
     let st = translateBytecode(fn[], ctx, pc, ins, rc.currentDef)
     if st == trUnsupported:
@@ -2402,6 +2422,10 @@ proc materializeTypes(fn: var IrFunction): bool =
       of ioGuardValue, ioInlineGuard:
         inst.a = versionOf(mc, inst.a, otTagged)
         if inst.a < 0: ok = false
+        if inst.op == ioInlineGuard and inst.thisVal > 0:
+          let tv = versionOf(mc, inst.thisVal - 1, otTagged)
+          if tv < 0: ok = false
+          else: inst.thisVal = tv + 1
       of ioStoreGlobal, ioStoreModuleGlobal:
         inst.a = versionOf(mc, inst.a, otTagged)
         if inst.a < 0: ok = false
@@ -2610,6 +2634,8 @@ proc eliminateMoves(fn: var IrFunction) =
           inst.a = resolveAlias(alias, inst.a)
         if inst.b >= 0:
           inst.b = resolveAlias(alias, inst.b)
+        if inst.thisVal > 0:
+          inst.thisVal = resolveAlias(alias, inst.thisVal - 1) + 1
         fn.insts.data[i] = inst
       let off = int(inst.aux)
       let cnt = int(inst.aux2)
@@ -2713,6 +2739,8 @@ proc pruneDeadCode(fn: var IrFunction) =
         markVal(inst.a)
       if inst.op in {ioCall, ioBarrierDeopt} and inst.b >= 0:
         markVal(inst.b)
+      if inst.op == ioInlineGuard and inst.thisVal > 0:
+        markVal(inst.thisVal - 1)
       let off = int(inst.aux)
       let cnt = int(inst.aux2)
       for k in 0 ..< cnt:
@@ -2933,6 +2961,8 @@ proc eliminateCommonSubexpressions(fn: var IrFunction) =
       inst.a = cseResolve(ctx, inst.a)
     if inst.b >= 0:
       inst.b = cseResolve(ctx, inst.b)
+    if inst.thisVal > 0:
+      inst.thisVal = cseResolve(ctx, inst.thisVal - 1) + 1
     if inst.op == ioArraySet and inst.aux >= 0:
       inst.aux = cseResolve(ctx, inst.aux)
     if inst.op == ioDefineAccessor:
@@ -3057,7 +3087,9 @@ proc hoistLoopInvariants(fn: var IrFunction) =
           for ii in 0 ..< b.insts.len:
             let uidx = b.insts.data[ii]
             let uinst = fn.insts.data[int(uidx)]
-            var hit = uinst.a == res or uinst.b == res
+            var hit = uinst.a == res or uinst.b == res or
+              (uinst.op == ioInlineGuard and uinst.thisVal > 0 and
+                uinst.thisVal - 1 == res)
             if not hit and uinst.op in {ioCall, ioHostCall,
                 ioInlineGuard, ioNewArray, ioBarrierDeopt,
                 ioExtensionCall}:
@@ -3419,6 +3451,9 @@ proc tryLowerStringBuilderComp(fn: var IrFunction,
         hasMember = true
       if inst.b >= 0 and int(inst.b) < nv0 and inComp[int(inst.b)]:
         hasMember = true
+      if inst.op == ioInlineGuard and inst.thisVal > 0 and
+          int(inst.thisVal - 1) < nv0 and inComp[int(inst.thisVal - 1)]:
+        hasMember = true
       if inst.op == ioCall or inst.op == ioHostCall or
           inst.op == ioInlineGuard or inst.op == ioNewArray or
           inst.op == ioBarrierDeopt or inst.op == ioExtensionCall:
@@ -3488,6 +3523,9 @@ proc tryLowerStringBuilderComp(fn: var IrFunction,
       if inst.a >= 0 and int(inst.a) < nv0 and inComp[int(inst.a)]:
         hasMember = true
       if inst.b >= 0 and int(inst.b) < nv0 and inComp[int(inst.b)]:
+        hasMember = true
+      if inst.op == ioInlineGuard and inst.thisVal > 0 and
+          int(inst.thisVal - 1) < nv0 and inComp[int(inst.thisVal - 1)]:
         hasMember = true
       var argStart = -1
       var argCnt = 0

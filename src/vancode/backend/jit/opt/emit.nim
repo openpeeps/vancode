@@ -505,6 +505,8 @@ proc prepareBlockRegs(ctx: var EmitCtx, blkId: int32) =
       markOperandUses(evInst.a)
       if evInst.op == ioInlineGuard or evInst.op == ioBarrierDeopt or
           evInst.op == ioExtensionCall:
+        if evInst.op == ioInlineGuard and evInst.thisVal > 0:
+          markOperandUses(evInst.thisVal - 1)
         let evOff = int(evInst.aux)
         let evCnt = int(evInst.aux2)
         for evK in 0 ..< evCnt:
@@ -828,6 +830,8 @@ proc addInstUsesToSet(fn: ptr IrFunction, inst: IrInst, b: int,
       setBit(inst.a)
     if inst.op in {ioCall, ioBarrierDeopt}:
       setBit(inst.b)
+    if inst.op == ioInlineGuard and inst.thisVal > 0:
+      setBit(inst.thisVal - 1)
     let off = int(inst.aux)
     let cnt = int(inst.aux2)
     for k in 0 ..< cnt:
@@ -853,6 +857,8 @@ proc addInstUsesToList(fn: ptr IrFunction, inst: IrInst,
       addVal(inst.a)
     if inst.op in {ioCall, ioBarrierDeopt}:
       addVal(inst.b)
+    if inst.op == ioInlineGuard and inst.thisVal > 0:
+      addVal(inst.thisVal - 1)
     let off = int(inst.aux)
     let cnt = int(inst.aux2)
     for k in 0 ..< cnt:
@@ -2532,14 +2538,17 @@ proc emitDynamicCall(ctx: var EmitCtx, inst: IrInst, finishLbl: LabelName,
   let offThis = infoBase + offCallInfoThis
   let offHasThis = infoBase + offCallInfoHasThis
   let offSite = infoBase + offCallInfoSite
-  # Caller context for IC learning in the dynamic helper; receiver
-  # override only for real `ioCall` insts (`ioInlineGuard` fakes carry
-  # their result id in `b`, never a receiver).
+  # Caller context for IC learning in the dynamic helper;
+  # receiver override from `ioCall.b`, or from an inline guard's
+  # threaded `thisVal` (guard fakes carry their result id in `b`).
   let callerAddr = cast[int64](cast[int](fn.cb))
   let siteVal = int(inst.site)
-  let hasThisVal = inst.op == ioCall and inst.b >= 0 and
-    int(inst.b) < int(fn.numValues)
-  let thisOff = if hasThisVal: spillOff(inst.b) else: 0
+  let recvVal = if inst.thisVal > 0: inst.thisVal - 1
+    elif inst.op == ioCall and inst.b >= 0 and
+        int(inst.b) < int(fn.numValues): inst.b
+    else: -1'i32
+  let hasThisVal = recvVal >= 0
+  let thisOff = if hasThisVal: spillOff(recvVal) else: 0
   when defined(amd64):
     for j in 0 ..< argc:
       let v = fn.callArgs.data[argOff + j]
@@ -7616,6 +7625,9 @@ proc computeOsrLiveIn(fn: ptr IrFunction, header: int32,
         if inst.op in {ioCall, ioBarrierDeopt} and
             inst.b >= 0 and int(inst.b) < nv:
           setBit(useSet, bi, int(inst.b))
+        if inst.op == ioInlineGuard and inst.thisVal > 0 and
+            int(inst.thisVal - 1) < nv:
+          setBit(useSet, bi, int(inst.thisVal - 1))
         let off = int(inst.aux)
         let cnt = int(inst.aux2)
         for k in 0 ..< cnt:
