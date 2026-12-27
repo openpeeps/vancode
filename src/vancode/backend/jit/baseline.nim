@@ -438,6 +438,27 @@ proc emitExtensionSlow(a: var Assembler, pc: int32) =
   emitFallback(a, pc)
   a.localLabel(contLbl)
 
+proc emitSetIndexSlow(a: var Assembler, pc: int32) =
+  ## Set-index slow path (see emitExtensionSlow for the status
+  ## convention); the helper fast-paths own data-slot writes.
+  let contLbl = makeLabelName("siC", int(pc))
+  emitCall5(a, cast[pointer](jitSetIndexSlowHelper), pc)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      cmp eax, runUncaughtThrow
+      je fwd("jitEpi")
+      test eax, eax
+      jnz fwd(contLbl)
+  elif defined(arm64):
+    dynasm a:
+      arch aarch64
+      cmp w0, runUncaughtThrow
+      b.eq fwd("jitEpi")
+      cbnz w0, fwd(contLbl)
+  emitFallback(a, pc)
+  a.localLabel(contLbl)
+
 proc emitGetIndexSlow(a: var Assembler, pc: int32) =
   let contLbl = makeLabelName("giC", int(pc))
   emitCall4(a, cast[pointer](jitGetIndexSlowHelper), pc)
@@ -2118,7 +2139,7 @@ proc emitSetIndex(a: var Assembler, instr: Instr, pc: int) =
       mov [rdx + rcx*8], r8
       jmp fwd(doneLbl)
     a.localLabel(slowLbl)
-    emitExtensionSlow(a, pc32)
+    emitSetIndexSlow(a, pc32)
     a.localLabel(doneLbl)
   elif defined(arm64):
     armLoadImm64X10(a, notCellMaskU)
@@ -2174,7 +2195,7 @@ proc emitSetIndex(a: var Assembler, instr: Instr, pc: int) =
       str x13, [x12]
       b fwd(doneLbl)
     a.localLabel(slowLbl)
-    emitExtensionSlow(a, pc32)
+    emitSetIndexSlow(a, pc32)
     a.localLabel(doneLbl)
 
 proc emitGetProperty(a: var Assembler, instr: Instr, pc: int) =

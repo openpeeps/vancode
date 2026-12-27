@@ -6,7 +6,8 @@
 ## operands from the canonical frame slots.
 
 import std/math
-import ../../abi/value, ../heap, ../feedback, ../code, ../vm
+import ../../abi/value, ../../abi/types, ../heap, ../feedback, ../code,
+  ../vm
 import ./layout
 import ./entry
 import ./state
@@ -811,6 +812,28 @@ proc indexFromValue(v: Value): tuple[idx: int32, ok: bool] {.inline.} =
   else:
     result = (0'i32, false)
 
+proc bracketKeyOf*(rt: Runtime, index: Value): tuple[found: bool,
+    key: uint32] =
+  ## Allocation-free bracket-index key probe: ASCII string-cell
+  ## contents are staged into a stack buffer (rope traversal via
+  ## stringUnitAt, no flatten/copy) and looked up in the intern
+  ## table. Non-string or non-ASCII indexes report not-found and
+  ## keep the extension path.
+  if rt == nil or not isCell(index) or
+      kindOfCell(index) != cellString:
+    return (false, 0'u32)
+  let klen = stringLength(index)
+  if klen > 128:
+    return (false, 0'u32)
+  var buf: array[128, char]
+  for i in 0 ..< klen:
+    let u = stringUnitAt(index, i)
+    if u < 0 or u > 127:
+      return (false, 0'u32)
+    buf[i] = char(u)
+  let key = findKey(rt, cast[ptr UncheckedArray[char]](addr buf[0]), klen)
+  (uint32(key) != 0, uint32(key))
+
 proc jitGetIndexSlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     pc: int32): cint {.cdecl.} =
   ## Handle array/string indexing in Baseline without leaving compiled code.
@@ -856,6 +879,26 @@ proc jitGetIndexSlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
       frame.slots[int(instr.dst)] = undefinedValue()
     return 0
   if isCell(base) and kindOfCell(base) == cellObject:
+    # Own/prototype data-slot fast path (mirrors the prop-IC
+    # semantics): only plain data slots are read here; accessor
+    # slots and absent keys keep the extension-first behavior
+    # below (getter invocation, virtual props).
+    let (kFound, bkey) = bracketKeyOf(exec.rt, index)
+    if kFound:
+      let shapeId = objectShapeId(base)
+      let off = objectOffsetOfKey(exec.rt, base, KeyId(bkey))
+      if off >= 0:
+        if not shapeSlotIsAccessor(exec.rt, shapeId, off):
+          frame.slots[int(instr.dst)] = objectGet(base, off)
+          return 0
+      else:
+        let proto = shapePrototype(exec.rt, shapeId)
+        if isCell(proto) and kindOfCell(proto) == cellObject:
+          let pOff = objectOffsetOfKey(exec.rt, proto, KeyId(bkey))
+          if pOff >= 0 and not shapeSlotIsAccessor(exec.rt,
+              objectShapeId(proto), pOff):
+            frame.slots[int(instr.dst)] = objectGet(proto, pOff)
+            return 0
     # Object bracket reads are extension-decided in the VM (accessor
     # invocation, virtual props); try the hook before falling back
     # so compiled code does not abandon the rest of the function to
@@ -868,6 +911,34 @@ proc jitGetIndexSlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     # (throw routing, then runUnhandledOp when declined everywhere).
     return runUnhandledOp
   runUnhandledOp
+
+proc jitSetIndexSlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    pc: int32, entryArgsPtr: pointer): cint {.cdecl.} =
+  ## Set-index slow path: own data-slot writes on objects take
+  ## the bracket fast path (ASCII string index, writable data
+  ## slot); everything else delegates to the extension slow
+  ## helper verbatim (accessor setters, array holes/OOB,
+  ## prototype setters, sealed transitions).
+  if execPtr == nil or cb == nil or cb.unlinked == nil or frame == nil:
+    return runError
+  if pc < 0 or pc >= cb.unlinked.instrCount:
+    return runError
+  let exec = cast[JitExec](execPtr)
+  let instr = instrAt(cb.unlinked, int(pc))
+  if instr.op == opSetIndex and validSlot(frame, instr.a) and
+      validSlot(frame, instr.b) and validSlot(frame, instr.dst):
+    let base = frame.slots[int(instr.a)]
+    if isCell(base) and kindOfCell(base) == cellObject:
+      let (kFound, bkey) = bracketKeyOf(exec.rt,
+        frame.slots[int(instr.b)])
+      if kFound:
+        let shapeId = objectShapeId(base)
+        let off = objectOffsetOfKey(exec.rt, base, KeyId(bkey))
+        if off >= 0 and
+            (shapeSlotKind(exec.rt, shapeId, off) and 5'u8) == 0:
+          objectSet(base, off, frame.slots[int(instr.dst)])
+          return 1
+  jitExtensionSlowHelper(execPtr, cb, frame, pc, entryArgsPtr)
 
 ## Throw from compiled code through the handler stack.
 proc jitThrowCatchHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
