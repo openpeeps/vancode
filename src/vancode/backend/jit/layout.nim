@@ -238,6 +238,7 @@ const
   offSiteFeedbackProperty* = offsetof(SiteFeedback, property)
   offSiteFeedbackPropIcShape* = offsetof(SiteFeedback, propIcShape)
   offSiteFeedbackPropIcOffset* = offsetof(SiteFeedback, propIcOffset)
+  offSiteFeedbackPropIcParentShape* = offsetof(SiteFeedback, propIcParentShape)
   offSiteFeedbackCallIcCode* = offsetof(SiteFeedback, callIcCode)
   offSiteFeedbackCallIcCodeId* = offsetof(SiteFeedback, callIcCodeId)
   offSiteFeedbackCallIcHits* = offsetof(SiteFeedback, callIcHits)
@@ -261,6 +262,7 @@ const
 
   offObjectSlots* = offsetof(ObjectCell, slots)
   offObjectSlotCount* = offsetof(ObjectCell, slotCount)
+  offObjectCapacity* = offsetof(ObjectCell, capacity)
   offArrayElems* = offsetof(ArrayCell, elems)
   offArrayLength* = offsetof(ArrayCell, length)
   offStringLength* = offsetof(StringCell, length)

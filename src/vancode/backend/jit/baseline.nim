@@ -2244,6 +2244,7 @@ proc emitSetProperty(a: var Assembler, instr: Instr, pc: int) =
   let pc32 = int32(pc)
   let slowLbl = makeLabelName("spS", pc)
   let doneLbl = makeLabelName("spD", pc)
+  let parentLbl = makeLabelName("spP", pc)
   let dBase = int(instr.a) * 8
   let dVal = int(instr.dst) * 8
   let siteOff = int32(int(instr.site) * siteFeedbackSize)
@@ -2264,15 +2265,32 @@ proc emitSetProperty(a: var Assembler, instr: Instr, pc: int) =
       mov r9d, siteOff
       add r8, r9
       cmp edx, [r8 + offSiteFeedbackPropIcShape]
-      jne fwd(slowLbl)
+      jne fwd(parentLbl)
       mov ecx, [r8 + offSiteFeedbackPropIcOffset]
       test ecx, ecx
-      js fwd(slowLbl)
+      js fwd(parentLbl)
       cmp ecx, [rax + offObjectSlotCount]
-      jae fwd(slowLbl)
+      jae fwd(parentLbl)
       mov rdx, [rax + offObjectSlots]
       mov r10, [rbx + dVal]
       mov [rdx + rcx*8], r10
+      jmp fwd(doneLbl)
+    a.localLabel(parentLbl)
+    dynasm a:
+      arch x64
+      mov edx, [rax + offCellShapeId]
+      cmp edx, [r8 + offSiteFeedbackPropIcParentShape]
+      jne fwd(slowLbl)
+      mov ecx, [rax + offObjectSlotCount]
+      cmp ecx, [rax + offObjectCapacity]
+      jae fwd(slowLbl)
+      mov edx, [r8 + offSiteFeedbackPropIcShape]
+      mov r10, [rbx + dVal]
+      mov r9, [rax + offObjectSlots]
+      mov [r9 + rcx*8], r10
+      inc rcx
+      mov [rax + offObjectSlotCount], ecx
+      mov [rax + offCellShapeId], edx
       jmp fwd(doneLbl)
     a.localLabel(slowLbl)
     emitCall5(a, cast[pointer](jitSetPropertySlowHelper), pc32)
@@ -2298,18 +2316,40 @@ proc emitSetProperty(a: var Assembler, instr: Instr, pc: int) =
       add x11, x11, x12
       ldr w12, [x11, offSiteFeedbackPropIcShape]
       cmp w10, w12
-      b.ne fwd(slowLbl)
+      b.ne fwd(parentLbl)
       ldr w12, [x11, offSiteFeedbackPropIcOffset]
       cmp w12, 0
-      b.lt fwd(slowLbl)
+      b.lt fwd(parentLbl)
       ldr w13, [x9, offObjectSlotCount]
       cmp w12, w13
-      b.ge fwd(slowLbl)
+      b.ge fwd(parentLbl)
       ldr x13, [x9, offObjectSlots]
       ldr x14, [x19, dVal]
       lsl x12, x12, 3
       add x13, x13, x12
       str x14, [x13]
+      b fwd(doneLbl)
+    a.localLabel(parentLbl)
+    dynasm a:
+      arch aarch64
+      ldr w10, [x9, offCellShapeId]
+      ldr w12, [x11, offSiteFeedbackPropIcParentShape]
+      cmp w10, w12
+      b.ne fwd(slowLbl)
+      ldr w12, [x9, offObjectSlotCount]
+      ldr w13, [x9, offObjectCapacity]
+      cmp w12, w13
+      b.ge fwd(slowLbl)
+      ldr w10, [x11, offSiteFeedbackPropIcShape]
+      ldr x13, [x9, offObjectSlots]
+      ldr x14, [x19, dVal]
+      lsl x12, x12, 3
+      add x13, x13, x12
+      str x14, [x13]
+      ldr w12, [x9, offObjectSlotCount]
+      add w12, w12, 1
+      str w12, [x9, offObjectSlotCount]
+      str w10, [x9, offCellShapeId]
       b fwd(doneLbl)
     a.localLabel(slowLbl)
     emitCall5(a, cast[pointer](jitSetPropertySlowHelper), pc32)

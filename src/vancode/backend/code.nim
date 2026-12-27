@@ -48,6 +48,10 @@ type
       ## Property IC: shape id the fast path is specialized for.
     propIcOffset*: int32
       ## Property IC: slot offset for `propIcShape` (-1 = unlearned).
+    propIcParentShape*: uint32
+      ## Set-property transition IC: pre-write shape whose
+      ## `propIcShape` child appends this site's key at
+      ## `propIcOffset` (0 = unlearned).
     propIcHits*: uint32
       ## Property IC hit count.
     propIcMisses*: uint32

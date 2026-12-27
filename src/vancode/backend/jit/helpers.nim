@@ -587,18 +587,50 @@ proc jitSetPropertySlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
       return invokeAccessorBaseline(exec, cb, frame, pc, acc.set,
         cast[ptr UncheckedArray[Value]](addr argArr), 1, base,
         entryArgsPtr, ignored)
-    let lk = objectLookupSlotKind(exec.rt, base, instr.key)
-    if lk.found and (lk.kind and 1'u8) == 0 and (lk.kind and 4'u8) != 0:
+    let siteFb = feedbackAt(cb, int(instr.site))
+    let shapeId0 = objectShapeId(base)
+    let offset0 = objectOffsetOfKey(exec.rt, base, instr.key)
+    if offset0 >= 0:
+      # Existing own slot: accessor slots were handled above, so
+      # only the non-writable bit can still reject the write.
+      if (shapeSlotKind(exec.rt, shapeId0, offset0) and 4'u8) != 0:
+        return 0
+      objectSet(base, offset0, value)
+      siteFb.propIcShape = shapeId0
+      siteFb.propIcOffset = int32(offset0)
+      recordPropertyHitAt(cb, int(instr.site), shapeId0, offset0)
       return 0
+    # Absent key: learned parent->child transition fast path
+    # (verified against the child shape's key at the offset).
+    if siteFb.propIcParentShape == shapeId0 and
+        siteFb.propIcParentShape != 0 and siteFb.propIcShape != 0 and
+        siteFb.propIcOffset >= 0:
+      let child = shapeOf(exec.rt, siteFb.propIcShape)
+      if child != nil and
+          int(child.count) == int(siteFb.propIcOffset) + 1 and
+          uint32(shapeKeyAt(child, int(siteFb.propIcOffset))) ==
+            uint32(instr.key):
+        if objectTransitionAppend(exec.rt, base, siteFb.propIcShape,
+            value):
+          recordPropertyHitAt(cb, int(instr.site), siteFb.propIcShape,
+            int(siteFb.propIcOffset))
+          return 0
+    # General path: transition via the heap, then learn both the
+    # after-shape IC and the parent->child transition pair.
+    let oldCount = objectSlotCount(base)
     discard objectAddProperty(exec.rt, base, instr.key, value)
     let shapeId = objectShapeId(base)
-    let offset = objectOffsetOfKey(exec.rt, base, instr.key)
-    if offset >= 0 and not shapeSlotIsAccessor(exec.rt, shapeId, offset) and
-        (shapeSlotKind(exec.rt, shapeId, offset) and 4'u8) == 0:
-      let siteFb = feedbackAt(cb, int(instr.site))
-      siteFb.propIcShape = shapeId
-      siteFb.propIcOffset = int32(offset)
-    recordPropertyHitAt(cb, int(instr.site), shapeId, offset)
+    if objectSlotCount(base) == oldCount + 1:
+      let offset = oldCount
+      let kind = shapeSlotKind(exec.rt, shapeId, offset)
+      if (kind and 5'u8) == 0:
+        siteFb.propIcShape = shapeId
+        siteFb.propIcOffset = int32(offset)
+        siteFb.propIcParentShape = shapeId0
+      recordPropertyHitAt(cb, int(instr.site), shapeId, offset)
+    else:
+      # Sealed (or otherwise unchanged): nothing appended.
+      recordPropertyHitAt(cb, int(instr.site), shapeId, -1)
     return 0
   if exec.hooks.execExtension != nil:
     var ctxObj {.noinit.}: ExecContextObj

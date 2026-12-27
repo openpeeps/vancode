@@ -2802,15 +2802,17 @@ proc newObjectValue*(rt: Runtime, shapeId: uint32 = 0): Value =
   let cell = cast[ptr ObjectCell](
     allocCell(rt, cellObject, sizeof(ObjectCell), sid))
   cell.slotCount = uint32(slotCount)
-  cell.capacity = uint32(slotCount)
-  if slotCount > 0:
-    let slotsMem = alloc0(slotCount * sizeof(Value))
+  # Floor capacity at 8: shape-transition appends then usually
+  # have headroom (the JIT set-property transition guard requires
+  # slotCount < capacity), instead of reallocating at every count.
+  let cap = max(slotCount, 8)
+  cell.capacity = uint32(cap)
+  block:
+    let slotsMem = alloc0(cap * sizeof(Value))
     checkAlloc(slotsMem)
     cell.slots = cast[ptr UncheckedArray[Value]](slotsMem)
     for i in 0 ..< slotCount:
       cell.slots[i] = emptyValue()
-  else:
-    cell.slots = nil
   cellValue(cast[pointer](cell))
 
 ## Object cell header behind an object value (unchecked cast).
@@ -2894,6 +2896,27 @@ proc accessorSet*(v: Value): Value {.inline.} =
   assert isAccessorValue(v)
   cast[ptr AccessorCell](asCell(v)).set
 
+proc growObjectSlots(cell: ptr ObjectCell, newCount: int) =
+  ## Grow slot storage geometrically (capacity may exceed the
+  ## logical slot count; readers bound by slotCount). Exact-fit
+  ## growth made every shape transition realloc; doubling keeps
+  ## amortized appends allocation-free.
+  if newCount <= int(cell.capacity):
+    return
+  var grown = if cell.capacity == 0: max(newCount, 8)
+    else: int(cell.capacity) * 2
+  if grown < newCount:
+    grown = newCount
+  let mem = if cell.slots == nil:
+    alloc0(grown * sizeof(Value))
+  else:
+    realloc(cast[pointer](cell.slots), grown * sizeof(Value))
+  checkAlloc(mem)
+  cell.slots = cast[ptr UncheckedArray[Value]](mem)
+  for i in int(cell.capacity) ..< grown:
+    cell.slots[i] = emptyValue()
+  cell.capacity = uint32(grown)
+
 proc objectDefineAccessor*(rt: Runtime, obj: Value, key: KeyId,
     getter: Value, setter: Value): Value =
   ## Define (or replace) the accessor descriptor for `key` on `obj`,
@@ -2926,16 +2949,7 @@ proc objectDefineAccessor*(rt: Runtime, obj: Value, key: KeyId,
   assert newShape != nil
   let newCount = int(newShape.count)
   let oldCount = int(cell.slotCount)
-  if newCount > int(cell.capacity):
-    let mem = if cell.slots == nil:
-      alloc0(newCount * sizeof(Value))
-    else:
-      realloc(cast[pointer](cell.slots), newCount * sizeof(Value))
-    checkAlloc(mem)
-    cell.slots = cast[ptr UncheckedArray[Value]](mem)
-    for i in int(cell.capacity) ..< newCount:
-      cell.slots[i] = emptyValue()
-    cell.capacity = uint32(newCount)
+  growObjectSlots(cell, newCount)
   cell.cell.shapeId = newShapeId
   cell.slotCount = uint32(newCount)
   assert oldCount < newCount
@@ -3109,22 +3123,35 @@ proc objectAddProperty*(rt: Runtime, obj: Value, key: KeyId, value: Value): Valu
   let cell = objectCell(obj)
   let oldCount = int(cell.slotCount)
 
-  if newCount > int(cell.capacity):
-    let mem = if cell.slots == nil:
-      alloc0(newCount * sizeof(Value))
-    else:
-      realloc(cast[pointer](cell.slots), newCount * sizeof(Value))
-    checkAlloc(mem)
-    cell.slots = cast[ptr UncheckedArray[Value]](mem)
-    for i in int(cell.capacity) ..< newCount:
-      cell.slots[i] = emptyValue()
-    cell.capacity = uint32(newCount)
+  growObjectSlots(cell, newCount)
 
   cell.cell.shapeId = newShapeId
   cell.slotCount = uint32(newCount)
   assert oldCount < newCount
   cell.slots[oldCount] = value
   obj
+
+proc objectTransitionAppend*(rt: Runtime, obj: Value,
+    childShapeId: uint32, value: Value): bool =
+  ## Append `value` by transitioning `obj` to a known child
+  ## shape (the single-key transition the caller verified:
+  ## child count == current count + 1). Used by the JIT
+  ## set-property fast paths to skip the transition lookup;
+  ## false when the precondition does not hold.
+  if rt == nil or not isCell(obj) or kindOfCell(obj) != cellObject:
+    return false
+  let child = shapeOf(rt, childShapeId)
+  if child == nil or child.sealed:
+    return false
+  let cell = objectCell(obj)
+  let oldCount = int(cell.slotCount)
+  if int(child.count) != oldCount + 1:
+    return false
+  growObjectSlots(cell, oldCount + 1)
+  cell.cell.shapeId = childShapeId
+  cell.slotCount = uint32(oldCount + 1)
+  cell.slots[oldCount] = value
+  true
 
 proc objectSetByKey*(rt: Runtime, obj: Value, key: KeyId, value: Value): Value =
   ## Set an own property by key, adding it through a shape transition when
