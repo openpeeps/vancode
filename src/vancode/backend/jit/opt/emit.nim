@@ -93,6 +93,20 @@ type
       ## call (see the inline pop section in block emission).
     crossBlock: ptr UncheckedArray[bool]
     emitBlock: ptr UncheckedArray[int32]
+    phiReg: ptr UncheckedArray[int8]
+      ## Pinned loop-phi registers (value -> xmm reg, -1 = none):
+      ## header phis of otDouble type pinned for the whole loop
+      ## body so loop-carried values stay in registers instead
+      ## of round-tripping spills every iteration.
+    pinVals: ptr UncheckedArray[int32]
+      ## Pinned phi value ids (pinCount entries).
+    pinRegs: ptr UncheckedArray[int8]
+      ## Register per pinned phi.
+    pinMask: ptr UncheckedArray[bool]
+      ## pinCount x blockCount loop-membership mask.
+    pinCount: int
+    pinRegActive: array[16, bool]
+      ## Registers reserved by pinned phis in the current block.
     defPos: ptr UncheckedArray[int32]
     lastUse: ptr UncheckedArray[int32]
     regFirst: int
@@ -386,6 +400,7 @@ proc clearBlockRegs(ctx: var EmitCtx) =
     ctx.valReg[i] = -1'i8
   for i in 0 ..< 16:
     ctx.regOwner[i] = optNoValue
+    ctx.pinRegActive[i] = false
 
 proc prepareBlockRegs(ctx: var EmitCtx, blkId: int32) =
   clearBlockRegs(ctx)
@@ -393,6 +408,18 @@ proc prepareBlockRegs(ctx: var EmitCtx, blkId: int32) =
   if not ctx.regAllocOn or ctx.blockAlloc == nil or
       not ctx.blockAlloc[int(blkId)]:
     return
+  # Pinned loop phis active in this block hold their registers
+  # for the whole block; spills stay synced at phi edges (and
+  # deopt stores), so spill readers remain correct.
+  if ctx.phiReg != nil:
+    let nb = int(ctx.fn.blocks.len)
+    for pi in 0 ..< ctx.pinCount:
+      if ctx.pinMask[int(pi) * nb + int(blkId)]:
+        let pv = ctx.pinVals[int(pi)]
+        let preg = int(ctx.pinRegs[int(pi)])
+        ctx.valReg[int(pv)] = int8(preg)
+        ctx.regOwner[preg] = pv
+        ctx.pinRegActive[preg] = true
   let fn = ctx.fn
   let nv = int(fn.numValues)
   let b = fn.blocks.data[int(blkId)]
@@ -494,10 +521,17 @@ proc prepareBlockRegs(ctx: var EmitCtx, blkId: int32) =
     inc pos
     processConvEvents(inst.result)
   freeRawVec(convStack)
+  # NOTE: phi-edge incoming values are deliberately NOT marked
+  # used here: unpinned edge copies read their spills, which
+  # are only written at definition when the value stays
+  # unallocated. Pinned-edge staging reads register-or-spill
+  # per value, so it is correct either way.
   let totalPos = pos
   for p in 0 ..< int(totalPos):
     # Free registers whose last use has passed.
     for r in 0 ..< 16:
+      if ctx.pinRegActive[r]:
+        continue
       let owner = ctx.regOwner[r]
       if owner != optNoValue and ctx.lastUse[int(owner)] < int32(p):
         ctx.regOwner[r] = optNoValue
@@ -1891,6 +1925,82 @@ proc emitPhiEdgeCopies(ctx: var EmitCtx, fromBlk, toBlk: int32) =
   let tb = fn.blocks.data[int(toBlk)]
   if tb.phiCount == 0:
     return
+  if ctx.phiReg != nil:
+    var hasPinned = false
+    for j in 0 ..< int(tb.phiCount):
+      let phi0 = fn.insts.data[int(tb.insts.data[j])]
+      if phi0.result >= 0 and ctx.phiReg[int(phi0.result)] >= 0:
+        hasPinned = true
+        break
+    if hasPinned:
+      # Stage every incoming value (register or spill) through
+      # the phi temps (parallel-assignment safe), then assign:
+      # pinned phis load their register plus spill sync so
+      # snapshot/deopt readers keep seeing current values.
+      for j in 0 ..< int(tb.phiCount):
+        let phi = fn.insts.data[int(tb.insts.data[j])]
+        let off = int(phi.aux)
+        let cnt = int(phi.aux2)
+        var val: int32 = optNoValue
+        for k in 0 ..< cnt:
+          if fn.phiIns.data[off + k].pred == fromBlk:
+            val = fn.phiIns.data[off + k].value
+            break
+        if val < 0:
+          ctx.failed = true
+          return
+        let tmpOff = ctx.phiTempBase + j * 8
+        let srcReg = valRegOf(ctx, val)
+        if srcReg >= 0:
+          when defined(amd64):
+            x64StoreSpillXmm(ctx.a, srcReg, tmpOff)
+          elif defined(arm64):
+            armFmovXFromD(ctx.a, 9, srcReg)
+            dynasm ctx.a:
+              arch aarch64
+              str x9, [x24, tmpOff]
+        else:
+          let srcOff = spillOff(val)
+          when defined(amd64):
+            dynasm ctx.a:
+              arch x64
+              mov rax, [rbp + srcOff]
+              mov [rbp + tmpOff], rax
+          elif defined(arm64):
+            dynasm ctx.a:
+              arch aarch64
+              ldr x9, [x24, srcOff]
+              str x9, [x24, tmpOff]
+      for j in 0 ..< int(tb.phiCount):
+        let phi = fn.insts.data[int(tb.insts.data[j])]
+        let dstOff = spillOff(phi.result)
+        let tmpOff = ctx.phiTempBase + j * 8
+        let preg = if phi.result >= 0:
+          int(ctx.phiReg[int(phi.result)]) else: -1
+        if preg >= 0:
+          when defined(amd64):
+            x64LoadSpillXmm(ctx.a, preg, tmpOff)
+            x64StoreSpillXmm(ctx.a, preg, dstOff)
+          elif defined(arm64):
+            dynasm ctx.a:
+              arch aarch64
+              ldr x9, [x24, tmpOff]
+            armFmovDFromX(ctx.a, preg, 9)
+            dynasm ctx.a:
+              arch aarch64
+              str x9, [x24, dstOff]
+        else:
+          when defined(amd64):
+            dynasm ctx.a:
+              arch x64
+              mov rax, [rbp + tmpOff]
+              mov [rbp + dstOff], rax
+          elif defined(arm64):
+            dynasm ctx.a:
+              arch aarch64
+              ldr x9, [x24, tmpOff]
+              str x9, [x24, dstOff]
+      return
   # Check whether any incoming value aliases a target phi spill slot. If
   # not, direct copies are safe; otherwise stage through scratch slots so
   # parallel assignment semantics are preserved.
@@ -7758,6 +7868,20 @@ proc emitOsrStub(ctx: var EmitCtx, header: int32, offsets: ptr UncheckedArray[in
           isPhi, headerPc, failLbl):
       ctx.failed = true
       break
+  if not ctx.failed and ctx.phiReg != nil:
+    # Pinned phi registers are not initialized by spill
+    # materialization; reload materialized pinned phis.
+    for v in 0 ..< fn.numValues:
+      let preg = int(ctx.phiReg[int(v)])
+      if preg >= 0 and materialized[int(v)]:
+        let off = spillOff(int32(v))
+        when defined(amd64):
+          x64LoadSpillXmm(ctx.a, preg, off)
+        elif defined(arm64):
+          dynasm ctx.a:
+            arch aarch64
+            ldr x9, [x24, off]
+          armFmovDFromX(ctx.a, preg, 9)
   if not ctx.failed:
     let lbl = blockLabel(header)
     when defined(amd64):
@@ -8179,19 +8303,24 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
     alloc0(max(nvAlloc, 1) * sizeof(int32)))
   let blockAllocArr = cast[ptr UncheckedArray[bool]](
     alloc0(max(int(fn.blocks.len), 1) * sizeof(bool)))
+  let phiRegArr = cast[ptr UncheckedArray[int8]](
+    alloc0(max(nvAlloc, 1) * sizeof(int8)))
   if emitBlockArr == nil or crossBlockArr == nil or valRegArr == nil or
-      defPosArr == nil or lastUseArr == nil or blockAllocArr == nil:
+      defPosArr == nil or lastUseArr == nil or blockAllocArr == nil or
+      phiRegArr == nil:
     if emitBlockArr != nil: dealloc(cast[pointer](emitBlockArr))
     if crossBlockArr != nil: dealloc(cast[pointer](crossBlockArr))
     if valRegArr != nil: dealloc(cast[pointer](valRegArr))
     if defPosArr != nil: dealloc(cast[pointer](defPosArr))
     if lastUseArr != nil: dealloc(cast[pointer](lastUseArr))
     if blockAllocArr != nil: dealloc(cast[pointer](blockAllocArr))
+    if phiRegArr != nil: dealloc(cast[pointer](phiRegArr))
     return
   for i in 0 ..< nvAlloc:
     valRegArr[i] = -1'i8
     defPosArr[i] = -1
     lastUseArr[i] = -1
+    phiRegArr[i] = -1'i8
   ctx.regFirst = 3
   when defined(amd64):
     when defined(windows):
@@ -8206,10 +8335,77 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
   ctx.blockAlloc = blockAllocArr
   ctx.defPos = defPosArr
   ctx.lastUse = lastUseArr
+  ctx.phiReg = phiRegArr
   for i in 0 ..< 16:
     ctx.regOwner[i] = optNoValue
   ctx.regAllocOn = analyzeRegisterAllocation(addr fn, emitBlockArr,
     crossBlockArr, blockAllocArr)
+  # Pin otDouble loop-header phis to registers for their whole
+  # loop (outermost headers first by ascending startPc; pool
+  # keeps two registers free for block-local allocation).
+  if ctx.regAllocOn and ctx.regCount >= 3:
+    let maxPins = ctx.regCount - 2
+    let nBlocks = int(fn.blocks.len)
+    var headers = initRawVec[int32]()
+    for bi in 0 ..< nBlocks:
+      if fn.blocks.data[int(bi)].isLoopHeader:
+        headers.add(int32(bi))
+    for hi in 1 ..< headers.len:
+      var hj = hi
+      while hj > 0 and fn.blocks.data[int(headers.data[hj - 1])].startPc >
+          fn.blocks.data[int(headers.data[hj])].startPc:
+        swap(headers.data[hj - 1], headers.data[hj])
+        dec hj
+    let inLoopTmp = cast[ptr UncheckedArray[bool]](
+      alloc0(max(nBlocks, 1) * sizeof(bool)))
+    let pinValsMem = alloc0(max(maxPins, 1) * sizeof(int32))
+    let pinRegsMem = alloc0(max(maxPins, 1) * sizeof(int8))
+    let pinMaskMem = alloc0(max(maxPins * max(nBlocks, 1) *
+      sizeof(bool), 1))
+    if inLoopTmp != nil and pinValsMem != nil and pinRegsMem != nil and
+        pinMaskMem != nil:
+      ctx.pinVals = cast[ptr UncheckedArray[int32]](pinValsMem)
+      ctx.pinRegs = cast[ptr UncheckedArray[int8]](pinRegsMem)
+      ctx.pinMask = cast[ptr UncheckedArray[bool]](pinMaskMem)
+      for hi in 0 ..< headers.len:
+        if ctx.pinCount >= maxPins:
+          break
+        let hb = headers.data[int(hi)]
+        computeLoopBlocks(addr fn, hb, inLoopTmp)
+        # Pinned registers cannot survive calls: only pin when
+        # every loop block is allocation-on (safepoint blocks
+        # receive spill-only values and their calls clobber
+        # caller-saved xmm registers).
+        var callFree = true
+        for bi2 in 0 ..< nBlocks:
+          if inLoopTmp[int(bi2)] and not blockAllocArr[int(bi2)]:
+            callFree = false
+            break
+        if not callFree:
+          continue
+        let hblk = fn.blocks.data[int(hb)]
+        for j in 0 ..< int(hblk.phiCount):
+          if ctx.pinCount >= maxPins:
+            break
+          let phi = fn.insts.data[int(hblk.insts.data[j])]
+          let v = phi.result
+          if v < 0 or fn.valType.data[int(v)] != uint8(otDouble):
+            continue
+          let preg = int8(ctx.regFirst + ctx.pinCount)
+          phiRegArr[int(v)] = preg
+          ctx.pinVals[int(ctx.pinCount)] = v
+          ctx.pinRegs[int(ctx.pinCount)] = preg
+          for bi2 in 0 ..< nBlocks:
+            ctx.pinMask[int(ctx.pinCount) * nBlocks + int(bi2)] =
+              inLoopTmp[int(bi2)]
+          inc ctx.pinCount
+    else:
+      if pinValsMem != nil: dealloc(pinValsMem)
+      if pinRegsMem != nil: dealloc(pinRegsMem)
+      if pinMaskMem != nil: dealloc(pinMaskMem)
+    if inLoopTmp != nil:
+      dealloc(cast[pointer](inLoopTmp))
+    freeRawVec(headers)
   when defined(features.vancode.jitLog):
     var allocBlocks = 0
     for bi in 0 ..< fn.blocks.len:
@@ -8720,6 +8916,13 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
   dealloc(cast[pointer](valRegArr))
   dealloc(cast[pointer](defPosArr))
   dealloc(cast[pointer](lastUseArr))
+  dealloc(cast[pointer](phiRegArr))
+  if ctx.pinVals != nil:
+    dealloc(cast[pointer](ctx.pinVals))
+  if ctx.pinRegs != nil:
+    dealloc(cast[pointer](ctx.pinRegs))
+  if ctx.pinMask != nil:
+    dealloc(cast[pointer](ctx.pinMask))
   dealloc(cast[pointer](boxSrcArr))
   dealloc(cast[pointer](tailCallArr))
   if ctx.catchPcAt != nil:
