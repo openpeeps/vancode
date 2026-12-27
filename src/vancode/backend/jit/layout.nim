@@ -242,6 +242,8 @@ const
   offSiteFeedbackPropIcOffset* = offsetof(SiteFeedback, propIcOffset)
   offSiteFeedbackPropIcParentShape* = offsetof(SiteFeedback, propIcParentShape)
   offSiteFeedbackPropIcGetter* = offsetof(SiteFeedback, propIcGetter)
+  offSiteFeedbackPropIcProtoShape* = offsetof(SiteFeedback, propIcProtoShape)
+  offSiteFeedbackPropIcProtoOffset* = offsetof(SiteFeedback, propIcProtoOffset)
   offSiteFeedbackCallIcCode* = offsetof(SiteFeedback, callIcCode)
   offSiteFeedbackCallIcCodeId* = offsetof(SiteFeedback, callIcCodeId)
   offSiteFeedbackCallIcHits* = offsetof(SiteFeedback, callIcHits)

@@ -2169,6 +2169,7 @@ proc emitGetProperty(a: var Assembler, instr: Instr, pc: int) =
   let doneLbl = makeLabelName("gpD", pc)
   let accLbl = makeLabelName("gpA", pc)
   let dataLbl = makeLabelName("gpData", pc)
+  let inhLbl = makeLabelName("gpI", pc)
   let dBase = int(instr.a) * 8
   let dDst = int(instr.dst) * 8
   let siteOff = int32(int(instr.site) * siteFeedbackSize)
@@ -2195,10 +2196,37 @@ proc emitGetProperty(a: var Assembler, instr: Instr, pc: int) =
       jnz fwd(accLbl)
       mov ecx, [r8 + offSiteFeedbackPropIcOffset]
       test ecx, ecx
-      js fwd(slowLbl)
+      js fwd(inhLbl)
       cmp ecx, [rax + offObjectSlotCount]
-      jae fwd(slowLbl)
+      jae fwd(inhLbl)
       mov rdx, [rax + offObjectSlots]
+      mov rdx, [rdx + rcx*8]
+      mov [rbx + dDst], rdx
+      jmp fwd(doneLbl)
+    a.localLabel(inhLbl)
+    # Inherited-data guard: direct prototype shape + live slot
+    # load (correct even when the slot value was reassigned).
+    dynasm a:
+      arch x64
+      mov r9, [r13 + offExecRt]
+      mov r9, [r9 + offRuntimeShapes]
+      mov r9, [r9 + rdx*8]
+      mov r9, [r9 + offShapePrototype]
+      test r9, r11
+      jnz fwd(slowLbl)
+      test r9, r9
+      jz fwd(slowLbl)
+      cmp byte [r9 + offCellKind], 3
+      jne fwd(slowLbl)
+      mov edx, [r9 + offCellShapeId]
+      cmp edx, [r8 + offSiteFeedbackPropIcProtoShape]
+      jne fwd(slowLbl)
+      mov ecx, [r8 + offSiteFeedbackPropIcProtoOffset]
+      test ecx, ecx
+      js fwd(slowLbl)
+      cmp ecx, [r9 + offObjectSlotCount]
+      jae fwd(slowLbl)
+      mov rdx, [r9 + offObjectSlots]
       mov rdx, [rdx + rcx*8]
       mov [rbx + dDst], rdx
       jmp fwd(doneLbl)
@@ -2273,11 +2301,45 @@ proc emitGetProperty(a: var Assembler, instr: Instr, pc: int) =
       arch aarch64
       ldr w12, [x11, offSiteFeedbackPropIcOffset]
       cmp w12, 0
-      b.lt fwd(slowLbl)
+      b.lt fwd(inhLbl)
       ldr w13, [x9, offObjectSlotCount]
       cmp w12, w13
-      b.ge fwd(slowLbl)
+      b.ge fwd(inhLbl)
       ldr x13, [x9, offObjectSlots]
+      lsl x12, x12, 3
+      add x13, x13, x12
+      ldr x13, [x13]
+      str x13, [x19, dDst]
+      b fwd(doneLbl)
+    a.localLabel(inhLbl)
+    dynasm a:
+      arch aarch64
+      ldr x13, [x21, offExecRt]
+      ldr x13, [x13, offRuntimeShapes]
+      lsl x14, x10, 3
+      add x13, x13, x14
+      ldr x13, [x13]
+      ldr x13, [x13, offShapePrototype]
+    armLoadImm64X10(a, notCellMaskU)
+    dynasm a:
+      arch aarch64
+      tst x13, x10
+      b.ne fwd(slowLbl)
+      cbz x13, fwd(slowLbl)
+      ldrb w14, [x13, offCellKind]
+      cmp w14, 3
+      b.ne fwd(slowLbl)
+      ldr w14, [x13, offCellShapeId]
+      ldr w12, [x11, offSiteFeedbackPropIcProtoShape]
+      cmp w14, w12
+      b.ne fwd(slowLbl)
+      ldr w12, [x11, offSiteFeedbackPropIcProtoOffset]
+      cmp w12, 0
+      b.lt fwd(slowLbl)
+      ldr w14, [x13, offObjectSlotCount]
+      cmp w12, w14
+      b.ge fwd(slowLbl)
+      ldr x13, [x13, offObjectSlots]
       lsl x12, x12, 3
       add x13, x13, x12
       ldr x13, [x13]

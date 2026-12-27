@@ -515,6 +515,7 @@ proc jitGetPropertySlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
           fbAcc.propIcShape = objectShapeId(base)
           fbAcc.propIcOffset = int32(accOffset)
           fbAcc.propIcGetter = acc.get
+          fbAcc.propIcProtoShape = 0
       var result = undefinedValue()
       if not isUndefined(acc.get) and not isEmpty(acc.get):
         let stAcc = invokeAccessorBaseline(exec, cb, frame, pc, acc.get,
@@ -552,11 +553,29 @@ proc jitGetPropertySlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
           siteFb.propIcShape = shapeId
           siteFb.propIcOffset = int32(offset)
           siteFb.propIcGetter = emptyValue()
+          siteFb.propIcProtoShape = 0
         recordPropertyHitAt(cb, int(instr.site), shapeId, offset)
         result = foundOwn.value
       else:
         let inherited = objectLookup(exec.rt, base, instr.key)
         if inherited.found:
+          # Teach the emitted inherited guard when the direct
+          # prototype owns the slot (deeper owners keep taking
+          # this slow path; the guard loads the direct
+          # prototype's slot only).
+          let directProto = shapePrototype(exec.rt, shapeId)
+          if isCell(directProto) and
+              kindOfCell(directProto) == cellObject:
+            let pOff = objectOffsetOfKey(exec.rt, directProto,
+              instr.key)
+            if pOff >= 0 and
+                not shapeSlotIsAccessor(exec.rt,
+                  objectShapeId(directProto), pOff):
+              siteFb.propIcShape = shapeId
+              siteFb.propIcOffset = -1
+              siteFb.propIcGetter = emptyValue()
+              siteFb.propIcProtoShape = objectShapeId(directProto)
+              siteFb.propIcProtoOffset = int32(pOff)
           recordPropertyHitAt(cb, int(instr.site), shapeId, -1)
           result = inherited.value
         else:

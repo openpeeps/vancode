@@ -57,6 +57,13 @@ type
       ## accessor at `propIcOffset` on `propIcShape`'s prototype
       ## (empty = data-mode IC; the getter is only compared
       ## against, never dereferenced from feedback).
+    propIcProtoShape*: uint32
+      ## Inherited-data IC: shape of the direct prototype owning
+      ## the learned inherited slot (0 = unlearned).
+    propIcProtoOffset*: int32
+      ## Inherited-data IC: slot offset on the direct prototype
+      ## (-1 = unlearned); receiver shape is `propIcShape` with
+      ## `propIcOffset` = -1 in this mode.
     propIcHits*: uint32
       ## Property IC hit count.
     propIcMisses*: uint32
