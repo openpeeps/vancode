@@ -2115,6 +2115,12 @@ proc emitPhiEdgeCopies(ctx: var EmitCtx, fromBlk, toBlk: int32) =
   let tb = fn.blocks.data[int(toBlk)]
   if tb.phiCount == 0:
     return
+  # Dead blocks (no predecessors, e.g. bypassed trivial blocks whose
+  # jump remains as dead code) never execute; their outgoing edge has
+  # no phi entries by construction, so skip copies entirely.
+  if fromBlk != fn.entryBlock and
+      fn.blocks.data[int(fromBlk)].preds.len == 0:
+    return
   # Return-edge inlining: a block holding only a return phi and its
   # ioReturn (phi used solely by that return, no conversion chain, not
   # pinned, not a loop header) can return the edge incoming value

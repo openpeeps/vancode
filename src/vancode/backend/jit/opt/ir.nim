@@ -5051,6 +5051,268 @@ proc collapseTrivialPhis(fn: var IrFunction) =
           fn.slotMap[i] = foldResolve(alias, v, nv)
   dealloc(cast[pointer](alias))
 
+proc bypassPhiIncomingOf(fn: ptr IrFunction, inst: IrInst,
+    pred: int32): int32 =
+  let off = int(inst.aux)
+  let cnt = int(inst.aux2)
+  for k in 0 ..< cnt:
+    if off + k >= 0 and off + k < fn.phiIns.len and
+        fn.phiIns.data[off + k].pred == pred:
+      return fn.phiIns.data[off + k].value
+  -1'i32
+
+proc bypassTrivialBlocks(fn: var IrFunction) =
+  ## Redirect edges around blocks holding only phis and a final ioJump:
+  ## each predecessor flows directly into the successor, with successor
+  ## phi incomings rewritten through the bypassed block's phis (one
+  ## entry expansion per bypassed predecessor). This removes chains of
+  ## phi-to-phi spill copies and empty jump blocks in merge-heavy loops
+  ## (e.g. fizzbuzz's counter merge blocks). The bypassed block keeps
+  ## its ioJump as dead code with no predecessors. Phi results must be
+  ## used solely as successor phi incomings from this block, carry no
+  ## conversion chain, and appear in no snapshot slot map.
+  let nb = fn.blocks.len
+  let nv = int(fn.numValues)
+  if nb <= 2 or nv <= 0:
+    return
+  var progress = true
+  while progress:
+    progress = false
+    for bi in 0 ..< nb:
+      let b = fn.blocks.data[bi]
+      if int32(bi) == fn.entryBlock or b.isLoopHeader:
+        continue
+      if b.insts.len != int(b.phiCount) + 1 or b.insts.len == 0:
+        continue
+      let jumpIdx = b.insts.data[b.insts.len - 1]
+      let jumpInst = fn.insts.data[int(jumpIdx)]
+      if jumpInst.op != ioJump:
+        continue
+      var shapeOk = true
+      for j in 0 ..< int(b.phiCount):
+        if fn.insts.data[int(b.insts.data[j])].op != ioPhi:
+          shapeOk = false
+          break
+      if not shapeOk:
+        continue
+      let succId = jumpInst.aux
+      if succId < 0 or int(succId) >= nb or succId == int32(bi):
+        continue
+      let succ = fn.blocks.data[int(succId)]
+      if b.preds.len == 0:
+        continue
+      var predsOfB = initRawVec[int32]()
+      for pi in 0 ..< b.preds.len:
+        predsOfB.add(b.preds.data[pi])
+      # Validate bypass phi results.
+      var bad = false
+      for j in 0 ..< int(b.phiCount):
+        let phi = fn.insts.data[int(b.insts.data[j])]
+        let r = phi.result
+        if r < 0 or int(r) >= nv or
+            fn.valConvHead.data[int(r)] != optNoValue or
+            fn.valConvTail.data[int(r)] != optNoValue or
+            fn.valDefBlock.data[int(r)] != int32(bi):
+          bad = true
+          break
+        # Every use must be a successor phi incoming from this block.
+        for bj in 0 ..< nb:
+          if bad:
+            break
+          if bj == bi:
+            continue
+          let bb = fn.blocks.data[bj]
+          for uii in int(bb.phiCount) ..< bb.insts.len:
+            let u = fn.insts.data[int(bb.insts.data[uii])]
+            var usedHere = u.a == r or u.b == r
+            if u.op == ioArraySet and u.aux == r:
+              usedHere = true
+            if u.op == ioDefineAccessor and (u.aux == r or u.aux2 == r):
+              usedHere = true
+            if u.op in {ioHostCall, ioCall, ioInlineGuard, ioNewArray,
+                ioBarrierDeopt, ioExtensionCall}:
+              let aOff = int(u.aux)
+              let aCnt = int(u.aux2)
+              for k in 0 ..< aCnt:
+                if aOff + k >= 0 and aOff + k < fn.callArgs.len and
+                    fn.callArgs.data[aOff + k] == r:
+                  usedHere = true
+                  break
+            if u.op == ioInlineGuard and u.thisVal > 0 and
+                u.thisVal - 1 == r:
+              usedHere = true
+            if usedHere:
+              bad = true
+              break
+        if bad:
+          break
+        for bj in 0 ..< nb:
+          if bad:
+            break
+          let bb = fn.blocks.data[bj]
+          for pj in 0 ..< int(bb.phiCount):
+            let pInst = fn.insts.data[int(bb.insts.data[pj])]
+            let off = int(pInst.aux)
+            let cnt = int(pInst.aux2)
+            for k in 0 ..< cnt:
+              if off + k >= 0 and off + k < fn.phiIns.len and
+                  fn.phiIns.data[off + k].value == r and
+                  not (int32(bj) == succId and
+                    fn.phiIns.data[off + k].pred == int32(bi)):
+                bad = true
+                break
+            if bad:
+              break
+        if bad:
+          break
+        if fn.slotMap != nil and fn.frameSize > 0:
+          let total = (int(fn.instrCount) + 1) * int(fn.frameSize)
+          for i in 0 ..< total:
+            if fn.slotMap[i] == r:
+              bad = true
+              break
+        if bad:
+          break
+      if bad:
+        freeRawVec(predsOfB)
+        continue
+      # Validate successor phi type agreement for expanded edges.
+      for pj in 0 ..< int(succ.phiCount):
+        if bad:
+          break
+        let sPhi = fn.insts.data[int(succ.insts.data[pj])]
+        let off = int(sPhi.aux)
+        let cnt = int(sPhi.aux2)
+        for k in 0 ..< cnt:
+          if off + k < 0 or off + k >= fn.phiIns.len:
+            continue
+          let e = fn.phiIns.data[off + k]
+          if e.pred != int32(bi):
+            continue
+          var bPhiIdx = -1
+          for j in 0 ..< int(b.phiCount):
+            if fn.insts.data[int(b.insts.data[j])].result == e.value:
+              bPhiIdx = j
+              break
+          if bPhiIdx < 0:
+            continue
+          let bPhi = fn.insts.data[int(b.insts.data[bPhiIdx])]
+          for pi in 0 ..< predsOfB.len:
+            let inc = bypassPhiIncomingOf(addr fn, bPhi, predsOfB.data[pi])
+            if inc < 0 or int(inc) >= nv or
+                fn.valType.data[int(inc)] !=
+                  fn.valType.data[int(sPhi.result)]:
+              bad = true
+              break
+          if bad:
+            break
+      if bad:
+        freeRawVec(predsOfB)
+        continue
+      # Rebuild phiIns with successor entries expanded per predecessor.
+      var newIns = initRawVec[PhiIncoming]()
+      for bj in 0 ..< nb:
+        let bb = fn.blocks.data[bj]
+        for pj in 0 ..< int(bb.phiCount):
+          let pIdx = bb.insts.data[pj]
+          var pInst = fn.insts.data[int(pIdx)]
+          let oldOff = int(pInst.aux)
+          let oldCnt = int(pInst.aux2)
+          pInst.aux = int32(newIns.len)
+          var added = 0
+          for k in 0 ..< oldCnt:
+            if oldOff + k < 0 or oldOff + k >= fn.phiIns.len:
+              continue
+            let e = fn.phiIns.data[oldOff + k]
+            if int32(bj) == succId and e.pred == int32(bi):
+              var bPhi: IrInst
+              var isBPhi = false
+              for j in 0 ..< int(b.phiCount):
+                let cand = fn.insts.data[int(b.insts.data[j])]
+                if cand.result == e.value:
+                  bPhi = cand
+                  isBPhi = true
+                  break
+              for pi in 0 ..< predsOfB.len:
+                let v = if isBPhi:
+                  bypassPhiIncomingOf(addr fn, bPhi, predsOfB.data[pi]) else: e.value
+                newIns.add(PhiIncoming(pred: predsOfB.data[pi], value: v))
+                inc added
+            else:
+              newIns.add(e)
+              inc added
+          pInst.aux2 = int32(added)
+          fn.insts.data[int(pIdx)] = pInst
+          if int32(bj) == succId:
+            # Subsequent phis of the successor still read old ranges
+            # from fn.phiIns (not yet replaced), which is intact here.
+            discard
+      freeRawVec(fn.phiIns)
+      fn.phiIns = newIns
+      # Redirect predecessor edges to the successor.
+      for pi in 0 ..< predsOfB.len:
+        let p = predsOfB.data[pi]
+        # Emission follows terminator aux targets, not succ arrays:
+        # retarget taken/jump terminators from this block to succ.
+        # (Branch fallthrough edges follow succ and need no rewrite.)
+        let pb0 = fn.blocks.data[int(p)]
+        if pb0.insts.len > 0:
+          let tIdx = pb0.insts.data[pb0.insts.len - 1]
+          var tInst = fn.insts.data[int(tIdx)]
+          if tInst.op in {ioJump, ioBranchFalse, ioBranchTrue} and
+              tInst.aux == int32(bi):
+            tInst.aux = succId
+            fn.insts.data[int(tIdx)] = tInst
+        var pb = fn.blocks.data[int(p)]
+        var dup = false
+        for s in 0 ..< int(pb.succCount):
+          if pb.succ[s] == succId:
+            dup = true
+            break
+        if dup:
+          var w = 0
+          for s in 0 ..< int(pb.succCount):
+            if pb.succ[s] != int32(bi):
+              pb.succ[w] = pb.succ[s]
+              inc w
+          pb.succCount = int32(w)
+        else:
+          for s in 0 ..< int(pb.succCount):
+            if pb.succ[s] == int32(bi):
+              pb.succ[s] = succId
+        fn.blocks.data[int(p)] = pb
+      var sb = fn.blocks.data[int(succId)]
+      var wi = 0
+      for pi in 0 ..< sb.preds.len:
+        if sb.preds.data[pi] != int32(bi):
+          sb.preds.data[wi] = sb.preds.data[pi]
+          inc wi
+      sb.preds.len = wi
+      for pi in 0 ..< predsOfB.len:
+        let p = predsOfB.data[pi]
+        var present = false
+        for qi in 0 ..< sb.preds.len:
+          if sb.preds.data[qi] == p:
+            present = true
+            break
+        if not present:
+          sb.preds.add(p)
+      fn.blocks.data[int(succId)] = sb
+      # Bypassed block keeps only its jump, no predecessors or phis.
+      var bb = fn.blocks.data[bi]
+      for j in 0 ..< int(bb.phiCount):
+        let r = fn.insts.data[int(bb.insts.data[j])].result
+        if r >= 0 and int(r) < nv:
+          fn.valDefBlock.data[int(r)] = -1
+      bb.insts.data[0] = jumpIdx
+      bb.insts.len = 1
+      bb.phiCount = 0
+      bb.preds.len = 0
+      fn.blocks.data[bi] = bb
+      freeRawVec(predsOfB)
+      progress = true
+      break
+
 proc domDominates(fn: ptr IrFunction, d, b: int32): bool =
   var x = b
   var steps = 0
@@ -5890,6 +6152,8 @@ proc buildOptimizedIr*(cb: CodeBlock, exec: JitExec = nil):
   foldConstantBranches(fn)
   pruneDeadCode(fn)
   collapseTrivialPhis(fn)
+  pruneDeadCode(fn)
+  bypassTrivialBlocks(fn)
   pruneDeadCode(fn)
   eliminateBoundsChecks(fn)
   computeBlockLiveness(fn)

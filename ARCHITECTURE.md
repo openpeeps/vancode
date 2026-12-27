@@ -606,7 +606,13 @@ so layout changes fail at compile time, never silently miscompile).
   the unreachable fallback blocks, remaps block ids, phi edges,
   predecessor lists, branch targets, and `valDefBlock`, and recomputes
   loop-header flags; `collapseTrivialPhis` replaces single-incoming
-  phis with their (same-typed, conversion-free) incoming value.
+  phis with their (same-typed, conversion-free) incoming value;
+  `bypassTrivialBlocks` then redirects edges around blocks holding
+  only phis and a final jump, expanding successor phi incomings per
+  predecessor (and retargeting predecessor terminators), so merge
+  chains copy each value once instead of once per merge block. The
+  bypassed block remains as dead code with no predecessors, and the
+  emitter skips its outgoing phi copies.
   `sinkConversions` sinks non-failing conversions to the nearest common
   dominator of their use blocks; `pruneDeadCode` keeps constant and
   entry-slot values referenced by snapshot rows live because Baseline
@@ -704,7 +710,8 @@ so layout changes fail at compile time, never silently miscompile).
   -> `foldConversionRoundtrips` -> `eliminateMoves` -> DCE ->
   `foldIsNumberBoxes` -> `sinkConversions` -> `lowerStringBuilders` ->
   CSE -> LICM -> `hoistConstants` -> `foldConstantBranches` ->
-  `collapseTrivialPhis` -> `eliminateBoundsChecks` ->
+  `collapseTrivialPhis` -> `bypassTrivialBlocks` ->
+  `eliminateBoundsChecks` ->
   `computeBlockLiveness`. Dominator-ordered CSE runs over pure
   arithmetic with alias rewriting (uses, call args, phi edges,
   conversions, slot maps); LICM hoists pure invariant ops to the loop
