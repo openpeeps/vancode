@@ -132,12 +132,12 @@ in `include/vancode.h`.
 | `jit/layout.nim` | Generated-code offsets | `offsetof`-derived `off*` constants (static-asserted) |
 | `jit/baseline.nim` | Baseline template compiler | `emitCallHostFast`, inline fast paths, slow-path calls |
 | `jit/helpers.nim` | Runtime helpers for slow paths | `jitCallHostOpHelper` (IC learning), interpreter fallbacks |
-| `jit/opt/ir.nim` | SSA IR construction and optimization | `IrFunction`, translate, CSE, LICM, liveness |
-| `jit/opt/emit.nim` | SSA code emission | `emitSingleInst`, guards, `ioHostCall` emission |
+| `jit/opt/ir.nim` | SSA IR construction and optimization | `IrFunction`, translate, conversion folding, global load forwarding, int specialization, CSE, LICM, liveness |
+| `jit/opt/emit.nim` | SSA code emission | `emitSingleInst`, guards, `ioHostCall` emission, fast-entry ABI, deferred boxes, OSR stubs |
 | `jit/opt/deopt.nim` | Deopt materialization | `jitOptDeoptHelper`, `jitOptHostCallDynamic`, closure/capture helpers |
 | `jit/opt/compile.nim` | Optimizing compile entry | IR build + emit + `JitCode` setup |
 | `jit/opt/tier.nim` | Tier transition and OSR entry | Baseline-to-optimizing promotion |
-| `jit/opt/policy.nim` | Install/backoff decisions | budget checks, `invalidateStaleOptCode` |
+| `jit/opt/policy.nim` | Install/backoff decisions | `installOptimizing`, `maybeOptimizeOnCall`, backoff entry/refresh (with `refreshOptimizingPolicy` in `code.nim`) |
 | `jit/opt/rawvec.nim` | Raw vectors for IR storage | allocation-free growable arrays |
 
 ### `src/vancode/ffi/`: host Nim bindings
@@ -173,7 +173,9 @@ same module: `initValue` constructors (bool/int/int64/float64, with int64
 falling back to double out of int32 range), lossy `intVal`/`floatVal`/
 `boolVal`, and checked `tryIntVal`/`tryFloatVal`/`tryBoolVal` returning
 `(ok, value)` tuples. String projections need the client layer:
-`stringVal`/`tryStringVal` in `ffi/client.nim`.
+`stringVal`/`tryStringVal` in `ffi/client.nim`. `valueEquals` normalizes
+the `empty` sentinel to `undefined`, because bare `return;` completions
+can leak `empty` as a value and guest projections read it as undefined.
 
 ### 3.2 Cells
 
@@ -212,33 +214,43 @@ dangerous if a value was not rooted (see 3.4).
   `objectLookup` walks own slots then the prototype chain (capped walk),
   `objectLookupOwn` does not. Shape ids drive property ICs (section 7).
   Shapes also carry an optional per-slot kind byte array (bit 0:
-  accessor slot, bit 1: hidden from host enumeration). An accessor
+  accessor slot, bit 1: hidden from host enumeration, bit 2:
+  non-writable data slot, bit 3: non-configurable slot) and a `sealed`
+  flag (no new properties; the C ABI exposes `vancode_object_set_sealed`,
+  `vancode_object_is_sealed`, and `vancode_object_is_frozen`). An accessor
   slot holds a `cellAccessor` descriptor (getter/setter values);
   reads and writes through the slot invoke the callable with the
   receiver as `this` in every tier (interpreter direct,
   `vm.invokeCallableValue`; Baseline and optimizing slow helpers
   likewise, with throws routed through the normal handler machinery).
   Kind flips transition to a cached sibling shape, so shape-keyed
-  inline caches stay sound: accessor slots are never learned or
-  baked into fast paths. `opDefineAccessor` defines accessors from
-  bytecode (undefined side slots merge on redefinition); the C ABI
-  exposes define/clear/query plus the hidden bit for hosts
+  inline caches stay sound. Data-slot property ICs are never learned or
+  baked over accessor slots; Baseline has a separate accessor-read IC
+  keyed by learned getter bits (section 7). `opDefineAccessor` defines
+  accessors from bytecode (undefined side slots merge on redefinition);
+  the C ABI exposes define/clear/query plus the slot-kind bits for hosts
   implementing descriptor semantics (`Object.defineProperty` and
   friends live in the guest layer, not the core). Transition lookups
   go through an open-addressing hash index over shapes keyed by
   (parent, transition key, prototype cell, sealed, count): shapes
   are minted per distinct prototype cell (capture envs, per-request
   wrapper objects), so the previous linear scans were quadratic in
-  closures created. The optimizing tier lowers `opDefineAccessor`
-  to a generic helper call (`ioDefineAccessor`) instead of declining
-  whole functions that define accessors.
+  closures created. Each shape also carries an interned `layoutId`
+  (`internLayout`, key sequence + slot kinds + sealed, ignoring the
+  prototype cell) so optimizing property guards can compare layouts when
+  exact shape identity is too specific. The optimizing tier lowers
+  `opDefineAccessor` to a generic helper call (`ioDefineAccessor`)
+  instead of declining whole functions that define accessors.
 - **Strings** are ropes: concatenation is O(1) structure sharing
   (`vancode_string_concat`), materialized on demand by
   `flattenString`. Encodings are Latin-1 bytes (id 1) or UTF-16 units
   (id 2); `stringLength` counts per encoding, `stringUnitAt` reads one
   unit, `stringEquals` compares through rope structure. The optimizing
   tier additionally recognizes string-builder patterns and lowers them to
-  rope-builder cells instead of repeated concatenation.
+  rope-builder cells instead of repeated concatenation. Builder SCC
+  discovery also absorbs alias phis whose incoming values are all
+  builder members, covering duplicate slot-sync phis left by compound
+  assignment such as `out += x`.
 
 ### 3.4 Roots and mark-sweep GC
 
@@ -313,7 +325,9 @@ The split mirrors JSC and is load-bearing for tiering:
   pc, constant pool copy, tier state/counters, IC root array (64 slots),
   compiled-code pointers, feedback version. Invalidate via
   `invalidateCodeBlock` when semantics change; compiled code checks the
-  feedback version it was built against.
+  feedback version it was built against. Live blocks are also indexed by
+  id in the runtime's open-addressing `codeById` table (`findCodeBlock`,
+  inserted on registration and cluster-rehashed on removal).
 
 ### 4.4 Statuses
 
@@ -444,7 +458,20 @@ and writes at holes (and out-of-bounds reads) consult the extension
 hook before the core fallback (undefined / store): extensions can
 supply virtual elements at hole indices, while dense accesses never
 reached the hook. Baseline and optimizing tiers mirror this by
-slowing/deopting hole stores and reads of empty elements.
+slowing/deopting hole stores and reads of empty elements. `opEq`/`opNe`
+consult the extension hook for string pairs and for distinct plain-object
+pairs (guest payload objects may be value-equal); when no hook handles
+them, the bare fallback compares string content or `valueEquals` bit
+equality with the `empty` sentinel normalized to `undefined`.
+
+Handler records (`Handler` in `backend/vm.nim`) carry `isFinally`.
+The frontend encodes finally landing pads through negative catch-slot
+values: `-1` is catch-no-param and values below `-1` mean a finally save
+slot (the VM and JIT push helpers mask off bit 31 and set
+`Handler.isFinally`). `raiseThrown` also supports a pending return
+unwind (`ctx.resumeReturn`): catch handlers are skipped, finally pads
+execute and their trailing rethrow continues the unwind, and the context
+then finishes with `runReturn`.
 
 ### 6.2 Baseline JIT
 
@@ -469,6 +496,15 @@ so layout changes fail at compile time, never silently miscompile).
   slow helper (`jitCallHostOpHelper`), which resolves-and-learns or
   falls back to the generic host hook, and propagates throws to the
   handler epilogue.
+- Baseline also carries specialized inline paths and feedback ICs:
+  own-property shape+offset guards, direct-prototype inherited-data
+  bake (`propIcProtoShape`/`propIcProtoOffset`, live prototype slot
+  load), accessor-read IC (`propIcGetter`, getter bits compared only),
+  set-property shape-transition append (`propIcParentShape`, geometric
+  object slot growth), bracket-index object accesses through an
+  allocation-free ASCII key probe (`bracketKeyOf`), a numeric bit-equality
+  fallback for `opEq`/`opNe`, and direct named-op helpers for
+  object/array/function/env-scope construction.
 - Unsupported core opcodes fall back to the interpreter on the canonical
   frame at the exact pc. Compiled handlers (push/pop on a shared
   compiled handler stack) support try/catch/finally in compiled code;
@@ -488,31 +524,43 @@ so layout changes fail at compile time, never silently miscompile).
   materialize slots (snapshot kind 6 writes int32-tagged values),
   resume Baseline at the exact resume pc (`jitOptDeoptHelper` in
   `deopt.nim`).
-- **Int32 specialization:** arithmetic sites whose feedback profile is
-  numeric-only with enough samples and no overflow/non-integral/
-  negative-zero fact (`pureIntArithAt` in `ir.nim`; integral doubles
-  qualify via the `arithFlagNonIntegral` poison bit in
+- **Int32 specialization and strength reduction:** arithmetic sites
+  whose feedback profile is numeric-only with enough samples and no
+  overflow/non-integral/negative-zero fact (`intArithProfileOk` in
+  `ir.nim`, gated by `ctx.allowIntSpec` in `pureIntArithAt`; integral
+  doubles qualify via the `arithFlagNonIntegral` poison bit in
   `feedback.nim`) emit guarded int ops (`ioAddI` and friends) with
-  overflow exits; JS `/` never specializes. Comparisons specialize by
-  int origin (constants/int results) only; the profile compare gate
-  (`pureIntCompareAt`, fed by interpreter `recordCompareAt`) stays
-  off because its per-compare guard conversions regress JS-shaped
-  loops (binary_search 0.05s -> 0.18s when enabled) despite being
-  correctness-clean. Int specialization is off inside inlined bodies
-  (same conversion-overhead reason; collatz 0.16s -> 0.22s when
-  lifted). Self-recursive functions keep number ops on the double
-  path (promoting a tail accumulator overflows int32 mid-loop,
-  deopts to Baseline, and Baseline's nested calls grow the C stack
-  without bound); typed int ops still emit int ops directly, and
-  fast-entry analysis accepts otInt32 self-call args from those
-  bodies (loaded via cvtsi2sd to the double fast-entry ABI),
-  declining to the normal entry when shapes do not fit. `emitDeopt` jumps to
-  the shared epilogue forward from blocks and backward from
-  restart/OSR sections (`ctx.epiDefined`); a forward jump after the
-  epilogue label targets a nonexistent next definition and fails
-  dynasm commit with unknown-label.
-  `ioGuardInt32` accepts integral double-tagged sources as well as
-  int32-tagged ones, so tagged-source operands of int arith do not
+  overflow exits; JS `/` never specializes to int division.
+  `intSpecPoisoned` checks per-site optimizing exits (`exitTotal` +
+  `lastExitKind` `exitOverflow`/`exitNegativeZero`) and keeps the site
+  on the double path on recompilation, so an overflowing loop does not
+  recompile and deopt the same int32 shape forever. Int arithmetic
+  specialization stays off inside inlined bodies and self-recursive
+  functions (conversion overhead in inlined arithmetic; tail accumulator
+  overflow would deopt into unbounded Baseline recursion); typed int32
+  opcodes still emit int ops directly. Bitwise ops
+  (`ioBitAndI`/`ioBitOrI`/`ioBitXorI`/`ioShlI`/`ioShrI`/`ioBitNotI`)
+  also use `intArithProfileOk`, and since `ToInt32` semantics already
+  require integer conversion they specialize inside inlined bodies too;
+  `ioUShr` stays on the double path because its unsigned 32-bit result
+  can exceed int32 range. The interpreter records `binaryArith`
+  profiles for bitwise ops as well.
+  `opDivNumber` by a power-of-two constant strength-reduces to an exact
+  reciprocal `ioMulD` (bit-identical for every input, including
+  subnormal results and overflow). x64 `ioDivI`/`ioModI` with an
+  SSA-constant divisor use magic-multiply reciprocal reconstruction
+  (special cases for `|d| = 1`, INT_MIN / -1 overflow deopt, and
+  negative-zero remainder deopt; ARM keeps `sdiv`).
+  Comparisons specialize at translate time through `liveIntCompareAt`
+  (one int-origin operand and one tagged non-phi operand, integral
+  numeric profile; the blanket profile compare gate stays absent because
+  its guard conversions regress JS-shaped loops), or both operands
+  int-origin. After translation, `specializeIntCompares` flips double
+  compares for phi-shaped loop bounds using `intShaped`,
+  `guardableShape`, `phiIntCandidate`, and `phiSnapshotCovered` block
+  liveness so every snapshot row referencing a phi lies in its live
+  range. `ioGuardInt32` accepts integral double-tagged sources as well
+  as int32-tagged ones, so tagged-source operands of int arith do not
   deopt-churn. Double modulo (`numberArith` in the interpreter,
   Baseline `opModNumber`, optimizing `ioModD`) preserves `-0.0`:
   the trunc formula yields `+0.0` for exact divisions, so each
@@ -521,7 +569,34 @@ so layout changes fail at compile time, never silently miscompile).
   Direct-call emission must set `frameLinked`/`argc` in the callee
   entry-args scratch: the deopt helper reads `frameLinked` to decide
   whether to link/unlink the frame around Baseline resume, and a
-  stale byte there double-links the frame.
+  stale byte there double-links the frame. `emitDeopt` jumps to
+  the shared epilogue forward from blocks and backward from
+  restart/OSR sections (`ctx.epiDefined`); a forward jump after the
+  epilogue label targets a nonexistent next definition and fails
+  dynasm commit with unknown-label.
+- **String `charCodeAt` specialization:** the `hiStringCharCodeAt`
+  intrinsic translates to `ioStringCharCodeAt`. When the result is
+  consumed as int32, `materializeTypes` types it `otInt32` and demands
+  an `otInt32` index for integral index values. The emitter fast path
+  returns the raw int32 char code for flat in-range strings and deopts
+  to Baseline for out-of-range/NaN or slow string shapes; the tagged
+  double result path (NaN out of range) remains the default for other
+  consumers.
+- **Conversion folding and global forwarding:** `forwardGlobalLoads`
+  forwards block-local module-global loads from a prior store/load of
+  the same slot while no side-effecting op can clobber globals, turning
+  the reload into `ioMove` so guards and moves fold away.
+  `foldConversionRoundtrips` folds exact inverse conversions through
+  `ioMove` chains (`ioToBool`/`ioGuardBool` over `ioBoxBool`,
+  `ioGuardNumber` over `ioBoxDouble`, `ioGuardInt32` over
+  `ioBoxInt32`, `ioGuardInt32D` over `ioIntToDouble`), rebuilds the
+  conversion chains, and aliases sole-use intermediates so snapshot slot
+  maps keep a live value. `foldIsNumberBoxes` folds `ioIsNumber` on
+  numeric boxes/constants; `sinkConversions` sinks non-failing
+  conversions to the nearest common dominator of their use blocks;
+  `pruneDeadCode` keeps constant and entry-slot values referenced by
+  snapshot rows live because Baseline resume of a folded host-call setup
+  can still read those canonical slots.
 - **Array index paths:** integral-typed indices (`otInt32` versions,
   demanded for `ioArrayGet`/`ioArraySet` when the index base type is
   double/int32) emit a raw-int index path with no tag dispatch or
@@ -534,44 +609,77 @@ so layout changes fail at compile time, never silently miscompile).
   register-allocated (`markConvUses` forces spill residency): conv
   emitters read the source spill directly, and a register-resident
   source would leave it stale.
-- **Register allocation gate:** block-local double allocation is
-  per-block (`blockAlloc` in `emit.nim`): blocks containing a
-  safepoint op (`isSafepointOp`, except `ioInlineGuard`) stay
-  spill-only because their helper/host calls may clobber
-  caller-saved xmm registers, but call-free blocks of a function
-  that has calls elsewhere (inner loops of sieve/mat_mul shaped
-  code) now allocate. Cross-block values remain spill-resident in
-  every block. (Excluding `ioInlineGuard` blocks regressed collatz
-  0.16s -> 0.20s: its hot block inlines `isEven` behind a guard
-  whose mismatch path is as rare as the other slow paths.) Inline
-  guards may nest to depth 2 (`optMaxInlineDepth`); the emitter
-  tracks them on a stack with end positions derived from the
-  completing move recorded at translation time (`inlineEnds`),
-  and spills/reloads allocated doubles around the guard-mismatch
-  dynamic call, whose helper and callee clobber caller-saved xmm
-  registers live across it.
+- **Register allocation and phi pinning:** block-local double
+  allocation is per-block (`blockAlloc` in `emit.nim`): blocks
+  containing a safepoint op (`isSafepointOp`, except `ioInlineGuard`)
+  stay spill-only because their helper/host calls may clobber
+  caller-saved xmm registers, but call-free blocks of a function that
+  has calls elsewhere (inner loops of sieve/mat_mul shaped code)
+  allocate. Cross-block values remain spill-resident in every block.
+  (Excluding `ioInlineGuard` blocks regressed collatz 0.16s -> 0.20s:
+  its hot block inlines `isEven` behind a guard whose mismatch path is
+  as rare as the other slow paths.) Loop-header `otDouble` phis are
+  pinned to xmm registers (`pinVals`/`pinRegs`/`pinMask`, outermost
+  loops first, at most `regCount - 2` pins); phi-edge copies stage
+  through scratch temps for parallel-assignment safety, spills stay
+  synced at phi edges, `emitPinReloads` reloads pinned phis after
+  allocation-off predecessors, and `emitDeopt` stores register owners
+  before snapshotting. Inline guards may nest to depth 2
+  (`optMaxInlineDepth`); the emitter tracks them on a stack with end
+  positions derived from the completing move recorded at translation
+  time (`inlineEnds`), and spills/reloads allocated doubles around the
+  guard-mismatch dynamic call, whose helper and callee clobber
+  caller-saved xmm registers live across it.
+- **Fast-entry self-call ABI:** `analyzeFastEntry` recognizes
+  monomorphic self-recursive functions whose script calls all target
+  self with declared arity, no unsupported ops, and at most four
+  unboxed double/int parameters. A separate entry point after the
+  epilogue takes args in xmm0..3/d0..3 and returns an unboxed double in
+  xmm0/d0 with a status register: 0 for a converted result, nonzero
+  tells the fast-entry caller to deopt to Baseline at the call pc. Its
+  prologue builds the inline frame/info scratch, zeroes entry spills,
+  boxes params into canonical entry slots, and runs entry guard
+  conversion chains; self tail calls jump to the shared restart path.
+  `markDeferredBoxes` skips eager `ioBoxDouble` spills whose result is
+  used only as a fast-entry call argument or fast return; the fast path
+  reads the unboxed source directly while the dynamic-call fallback and
+  regular return box on demand.
 - **Guards:** kind/shape/index guards exit to Baseline at the failing
   instruction’s pc with an exit kind recorded per site
   (`exit*` constants in `feedback.nim`).
-- **Optimizations today:** dominator-ordered CSE over pure arithmetic
-  with alias rewriting (uses, call args, phi edges, conversions,
-  slot maps); LICM hoisting pure invariant ops to the loop entry when
-  operands are available there and uses are dominated by it. Memory
-  ops, guards, and calls are never hoisted or eliminated.
+- **Optimizations today:** the `buildOptimizedIr` pipeline is
+  `specializeIntCompares` -> `materializeTypes` -> `forwardGlobalLoads`
+  -> `foldConversionRoundtrips` -> `eliminateMoves` -> DCE ->
+  `foldIsNumberBoxes` -> `sinkConversions` -> `lowerStringBuilders` ->
+  CSE -> LICM -> `hoistConstants` -> `eliminateBoundsChecks` ->
+  `computeBlockLiveness`. Dominator-ordered CSE runs over pure
+  arithmetic with alias rewriting (uses, call args, phi edges,
+  conversions, slot maps); LICM hoists pure invariant ops to the loop
+  entry when operands are available there and uses are dominated by it;
+  memory ops, guards, and calls are never hoisted or eliminated.
+  `materializeTypes` prefers `otInt32` for phis with int uses when
+  constant incomings are representable, and conversion sinking keeps
+  non-failing conversions off paths that never consume them.
 - **IR coverage:** arithmetic/comparison, branches and phis, guarded
-  array get/set and property get/set (shape ICs or generic helpers),
-  array/object/function/env/capture construction, handlers
+  array get/set and property get/set (shape/layout ICs or generic
+  helpers), array/object/function/env/capture construction, handlers
   (push/pop/throw deopt), calls (script inlining for known targets,
   polymorphic dynamic calls, unlearned sites routed to the dynamic
-  helper which learns the IC at runtime, and receiver-`this` calls
-  with the receiver recorded on the call), host calls (section 7),
-  string-builder
-  lowering (rope accumulation instead of repeated concat when operands
+  helper which learns the IC at runtime, and receiver-`this` calls with
+  the receiver recorded on the call; capture-env ops are rejected from
+  inlined bodies), host calls (section 7), string-builder lowering
+  (rope accumulation instead of repeated concat when operands
   escape-check clean), and extension-opcode barriers (section 8).
 - **OSR:** hot loops can enter optimized code mid-activation via OSR
   stubs that materialize live-in values at the loop header; live-in
   computation must agree with prune/move-elimination liveness (see
-  footguns, section 13).
+  footguns, section 13). `computeOsrLiveIn` also includes constant and
+  entry-slot values referenced by snapshot rows (limited to values DCE
+  kept live) so a deopt inside the loop can materialize them after OSR
+  entry. `computeBlockLiveness` computes per-block `liveIn`/`liveOut`
+  bitsets including every snapshot slotMap row; compare specialization
+  consults it for phi live-range coverage, and jitLog validates that the
+  OSR live-in set agrees with it.
 - **Self tail calls:** in typed builds, direct self-recursive
   `return f(args)` is lowered to argument moves plus a jump to the
   prologue (disabled in try bodies, coroutines, dynamic builds, and
@@ -589,9 +697,16 @@ Pure optimization attempts that keep exiting are worse than useless, so
 the optimizing tier backs off exponentially (`backend/feedback.nim`):
 after `optExitThreshold` (4) exits at a site, the block enters backoff
 with budget `optBackoffBase` (4000 charge) shifted left by consecutive
-backoff count (max shift 5). Reoptimization happens when feedback facts
-changed since the last compile/backoff decision (feedback version moved),
-which clears backoff. Compile/install budget failures also enter backoff
+backoff count (max shift 5, so the budget caps at 128000 charge).
+Planned barrier deopts and throw-to-handler exits are exempt from
+backoff accounting. `refreshOptimizingPolicy` (`backend/code.nim`)
+retires stale optimizing code and clears backoff when feedback facts
+changed since the last compile/backoff decision (feedback version
+moved); otherwise re-enabling after backoff recompiles with the same
+facts. To stop identical failure loops, `intSpecPoisoned` consults the
+per-site exit record (`exitTotal`/`lastExitKind`) and declines int32
+specialization at sites that already exited with `exitOverflow` or
+`exitNegativeZero`. Compile/install budget failures also enter backoff
 with diagnostic logging under `features.vancode.jitLog`.
 
 ## 7. Feedback and inline caches
@@ -613,22 +728,38 @@ Per-site record contents:
 
 - **Profiles:** `value`/`argValue` type masks, `array` access modes,
   `binaryArith`/`unaryArith` operand-result masks, `call` target
-  polymorphism, `property` shape/offset polymorphism. Profiles store
-  primitive facts only, never sampled values (section 3.4).
-- **Property IC:** `propIcShape` + `propIcOffset` (own-property fast
-  path; offset -1 unlearned or inherited), hit/miss counters. ICs are
-  only learned and baked for data slots: when the learned shape's
-  slot is an accessor slot (shape kind bit 0), learning is skipped
-  and the optimizing tier keeps the generic helper, which invokes
-  the accessor (section 3.3).
+  polymorphism, `property` shape/offset polymorphism. `binaryArith`
+  receives bitwise profiles from the interpreter and comparison operand
+  masks plus the non-integral poison flag from `recordCompareAt`.
+  Profiles store primitive facts only, never sampled values (section
+  3.4).
+- **Property IC:** `propIcShape` + `propIcOffset` (own-data fast path;
+  offset -1 unlearned or prototype-baked mode), hit/miss counters.
+  Data-slot ICs are never learned or baked for accessor slots (shape
+  kind bit 0); the optimizing tier keeps the generic helper, which
+  invokes the accessor (section 3.3). Baseline additionally keeps an
+  accessor-read IC in `propIcGetter` (learned getter bits compared only
+  against the live descriptor, never dereferenced as a GC root) and
+  routes the hit through `jitAccessorCallHelper`. Inherited-data bake
+  stores the direct-prototype owner in `propIcProtoShape` and its slot in
+  `propIcProtoOffset` (receiver `propIcOffset` stays -1) and emits a live
+  prototype slot load. The set-property transition IC stores the
+  pre-write shape in `propIcParentShape` and the appended offset in
+  `propIcOffset`. Optimizing property guards may compare interned
+  `Shape.layoutId` when exact shape identity differs across prototype
+  cells with the same layout.
 - **Call IC:** `callIcCodeId`/`callIcCode` (learned script target,
   validated by id plus IC root slot), hit/miss counters. Sites whose IC
   is unlearned at compile time emit a dynamic-only call: the runtime
   helper (`jitOptCallDynamicHelper`) resolves the callee, records the
   target, learns the monomorphic IC (feedback bump retires the code for
   recompilation with the direct guarded call), and also invokes
-  host-function cells directly. `OptCallInfo` carries the caller block
-  (`targetCb`), site (`reserved`), and an optional receiver override
+  host-function cells directly. Optimizing direct calls guard callee cell
+  identity against the learned `calleeBits`; a code-id runtime guard was
+  tried and reverted because it misdispatched under load. Inlining
+  resolves by code block and accepts only a monomorphic IC whose root and
+  code id validate. `OptCallInfo` carries the caller block (`targetCb`),
+  site (`reserved`), and an optional receiver override
   (`thisValue`/`hasThis`) for `thisBeforeArgs` calls.
 - **Mid-activation invalidation:** a feedback bump retires optimized
   code at the next entry (`activeOptimizingCode`), but a long-running
@@ -648,7 +779,9 @@ Per-site record contents:
 - **Host IC:** `hostIcCallee` (the exact callee value learned for),
   `hostIcFn` (fast-entry pointer), `hostIcCtx` (context pointer for
   ctx-carrying entries, nil for context-free ones), hit/miss counters.
-- **Exit accounting:** `exitTotal`, `lastExitKind`.
+- **Exit accounting:** per-site `exitTotal`, `lastExitKind` (and block
+  `optExitSites` counts) drive backoff and `intSpecPoisoned`; barrier and
+  throw-to-handler exits are recorded but excluded from backoff.
 
 Host-call resolution is two-layer and identical in spirit across tiers:
 
@@ -665,11 +798,13 @@ feedback at runtime and, on miss, uses `jitOptHostCallDynamic`
 (`jit/opt/deopt.nim`): resolve through the hooks, learn into feedback
 with a version bump, call; if unresolvable it returns 0 and deopts
 *before* the call so the generic hook still executes exactly once via
-Baseline. Throw status (`hostCallThrow`) from a fast entry deopts in
-the optimizing emitter (Baseline propagates it), and routes to the
-throw epilogue in Baseline inline code, mirroring the `ioCall`
-precedent. Host entries that decline must do so before mutating, since
-deopt re-executes the call below.
+Baseline. Throw status (`hostCallThrow`) from a fast entry in the
+optimizing emitter routes to the enclosing catch through the
+throw-to-handler deopt channel, or propagates `runUncaughtThrow` through
+the optimized epilogue when no catch exists; Baseline propagates it to
+its throw epilogue. The dynamic helper mirrors this, so the `ioCall`
+precedent holds. Host entries that decline must do so before mutating,
+since deopt re-executes the call below.
 
 ## 8. Hooks and extension points
 
@@ -682,7 +817,7 @@ section 4.4 (`hostCallHandled`/`hostCallUnhandled`/`hostCallThrow`).
 |---|---|
 | `callHost` | Generic `opCallHost` dispatch: callee value (host id or name cell), args, `outValue`. The workhorse; most hosts implement everything here. |
 | `resolveHostCall` / `resolveHostCall2` | Fast-entry resolvers for JIT inline caches (section 7). Resolve2 preferred; legacy adapts via trampoline. |
-| `resolveHostIntrinsic` | Classify a callee as a pure intrinsic for optimizing-tier inlining. Codes: `hiNone` 0, `hiFloorDouble` 1, `hiCeilDouble` 2, `hiAbsDouble` 3, `hiSqrtDouble` 4, `hiStringCharCodeAt` 5 (argc 2: string, index), `hiStringCharAt` 6, `hiRoundDouble` 7 (half away from zero, C `round`), `hiTruncDouble` 8 (argc 1 for the numeric codes). Unknown callees must return `hiNone`. |
+| `resolveHostIntrinsic` | Classify a callee as a pure intrinsic for optimizing-tier inlining. Codes: `hiNone` 0, `hiFloorDouble` 1, `hiCeilDouble` 2, `hiAbsDouble` 3, `hiSqrtDouble` 4, `hiStringCharCodeAt` 5 (argc 2: string, index; returns integer code or NaN out of range, with an int32 specialized path when the consumer demands int32), `hiStringCharAt` 6, `hiRoundDouble` 7 (half away from zero, C `round`), `hiTruncDouble` 8 (argc 1 for the numeric codes). Unknown callees must return `hiNone`. |
 | `execExtension` | Extension-opcode dispatch (`ExtensionProc`): receives the `ExecContext` pointer and instruction; nonzero return means handled with `outValue` as the destination result. Returning `hostCallThrow` signals a language-level throw instead: the interpreter routes it through `raiseThrown`, and the Baseline extension slow helper propagates it as `runUncaughtThrow` with the thrown value in the entry out slot (the arith/property slow helpers, which have no out slot, keep the handled-with-value treatment). This is how a host turns a core decline into a catchable script throw, e.g. Carne's non-callable `opCall` TypeError. In the optimizing tier, unknown ops at or above `opExtension` become barrier deopts (below). |
 | `getProperty` / `setProperty` | Property interception hooks (nil = core semantics, including prototype walk). |
 | `throwValue` | Throw-value normalization/interception hook. |
@@ -810,10 +945,11 @@ host hook.
 
 `src/vancode_embed.nim` is the library entry point; it exports the C ABI
 implemented in `backend/embed.nim` and declared in `include/vancode.h`
-(118 unique `vancode_*` symbols). The header is organized in sections:
+(134 unique `vancode_*` symbols). The header is organized in sections:
 library initialization, opaque handles, runtime/GC/roots, primitive
-values, instructions and opcodes, strings, objects/shapes/keys, arrays
-and typed arrays/RegExp/DataView accessors, code blocks/modules/
+values, instructions and opcodes, strings, objects/shapes/keys
+(including shape slot kinds, sealed/frozen state, and layout ids),
+arrays and typed arrays/RegExp/DataView accessors, code blocks/modules/
 functions, execution contexts and the interpreter, hooks, host-function
 cells, module runtimes, and async hooks.
 
@@ -868,7 +1004,12 @@ rejection reason). Nil `asyncMint` makes async calls fail loudly with
 Hosts integrating async own: promise representation, scheduling,
 microtask draining, and re-resumption policy. The VM guarantees only the
 segment contract above and that suspended context trees stay alive
-(heap state, not stack state) while parked.
+(heap state, not stack state) while parked. `resumeSuspended` accepts
+resume mode 0 (deliver the awaited value), mode 1 (inject a throw), and
+mode 2 (inject a return completion: catches are skipped, finally pads run,
+then the context finishes with `runReturn`). The C embed shim
+(`vancode_resume_suspended`) passes modes 1 and 2 through unchanged and
+collapses any other value to 0.
 
 ## 12. Build and test workflow
 
@@ -947,6 +1088,13 @@ misbehavior or rare crashes. Treat this list as review checklist material.
    elimination alias rewriting, safepoint root sets, OSR live-in
    computation, and register-allocation cross-block marking. Missing
    one site has produced zeroed snapshots and silent wrong results.
+   Snapshot rows are SSA uses too: `pruneDeadCode` keeps constant and
+   entry-slot values referenced by slotMap live, `computeOsrLiveIn`
+   materializes the ones a loop deopt can read, and
+   `foldConversionRoundtrips` rewrites slotMap aliases when folding a
+   conversion across a move. A missing snapshot value surfaces as a
+   status-4 error when Baseline resume re-executes a host call whose
+   callee/setup slot materialized empty.
 5. **IC learning bumps the feedback version.** Any `record*At` that
    changes observed facts (new shape, new host IC, new call target)
    must bump so compiled code built on old facts retires. Forgetting
