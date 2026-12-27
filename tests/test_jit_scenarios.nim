@@ -536,6 +536,44 @@ suite "jit scenarios (tier-up correctness)":
         newCall(newIdent("apply"), newIdent("dbl"), newIntLit(4000)))])
     check asNumber(flipSegRes) == 47996000.0
 
+  test "unsigned xorshift sequence stays exact":
+    # var xs = 123456789;
+    # proc xrand() { xs = xs ^ (xs << 13); xs = xs ^ (xs >>> 17);
+    #   xs = xs ^ (xs << 5); return (xs >>> 0) / 4294967296 }
+    # s:float = 0; i = 0; while i < 50000 { s = s + xrand(); i++ } s
+    # Exercises the otUInt32/ioUShrI path and its guard/box
+    # conversions across tier-up and inlining.
+    let xrBody = blk(
+      assign("xs", binOp("^", newIdent("xs"),
+        binOp("<<", newIdent("xs"), newIntLit(13)))),
+      assign("xs", binOp("^", newIdent("xs"),
+        binOp(">>>", newIdent("xs"), newIntLit(17)))),
+      assign("xs", binOp("^", newIdent("xs"),
+        binOp("<<", newIdent("xs"), newIntLit(5)))),
+      newTree(nkReturn, binOp("/",
+        binOp(">>>", newIdent("xs"), newIntLit(0)),
+        newFloatLit(4294967296.0))))
+    let xrRes = runProg(@[
+      declVar("xs", newIntLit(123456789)),
+      newTree(nkProc, newIdent("xrand"), newEmpty(),
+        newTree(nkFormalParams, newEmpty()), xrBody),
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("s")], newIdent("float"),
+          newFloatLit(0.0)))),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(50_000)), blk(
+        assign("s", binOp("+", newIdent("s"), newCall(newIdent("xrand")))),
+        assign("i", binOp("+", newIdent("i"), newIntLit(1))))),
+      newIdent("s")])
+    var expected = 0.0
+    var xsState = int32(123456789)
+    for i in 0 ..< 50_000:
+      xsState = xsState xor (xsState shl 13)
+      xsState = xsState xor cast[int32](cast[uint32](xsState) shr 17)
+      xsState = xsState xor (xsState shl 5)
+      expected += float64(cast[uint32](xsState)) / 4294967296.0
+    check asNumber(xrRes) == expected
+
   test "depth-2 inlining stays exact":
     # proc leaf(x) { return x + 1 }
     # proc mid(x) { return leaf(x) * 2 }

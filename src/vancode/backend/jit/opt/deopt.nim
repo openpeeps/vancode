@@ -97,6 +97,10 @@ proc materializeSnapshot(exec: JitExec, args: ptr JitEntryArgs,
       if e.value >= 0:
         frame.slots[int(e.slot)] =
           int32Value(cast[int32](spills[int(e.value)]))
+    of 8'u8:
+      if e.value >= 0:
+        frame.slots[int(e.slot)] =
+          doubleValue(float64(cast[uint32](spills[int(e.value)])))
     of 5'u8:
       if e.value >= 0:
         let bv = fromBits(spills[int(e.value)])

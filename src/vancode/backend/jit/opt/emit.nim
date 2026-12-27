@@ -539,6 +539,8 @@ proc prepareBlockRegs(ctx: var EmitCtx, blkId: int32) =
       let defInst = fn.insts.data[di]
       if defInst.op notin {ioGuardNumber, ioGuardBool, ioToBool,
           ioBoxDouble, ioBoxBool, ioGuardInt32, ioGuardInt32D,
+          ioGuardUInt32, ioGuardUInt32D, ioUIntToDouble, ioUIntToInt32,
+          ioIntToUInt32, ioBoxUInt32,
           ioIntToDouble, ioBoxInt32, ioIntToBool}:
         break
       markUseVal(defInst.a)
@@ -1788,6 +1790,30 @@ proc emitToBool(ctx: var EmitCtx, inst: IrInst) =
 proc emitBox(ctx: var EmitCtx, inst: IrInst) =
   let inOff = spillOff(inst.a)
   let outOff = spillOff(inst.result)
+  if inst.op == ioBoxUInt32:
+    # Zero-extended uint32 spill -> tagged double (exact, < 2^32).
+    let offBits = cast[int64](optDoubleOffsetU)
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbp + inOff]
+        cvtsi2sd xmm0, rax
+        movq rax, xmm0
+        movabs rcx, offBits
+        add rax, rcx
+        mov [rbp + outOff], rax
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x24, inOff]
+        scvtf d0, x9
+        fmov x9, d0
+      armLoadImm64X10(ctx.a, optDoubleOffsetU)
+      dynasm ctx.a:
+        arch aarch64
+        add x9, x9, x10
+        str x9, [x24, outOff]
+    return
   if inst.op == ioBoxDouble:
     ## Raw internal doubles may carry noncanonical NaN payloads; purify
     ## only at boxing boundaries.
@@ -2020,6 +2046,217 @@ proc emitGuardInt32D(ctx: var EmitCtx, inst: IrInst, osrMode: bool,
       emitDeopt(ctx, inst.resumePc, exitBadType)
     ctx.a.localLabel(doneLbl)
 
+proc emitGuardUInt32(ctx: var EmitCtx, inst: IrInst, osrMode: bool,
+    failLbl: LabelName) =
+  ## Tagged number -> zero-extended uint32 spill. Int32-tagged
+  ## values take the fast path (zero-extend the low word);
+  ## integral double-tagged values decode and range-check
+  ## [0, 2^32). Anything else deopts / OSR-fails.
+  let inOff = spillOff(inst.a)
+  let outOff = spillOff(inst.result)
+  when defined(amd64):
+    let failLbl2 = if osrMode: failLbl else: ctx.newLabel("guF")
+    let doneLbl = ctx.newLabel("guD")
+    let intLbl = ctx.newLabel("guI")
+    let numTagBits = cast[int64](optNumberTagU)
+    let offBits = cast[int64](optDoubleOffsetU)
+    let limBits = cast[int64](4294967295'u64)
+    dynasm ctx.a:
+      arch x64
+      mov rax, [rbp + inOff]
+      mov rcx, rax
+      `shr` rcx, 49
+      cmp ecx, 0x7fff
+      je fwd(intLbl)
+      mov rcx, rax
+      movabs rdx, numTagBits
+      `and` rcx, rdx
+      test rcx, rcx
+      jz fwd(failLbl2)
+      movabs rdx, offBits
+      sub rax, rdx
+      movq xmm0, rax
+      cvttsd2si rax, xmm0
+      cvtsi2sd xmm1, rax
+      ucomisd xmm0, xmm1
+      jp fwd(failLbl2)
+      jne fwd(failLbl2)
+      test rax, rax
+      js fwd(failLbl2)
+      movabs rcx, limBits
+      cmp rax, rcx
+      jg fwd(failLbl2)
+      mov [rbp + outOff], rax
+      jmp fwd(doneLbl)
+    ctx.a.localLabel(intLbl)
+    dynasm ctx.a:
+      arch x64
+      mov eax, eax
+      mov [rbp + outOff], rax
+      jmp fwd(doneLbl)
+    if not osrMode:
+      ctx.a.localLabel(failLbl2)
+      emitDeopt(ctx, inst.resumePc, exitBadType)
+    ctx.a.localLabel(doneLbl)
+  elif defined(arm64):
+    let failLbl2 = if osrMode: failLbl else: ctx.newLabel("guF")
+    let doneLbl = ctx.newLabel("guD")
+    let intLbl = ctx.newLabel("guI")
+    dynasm ctx.a:
+      arch aarch64
+      ldr x9, [x24, inOff]
+      lsr x10, x9, 49
+      movz w11, 0x7fff
+      cmp w10, w11
+      b.eq fwd(intLbl)
+    armLoadImm64X11(ctx.a, optNumberTagU)
+    dynasm ctx.a:
+      arch aarch64
+      tst x9, x11
+      b.eq fwd(failLbl2)
+    armLoadImm64X11(ctx.a, optDoubleOffsetU)
+    dynasm ctx.a:
+      arch aarch64
+      sub x9, x9, x11
+      fmov d0, x9
+      fcvtzs x10, d0
+      scvtf d1, x10
+      fcmp d0, d1
+      b.vs fwd(failLbl2)
+      b.ne fwd(failLbl2)
+      cmp x10, 0
+      b.lt fwd(failLbl2)
+    armLoadImm64X11(ctx.a, 4294967295'u64)
+    dynasm ctx.a:
+      arch aarch64
+      cmp x10, x11
+      b.gt fwd(failLbl2)
+      str x10, [x24, outOff]
+      b fwd(doneLbl)
+    ctx.a.localLabel(intLbl)
+    dynasm ctx.a:
+      arch aarch64
+      mov w9, w9
+      str x9, [x24, outOff]
+      b fwd(doneLbl)
+    if not osrMode:
+      ctx.a.localLabel(failLbl2)
+      emitDeopt(ctx, int32(inst.resumePc), exitBadType)
+    ctx.a.localLabel(doneLbl)
+
+proc emitGuardUInt32D(ctx: var EmitCtx, inst: IrInst, osrMode: bool,
+    failLbl: LabelName) =
+  ## Double spill -> zero-extended uint32 spill; deopts unless the
+  ## double is integral and inside [0, 2^32).
+  let inOff = spillOff(inst.a)
+  let outOff = spillOff(inst.result)
+  when defined(amd64):
+    let failLbl2 = if osrMode: failLbl else: ctx.newLabel("gudF")
+    let doneLbl = ctx.newLabel("gudD")
+    let limBits = cast[int64](4294967295'u64)
+    dynasm ctx.a:
+      arch x64
+      mov rax, [rbp + inOff]
+      movq xmm0, rax
+      cvttsd2si rax, xmm0
+      cvtsi2sd xmm1, rax
+      ucomisd xmm0, xmm1
+      jp fwd(failLbl2)
+      jne fwd(failLbl2)
+      test rax, rax
+      js fwd(failLbl2)
+      movabs rcx, limBits
+      cmp rax, rcx
+      jg fwd(failLbl2)
+      mov [rbp + outOff], rax
+      jmp fwd(doneLbl)
+    if not osrMode:
+      ctx.a.localLabel(failLbl2)
+      emitDeopt(ctx, inst.resumePc, exitBadType)
+    ctx.a.localLabel(doneLbl)
+  elif defined(arm64):
+    let failLbl2 = if osrMode: failLbl else: ctx.newLabel("gudF")
+    let doneLbl = ctx.newLabel("gudD")
+    dynasm ctx.a:
+      arch aarch64
+      ldr x9, [x24, inOff]
+      fmov d0, x9
+      fcvtzs x10, d0
+      scvtf d1, x10
+      fcmp d0, d1
+      b.vs fwd(failLbl2)
+      b.ne fwd(failLbl2)
+      cmp x10, 0
+      b.lt fwd(failLbl2)
+    armLoadImm64X11(ctx.a, 4294967295'u64)
+    dynasm ctx.a:
+      arch aarch64
+      cmp x10, x11
+      b.gt fwd(failLbl2)
+      str x10, [x24, outOff]
+      b fwd(doneLbl)
+    if not osrMode:
+      ctx.a.localLabel(failLbl2)
+      emitDeopt(ctx, inst.resumePc, exitBadType)
+    ctx.a.localLabel(doneLbl)
+
+proc emitUShrI(ctx: var EmitCtx, inst: IrInst) =
+  ## Unsigned 32-bit logical shift right (count masked to 5 bits);
+  ## result zero-extended in the spill.
+  let aOff = spillOff(inst.a)
+  let bOff = spillOff(inst.b)
+  let resOff = spillOff(inst.result)
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov eax, [rbp + aOff]
+      mov ecx, [rbp + bOff]
+      `and` ecx, 31
+      `shr` eax, cl
+      mov [rbp + resOff], rax
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      ldr w9, [x24, aOff]
+      ldr w10, [x24, bOff]
+      `and` w10, w10, 31
+      lsr w11, w9, w10
+      str x11, [x24, resOff]
+
+proc emitUIntToInt32(ctx: var EmitCtx, inst: IrInst) =
+  ## Zero-extended uint32 -> sign-extended int32 spill.
+  let inOff = spillOff(inst.a)
+  let outOff = spillOff(inst.result)
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov eax, [rbp + inOff]
+      `shl` rax, 32
+      `sar` rax, 32
+      mov [rbp + outOff], rax
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      ldr w9, [x24, inOff]
+      sxtw x9, w9
+      str x9, [x24, outOff]
+
+proc emitIntToUInt32(ctx: var EmitCtx, inst: IrInst) =
+  ## Int32 bits -> zero-extended uint32 spill (32-bit load zeroes
+  ## the upper half).
+  let inOff = spillOff(inst.a)
+  let outOff = spillOff(inst.result)
+  when defined(amd64):
+    dynasm ctx.a:
+      arch x64
+      mov eax, [rbp + inOff]
+      mov [rbp + outOff], rax
+  elif defined(arm64):
+    dynasm ctx.a:
+      arch aarch64
+      ldr w9, [x24, inOff]
+      str x9, [x24, outOff]
+
 proc emitIntToDouble(ctx: var EmitCtx, inst: IrInst) =
   let inOff = spillOff(inst.a)
   let outOff = spillOff(inst.result)
@@ -2090,13 +2327,21 @@ proc emitConversion(ctx: var EmitCtx, idx: int32, osrMode: bool,
     emitGuardInt32(ctx, inst, osrMode, failLbl)
   of ioGuardInt32D:
     emitGuardInt32D(ctx, inst, osrMode, failLbl)
+  of ioGuardUInt32:
+    emitGuardUInt32(ctx, inst, osrMode, failLbl)
+  of ioGuardUInt32D:
+    emitGuardUInt32D(ctx, inst, osrMode, failLbl)
+  of ioUIntToInt32:
+    emitUIntToInt32(ctx, inst)
+  of ioIntToUInt32:
+    emitIntToUInt32(ctx, inst)
   of ioToBool:
     emitToBool(ctx, inst)
   of ioIntToBool:
     emitIntToBool(ctx, inst)
-  of ioIntToDouble:
+  of ioIntToDouble, ioUIntToDouble:
     emitIntToDouble(ctx, inst)
-  of ioBoxDouble, ioBoxBool, ioBoxInt32:
+  of ioBoxDouble, ioBoxBool, ioBoxInt32, ioBoxUInt32:
     emitBox(ctx, inst)
   else:
     ctx.failed = true
@@ -6729,11 +6974,17 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
     emitGuardBool(ctx, inst, false, default(LabelName))
   of ioToBool:
     emitToBool(ctx, inst)
-  of ioIntToDouble:
+  of ioIntToDouble, ioUIntToDouble:
     emitIntToDouble(ctx, inst)
   of ioIntToBool:
     emitIntToBool(ctx, inst)
-  of ioBoxDouble, ioBoxBool, ioBoxInt32:
+  of ioUIntToInt32:
+    emitUIntToInt32(ctx, inst)
+  of ioIntToUInt32:
+    emitIntToUInt32(ctx, inst)
+  of ioUShrI:
+    emitUShrI(ctx, inst)
+  of ioBoxDouble, ioBoxBool, ioBoxInt32, ioBoxUInt32:
     if inst.op == ioBoxDouble and ctx.deferBox != nil and
         int(idx) < int(ctx.fn.insts.len) and ctx.deferBox[int(idx)]:
       discard
@@ -8860,6 +9111,10 @@ proc emitOsrFrameToValue(ctx: var EmitCtx, slot: int, valueId: int32,
       var gi = IrInst(op: ioGuardInt32, result: valueId, a: scratchId,
         pc: 0, resumePc: 0)
       emitGuardInt32(ctx, gi, true, failLbl)
+    elif typ == uint8(otUInt32):
+      var gi = IrInst(op: ioGuardUInt32, result: valueId, a: scratchId,
+        pc: 0, resumePc: 0)
+      emitGuardUInt32(ctx, gi, true, failLbl)
     else:
       var gi = IrInst(op: ioGuardBool, result: valueId, a: scratchId,
         pc: 0, resumePc: 0)
@@ -9118,7 +9373,8 @@ proc markSnapshotUsedPcs(fn: ptr IrFunction, used: ptr UncheckedArray[bool],
   while c != optNoValue:
     let conv = fn.insts.data[int(c)]
     if (conv.op == ioGuardNumber or conv.op == ioGuardBool or
-        conv.op == ioGuardInt32 or conv.op == ioGuardInt32D) and
+        conv.op == ioGuardInt32 or conv.op == ioGuardInt32D or
+        conv.op == ioGuardUInt32 or conv.op == ioGuardUInt32D) and
         conv.resumePc >= 0 and conv.resumePc <= int32(fn.instrCount):
       used[int(conv.resumePc)] = true
     if conv.result >= 0:
@@ -9230,8 +9486,9 @@ proc analyzeRegisterAllocation(fn: ptr IrFunction,
         # Sunk conversions live in block lists (not chains); their
         # emitters read the source spill directly, so force spill
         # residency exactly like markConvUses does for chains.
-        if inst.op in {ioBoxDouble, ioBoxBool, ioBoxInt32,
-            ioIntToDouble, ioIntToBool, ioToBool} and inst.a >= 0 and
+        if inst.op in {ioBoxDouble, ioBoxBool, ioBoxInt32, ioBoxUInt32,
+            ioIntToDouble, ioIntToBool, ioToBool, ioUIntToDouble,
+            ioUIntToInt32, ioIntToUInt32} and inst.a >= 0 and
             emitBlock[int(inst.a)] >= 0:
           crossBlock[int(inst.a)] = true
         if inst.a >= 0 and emitBlock[int(inst.a)] >= 0 and
@@ -9810,7 +10067,8 @@ proc resolveFastReturnDouble(fn: var IrFunction,
   var steps = 0
   while c != optNoValue and int(c) < fn.insts.len and steps < 64:
     let conv = fn.insts.data[int(c)]
-    if conv.op in {ioGuardNumber, ioIntToDouble} and conv.result >= 0 and
+    if conv.op in {ioGuardNumber, ioIntToDouble, ioUIntToDouble} and
+        conv.result >= 0 and
         int(conv.result) < nv and
         fn.valType.data[int(conv.result)] == uint8(otDouble):
       state[int(v)] = 2'i8
@@ -10332,6 +10590,8 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
             e.kind = 5'u8
           elif t == uint8(otInt32):
             e.kind = 6'u8
+          elif t == uint8(otUInt32):
+            e.kind = 8'u8
           else:
             e.kind = 1'u8
       entries[slot] = e

@@ -526,9 +526,12 @@ so layout changes fail at compile time, never silently miscompile).
   with int32 values sign-extended, rest tagged), and callee-visible
   results are also boxed into canonical frame slots at bytecode
   boundaries. Deopt therefore only needs a compact snapshot per pc:
-  materialize slots (snapshot kind 6 writes int32-tagged values),
-  resume Baseline at the exact resume pc (`jitOptDeoptHelper` in
-  `deopt.nim`).
+  materialize slots (snapshot kind 6 writes int32-tagged values,
+  kind 8 writes uint32 values as exact doubles), resume Baseline at
+  the exact resume pc (`jitOptDeoptHelper` in `deopt.nim`). Unsigned
+  `>>>` sites with an integral profile emit `ioUShrI` on
+  zero-extended `otUInt32` spills, converting to int32/double only
+  at their use boundaries.
 - **Int32 specialization and strength reduction:** arithmetic sites
   whose feedback profile is numeric-only with enough samples and no
   overflow/non-integral/negative-zero fact (`intArithProfileOk` in

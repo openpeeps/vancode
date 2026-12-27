@@ -43,6 +43,11 @@ type
     otInt32 = 4'u8
       ## Unboxed int32 in an 8-byte spill (sign-extended int64 bits).
       ## Overflow exits to Baseline at the exact pc.
+    otUInt32 = 5'u8
+      ## Unboxed uint32 in an 8-byte spill (zero-extended). Result
+      ## of `>>>` and the input of unsigned-sensitive consumers;
+      ## converts to otInt32 by sign-extension of the low word and
+      ## to otDouble exactly (values are < 2^32).
 
   IrOp* = enum
     ## Typed SSA operation (subset of bytecode, plus conversions/guards
@@ -69,6 +74,19 @@ type
       ## Unboxed int32 -> tagged int32 (non-failing).
     ioIntToBool
       ## Unboxed int32 -> bool (nonzero test, non-failing).
+    ioGuardUInt32
+      ## Tagged number -> zero-extended uint32 (guards tag + range).
+    ioGuardUInt32D
+      ## Double -> zero-extended uint32 (guards integral + range).
+    ioUIntToDouble
+      ## Zero-extended uint32 -> double (non-failing parts via the
+      ## shared int-to-double emission; spill is zero-extended).
+    ioUIntToInt32
+      ## Zero-extended uint32 -> sign-extended int32 (non-failing).
+    ioIntToUInt32
+      ## Int32 bits -> zero-extended uint32 (non-failing).
+    ioBoxUInt32
+      ## Zero-extended uint32 -> tagged number via double.
     ioAddD
     ioSubD
     ioMulD
@@ -104,6 +122,9 @@ type
     ioLeI
     ioGtI
     ioGeI
+    ioUShrI
+      ## Logical shift right on uint32 operands (count masked to
+      ## 5 bits); result zero-extended uint32.
     ioLoadGlobal
     ioStoreGlobal
     ioLoadModuleGlobal
@@ -1301,6 +1322,14 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
       return trUnsupported
     let va = slots[int(ins.a)]
     let vb = slots[int(ins.b)]
+    if ins.op == opUShr and (ctx.allowIntSpec or ctx.inlined) and
+        (intArithProfileOk(ctx, ins.site) or
+          (isIntOrigin(fn, va, 0) and isIntOrigin(fn, vb, 0))):
+      let res = newValue(fn, otUInt32, blk, snapPc)
+      discard makeInst(ioUShrI, res, va, vb, 0, syncDst, snapPc,
+        optNoValue, 0)
+      slots[int(ins.dst)] = res
+      return trOk
     if ins.op != opUShr and (ctx.allowIntSpec or ctx.inlined) and
         (intArithProfileOk(ctx, ins.site) or
           (isIntOrigin(fn, va, 0) and isIntOrigin(fn, vb, 0))):
@@ -2312,7 +2341,8 @@ proc intShaped(fn: var IrFunction, v: int32,
   ## of nested loops shares subgraphs heavily.
   if v < 0 or int(v) >= int(fn.numValues) or depth > 64:
     return false
-  if fn.valType.data[int(v)] == uint8(otInt32):
+  if fn.valType.data[int(v)] == uint8(otInt32) or
+      fn.valType.data[int(v)] == uint8(otUInt32):
     return true
   case state[int(v)]
   of 2: return true
@@ -2348,11 +2378,13 @@ proc intShaped(fn: var IrFunction, v: int32,
           break
   of ioAddD, ioAddI, ioSubD, ioSubI, ioMulD, ioMulI, ioDivD, ioDivI,
       ioModD, ioModI, ioBitAnd, ioBitAndI, ioBitOr, ioBitOrI, ioBitXor,
-      ioBitXorI, ioShl, ioShlI, ioShr, ioShrI, ioUShr:
+      ioBitXorI, ioShl, ioShlI, ioShr, ioShrI, ioUShr, ioUShrI:
     shaped = intShaped(fn, inst.a, state, depth + 1) and
       intShaped(fn, inst.b, state, depth + 1)
   of ioBitNot, ioBitNotI, ioNegD, ioGuardNumber, ioGuardInt32,
-      ioGuardInt32D, ioIntToDouble, ioBoxInt32, ioBoxDouble:
+      ioGuardInt32D, ioIntToDouble, ioBoxInt32, ioBoxDouble,
+      ioGuardUInt32, ioGuardUInt32D, ioUIntToDouble, ioUIntToInt32,
+      ioIntToUInt32, ioBoxUInt32:
     # Conversions preserve the source's shape verdict: a guard or
     # box over a shaped value is itself shaped (the fallback-edge
     # incoming of update-op phis is exactly this shape).
@@ -2388,7 +2420,8 @@ proc guardableShape(fn: var IrFunction, v: int32,
   ## guards it once on the phi edge. Memoized like `intShaped`.
   if v < 0 or int(v) >= int(fn.numValues) or depth > 64:
     return false
-  if fn.valType.data[int(v)] == uint8(otInt32):
+  if fn.valType.data[int(v)] == uint8(otInt32) or
+      fn.valType.data[int(v)] == uint8(otUInt32):
     return true
   case state[int(v)]
   of 2: return true
@@ -2410,7 +2443,8 @@ proc guardableShape(fn: var IrFunction, v: int32,
       asDouble(vv) == float64(int32(asDouble(vv))))
   of ioMove, ioGuardNumber, ioGuardInt32, ioGuardInt32D,
       ioIntToDouble, ioBoxInt32, ioBoxDouble, ioNegD, ioBitNot,
-      ioBitNotI:
+      ioBitNotI, ioGuardUInt32, ioGuardUInt32D, ioUIntToDouble,
+      ioUIntToInt32, ioIntToUInt32, ioBoxUInt32:
     ok = guardableShape(fn, inst.a, state, depth + 1)
   of ioPhi:
     let off = int(inst.aux)
@@ -2424,7 +2458,7 @@ proc guardableShape(fn: var IrFunction, v: int32,
           break
   of ioAddD, ioAddI, ioSubD, ioSubI, ioMulD, ioMulI, ioDivD, ioDivI,
       ioModD, ioModI, ioBitAnd, ioBitAndI, ioBitOr, ioBitOrI, ioBitXor,
-      ioBitXorI, ioShl, ioShlI, ioShr, ioShrI, ioUShr:
+      ioBitXorI, ioShl, ioShlI, ioShr, ioShrI, ioUShr, ioUShrI:
     # Arithmetic over a guardable value and a numeric constant is
     # guardable (collatz `x * 0.5` feeding a guarded phi edge): the
     # edge guard deopts when the result is not integral.
@@ -2657,6 +2691,7 @@ type
     boolVer: ptr UncheckedArray[int32]
     boxVer: ptr UncheckedArray[int32]
     intVer: ptr UncheckedArray[int32]
+    uintVer: ptr UncheckedArray[int32]
 
 proc versionOf(mc: var MatCtx, v: int32, typ: OptType): int32 =
   if v < 0 or v >= mc.nv:
@@ -2676,7 +2711,7 @@ proc versionOf(mc: var MatCtx, v: int32, typ: OptType): int32 =
       return optNoValue
     if mc.guardD[v] != optNoValue:
       return mc.guardD[v]
-    if bt == uint8(otInt32):
+    if bt == uint8(otInt32) or bt == uint8(otUInt32):
       let resume = fn.valDefPc.data[v]
       let res = newValue(fn[], otDouble, -1, resume)
       if res >= mc.nv:
@@ -2686,7 +2721,9 @@ proc versionOf(mc: var MatCtx, v: int32, typ: OptType): int32 =
       mc.boolVer[int(res)] = optNoValue
       mc.boxVer[int(res)] = optNoValue
       mc.intVer[int(res)] = optNoValue
-      let idx = addInst(fn[], -1, IrInst(op: ioIntToDouble, result: res,
+      mc.uintVer[int(res)] = optNoValue
+      let idx = addInst(fn[], -1, IrInst(op: (if bt == uint8(otUInt32):
+        ioUIntToDouble else: ioIntToDouble), result: res,
         a: v, b: optNoValue, imm: 0, pc: resume, resumePc: resume,
         syncSlot: -1, site: -1, aux: optNoValue, aux2: 0,
         nextConv: optNoValue, flags: 0))
@@ -2702,6 +2739,7 @@ proc versionOf(mc: var MatCtx, v: int32, typ: OptType): int32 =
     mc.boolVer[int(res)] = optNoValue
     mc.boxVer[int(res)] = optNoValue
     mc.intVer[int(res)] = optNoValue
+    mc.uintVer[int(res)] = optNoValue
     let idx = addInst(fn[], -1, IrInst(op: ioGuardNumber, result: res,
       a: v, b: optNoValue, imm: 0, pc: resume, resumePc: resume,
       syncSlot: -1, site: -1, aux: optNoValue, aux2: 0,
@@ -2723,10 +2761,11 @@ proc versionOf(mc: var MatCtx, v: int32, typ: OptType): int32 =
     mc.boolVer[int(res)] = optNoValue
     mc.boxVer[int(res)] = optNoValue
     mc.intVer[int(res)] = optNoValue
+    mc.uintVer[int(res)] = optNoValue
     # Tagged sources take ioToBool (truthiness, never deopts):
     # ioGuardBool would deopt on every truthy non-bool (the common
     # JS branch shape) and backoff-disable the function.
-    let op = if bt == uint8(otInt32): ioIntToBool
+    let op = if bt == uint8(otInt32) or bt == uint8(otUInt32): ioIntToBool
       else: ioToBool
     let idx = addInst(fn[], -1, IrInst(op: op, result: res, a: v,
       b: optNoValue, imm: 0, pc: resume, resumePc: resume, syncSlot: -1,
@@ -2751,11 +2790,40 @@ proc versionOf(mc: var MatCtx, v: int32, typ: OptType): int32 =
     mc.boolVer[int(res)] = optNoValue
     mc.boxVer[int(res)] = optNoValue
     mc.intVer[int(res)] = optNoValue
-    let op = if bt == uint8(otDouble): ioGuardInt32D else: ioGuardInt32
+    mc.uintVer[int(res)] = optNoValue
+    let op = if bt == uint8(otDouble): ioGuardInt32D
+      elif bt == uint8(otUInt32): ioUIntToInt32
+      else: ioGuardInt32
     let idx = addInst(fn[], -1, IrInst(op: op, result: res, a: v,
       b: optNoValue, imm: 0, pc: resume, resumePc: resume, syncSlot: -1,
       site: -1, aux: optNoValue, aux2: 0, nextConv: optNoValue, flags: 0))
     mc.intVer[v] = res
+    attachConv(fn[], v, idx)
+    return res
+  if typ == otUInt32:
+    if bt == uint8(otUInt32):
+      return v
+    if bt == uint8(otBool):
+      return optNoValue
+    if mc.uintVer[v] != optNoValue:
+      return mc.uintVer[v]
+    let resume = fn.valDefPc.data[v]
+    let res = newValue(fn[], otUInt32, -1, resume)
+    if res >= mc.nv:
+      return optNoValue
+    mc.baseType[int(res)] = uint8(otUInt32)
+    mc.guardD[int(res)] = optNoValue
+    mc.boolVer[int(res)] = optNoValue
+    mc.boxVer[int(res)] = optNoValue
+    mc.intVer[int(res)] = optNoValue
+    mc.uintVer[int(res)] = optNoValue
+    let op = if bt == uint8(otDouble): ioGuardUInt32D
+      elif bt == uint8(otInt32): ioIntToUInt32
+      else: ioGuardUInt32
+    let idx = addInst(fn[], -1, IrInst(op: op, result: res, a: v,
+      b: optNoValue, imm: 0, pc: resume, resumePc: resume, syncSlot: -1,
+      site: -1, aux: optNoValue, aux2: 0, nextConv: optNoValue, flags: 0))
+    mc.uintVer[v] = res
     attachConv(fn[], v, idx)
     return res
   # otTagged
@@ -2772,8 +2840,10 @@ proc versionOf(mc: var MatCtx, v: int32, typ: OptType): int32 =
   mc.boolVer[int(res)] = optNoValue
   mc.boxVer[int(res)] = optNoValue
   mc.intVer[int(res)] = optNoValue
+  mc.uintVer[int(res)] = optNoValue
   let op = if bt == uint8(otDouble): ioBoxDouble
     elif bt == uint8(otInt32): ioBoxInt32
+    elif bt == uint8(otUInt32): ioBoxUInt32
     else: ioBoxBool
   let idx = addInst(fn[], -1, IrInst(op: op, result: res, a: v,
     b: optNoValue, imm: 0, pc: resume, resumePc: resume, syncSlot: -1,
@@ -2785,10 +2855,11 @@ proc versionOf(mc: var MatCtx, v: int32, typ: OptType): int32 =
 proc materializeTypes(fn: var IrFunction): bool =
   let nv = int(fn.numValues)
   let fs = int(fn.frameSize)
-  let cap = nv * 4 + 64
+  let cap = nv * 5 + 64
   let needD = cast[ptr UncheckedArray[bool]](alloc0(cap * sizeof(bool)))
   let needB = cast[ptr UncheckedArray[bool]](alloc0(cap * sizeof(bool)))
   let needI = cast[ptr UncheckedArray[bool]](alloc0(cap * sizeof(bool)))
+  let needU = cast[ptr UncheckedArray[bool]](alloc0(cap * sizeof(bool)))
   let baseType = cast[ptr UncheckedArray[uint8]](alloc0(cap * sizeof(uint8)))
   let resolved = cast[ptr UncheckedArray[bool]](alloc0(cap * sizeof(bool)))
   let defInst = cast[ptr UncheckedArray[int32]](
@@ -2801,11 +2872,14 @@ proc materializeTypes(fn: var IrFunction): bool =
     alloc0(cap * sizeof(int32)))
   let intVer = cast[ptr UncheckedArray[int32]](
     alloc0(cap * sizeof(int32)))
+  let uintVer = cast[ptr UncheckedArray[int32]](
+    alloc0(cap * sizeof(int32)))
 
   template cleanup(): untyped =
     dealloc(cast[pointer](needD))
     dealloc(cast[pointer](needB))
     dealloc(cast[pointer](needI))
+    dealloc(cast[pointer](needU))
     dealloc(cast[pointer](baseType))
     dealloc(cast[pointer](resolved))
     dealloc(cast[pointer](defInst))
@@ -2813,6 +2887,7 @@ proc materializeTypes(fn: var IrFunction): bool =
     dealloc(cast[pointer](boolVer))
     dealloc(cast[pointer](boxVer))
     dealloc(cast[pointer](intVer))
+    dealloc(cast[pointer](uintVer))
 
   for i in 0 ..< cap:
     defInst[i] = -1
@@ -2820,6 +2895,7 @@ proc materializeTypes(fn: var IrFunction): bool =
     boolVer[i] = optNoValue
     boxVer[i] = optNoValue
     intVer[i] = optNoValue
+    uintVer[i] = optNoValue
     baseType[i] = uint8(otTagged)
     resolved[i] = true
   for i in 0 ..< nv:
@@ -2853,6 +2929,9 @@ proc materializeTypes(fn: var IrFunction): bool =
           ioGeI:
         if inst.a >= 0: needI[inst.a] = true
         if inst.b >= 0: needI[inst.b] = true
+      of ioUShrI:
+        if inst.a >= 0: needU[inst.a] = true
+        if inst.b >= 0: needU[inst.b] = true
       of ioBitNotI:
         if inst.a >= 0: needI[inst.a] = true
       of ioBranchFalse, ioBranchTrue:
@@ -2884,12 +2963,44 @@ proc materializeTypes(fn: var IrFunction): bool =
             if needI[r] and not needI[a]:
               needI[a] = true
               changed = true
+            if needU[r] and not needU[a]:
+              needU[a] = true
+              changed = true
         elif inst.op == ioPhi:
           let r = inst.result
           var t = if needI[r]: otInt32
+                  elif needU[r] and not needD[r]: otUInt32
                   elif needD[r]: otDouble
                   elif needB[r]: otBool
                   else: otTagged
+          if t == otUInt32:
+            # Const incomings must be uint32-representable exactly.
+            let off4 = int(inst.aux)
+            let cnt4 = int(inst.aux2)
+            for k in 0 ..< cnt4:
+              var v = fn.phiIns.data[off4 + k].value
+              var steps = 0
+              while v >= 0 and v < nv and steps < 8:
+                let di2 = defInst[v]
+                if di2 < 0:
+                  break
+                let dinst = fn.insts.data[di2]
+                if dinst.op == ioConst:
+                  let vv = fromBits(dinst.imm)
+                  let okConst = isInt32(vv) or
+                    (isDouble(vv) and asDouble(vv) >= 0.0 and
+                      asDouble(vv) < 4294967296.0 and
+                      float64(int64(asDouble(vv))) == asDouble(vv))
+                  if not okConst:
+                    t = otDouble
+                  break
+                elif dinst.op == ioMove:
+                  v = dinst.a
+                  inc steps
+                else:
+                  break
+              if t == otDouble:
+                break
           if t == otInt32 and needD[r]:
             # Int preference propagates needI (not needD) to incomings.
             # A non-integral/non-number const incoming (possibly through
@@ -2936,6 +3047,9 @@ proc materializeTypes(fn: var IrFunction): bool =
             elif t == otInt32 and not needI[v]:
               needI[v] = true
               changed = true
+            elif t == otUInt32 and not needU[v]:
+              needU[v] = true
+              changed = true
             elif t == otBool and not needB[v]:
               needB[v] = true
               changed = true
@@ -2955,7 +3069,14 @@ proc materializeTypes(fn: var IrFunction): bool =
       let intOk = isInt32(vv) or (isDouble(vv) and
         asDouble(vv) >= -2147483648.0 and asDouble(vv) <= 2147483647.0 and
         asDouble(vv) == float64(int32(asDouble(vv))))
-      if needI[v] and intOk:
+      let uintOk = isInt32(vv) or (isDouble(vv) and
+        asDouble(vv) >= 0.0 and asDouble(vv) < 4294967296.0 and
+        float64(int64(asDouble(vv))) == asDouble(vv))
+      if needU[v] and not needD[v] and not needI[v] and uintOk:
+        baseType[v] = uint8(otUInt32)
+        fn.insts.data[di].imm = cast[uint64](uint32(
+          if isInt32(vv): int64(asInt32(vv)) else: int64(asDouble(vv))))
+      elif needI[v] and intOk:
         # Int32 first when representable: double consumers take a
         # cheap int-to-double conversion instead of every int use
         # paying a runtime guard on a compile-time-known value.
@@ -3017,6 +3138,8 @@ proc materializeTypes(fn: var IrFunction): bool =
     of ioAddI, ioSubI, ioMulI, ioDivI, ioModI, ioBitAndI, ioBitOrI,
         ioBitXorI, ioShlI, ioShrI, ioBitNotI:
       baseType[v] = uint8(otInt32)
+    of ioUShrI:
+      baseType[v] = uint8(otUInt32)
     of ioEqI, ioNeI, ioLtI, ioLeI, ioGtI, ioGeI:
       baseType[v] = uint8(otBool)
     of ioPhi:
@@ -3082,7 +3205,7 @@ proc materializeTypes(fn: var IrFunction): bool =
       return false
 
   var mc = MatCtx(fn: addr fn, nv: cap, baseType: baseType, guardD: guardD,
-    boolVer: boolVer, boxVer: boxVer, intVer: intVer)
+    boolVer: boolVer, boxVer: boxVer, intVer: intVer, uintVer: uintVer)
 
   # Rewrite uses to their typed versions.
   var ok = true
@@ -3108,6 +3231,10 @@ proc materializeTypes(fn: var IrFunction): bool =
           ioGeI:
         inst.a = versionOf(mc, inst.a, otInt32)
         inst.b = versionOf(mc, inst.b, otInt32)
+        if inst.a < 0 or inst.b < 0: ok = false
+      of ioUShrI:
+        inst.a = versionOf(mc, inst.a, otUInt32)
+        inst.b = versionOf(mc, inst.b, otUInt32)
         if inst.a < 0 or inst.b < 0: ok = false
       of ioBitNotI:
         inst.a = versionOf(mc, inst.a, otInt32)
@@ -3301,7 +3428,9 @@ proc mayClobberModuleGlobals(op: IrOp): bool =
   ## pure arithmetic and moves cannot write module globals.
   case op
   of ioNop, ioConst, ioMove, ioPhi, ioGuardNumber, ioGuardBool,
-      ioGuardValue, ioGuardInt32, ioGuardInt32D, ioToBool, ioIntToBool,
+      ioGuardValue, ioGuardInt32, ioGuardInt32D, ioGuardUInt32,
+      ioGuardUInt32D, ioUIntToDouble, ioUIntToInt32, ioIntToUInt32,
+      ioBoxUInt32, ioUShrI, ioToBool, ioIntToBool,
       ioIntToDouble, ioBoxDouble, ioBoxBool, ioBoxInt32, ioBranchFalse,
       ioBranchTrue, ioAddD, ioSubD, ioMulD, ioDivD, ioModD, ioAddI,
       ioSubI, ioMulI, ioDivI, ioModI, ioNegD, ioBitAnd, ioBitOr,
@@ -3473,8 +3602,10 @@ proc foldConversionRoundtrips(fn: var IrFunction) =
   ## chains). Done before eliminateMoves, which then reattaches any
   ## surviving conversion chains to the folded source.
   const convOps = {ioGuardNumber, ioGuardBool, ioGuardInt32,
-    ioGuardInt32D, ioToBool, ioIntToBool, ioIntToDouble, ioBoxDouble,
-    ioBoxBool, ioBoxInt32}
+    ioGuardInt32D, ioGuardUInt32, ioGuardUInt32D, ioUIntToInt32,
+    ioIntToUInt32, ioToBool, ioIntToBool,
+    ioIntToDouble, ioUIntToDouble, ioBoxDouble,
+    ioBoxBool, ioBoxInt32, ioBoxUInt32}
   let nv = int(fn.numValues)
   if nv <= 0:
     return
@@ -3504,7 +3635,7 @@ proc foldConversionRoundtrips(fn: var IrFunction) =
   for i in 0 ..< fn.insts.len:
     let inst = fn.insts.data[i]
     if inst.op notin {ioGuardNumber, ioGuardBool, ioGuardInt32,
-        ioGuardInt32D, ioToBool}:
+        ioGuardInt32D, ioGuardUInt32, ioGuardUInt32D, ioToBool}:
       continue
     let r = inst.result
     if r < 0 or int(r) >= nv or inst.a < 0 or int(inst.a) >= nv:
@@ -3553,6 +3684,14 @@ proc foldConversionRoundtrips(fn: var IrFunction) =
         of ioGuardInt32D:
           if dinst.op == ioIntToDouble and
               fn.valType.data[int(xs)] == uint8(otInt32):
+            target = xs
+        of ioGuardUInt32:
+          if dinst.op == ioBoxUInt32 and
+              fn.valType.data[int(xs)] == uint8(otUInt32):
+            target = xs
+        of ioGuardUInt32D:
+          if dinst.op == ioUIntToDouble and
+              fn.valType.data[int(xs)] == uint8(otUInt32):
             target = xs
         else:
           discard
@@ -3662,7 +3801,8 @@ proc eliminateMoves(fn: var IrFunction) =
       while c != optNoValue:
         let op = fn.insts.data[int(c)].op
         if op == ioGuardNumber or op == ioGuardBool or
-            op == ioGuardInt32 or op == ioGuardInt32D:
+            op == ioGuardInt32 or op == ioGuardInt32D or
+            op == ioGuardUInt32 or op == ioGuardUInt32D:
           hasFailing = true
           break
         c = fn.insts.data[int(c)].nextConv
@@ -3942,8 +4082,8 @@ proc isPureArithOp(op: IrOp): bool {.inline.} =
       ioIntrinsicSqrt, ioIntrinsicRound, ioIntrinsicTrunc, ioToBool,
       ioIsNumber, ioAddI, ioSubI, ioMulI,
       ioDivI, ioModI, ioBitAndI, ioBitOrI, ioBitXorI, ioShlI, ioShrI,
-      ioBitNotI, ioEqI, ioNeI, ioLtI, ioLeI, ioGtI, ioGeI,
-      ioIntToBool, ioIntToDouble:
+      ioBitNotI, ioEqI, ioNeI, ioLtI, ioLeI, ioGtI, ioGeI, ioUShrI,
+      ioIntToBool, ioIntToDouble, ioUIntToDouble:
     true
   else:
     false
@@ -3974,7 +4114,7 @@ proc hasFailingGuardConv(fn: var IrFunction, v: int32,
     inc steps
     let conv = fn.insts.data[int(c)]
     if conv.op in {ioGuardNumber, ioGuardInt32, ioGuardInt32D,
-        ioGuardBool, ioGuardValue}:
+        ioGuardUInt32, ioGuardUInt32D, ioGuardBool, ioGuardValue}:
       return true
     if conv.result >= 0 and
         hasFailingGuardConv(fn, conv.result, depth + 1):
@@ -5352,7 +5492,8 @@ proc convOwnerBlock(fn: ptr IrFunction,
     let dop = fn.insts.data[int(di)].op
     if dop in {ioBoxInt32, ioBoxDouble, ioBoxBool, ioIntToDouble,
         ioIntToBool, ioToBool, ioGuardNumber, ioGuardBool,
-        ioGuardInt32, ioGuardInt32D}:
+        ioGuardInt32, ioGuardInt32D, ioBoxUInt32, ioUIntToDouble,
+        ioUIntToInt32, ioIntToUInt32, ioGuardUInt32, ioGuardUInt32D}:
       v = fn.insts.data[int(di)].a
       inc steps
     else:
@@ -5492,7 +5633,8 @@ proc sinkConversions(fn: var IrFunction) =
       continue
     let cop = fn.insts.data[int(ci)].op
     if cop notin {ioBoxInt32, ioBoxDouble, ioBoxBool, ioIntToDouble,
-        ioIntToBool, ioToBool}:
+        ioIntToBool, ioToBool, ioBoxUInt32, ioUIntToDouble,
+        ioUIntToInt32, ioIntToUInt32}:
       continue
     let ownerBlk = convOwnerBlock(addr fn, defOf, nv, convOwner[res])
     if ownerBlk < 0:
@@ -5757,8 +5899,9 @@ proc baseValueOf(fn: var IrFunction, v: int32): int32 =
       return cur
     let inst = fn.insts.data[di]
     if inst.op in {ioGuardNumber, ioGuardBool, ioToBool, ioIntToDouble,
-        ioIntToBool, ioGuardInt32, ioGuardInt32D, ioBoxDouble, ioBoxBool,
-        ioBoxInt32, ioMove}:
+        ioIntToBool, ioGuardInt32, ioGuardInt32D, ioGuardUInt32,
+        ioGuardUInt32D, ioUIntToDouble, ioUIntToInt32, ioIntToUInt32,
+        ioBoxDouble, ioBoxBool, ioBoxInt32, ioBoxUInt32, ioMove}:
       cur = inst.a
     else:
       return cur
