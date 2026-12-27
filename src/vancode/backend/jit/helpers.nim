@@ -526,6 +526,41 @@ proc jitGetPropertySlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
   recordSiteExit(cb, int(instr.site), exitBadType)
   runUnhandledOp
 
+proc jitLoadCaptureHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    pc: int32, entryArgsPtr: pointer): cint {.cdecl.} =
+  ## Capture-read slow path for compiled code, replicating the
+  ## generic hook's `opLoadCapture` semantics exactly (env
+  ## prototype-chain lookup; non-object env or missing key read
+  ## as undefined). Own-slot hits teach the inline shape guard.
+  if execPtr == nil or cb == nil or cb.unlinked == nil or frame == nil:
+    return runError
+  if pc < 0 or pc >= cb.unlinked.instrCount:
+    return runError
+  let exec = cast[JitExec](execPtr)
+  let instr = instrAt(cb.unlinked, int(pc))
+  if not validSlot(frame, instr.a) or not validSlot(frame, instr.dst):
+    return runError
+  let env = frame.slots[int(instr.a)]
+  var result = undefinedValue()
+  if isCell(env) and kindOfCell(env) == cellObject:
+    let foundOwn = objectLookupOwn(exec.rt, env, instr.key)
+    if foundOwn.found:
+      let shapeId = objectShapeId(env)
+      let offset = objectOffsetOfKey(exec.rt, env, instr.key)
+      if offset >= 0 and not shapeSlotIsAccessor(exec.rt, shapeId, offset):
+        let siteFb = feedbackAt(cb, int(instr.site))
+        siteFb.propIcShape = shapeId
+        siteFb.propIcOffset = int32(offset)
+      result = foundOwn.value
+    else:
+      let inherited = objectLookup(exec.rt, env, instr.key)
+      if inherited.found:
+        result = inherited.value
+  let st = storeHelperResult(cb, frame, instr, result)
+  if st != 0:
+    return st
+  0
+
 ## Property-write slow path for compiled code.
 proc jitSetPropertySlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     pc: int32, entryArgsPtr: pointer): cint {.cdecl.} =

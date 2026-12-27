@@ -2158,6 +2158,88 @@ proc emitGetProperty(a: var Assembler, instr: Instr, pc: int) =
       cbnz w0, fwd("jitEpi")
     a.localLabel(doneLbl)
 
+proc emitLoadCapture(a: var Assembler, instr: Instr, pc: int) =
+  ## Baseline `opLoadCapture`: shape-guarded own-slot load from
+  ## the env object (feedback taught by jitLoadCaptureHelper);
+  ## misses take the slow helper, which mirrors the generic
+  ## hook's semantics (prototype-chain lookup).
+  let pc32 = int32(pc)
+  let slowLbl = makeLabelName("lcS", pc)
+  let doneLbl = makeLabelName("lcD", pc)
+  let dBase = int(instr.a) * 8
+  let dDst = int(instr.dst) * 8
+  let siteOff = int32(int(instr.site) * siteFeedbackSize)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov rax, [rbx + dBase]
+      movabs r11, notCellMaskU
+      test rax, r11
+      jnz fwd(slowLbl)
+      test rax, rax
+      jz fwd(slowLbl)
+      movzx ecx, byte [rax + offCellKind]
+      cmp ecx, 3
+      jne fwd(slowLbl)
+      mov edx, [rax + offCellShapeId]
+      mov r8, [r12 + offCodeFeedback]
+      mov r9d, siteOff
+      add r8, r9
+      cmp edx, [r8 + offSiteFeedbackPropIcShape]
+      jne fwd(slowLbl)
+      mov ecx, [r8 + offSiteFeedbackPropIcOffset]
+      test ecx, ecx
+      js fwd(slowLbl)
+      cmp ecx, [rax + offObjectSlotCount]
+      jae fwd(slowLbl)
+      mov rdx, [rax + offObjectSlots]
+      mov rdx, [rdx + rcx*8]
+      mov [rbx + dDst], rdx
+      jmp fwd(doneLbl)
+    a.localLabel(slowLbl)
+    emitCall5(a, cast[pointer](jitLoadCaptureHelper), pc32)
+    dynasm a:
+      arch x64
+      test eax, eax
+      jnz fwd("jitEpi")
+    a.localLabel(doneLbl)
+  elif defined(arm64):
+    armLoadImm64X10(a, notCellMaskU)
+    armLoadImm64X12(a, uint64(siteOff))
+    dynasm a:
+      arch aarch64
+      ldr x9, [x19, dBase]
+      tst x9, x10
+      b.ne fwd(slowLbl)
+      cbz x9, fwd(slowLbl)
+      ldrb w10, [x9, offCellKind]
+      cmp w10, 3
+      b.ne fwd(slowLbl)
+      ldr w10, [x9, offCellShapeId]
+      ldr x11, [x20, offCodeFeedback]
+      add x11, x11, x12
+      ldr w12, [x11, offSiteFeedbackPropIcShape]
+      cmp w10, w12
+      b.ne fwd(slowLbl)
+      ldr w12, [x11, offSiteFeedbackPropIcOffset]
+      cmp w12, 0
+      b.lt fwd(slowLbl)
+      ldr w13, [x9, offObjectSlotCount]
+      cmp w12, w13
+      b.ge fwd(slowLbl)
+      ldr x13, [x9, offObjectSlots]
+      lsl x12, x12, 3
+      add x13, x13, x12
+      ldr x13, [x13]
+      str x13, [x19, dDst]
+      b fwd(doneLbl)
+    a.localLabel(slowLbl)
+    emitCall5(a, cast[pointer](jitLoadCaptureHelper), pc32)
+    dynasm a:
+      arch aarch64
+      cbnz w0, fwd("jitEpi")
+    a.localLabel(doneLbl)
+
 proc emitSetProperty(a: var Assembler, instr: Instr, pc: int) =
   let pc32 = int32(pc)
   let slowLbl = makeLabelName("spS", pc)
@@ -2871,6 +2953,11 @@ proc emitInstr(a: var Assembler, cb: CodeBlock, pc: int, instr: Instr,
       emitFallback(a, pc32)
     else:
       emitSetProperty(a, instr, pc)
+  of opLoadCapture:
+    if instr.dst < 0 or instr.a < 0:
+      emitFallback(a, pc32)
+    else:
+      emitLoadCapture(a, instr, pc)
   of opExtension:
     emitExtensionSlow(a, pc32)
   else:
