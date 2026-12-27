@@ -6034,6 +6034,10 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
     emitGuardBool(ctx, inst, false, default(LabelName))
   of ioToBool:
     emitToBool(ctx, inst)
+  of ioIntToDouble:
+    emitIntToDouble(ctx, inst)
+  of ioIntToBool:
+    emitIntToBool(ctx, inst)
   of ioBoxDouble, ioBoxBool, ioBoxInt32:
     emitBox(ctx, inst)
   of ioGuardValue:
@@ -7460,32 +7464,200 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
       ctx.failed = true
       return
     let fallBlk = if blk.succ[0] == target: blk.succ[1] else: blk.succ[0]
+    block:
+      # Branch on a compile-time bool const (e.g. isNumber folded
+      # on a numeric box): emit only the taken edge.
+      let defIdx = defInstOf(fn, inst.a)
+      var constCond = -1
+      if defIdx >= 0 and
+          fn.valType.data[int(inst.a)] == uint8(otBool):
+        let defInst = fn.insts.data[int(defIdx)]
+        if defInst.op == ioConst:
+          constCond = if defInst.imm == 0: 0 else: 1
+      if constCond >= 0:
+        let taken = (constCond == 1) == (inst.op == ioBranchTrue)
+        let dstBlk = if taken: target else: fallBlk
+        emitPhiEdgeCopies(ctx, blkId, dstBlk)
+        let dstLbl = blockLabel(dstBlk)
+        when defined(amd64):
+          if dstBlk > blkId:
+            dynasm ctx.a:
+              arch x64
+              jmp fwd(dstLbl)
+          else:
+            dynasm ctx.a:
+              arch x64
+              jmp bwd(dstLbl)
+        elif defined(arm64):
+          if dstBlk > blkId:
+            dynasm ctx.a:
+              arch aarch64
+              b fwd(dstLbl)
+          else:
+            dynasm ctx.a:
+              arch aarch64
+              b bwd(dstLbl)
+        return
     let takenLbl = ctx.newLabel("brT")
-    when defined(amd64):
-      dynasm ctx.a:
-        arch x64
-        mov rax, [rbp + condOff]
-        test rax, rax
-      if inst.op == ioBranchFalse:
+    # Fusion: int compare immediately before this branch (same
+    # block, no conversion chain) leaves its flags live through
+    # the sete/store; branch on them directly instead of
+    # reloading the materialized bool. Entry block excluded:
+    # deferred entry conversion chains may intervene there.
+    var fusedOp = ioNop
+    if blkId != fn.entryBlock and inst.a >= 0 and
+        inst.a < fn.numValues:
+      var pos = -1
+      for ii in 0 ..< blk.insts.len:
+        if blk.insts.data[ii] == idx:
+          pos = ii
+          break
+      if pos > 0:
+        let prev = fn.insts.data[int(blk.insts.data[pos - 1])]
+        if prev.op in {ioEqI, ioNeI, ioLtI, ioLeI, ioGtI, ioGeI} and
+            prev.result == inst.a and
+            fn.valConvHead.data[int(prev.result)] == optNoValue:
+          fusedOp = prev.op
+    if fusedOp != ioNop:
+      let branchTrue = inst.op == ioBranchTrue
+      when defined(amd64):
+        case fusedOp
+        of ioEqI:
+          if branchTrue:
+            dynasm ctx.a:
+              arch x64
+              je fwd(takenLbl)
+          else:
+            dynasm ctx.a:
+              arch x64
+              jne fwd(takenLbl)
+        of ioNeI:
+          if branchTrue:
+            dynasm ctx.a:
+              arch x64
+              jne fwd(takenLbl)
+          else:
+            dynasm ctx.a:
+              arch x64
+              je fwd(takenLbl)
+        of ioLtI:
+          if branchTrue:
+            dynasm ctx.a:
+              arch x64
+              jl fwd(takenLbl)
+          else:
+            dynasm ctx.a:
+              arch x64
+              jge fwd(takenLbl)
+        of ioLeI:
+          if branchTrue:
+            dynasm ctx.a:
+              arch x64
+              jle fwd(takenLbl)
+          else:
+            dynasm ctx.a:
+              arch x64
+              jg fwd(takenLbl)
+        of ioGtI:
+          if branchTrue:
+            dynasm ctx.a:
+              arch x64
+              jg fwd(takenLbl)
+          else:
+            dynasm ctx.a:
+              arch x64
+              jle fwd(takenLbl)
+        else:
+          if branchTrue:
+            dynasm ctx.a:
+              arch x64
+              jge fwd(takenLbl)
+          else:
+            dynasm ctx.a:
+              arch x64
+              jl fwd(takenLbl)
+      elif defined(arm64):
+        case fusedOp
+        of ioEqI:
+          if branchTrue:
+            dynasm ctx.a:
+              arch aarch64
+              b.eq fwd(takenLbl)
+          else:
+            dynasm ctx.a:
+              arch aarch64
+              b.ne fwd(takenLbl)
+        of ioNeI:
+          if branchTrue:
+            dynasm ctx.a:
+              arch aarch64
+              b.ne fwd(takenLbl)
+          else:
+            dynasm ctx.a:
+              arch aarch64
+              b.eq fwd(takenLbl)
+        of ioLtI:
+          if branchTrue:
+            dynasm ctx.a:
+              arch aarch64
+              b.lt fwd(takenLbl)
+          else:
+            dynasm ctx.a:
+              arch aarch64
+              b.ge fwd(takenLbl)
+        of ioLeI:
+          if branchTrue:
+            dynasm ctx.a:
+              arch aarch64
+              b.le fwd(takenLbl)
+          else:
+            dynasm ctx.a:
+              arch aarch64
+              b.gt fwd(takenLbl)
+        of ioGtI:
+          if branchTrue:
+            dynasm ctx.a:
+              arch aarch64
+              b.gt fwd(takenLbl)
+          else:
+            dynasm ctx.a:
+              arch aarch64
+              b.le fwd(takenLbl)
+        else:
+          if branchTrue:
+            dynasm ctx.a:
+              arch aarch64
+              b.ge fwd(takenLbl)
+          else:
+            dynasm ctx.a:
+              arch aarch64
+              b.lt fwd(takenLbl)
+    else:
+      when defined(amd64):
         dynasm ctx.a:
           arch x64
-          jz fwd(takenLbl)
-      else:
-        dynasm ctx.a:
-          arch x64
-          jnz fwd(takenLbl)
-    elif defined(arm64):
-      dynasm ctx.a:
-        arch aarch64
-        ldr x9, [x24, condOff]
-      if inst.op == ioBranchFalse:
-        dynasm ctx.a:
-          arch aarch64
-          cbz x9, fwd(takenLbl)
-      else:
+          mov rax, [rbp + condOff]
+          test rax, rax
+        if inst.op == ioBranchFalse:
+          dynasm ctx.a:
+            arch x64
+            jz fwd(takenLbl)
+        else:
+          dynasm ctx.a:
+            arch x64
+            jnz fwd(takenLbl)
+      elif defined(arm64):
         dynasm ctx.a:
           arch aarch64
-          cbnz x9, fwd(takenLbl)
+          ldr x9, [x24, condOff]
+        if inst.op == ioBranchFalse:
+          dynasm ctx.a:
+            arch aarch64
+            cbz x9, fwd(takenLbl)
+        else:
+          dynasm ctx.a:
+            arch aarch64
+            cbnz x9, fwd(takenLbl)
     emitPhiEdgeCopies(ctx, blkId, fallBlk)
     let fallLbl = blockLabel(fallBlk)
     when defined(amd64):
@@ -8088,6 +8260,13 @@ proc analyzeRegisterAllocation(fn: ptr IrFunction,
       let idx = b.insts.data[ii]
       let inst = fn.insts.data[int(idx)]
       if inst.op != ioPhi:
+        # Sunk conversions live in block lists (not chains); their
+        # emitters read the source spill directly, so force spill
+        # residency exactly like markConvUses does for chains.
+        if inst.op in {ioBoxDouble, ioBoxBool, ioBoxInt32,
+            ioIntToDouble, ioIntToBool, ioToBool} and inst.a >= 0 and
+            emitBlock[int(inst.a)] >= 0:
+          crossBlock[int(inst.a)] = true
         if inst.a >= 0 and emitBlock[int(inst.a)] >= 0 and
             emitBlock[int(inst.a)] != int32(bi):
           crossBlock[int(inst.a)] = true

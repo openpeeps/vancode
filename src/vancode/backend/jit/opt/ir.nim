@@ -2220,10 +2220,41 @@ proc materializeTypes(fn: var IrFunction): bool =
               changed = true
         elif inst.op == ioPhi:
           let r = inst.result
-          let t = if needD[r]: otDouble
-                  elif needI[r]: otInt32
+          var t = if needI[r]: otInt32
+                  elif needD[r]: otDouble
                   elif needB[r]: otBool
                   else: otTagged
+          if t == otInt32 and needD[r]:
+            # Int preference propagates needI (not needD) to incomings.
+            # A non-integral/non-number const incoming (possibly through
+            # moves) would then decline in const finalize; keep double
+            # in that case (edge guards serve the int uses instead).
+            let off2 = int(inst.aux)
+            let cnt2 = int(inst.aux2)
+            for k in 0 ..< cnt2:
+              var v = fn.phiIns.data[off2 + k].value
+              var steps = 0
+              while v >= 0 and v < nv and steps < 8:
+                let di2 = defInst[v]
+                if di2 < 0:
+                  break
+                let dinst = fn.insts.data[di2]
+                if dinst.op == ioConst:
+                  let vv = fromBits(dinst.imm)
+                  let okConst = isInt32(vv) or
+                    (isDouble(vv) and asDouble(vv) >= -2147483648.0 and
+                     asDouble(vv) <= 2147483647.0 and
+                     asDouble(vv) == float64(int32(asDouble(vv))))
+                  if not okConst:
+                    t = otDouble
+                  break
+                elif dinst.op == ioMove:
+                  v = dinst.a
+                  inc steps
+                else:
+                  break
+              if t == otDouble:
+                break
           if baseType[r] != uint8(t):
             baseType[r] = uint8(t)
             changed = true
@@ -2255,7 +2286,18 @@ proc materializeTypes(fn: var IrFunction): bool =
     of ioConst:
       let raw = fn.insts.data[di].imm
       let vv = fromBits(raw)
-      if needD[v]:
+      let intOk = isInt32(vv) or (isDouble(vv) and
+        asDouble(vv) >= -2147483648.0 and asDouble(vv) <= 2147483647.0 and
+        asDouble(vv) == float64(int32(asDouble(vv))))
+      if needI[v] and intOk:
+        # Int32 first when representable: double consumers take a
+        # cheap int-to-double conversion instead of every int use
+        # paying a runtime guard on a compile-time-known value.
+        baseType[v] = uint8(otInt32)
+        fn.insts.data[di].imm = cast[uint64](
+          if isInt32(vv): int64(asInt32(vv))
+          else: int64(int32(asDouble(vv))))
+      elif needD[v]:
         if not isNumber(vv):
           when defined(features.vancode.jitLog):
             stderr.writeLine("opt mat fail const needD v=" & $v)
@@ -2264,19 +2306,10 @@ proc materializeTypes(fn: var IrFunction): bool =
         baseType[v] = uint8(otDouble)
         fn.insts.data[di].imm = cast[uint64](asNumber(vv))
       elif needI[v]:
-        if isInt32(vv):
-          baseType[v] = uint8(otInt32)
-          fn.insts.data[di].imm = cast[uint64](int64(asInt32(vv)))
-        elif isDouble(vv) and asDouble(vv) >= -2147483648.0 and
-            asDouble(vv) <= 2147483647.0 and
-            asDouble(vv) == float64(int32(asDouble(vv))):
-          baseType[v] = uint8(otInt32)
-          fn.insts.data[di].imm = cast[uint64](int64(int32(asDouble(vv))))
-        else:
-          when defined(features.vancode.jitLog):
-            stderr.writeLine("opt mat fail const needI v=" & $v)
-          cleanup()
-          return false
+        when defined(features.vancode.jitLog):
+          stderr.writeLine("opt mat fail const needI v=" & $v)
+        cleanup()
+        return false
       elif needB[v]:
         if isBool(vv):
           baseType[v] = uint8(otBool)
@@ -2583,19 +2616,39 @@ proc eliminateMoves(fn: var IrFunction) =
       if hasFailing:
         continue
       let src = resolveAlias(alias, a)
-      # Reattach any non-failing conversion chain to the source value.
+      # Reattach any non-failing conversion chain to the source value,
+      # dropping conversions the source chain already provides (two
+      # moves of one source otherwise emit identical boxes twice).
       if fn.valConvHead.data[int(r)] != optNoValue:
         var cc = fn.valConvHead.data[int(r)]
         while cc != optNoValue:
+          let nxt = fn.insts.data[int(cc)].nextConv
           fn.insts.data[int(cc)].a = src
-          cc = fn.insts.data[int(cc)].nextConv
-        let tailSrc = fn.valConvTail.data[int(src)]
-        if tailSrc == optNoValue:
-          fn.valConvHead.data[int(src)] = fn.valConvHead.data[int(r)]
-          fn.valConvTail.data[int(src)] = fn.valConvTail.data[int(r)]
-        else:
-          fn.insts.data[int(tailSrc)].nextConv = fn.valConvHead.data[int(r)]
-          fn.valConvTail.data[int(src)] = fn.valConvTail.data[int(r)]
+          fn.insts.data[int(cc)].nextConv = optNoValue
+          var dup = optNoValue
+          var s2 = fn.valConvHead.data[int(src)]
+          while s2 != optNoValue:
+            let sinst = fn.insts.data[int(s2)]
+            if sinst.op == fn.insts.data[int(cc)].op and sinst.a == src:
+              dup = s2
+              break
+            s2 = sinst.nextConv
+          if dup != optNoValue and
+              fn.valConvHead.data[int(fn.insts.data[int(cc)].result)] ==
+                optNoValue:
+            # Only drop when the dropped result owns no deeper
+            # chain: deeper conversions emit off its definition,
+            # which dedupe would orphan.
+            alias[int(fn.insts.data[int(cc)].result)] =
+              fn.insts.data[int(dup)].result
+          else:
+            let tailSrc = fn.valConvTail.data[int(src)]
+            if tailSrc == optNoValue:
+              fn.valConvHead.data[int(src)] = cc
+            else:
+              fn.insts.data[int(tailSrc)].nextConv = cc
+            fn.valConvTail.data[int(src)] = cc
+          cc = nxt
         fn.valConvHead.data[int(r)] = optNoValue
         fn.valConvTail.data[int(r)] = optNoValue
       alias[int(r)] = src
@@ -3587,6 +3640,303 @@ proc tryLowerStringBuilderComp(fn: var IrFunction,
         fn.slotMap[i] = B
   true
 
+proc foldIsNumberBoxes(fn: var IrFunction) =
+  ## ioIsNumber on a numeric box (ioBoxInt32/ioBoxDouble of a typed
+  ## numeric value) or on a number const is compile-time known.
+  ## Replace with a bool const; the emitter folds branches on it,
+  ## leaving the extension/double fallback path unreachable.
+  let nInsts = fn.insts.len
+  let nVals = int(fn.numValues)
+  let defOf = cast[ptr UncheckedArray[int32]](
+    alloc0(max(nVals, 1) * sizeof(int32)))
+  for v in 0 ..< nVals:
+    defOf[v] = optNoValue
+  for i in 0 ..< nInsts:
+    let r = fn.insts.data[i].result
+    if r >= 0 and r < nVals:
+      defOf[int(r)] = int32(i)
+  for bi in 0 ..< fn.blocks.len:
+    let b = fn.blocks.data[bi]
+    for ii in 0 ..< b.insts.len:
+      let idx = int(b.insts.data[ii])
+      var inst = fn.insts.data[idx]
+      if inst.op != ioIsNumber or inst.a < 0 or inst.a >= nVals:
+        continue
+      let di = defOf[int(inst.a)]
+      if di < 0:
+        continue
+      var folded = -1
+      case fn.insts.data[int(di)].op
+      of ioBoxInt32, ioBoxDouble:
+        folded = 1
+      of ioBoxBool:
+        folded = 0
+      of ioConst:
+        folded = if isNumber(fromBits(fn.insts.data[int(di)].imm)): 1
+                 else: 0
+      else:
+        discard
+      if folded >= 0:
+        inst.op = ioConst
+        inst.a = optNoValue
+        inst.b = optNoValue
+        inst.imm = uint64(folded)
+        fn.insts.data[idx] = inst
+  dealloc(cast[pointer](defOf))
+
+proc domDominates(fn: ptr IrFunction, d, b: int32): bool =
+  var x = b
+  var steps = 0
+  while x >= 0 and steps <= fn.blocks.len:
+    if x == d:
+      return true
+    x = fn.blocks.data[int(x)].idom
+    inc steps
+  false
+
+proc domNcd(fn: ptr IrFunction, a, b: int32): int32 =
+  # Nearest common dominator (Cooper-Harvey-Kennedy intersect over
+  # the precomputed idom/rpoIdx fields).
+  var x = a
+  var y = b
+  var steps = 0
+  while x != y and x >= 0 and y >= 0 and steps <= 2 * fn.blocks.len:
+    while y >= 0 and
+        fn.blocks.data[int(y)].rpoIdx > fn.blocks.data[int(x)].rpoIdx:
+      y = fn.blocks.data[int(y)].idom
+    while x >= 0 and
+        fn.blocks.data[int(x)].rpoIdx > fn.blocks.data[int(y)].rpoIdx:
+      x = fn.blocks.data[int(x)].idom
+    inc steps
+  if x == y: x else: -1
+
+proc convOwnerBlock(fn: ptr IrFunction,
+    defOf: ptr UncheckedArray[int32], nv: int, v0: int32): int32 =
+  ## Definition block of the ultimate source behind a conversion
+  ## chain owner (chases conversion defs to the plain SSA value).
+  var v = v0
+  var steps = 0
+  while v >= 0 and v < nv and steps < 128:
+    let di = defOf[int(v)]
+    if di < 0:
+      return -1
+    let dop = fn.insts.data[int(di)].op
+    if dop in {ioBoxInt32, ioBoxDouble, ioBoxBool, ioIntToDouble,
+        ioIntToBool, ioToBool, ioGuardNumber, ioGuardBool,
+        ioGuardInt32, ioGuardInt32D}:
+      v = fn.insts.data[int(di)].a
+      inc steps
+    else:
+      break
+  if v < 0 or v >= nv:
+    return -1
+  fn.valDefBlock.data[int(v)]
+
+proc sinkConversions(fn: var IrFunction) =
+  ## Sink non-failing conversions (boxes, int-to-double,
+  ## truthiness) from their source definition block to the
+  ## nearest common dominator of all use blocks. Chains emit at
+  ## the definition block on every path through it; sinking
+  ## avoids executing conversions on paths that never consume
+  ## them (exit-only conversions of loop-header phis). Failing
+  ## guards stay put: their deopt snapshots key to the def pc.
+  if fn.slotMap == nil:
+    return
+  let nb = fn.blocks.len
+  let nv = int(fn.numValues)
+  if nb < 2 or nv < 1:
+    return
+  let words = (nb + 63) div 64
+  let entryBlk = fn.entryBlock
+  template cleanupSink(): untyped =
+    dealloc(cast[pointer](defOf))
+    dealloc(cast[pointer](convOf))
+    dealloc(cast[pointer](convOwner))
+    dealloc(cast[pointer](useMask))
+    dealloc(cast[pointer](slotMask))
+    dealloc(cast[pointer](slotBad))
+    dealloc(cast[pointer](blockOfPc))
+    dealloc(cast[pointer](convTarget))
+  let defOf = cast[ptr UncheckedArray[int32]](
+    alloc0(max(nv, 1) * sizeof(int32)))
+  let convOf = cast[ptr UncheckedArray[int32]](
+    alloc0(max(nv, 1) * sizeof(int32)))
+  let convOwner = cast[ptr UncheckedArray[int32]](
+    alloc0(max(nv, 1) * sizeof(int32)))
+  let useMask = cast[ptr UncheckedArray[uint64]](
+    alloc0(max(nv * words, 1) * sizeof(uint64)))
+  let slotMask = cast[ptr UncheckedArray[uint64]](
+    alloc0(max(nv * words, 1) * sizeof(uint64)))
+  let slotBad = cast[ptr UncheckedArray[bool]](
+    alloc0(max(nv, 1) * sizeof(bool)))
+  let convTarget = cast[ptr UncheckedArray[int32]](
+    alloc0(max(nv, 1) * sizeof(int32)))
+  for v in 0 ..< nv:
+    defOf[v] = optNoValue
+    convOf[v] = optNoValue
+    convOwner[v] = optNoValue
+    convTarget[v] = -1
+  for i in 0 ..< fn.insts.len:
+    let r = fn.insts.data[i].result
+    if r >= 0 and r < nv:
+      defOf[int(r)] = int32(i)
+  # Index conversion insts by result; record chain owner value.
+  for v in 0 ..< nv:
+    var c = fn.valConvHead.data[v]
+    while c != optNoValue:
+      let res = fn.insts.data[int(c)].result
+      if res >= 0 and res < nv:
+        convOf[int(res)] = c
+        convOwner[int(res)] = int32(v)
+      c = fn.insts.data[int(c)].nextConv
+  template markUse(v: int32, blk: int32) =
+    if v >= 0 and v < nv and blk >= 0 and blk < nb:
+      useMask[int(v) * words + (int(blk) shr 6)] =
+        useMask[int(v) * words + (int(blk) shr 6)] or
+        (1'u64 shl (int(blk) and 63))
+  # Use blocks from block instructions (phi edges attribute the
+  # use to the predecessor block).
+  for bi in 0 ..< fn.blocks.len:
+    let b = fn.blocks.data[bi]
+    for ii in 0 ..< b.insts.len:
+      let inst = fn.insts.data[int(b.insts.data[ii])]
+      if inst.op == ioPhi:
+        let off = int(inst.aux)
+        let cnt = int(inst.aux2)
+        for k in 0 ..< cnt:
+          let inc = fn.phiIns.data[off + k]
+          markUse(inc.value, inc.pred)
+        continue
+      markUse(inst.a, int32(bi))
+      markUse(inst.b, int32(bi))
+      if inst.op == ioArraySet:
+        markUse(inst.aux, int32(bi))
+      if inst.op == ioDefineAccessor and inst.aux2 >= 0:
+        markUse(inst.aux2, int32(bi))
+      if inst.op in {ioHostCall, ioCall, ioInlineGuard, ioNewArray,
+          ioBarrierDeopt, ioExtensionCall}:
+        let off = int(inst.aux)
+        let cnt = int(inst.aux2)
+        for k in 0 ..< cnt:
+          if off + k >= 0 and off + k < fn.callArgs.len:
+            markUse(fn.callArgs.data[off + k], int32(bi))
+      if inst.op == ioInlineGuard and inst.thisVal > 0:
+        markUse(inst.thisVal - 1, int32(bi))
+  # Conversion operands are consumed at the chain owner block.
+  for res in 0 ..< nv:
+    let ci = convOf[res]
+    if ci >= 0:
+      let ob = convOwnerBlock(addr fn, defOf, nv, convOwner[res])
+      if ob >= 0:
+        markUse(fn.insts.data[int(ci)].a, ob)
+  # Snapshot-slot references per value, by containing block.
+  let npc = int(fn.instrCount) + 1
+  let blockOfPc = cast[ptr UncheckedArray[int32]](
+    alloc0(max(npc, 1) * sizeof(int32)))
+  for i in 0 ..< npc:
+    blockOfPc[i] = -1
+  for bi in 0 ..< fn.blocks.len:
+    let b = fn.blocks.data[bi]
+    var pc = int(b.startPc)
+    while pc <= int(b.endPc) and pc < npc:
+      if pc >= 0:
+        blockOfPc[pc] = int32(bi)
+      inc pc
+  let frameSizeI = int(fn.frameSize)
+  if frameSizeI > 0:
+    for pc in 0 ..< npc:
+      let rowBlk = blockOfPc[pc]
+      for slot in 0 ..< frameSizeI:
+        let v = fn.slotMap[pc * frameSizeI + slot]
+        if v >= 0 and v < nv:
+          if rowBlk < 0:
+            slotBad[int(v)] = true
+          else:
+            slotMask[int(v) * words + (int(rowBlk) shr 6)] =
+              slotMask[int(v) * words + (int(rowBlk) shr 6)] or
+              (1'u64 shl (int(rowBlk) and 63))
+  # Decide targets in ascending result order (operands precede
+  # dependents, so segment order stays topological).
+  for res in 0 ..< nv:
+    let ci = convOf[res]
+    if ci < 0:
+      continue
+    let cop = fn.insts.data[int(ci)].op
+    if cop notin {ioBoxInt32, ioBoxDouble, ioBoxBool, ioIntToDouble,
+        ioIntToBool, ioToBool}:
+      continue
+    let ownerBlk = convOwnerBlock(addr fn, defOf, nv, convOwner[res])
+    if ownerBlk < 0:
+      continue
+    var dst: int32 = -1
+    var haveUse = false
+    for bi in 0 ..< nb:
+      if (useMask[res * words + (bi shr 6)] and
+          (1'u64 shl (bi and 63))) != 0:
+        if not haveUse:
+          dst = int32(bi)
+          haveUse = true
+        else:
+          dst = domNcd(addr fn, dst, int32(bi))
+          if dst < 0:
+            break
+    if not haveUse or dst < 0 or dst == ownerBlk or
+        dst == entryBlk or slotBad[res]:
+      continue
+    # Snapshot references must lie in blocks dominated by dst
+    # (dst executes before any snapshot reading the spill).
+    var ok = true
+    for bi in 0 ..< nb:
+      if (slotMask[res * words + (bi shr 6)] and
+          (1'u64 shl (bi and 63))) != 0 and
+          not domDominates(addr fn, dst, int32(bi)):
+        ok = false
+        break
+    if not ok:
+      continue
+    # Unlink from the owner chain.
+    let ov = convOwner[res]
+    var prev: int32 = optNoValue
+    var c = fn.valConvHead.data[int(ov)]
+    while c != optNoValue and c != ci:
+      prev = c
+      c = fn.insts.data[int(c)].nextConv
+    if c != ci:
+      continue
+    let nxt = fn.insts.data[int(ci)].nextConv
+    if prev == optNoValue:
+      fn.valConvHead.data[int(ov)] = nxt
+    else:
+      fn.insts.data[int(prev)].nextConv = nxt
+    if fn.valConvTail.data[int(ov)] == ci:
+      fn.valConvTail.data[int(ov)] = prev
+    fn.insts.data[int(ci)].nextConv = optNoValue
+    convTarget[res] = dst
+  # Insert sunk conversion segments after each block's phi prefix.
+  for bi in 0 ..< fn.blocks.len:
+    var seg = initRawVec[int32]()
+    for res in 0 ..< nv:
+      if convTarget[res] == int32(bi):
+        seg.add(convOf[res])
+    if seg.len == 0:
+      freeRawVec(seg)
+      continue
+    var old = fn.blocks.data[bi].insts
+    var merged = initRawVec[int32]()
+    # Phis lead every block (the phiCount prefix is load-bearing
+    # for edge emission); the segment follows them.
+    let phiN = int(fn.blocks.data[bi].phiCount)
+    for k in 0 ..< min(phiN, old.len):
+      merged.add(old.data[k])
+    for k in 0 ..< seg.len:
+      merged.add(seg.data[k])
+    for k in phiN ..< old.len:
+      merged.add(old.data[k])
+    freeRawVec(seg)
+    freeRawVec(old)
+    fn.blocks.data[bi].insts = merged
+  cleanupSink()
+
 proc lowerStringBuilders(fn: var IrFunction) =
   let nv = int(fn.numValues)
   if nv <= 0 or fn.inlineCount > 0:
@@ -4126,6 +4476,10 @@ proc buildOptimizedIr*(cb: CodeBlock, exec: JitExec = nil):
     freeIrFunction(fn)
     return
   eliminateMoves(fn)
+  pruneDeadCode(fn)
+  foldIsNumberBoxes(fn)
+  pruneDeadCode(fn)
+  sinkConversions(fn)
   pruneDeadCode(fn)
   lowerStringBuilders(fn)
   pruneDeadCode(fn)
