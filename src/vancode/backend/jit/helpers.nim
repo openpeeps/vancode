@@ -259,6 +259,11 @@ proc jitTruthyHelper*(v: Value): cint {.cdecl.} =
     inc profTruthy
   result = if isTruthyValue(v): 1 else: 0
 
+proc jitTypeofHelper*(rt: Runtime, v: Value): Value {.cdecl.} =
+  ## Baseline `opTypeof` fast path: typeof result cell (allocates;
+  ## the operand stays rooted in the caller's frame slots).
+  typeofStringValue(rt, v)
+
 proc jitStringEqHelper*(rt: Runtime, a, b: Value, cb: CodeBlock,
     site: int32): cint {.cdecl.} =
   ## String-content equality for the Baseline `opEq`/`opNe` fast
@@ -632,6 +637,18 @@ proc jitGetIndexSlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     else:
       frame.slots[int(instr.dst)] = undefinedValue()
     return 0
+  if isCell(base) and kindOfCell(base) == cellObject:
+    # Object bracket reads are extension-decided in the VM (accessor
+    # invocation, virtual props); try the hook before falling back
+    # so compiled code does not abandon the rest of the function to
+    # the interpreter on every object index read.
+    let res = execExtensionOp(exec, cb, frame, pc, instr)
+    if res.ok and not res.threw:
+      frame.slots[int(instr.dst)] = res.value
+      return 0
+    # Threw or declined: interpreter replay matches VM sequencing
+    # (throw routing, then runUnhandledOp when declined everywhere).
+    return runUnhandledOp
   runUnhandledOp
 
 ## Throw from compiled code through the handler stack.

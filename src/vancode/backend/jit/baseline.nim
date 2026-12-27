@@ -1408,6 +1408,41 @@ proc emitNegNumber(a: var Assembler, instr: Instr, pc: int) =
     emitArithSlow(a, pc32)
     a.localLabel(doneLbl)
 
+proc emitTypeof(a: var Assembler, instr: Instr, pc: int) =
+  ## Baseline `opTypeof`: helper call returning the typeof string
+  ## cell directly in the result register (stored to dst at once).
+  let dA = int(instr.a) * 8
+  let dDst = int(instr.dst) * 8
+  let fnAddr = cast[int64](cast[pointer](jitTypeofHelper))
+  when defined(amd64):
+    when defined(windows):
+      dynasm a:
+        arch x64
+        mov rcx, [r13 + offExecRt]
+        mov rdx, [rbx + dA]
+        movabs rax, fnAddr
+        call rax
+    else:
+      dynasm a:
+        arch x64
+        mov rdi, [r13 + offExecRt]
+        mov rsi, [rbx + dA]
+        movabs rax, fnAddr
+        call rax
+    dynasm a:
+      arch x64
+      mov [rbx + dDst], rax
+  elif defined(arm64):
+    dynasm a:
+      arch aarch64
+      ldr x0, [x21, offExecRt]
+      ldr x1, [x19, dA]
+    armLoadImm64X16(a, cast[uint64](fnAddr))
+    dynasm a:
+      arch aarch64
+      blr x16
+      str x0, [x19, dDst]
+
 proc emitLogicalNot(a: var Assembler, instr: Instr, pc: int) =
   ## Baseline `opNot`: truthiness (1/0 in eax/w0 from
   ## emitTruthyResult) inverted and boxed as a bool value.
@@ -2638,7 +2673,10 @@ proc emitInstr(a: var Assembler, cb: CodeBlock, pc: int, instr: Instr,
     else:
       emitLogicalNot(a, instr, pc)
   of opTypeof:
-    emitFallback(a, pc32)
+    if instr.dst < 0 or instr.a < 0:
+      emitFallback(a, pc32)
+    else:
+      emitTypeof(a, instr, pc)
   of opEq, opNe, opLt, opLe, opGt, opGe:
     if instr.dst < 0 or instr.a < 0 or instr.b < 0:
       emitFallback(a, pc32)
