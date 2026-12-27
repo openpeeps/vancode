@@ -52,6 +52,11 @@ type
       ## Set-property transition IC: pre-write shape whose
       ## `propIcShape` child appends this site's key at
       ## `propIcOffset` (0 = unlearned).
+    propIcGetter*: Value
+      ## Accessor-read IC: learned getter cell bits for the
+      ## accessor at `propIcOffset` on `propIcShape`'s prototype
+      ## (empty = data-mode IC; the getter is only compared
+      ## against, never dereferenced from feedback).
     propIcHits*: uint32
       ## Property IC hit count.
     propIcMisses*: uint32

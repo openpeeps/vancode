@@ -1047,6 +1047,7 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     if int(ins.site) >= 0 and int(ins.site) < ctx.srcCb.feedbackCount:
       let fb = feedbackAt(ctx.srcCb, int(ins.site))
       if fb.propIcShape != 0 and fb.propIcOffset >= 0 and
+          isEmpty(fb.propIcGetter) and
           not (ctx.exec != nil and ctx.exec.rt != nil and
             shapeSlotIsAccessor(ctx.exec.rt, fb.propIcShape,
               int(fb.propIcOffset))):
@@ -1080,6 +1081,7 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     if int(ins.site) >= 0 and int(ins.site) < ctx.srcCb.feedbackCount:
       let fb = feedbackAt(ctx.srcCb, int(ins.site))
       if fb.propIcShape != 0 and fb.propIcOffset >= 0 and
+          isEmpty(fb.propIcGetter) and
           not (ctx.exec != nil and ctx.exec.rt != nil and
             ((shapeSlotKind(ctx.exec.rt, fb.propIcShape,
               int(fb.propIcOffset)) and 5'u8) != 0)):

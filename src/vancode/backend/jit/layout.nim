@@ -207,6 +207,8 @@ const
   offRuntimeCharStrings* = offsetof(RuntimeObj, charStrings)
   offRuntimeShapes* = offsetof(RuntimeObj, shapes)
   offShapeLayoutId* = offsetof(Shape, layoutId)
+  offShapePrototype* = offsetof(Shape, prototype)
+  offAccessorGet* = offsetof(AccessorCell, get)
 
   offCodeJitCode* = offsetof(CodeBlockObj, jitCode)
   offCodeOptCode* = offsetof(CodeBlockObj, optCode)
@@ -239,6 +241,7 @@ const
   offSiteFeedbackPropIcShape* = offsetof(SiteFeedback, propIcShape)
   offSiteFeedbackPropIcOffset* = offsetof(SiteFeedback, propIcOffset)
   offSiteFeedbackPropIcParentShape* = offsetof(SiteFeedback, propIcParentShape)
+  offSiteFeedbackPropIcGetter* = offsetof(SiteFeedback, propIcGetter)
   offSiteFeedbackCallIcCode* = offsetof(SiteFeedback, callIcCode)
   offSiteFeedbackCallIcCodeId* = offsetof(SiteFeedback, callIcCodeId)
   offSiteFeedbackCallIcHits* = offsetof(SiteFeedback, callIcHits)

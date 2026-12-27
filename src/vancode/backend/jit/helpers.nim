@@ -450,6 +450,33 @@ proc invokeAccessorBaseline(exec: JitExec, cb: CodeBlock, frame: Frame,
     return runUncaughtThrow
   if done: 0 else: runUnhandledOp
 
+proc jitAccessorCallHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    pc: int32, entryArgsPtr: pointer): cint {.cdecl.} =
+  ## Invoke a feedback-verified getter for the Baseline accessor
+  ## fast path: the emitted guard already matched receiver
+  ## shape, prototype slot, and getter identity, and stored the
+  ## getter cell in the dst slot. The receiver is slot `a`.
+  if execPtr == nil or cb == nil or cb.unlinked == nil or frame == nil:
+    return runError
+  if pc < 0 or pc >= cb.unlinked.instrCount:
+    return runError
+  let exec = cast[JitExec](execPtr)
+  let instr = instrAt(cb.unlinked, int(pc))
+  if not validSlot(frame, instr.a) or not validSlot(frame, instr.dst):
+    return runError
+  let getter = frame.slots[int(instr.dst)]
+  if not (isCell(getter) and kindOfCell(getter) == cellFunction):
+    return runUnhandledOp
+  var result = undefinedValue()
+  let stAcc = invokeAccessorBaseline(exec, cb, frame, pc, getter,
+    nil, 0, frame.slots[int(instr.a)], entryArgsPtr, result)
+  if stAcc != 0:
+    return stAcc
+  let st = storeHelperResult(cb, frame, instr, result)
+  if st != 0:
+    return st
+  0
+
 ## Property-read slow path for compiled code (own/prototype/hooks).
 proc jitGetPropertySlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     pc: int32, entryArgsPtr: pointer): cint {.cdecl.} =
@@ -467,6 +494,27 @@ proc jitGetPropertySlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
   if isCell(base) and kindOfCell(base) == cellObject:
     let acc = objectLookupAccessor(exec.rt, base, instr.key)
     if acc.found and acc.isAccessor:
+      # Teach the emitted accessor guard: receiver shape +
+      # owning-object slot offset + getter identity. The guard
+      # re-verifies all three (getter bits compared, never
+      # dereferenced from feedback) before calling directly.
+      if isCell(acc.get) and kindOfCell(acc.get) == cellFunction:
+        var cur = base
+        var accOffset = -1
+        for step in 0 ..< 10000:
+          discard step
+          if not isCell(cur) or kindOfCell(cur) != cellObject:
+            break
+          let ownAcc = objectOwnAccessor(exec.rt, cur, instr.key)
+          if ownAcc.found:
+            accOffset = objectOffsetOfKey(exec.rt, cur, instr.key)
+            break
+          cur = shapePrototype(exec.rt, objectShapeId(cur))
+        if accOffset >= 0:
+          let fbAcc = feedbackAt(cb, int(instr.site))
+          fbAcc.propIcShape = objectShapeId(base)
+          fbAcc.propIcOffset = int32(accOffset)
+          fbAcc.propIcGetter = acc.get
       var result = undefinedValue()
       if not isUndefined(acc.get) and not isEmpty(acc.get):
         let stAcc = invokeAccessorBaseline(exec, cb, frame, pc, acc.get,
@@ -503,6 +551,7 @@ proc jitGetPropertySlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
         if not shapeSlotIsAccessor(exec.rt, shapeId, offset):
           siteFb.propIcShape = shapeId
           siteFb.propIcOffset = int32(offset)
+          siteFb.propIcGetter = emptyValue()
         recordPropertyHitAt(cb, int(instr.site), shapeId, offset)
         result = foundOwn.value
       else:

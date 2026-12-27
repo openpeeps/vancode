@@ -2167,6 +2167,8 @@ proc emitGetProperty(a: var Assembler, instr: Instr, pc: int) =
   let pc32 = int32(pc)
   let slowLbl = makeLabelName("gpS", pc)
   let doneLbl = makeLabelName("gpD", pc)
+  let accLbl = makeLabelName("gpA", pc)
+  let dataLbl = makeLabelName("gpData", pc)
   let dBase = int(instr.a) * 8
   let dDst = int(instr.dst) * 8
   let siteOff = int32(int(instr.site) * siteFeedbackSize)
@@ -2187,7 +2189,10 @@ proc emitGetProperty(a: var Assembler, instr: Instr, pc: int) =
       mov r9d, siteOff
       add r8, r9
       cmp edx, [r8 + offSiteFeedbackPropIcShape]
-      jne fwd(slowLbl)
+      jne fwd(accLbl)
+      mov r10, [r8 + offSiteFeedbackPropIcGetter]
+      test r10, r10
+      jnz fwd(accLbl)
       mov ecx, [r8 + offSiteFeedbackPropIcOffset]
       test ecx, ecx
       js fwd(slowLbl)
@@ -2196,6 +2201,44 @@ proc emitGetProperty(a: var Assembler, instr: Instr, pc: int) =
       mov rdx, [rax + offObjectSlots]
       mov rdx, [rdx + rcx*8]
       mov [rbx + dDst], rdx
+      jmp fwd(doneLbl)
+    a.localLabel(accLbl)
+    # Accessor guard: receiver shape (edx) -> shape prototype ->
+    # descriptor at the learned offset -> getter identity vs
+    # feedback. Verified getter is staged into the dst slot for
+    # jitAccessorCallHelper. Any mismatch takes the slow path.
+    dynasm a:
+      arch x64
+      mov r9, [r13 + offExecRt]
+      mov r9, [r9 + offRuntimeShapes]
+      mov r9, [r9 + rdx*8]
+      mov r9, [r9 + offShapePrototype]
+      test r9, r11
+      jnz fwd(slowLbl)
+      test r9, r9
+      jz fwd(slowLbl)
+      cmp byte [r9 + offCellKind], 3
+      jne fwd(slowLbl)
+      mov ecx, [r8 + offSiteFeedbackPropIcOffset]
+      test ecx, ecx
+      js fwd(slowLbl)
+      cmp ecx, [r9 + offObjectSlotCount]
+      jae fwd(slowLbl)
+      mov rdx, [r9 + offObjectSlots]
+      mov rdx, [rdx + rcx*8]
+      test rdx, r11
+      jnz fwd(slowLbl)
+      cmp byte [rdx + offCellKind], 11
+      jne fwd(slowLbl)
+      mov rax, [rdx + offAccessorGet]
+      cmp rax, [r8 + offSiteFeedbackPropIcGetter]
+      jne fwd(slowLbl)
+      mov [rbx + dDst], rax
+    emitCall5(a, cast[pointer](jitAccessorCallHelper), pc32)
+    dynasm a:
+      arch x64
+      test eax, eax
+      jnz fwd("jitEpi")
       jmp fwd(doneLbl)
     a.localLabel(slowLbl)
     emitCall5(a, cast[pointer](jitGetPropertySlowHelper), pc32)
@@ -2221,7 +2264,13 @@ proc emitGetProperty(a: var Assembler, instr: Instr, pc: int) =
       add x11, x11, x12
       ldr w12, [x11, offSiteFeedbackPropIcShape]
       cmp w10, w12
-      b.ne fwd(slowLbl)
+      b.ne fwd(accLbl)
+      ldr x13, [x11, offSiteFeedbackPropIcGetter]
+      cbz x13, fwd(dataLbl)
+      b fwd(accLbl)
+    a.localLabel(dataLbl)
+    dynasm a:
+      arch aarch64
       ldr w12, [x11, offSiteFeedbackPropIcOffset]
       cmp w12, 0
       b.lt fwd(slowLbl)
@@ -2233,6 +2282,49 @@ proc emitGetProperty(a: var Assembler, instr: Instr, pc: int) =
       add x13, x13, x12
       ldr x13, [x13]
       str x13, [x19, dDst]
+      b fwd(doneLbl)
+    a.localLabel(accLbl)
+    dynasm a:
+      arch aarch64
+      ldr x13, [x21, offExecRt]
+      ldr x13, [x13, offRuntimeShapes]
+      lsl x14, x10, 3
+      add x13, x13, x14
+      ldr x13, [x13]
+      ldr x13, [x13, offShapePrototype]
+    armLoadImm64X10(a, notCellMaskU)
+    dynasm a:
+      arch aarch64
+      tst x13, x10
+      b.ne fwd(slowLbl)
+      cbz x13, fwd(slowLbl)
+      ldrb w14, [x13, offCellKind]
+      cmp w14, 3
+      b.ne fwd(slowLbl)
+      ldr w12, [x11, offSiteFeedbackPropIcOffset]
+      cmp w12, 0
+      b.lt fwd(slowLbl)
+      ldr w14, [x13, offObjectSlotCount]
+      cmp w12, w14
+      b.ge fwd(slowLbl)
+      ldr x13, [x13, offObjectSlots]
+      lsl x12, x12, 3
+      add x13, x13, x12
+      ldr x13, [x13]
+      tst x13, x10
+      b.ne fwd(slowLbl)
+      ldrb w14, [x13, offCellKind]
+      cmp w14, 11
+      b.ne fwd(slowLbl)
+      ldr x13, [x13, offAccessorGet]
+      ldr x14, [x11, offSiteFeedbackPropIcGetter]
+      cmp x13, x14
+      b.ne fwd(slowLbl)
+      str x13, [x19, dDst]
+    emitCall5(a, cast[pointer](jitAccessorCallHelper), pc32)
+    dynasm a:
+      arch aarch64
+      cbnz w0, fwd("jitEpi")
       b fwd(doneLbl)
     a.localLabel(slowLbl)
     emitCall5(a, cast[pointer](jitGetPropertySlowHelper), pc32)
