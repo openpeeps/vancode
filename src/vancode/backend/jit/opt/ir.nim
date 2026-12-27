@@ -264,6 +264,13 @@ type
       ## Slot -> SSA value map for the entry frame.
     liveVal*: RawVec[uint8]
       ## Liveness flags per value.
+    liveInSet*: RawVec[uint64]
+      ## Block liveness bitsets (liveInWords per block); see
+      ## `computeBlockLiveness`. Empty until computed.
+    liveOutSet*: RawVec[uint64]
+      ## Block liveness bitsets (liveInWords per block).
+    liveWords*: int32
+      ## Words per block in `liveInSet`/`liveOutSet` (0 = none).
     hasUnsupported*: bool
       ## An unsupported opcode was seen (decline optimization).
     inlineCount*: int32
@@ -296,6 +303,9 @@ proc freeIrFunction*(fn: var IrFunction) =
     dealloc(cast[pointer](fn.slotMap))
     fn.slotMap = nil
   freeRawVec(fn.liveVal)
+  freeRawVec(fn.liveInSet)
+  freeRawVec(fn.liveOutSet)
+  fn.liveWords = 0
   fn.numValues = 0
 
 proc newValue(fn: var IrFunction, typ: OptType, defBlock: int32,
@@ -637,11 +647,12 @@ proc liveIntCompareAt(ctx: TranslateCtx, site: int32, fn: var IrFunction,
     return false
   if fn.valType.data[int(other)] != uint8(otTagged):
     return false
-  # Demanding otInt32 on a loop phi breaks version-exit snapshot
-  # materialization in call-containing loops (status-4 resumes);
-  # phis stay on the double path until liveness-based phi typing.
-  # The compare operand is typically a move of the phi, so chase
-  # moves to the defining instruction.
+  # Demanding otInt32 on a loop phi at translate time is unsafe:
+  # phi incomings are not yet assigned, so the demand propagates
+  # blind. Phi operands are handled post-translate by
+  # `specializeIntCompares`, which sees completed incomings and
+  # liveness. The compare operand is typically a move of the phi,
+  # so chase moves to the defining instruction.
   var ov = other
   var di = findDefInst(fn, ov)
   while di >= 0 and fn.insts.data[int(di)].op == ioMove:
@@ -2038,6 +2049,521 @@ proc renameBlock(rc: var RenameCtx, blk: int32) =
     let c = rc.changes.data[rc.changes.len - 1]
     rc.changes.len -= 1
     rc.currentDef[int(c.slot)] = c.old
+
+# --------------------------------------------------------------------------
+# Block liveness (Layer 2 slice 1: read-only analysis)
+# --------------------------------------------------------------------------
+
+proc computeBlockLiveness*(fn: var IrFunction) =
+  ## Block-level SSA liveness: liveIn/liveOut bitsets per block,
+  ## stored in `fn.liveInSet`/`liveOutSet` (`fn.liveWords` words per
+  ## block). Uses include instruction operands (call arguments,
+  ## aux operands, inline receivers), phi incomings attributed to
+  ## predecessor blocks, conversion-chain operands attributed to
+  ## the defining instruction's block, and every snapshot `slotMap`
+  ## row attributed to the block containing its pc, so guard, call,
+  ## and deopt snapshots keep their values live. Defs mask uses per
+  ## block. Recomputation replaces the stored sets. This is the
+  ## analysis later allocation slices consume; emission does not
+  ## depend on it yet.
+  let nb = int(fn.blocks.len)
+  let nv = int(fn.numValues)
+  freeRawVec(fn.liveInSet)
+  freeRawVec(fn.liveOutSet)
+  fn.liveWords = 0
+  if nb <= 0 or nv <= 0:
+    return
+  let words = max((nv + 63) div 64, 1)
+  let useSet = cast[ptr UncheckedArray[uint64]](
+    alloc0(max(nb * words, 1) * sizeof(uint64)))
+  let defSet = cast[ptr UncheckedArray[uint64]](
+    alloc0(max(nb * words, 1) * sizeof(uint64)))
+  let liveIn = cast[ptr UncheckedArray[uint64]](
+    alloc0(max(nb * words, 1) * sizeof(uint64)))
+  let liveOut = cast[ptr UncheckedArray[uint64]](
+    alloc0(max(nb * words, 1) * sizeof(uint64)))
+  if useSet == nil or defSet == nil or liveIn == nil or liveOut == nil:
+    if useSet != nil: dealloc(cast[pointer](useSet))
+    if defSet != nil: dealloc(cast[pointer](defSet))
+    if liveIn != nil: dealloc(cast[pointer](liveIn))
+    if liveOut != nil: dealloc(cast[pointer](liveOut))
+    return
+  template setBit(bs: ptr UncheckedArray[uint64], b, v: int32) =
+    if v >= 0 and int(v) < nv and b >= 0 and b < nb:
+      bs[int(b) * words + (int(v) shr 6)] =
+        bs[int(b) * words + (int(v) shr 6)] or
+        (1'u64 shl (int(v) and 63))
+  var convStack = initRawVec[int32]()
+  template processConvs(b: int32, root: int32) =
+    if root >= 0 and int(root) < nv:
+      convStack.len = 0
+      let head = fn.valConvHead.data[int(root)]
+      if head != optNoValue:
+        convStack.add(head)
+      while convStack.len > 0:
+        let c = convStack.data[convStack.len - 1]
+        convStack.len -= 1
+        let conv = fn.insts.data[int(c)]
+        setBit(useSet, b, conv.a)
+        if conv.result >= 0 and int(conv.result) < nv:
+          setBit(defSet, b, conv.result)
+          let sub = fn.valConvHead.data[int(conv.result)]
+          if sub != optNoValue:
+            convStack.add(sub)
+        if conv.nextConv != optNoValue:
+          convStack.add(conv.nextConv)
+  for bi in 0 ..< nb:
+    let b = fn.blocks.data[bi]
+    for ii in 0 ..< b.insts.len:
+      let inst = fn.insts.data[int(b.insts.data[ii])]
+      if inst.op == ioPhi:
+        setBit(defSet, int32(bi), inst.result)
+        let off = int(inst.aux)
+        let cnt = int(inst.aux2)
+        for k in 0 ..< cnt:
+          let inc = fn.phiIns.data[off + k]
+          setBit(useSet, inc.pred, inc.value)
+        processConvs(int32(bi), inst.result)
+        continue
+      if inst.op == ioHostCall or inst.op == ioCall or
+          inst.op == ioInlineGuard or inst.op == ioNewArray or
+          inst.op == ioBarrierDeopt or inst.op == ioExtensionCall:
+        if inst.op in {ioCall, ioInlineGuard, ioBarrierDeopt,
+            ioHostCall}:
+          setBit(useSet, int32(bi), inst.a)
+        if inst.op in {ioCall, ioBarrierDeopt}:
+          setBit(useSet, int32(bi), inst.b)
+        if inst.op == ioInlineGuard and inst.thisVal > 0:
+          setBit(useSet, int32(bi), inst.thisVal - 1)
+        let off = int(inst.aux)
+        let cnt = int(inst.aux2)
+        for k in 0 ..< cnt:
+          if off + k >= 0 and off + k < fn.callArgs.len:
+            setBit(useSet, int32(bi), fn.callArgs.data[off + k])
+      else:
+        setBit(useSet, int32(bi), inst.a)
+        setBit(useSet, int32(bi), inst.b)
+        if inst.op == ioArraySet:
+          setBit(useSet, int32(bi), inst.aux)
+        if inst.op == ioDefineAccessor:
+          setBit(useSet, int32(bi), inst.aux)
+          if inst.aux2 >= 0:
+            setBit(useSet, int32(bi), inst.aux2)
+      setBit(defSet, int32(bi), inst.result)
+      processConvs(int32(bi), inst.result)
+  freeRawVec(convStack)
+  # Snapshot uses: every slotMap row keeps its values live in the
+  # block containing the row's pc.
+  if fn.slotMap != nil and fn.frameSize > 0:
+    let npc = int(fn.instrCount) + 1
+    let blockOfPc = cast[ptr UncheckedArray[int32]](
+      alloc0(max(npc, 1) * sizeof(int32)))
+    if blockOfPc != nil:
+      for i in 0 ..< npc:
+        blockOfPc[i] = -1
+      for bi in 0 ..< nb:
+        let b = fn.blocks.data[bi]
+        var pc = int(b.startPc)
+        while pc >= 0 and pc <= int(b.endPc) and pc < npc:
+          blockOfPc[pc] = int32(bi)
+          inc pc
+      let fs = int(fn.frameSize)
+      for pc in 0 ..< npc:
+        let blk = blockOfPc[pc]
+        if blk < 0:
+          continue
+        for slot in 0 ..< fs:
+          setBit(useSet, blk, fn.slotMap[pc * fs + slot])
+      dealloc(cast[pointer](blockOfPc))
+  var changed = true
+  while changed:
+    changed = false
+    for bi in 0 ..< nb:
+      let b = fn.blocks.data[bi]
+      for w in 0 ..< words:
+        var outv = 0'u64
+        for si in 0 ..< int(b.succCount):
+          let sb = int(b.succ[si])
+          if sb >= 0 and sb < nb:
+            outv = outv or liveIn[sb * words + w]
+        liveOut[bi * words + w] = outv
+        let newv = (useSet[bi * words + w] or outv) and
+          not defSet[bi * words + w]
+        if liveIn[bi * words + w] != newv:
+          liveIn[bi * words + w] = newv
+          changed = true
+  fn.liveInSet = initRawVec[uint64]()
+  fn.liveOutSet = initRawVec[uint64]()
+  for i in 0 ..< nb * words:
+    fn.liveInSet.add(liveIn[i])
+    fn.liveOutSet.add(liveOut[i])
+  fn.liveWords = int32(words)
+  dealloc(cast[pointer](useSet))
+  dealloc(cast[pointer](defSet))
+  dealloc(cast[pointer](liveIn))
+  dealloc(cast[pointer](liveOut))
+
+proc liveInHas*(fn: IrFunction, blk: int32, v: int32): bool {.inline.} =
+  ## True when SSA value `v` is live at entry of block `blk`
+  ## (per the last `computeBlockLiveness` run; false when none).
+  if fn.liveWords <= 0 or blk < 0 or v < 0 or
+      int(v) >= int(fn.numValues) or
+      int(blk) >= int(int(fn.liveInSet.len) div max(int(fn.liveWords), 1)):
+    return false
+  (fn.liveInSet.data[int(blk) * int(fn.liveWords) + (int(v) shr 6)] and
+    (1'u64 shl (int(v) and 63))) != 0
+
+proc liveOutHas*(fn: IrFunction, blk: int32, v: int32): bool {.inline.} =
+  ## True when SSA value `v` is live at exit of block `blk`.
+  if fn.liveWords <= 0 or blk < 0 or v < 0 or
+      int(v) >= int(fn.numValues) or
+      int(blk) >= int(int(fn.liveOutSet.len) div max(int(fn.liveWords), 1)):
+    return false
+  (fn.liveOutSet.data[int(blk) * int(fn.liveWords) + (int(v) shr 6)] and
+    (1'u64 shl (int(v) and 63))) != 0
+
+proc intShaped(fn: var IrFunction, v: int32,
+    state: ptr UncheckedArray[int8], depth: int32): bool =
+  ## Post-translate int-shape predicate for compare operands: the
+  ## definition chain consists of int32 constants (tagged or
+  ## integral double), int32-typed values, moves, phis over shaped
+  ## incomings, and arithmetic over shaped operands. Back-edge
+  ## cycles through the phi being evaluated count as shaped
+  ## (greatest-fixpoint reading); runtime guards and the site
+  ## profile carry correctness. `state` memoizes verdicts
+  ## (0 unknown, 1 visiting, 2 shaped, 3 not) because the phi graph
+  ## of nested loops shares subgraphs heavily.
+  if v < 0 or int(v) >= int(fn.numValues) or depth > 64:
+    return false
+  if fn.valType.data[int(v)] == uint8(otInt32):
+    return true
+  case state[int(v)]
+  of 2: return true
+  of 3: return false
+  of 1: return true
+  else: discard
+  let di = findDefInst(fn, v)
+  if di < 0:
+    state[int(v)] = 3
+    return false
+  let inst = fn.insts.data[int(di)]
+  state[int(v)] = 1
+  var shaped = false
+  case inst.op
+  of ioConst:
+    let vv = fromBits(inst.imm)
+    shaped = isInt32(vv) or (isDouble(vv) and
+      asDouble(vv) >= -2147483648.0 and asDouble(vv) <= 2147483647.0 and
+      asDouble(vv) == float64(int32(asDouble(vv))))
+  of ioMove:
+    shaped = intShaped(fn, inst.a, state, depth + 1)
+  of ioPhi:
+    let off = int(inst.aux)
+    let cnt = int(inst.aux2)
+    if cnt > 0:
+      shaped = true
+      for k in 0 ..< cnt:
+        let iv = fn.phiIns.data[off + k].value
+        if iv < 0 or not intShaped(fn, iv, state, depth + 1):
+          shaped = false
+          break
+  of ioAddD, ioAddI, ioSubD, ioSubI, ioMulD, ioMulI, ioDivD, ioDivI,
+      ioModD, ioModI, ioBitAnd, ioBitAndI, ioBitOr, ioBitOrI, ioBitXor,
+      ioBitXorI, ioShl, ioShlI, ioShr, ioShrI, ioUShr:
+    shaped = intShaped(fn, inst.a, state, depth + 1) and
+      intShaped(fn, inst.b, state, depth + 1)
+  of ioBitNot, ioBitNotI, ioNegD, ioGuardNumber, ioGuardInt32,
+      ioGuardInt32D, ioIntToDouble, ioBoxInt32, ioBoxDouble:
+    # Conversions preserve the source's shape verdict: a guard or
+    # box over a shaped value is itself shaped (the fallback-edge
+    # incoming of update-op phis is exactly this shape).
+    shaped = intShaped(fn, inst.a, state, depth + 1)
+  else:
+    shaped = false
+  state[int(v)] = (if shaped: 2'i8 else: 3'i8)
+  shaped
+
+proc isNumberConst(fn: var IrFunction, v: int32): bool =
+  ## True when `v` chases moves to a numeric ioConst.
+  var cur = v
+  for _ in 0 ..< 16:
+    if cur < 0 or int(cur) >= int(fn.numValues):
+      return false
+    let di = findDefInst(fn, cur)
+    if di < 0:
+      return false
+    let inst = fn.insts.data[int(di)]
+    if inst.op == ioConst:
+      return isNumber(fromBits(inst.imm))
+    if inst.op != ioMove:
+      return false
+    cur = inst.a
+  false
+
+proc guardableShape(fn: var IrFunction, v: int32,
+    state: ptr UncheckedArray[int8], depth: int32): bool =
+  ## True when `v`'s chain consists of integral constants,
+  ## int-shaped arithmetic, phis over guardable incomings, and
+  ## tagged producer leaves (entry slots, loads, calls, extension
+  ## calls). Such a value can feed an otInt32 phi: materializeTypes
+  ## guards it once on the phi edge. Memoized like `intShaped`.
+  if v < 0 or int(v) >= int(fn.numValues) or depth > 64:
+    return false
+  if fn.valType.data[int(v)] == uint8(otInt32):
+    return true
+  case state[int(v)]
+  of 2: return true
+  of 3: return false
+  of 1: return true
+  else: discard
+  let di = findDefInst(fn, v)
+  if di < 0:
+    state[int(v)] = 3
+    return false
+  let inst = fn.insts.data[int(di)]
+  state[int(v)] = 1
+  var ok = false
+  case inst.op
+  of ioConst:
+    let vv = fromBits(inst.imm)
+    ok = isInt32(vv) or (isDouble(vv) and
+      asDouble(vv) >= -2147483648.0 and asDouble(vv) <= 2147483647.0 and
+      asDouble(vv) == float64(int32(asDouble(vv))))
+  of ioMove, ioGuardNumber, ioGuardInt32, ioGuardInt32D,
+      ioIntToDouble, ioBoxInt32, ioBoxDouble, ioNegD, ioBitNot,
+      ioBitNotI:
+    ok = guardableShape(fn, inst.a, state, depth + 1)
+  of ioPhi:
+    let off = int(inst.aux)
+    let cnt = int(inst.aux2)
+    if cnt > 0:
+      ok = true
+      for k in 0 ..< cnt:
+        let iv = fn.phiIns.data[off + k].value
+        if iv < 0 or not guardableShape(fn, iv, state, depth + 1):
+          ok = false
+          break
+  of ioAddD, ioAddI, ioSubD, ioSubI, ioMulD, ioMulI, ioDivD, ioDivI,
+      ioModD, ioModI, ioBitAnd, ioBitAndI, ioBitOr, ioBitOrI, ioBitXor,
+      ioBitXorI, ioShl, ioShlI, ioShr, ioShrI, ioUShr:
+    # Arithmetic over a guardable value and a numeric constant is
+    # guardable (collatz `x * 0.5` feeding a guarded phi edge): the
+    # edge guard deopts when the result is not integral.
+    let ga = guardableShape(fn, inst.a, state, depth + 1)
+    let gb = guardableShape(fn, inst.b, state, depth + 1)
+    ok = (ga and gb) or
+      (ga and isNumberConst(fn, inst.b)) or
+      (gb and isNumberConst(fn, inst.a))
+  of ioEntrySlot, ioEntryValue, ioLoadGlobal, ioLoadModuleGlobal,
+      ioGetLength, ioStringConcat, ioStringIndex, ioStringCharCodeAt,
+      ioArrayGet, ioPropGet, ioNotGen, ioTypeofGen, ioNewArray,
+      ioNewObject, ioNewFunction, ioNewEnvScope, ioLoadCapture,
+      ioCall, ioHostCall, ioExtensionCall, ioBarrierDeopt:
+    ok = true
+  else:
+    ok = false
+  state[int(v)] = (if ok: 2'i8 else: 3'i8)
+  ok
+
+proc phiIntCandidate(fn: var IrFunction, p: int32): bool =
+  ## True when every phi incoming is guardable-shaped (see
+  ## `guardableShape`): integral constants, shaped arithmetic, and
+  ## tagged producer leaves such as parameters, loads, and the
+  ## extension-call fallback of update operators. Lets a loop phi
+  ## take otInt32 when the site profile is integral; edge guards
+  ## deopt to Baseline if a leaf value is not integral at runtime.
+  let di = findDefInst(fn, p)
+  if di < 0 or fn.insts.data[int(di)].op != ioPhi:
+    return false
+  let inst = fn.insts.data[int(di)]
+  let off = int(inst.aux)
+  let cnt = int(inst.aux2)
+  if cnt == 0:
+    return false
+  let gstate = cast[ptr UncheckedArray[int8]](
+    alloc0(max(int(fn.numValues), 1) * sizeof(int8)))
+  if gstate == nil:
+    return false
+  var ok = true
+  for k in 0 ..< cnt:
+    let iv = fn.phiIns.data[off + k].value
+    if iv < 0 or not guardableShape(fn, iv, gstate, 0):
+      ok = false
+      break
+  dealloc(cast[pointer](gstate))
+  ok
+
+proc chaseToPhi(fn: var IrFunction, v: int32): int32 =
+  ## Phi value reached by chasing moves from `v`, or -1.
+  var cur = v
+  for _ in 0 ..< 16:
+    if cur < 0 or int(cur) >= int(fn.numValues):
+      return -1
+    let di = findDefInst(fn, cur)
+    if di < 0:
+      return -1
+    let inst = fn.insts.data[int(di)]
+    if inst.op == ioPhi:
+      return cur
+    if inst.op != ioMove:
+      return -1
+    cur = inst.a
+  -1
+
+proc phiSnapshotCovered(fn: var IrFunction, p: int32, cmpBlk: int32,
+    blockOfPc: ptr UncheckedArray[int32], npc: int): bool =
+  ## True when `cmpBlk` and every block whose snapshot rows refer to
+  ## phi `p` lie in p's live range (its defining block or a block
+  ## where liveness keeps it live), so snapshots materialize p from
+  ## a spill that edge copies actually wrote.
+  if p < 0:
+    return false
+  let defBlk = fn.valDefBlock.data[int(p)]
+  template inRange(blk: int32): bool =
+    blk == defBlk or liveInHas(fn, blk, p) or liveOutHas(fn, blk, p)
+  if not inRange(cmpBlk):
+    return false
+  if blockOfPc == nil or fn.slotMap == nil or fn.frameSize <= 0:
+    return true
+  let fs = int(fn.frameSize)
+  for pc in 0 ..< npc:
+    let blk = blockOfPc[pc]
+    if blk < 0:
+      continue
+    for slot in 0 ..< fs:
+      if fn.slotMap[pc * fs + slot] == p and not inRange(blk):
+        return false
+  true
+
+proc specializeIntCompares(fn: var IrFunction) =
+  ## Post-translate rewrite of double compares to int compares for
+  ## phi-shaped loop bounds (the case `liveIntCompareAt` cannot see
+  ## at translate time: phi incomings are unassigned while the
+  ## header translates). Runs before `materializeTypes`, so flipped
+  ## compares demand otInt32 through the normal version machinery.
+  ## Gates: integral numeric-only site profile; shaped operands (see
+  ## `intShaped`); the non-shaped side tagged (its guard replaces
+  ## the double compare's conversion instead of adding one on a
+  ## live double); no flip inside inlined ranges or self-recursive
+  ## functions; and, from block liveness, every snapshot block
+  ## referencing a phi operand (plus the compare block) lies in the
+  ## phi's live range, so version-exit and deopt snapshots always
+  ## materialize from a live spill.
+  if fn.cb == nil or fn.cb.feedbackCount <= 0 or
+      hasSelfCallSite(fn.cb):
+    return
+  computeBlockLiveness(fn)
+  let nb = int(fn.blocks.len)
+  let nv = int(fn.numValues)
+  if nb <= 0 or nv <= 0:
+    return
+  let instBlock = cast[ptr UncheckedArray[int32]](
+    alloc0(max(int(fn.insts.len), 1) * sizeof(int32)))
+  let seen = cast[ptr UncheckedArray[int8]](
+    alloc0(max(nv, 1) * sizeof(int8)))
+  var blockOfPc: ptr UncheckedArray[int32] = nil
+  let npc = int(fn.instrCount) + 1
+  if fn.slotMap != nil:
+    blockOfPc = cast[ptr UncheckedArray[int32]](
+      alloc0(max(npc, 1) * sizeof(int32)))
+  if instBlock == nil or seen == nil:
+    if instBlock != nil: dealloc(cast[pointer](instBlock))
+    if seen != nil: dealloc(cast[pointer](seen))
+    if blockOfPc != nil: dealloc(cast[pointer](blockOfPc))
+    return
+  for i in 0 ..< int(fn.insts.len):
+    instBlock[i] = -1
+  for bi in 0 ..< nb:
+    let b = fn.blocks.data[bi]
+    for ii in 0 ..< b.insts.len:
+      instBlock[int(b.insts.data[ii])] = int32(bi)
+  if blockOfPc != nil:
+    for i in 0 ..< npc:
+      blockOfPc[i] = -1
+    for bi in 0 ..< nb:
+      let b = fn.blocks.data[bi]
+      var pc = int(b.startPc)
+      while pc >= 0 and pc <= int(b.endPc) and pc < npc:
+        blockOfPc[pc] = int32(bi)
+        inc pc
+  for idx in 0 ..< int(fn.insts.len):
+    let inst = fn.insts.data[idx]
+    var iop = ioNop
+    case inst.op
+    of ioEqD: iop = ioEqI
+    of ioNeD: iop = ioNeI
+    of ioLtD: iop = ioLtI
+    of ioLeD: iop = ioLeI
+    of ioGtD: iop = ioGtI
+    of ioGeD: iop = ioGeI
+    else: discard
+    if iop == ioNop:
+      continue
+    var inlined = false
+    for e in 0 ..< int(fn.inlineEnds.len):
+      let en = fn.inlineEnds.data[e]
+      if int32(idx) >= en.guardIdx and int32(idx) <= en.moveIdx:
+        inlined = true
+        break
+    if inlined:
+      continue
+    let site = inst.site
+    if site < 0 or int(site) >= fn.cb.feedbackCount:
+      continue
+    let p = feedbackAt(fn.cb, int(site)).binaryArith
+    if p.samples < 8:
+      continue
+    let numMask = uint32(tmInt32 or tmDouble)
+    if (uint32(p.lhsTypes) and not numMask) != 0:
+      continue
+    if (uint32(p.rhsTypes) and not numMask) != 0:
+      continue
+    if (p.flags and uint16(arithFlagNonIntegral or
+        arithFlagNonNumeric)) != 0:
+      continue
+    let aShaped = intShaped(fn, inst.a, seen, 0)
+    let bShaped = intShaped(fn, inst.b, seen, 0)
+    let phiA = chaseToPhi(fn, inst.a)
+    let phiB = chaseToPhi(fn, inst.b)
+    var fire = false
+    if aShaped != bShaped:
+      let other = if aShaped: inst.b else: inst.a
+      let otherPhi = if aShaped: phiB else: phiA
+      if other >= 0 and int(other) < nv and
+          fn.valType.data[int(other)] == uint8(otTagged) and
+          (otherPhi < 0 or phiIntCandidate(fn, otherPhi)):
+        fire = true
+    elif aShaped and bShaped and (phiA >= 0 or phiB >= 0):
+      fire = true
+    if not fire:
+      # Phi-candidate loop bounds: a phi whose incomings are all
+      # guardable (parameters, loads, extension fallbacks) against
+      # a tagged other side. The site profile above is integral
+      # numeric-only, and edge guards deopt if that stops holding.
+      if phiA >= 0 and inst.b >= 0 and int(inst.b) < nv and
+          fn.valType.data[int(inst.b)] == uint8(otTagged) and
+          phiIntCandidate(fn, phiA):
+        fire = true
+      elif phiB >= 0 and inst.a >= 0 and int(inst.a) < nv and
+          fn.valType.data[int(inst.a)] == uint8(otTagged) and
+          phiIntCandidate(fn, phiB):
+        fire = true
+    if not fire:
+      continue
+    let cmpBlk = instBlock[idx]
+    if cmpBlk < 0:
+      continue
+    if phiA >= 0 and
+        not phiSnapshotCovered(fn, phiA, cmpBlk, blockOfPc, npc):
+      continue
+    if phiB >= 0 and
+        not phiSnapshotCovered(fn, phiB, cmpBlk, blockOfPc, npc):
+      continue
+    fn.insts.data[idx].op = iop
+  dealloc(cast[pointer](instBlock))
+  dealloc(cast[pointer](seen))
+  if blockOfPc != nil:
+    dealloc(cast[pointer](blockOfPc))
 
 # --------------------------------------------------------------------------
 # Demand analysis and typed materialization
@@ -4531,6 +5057,7 @@ proc buildOptimizedIr*(cb: CodeBlock, exec: JitExec = nil):
     freeIrFunction(fn)
     return
   fn.slotMap = slotMap
+  specializeIntCompares(fn)
   if not materializeTypes(fn):
     when defined(features.vancode.jitLog):
       stderr.writeLine("opt ir materialize failed cb=" & $cb.id)
@@ -4550,6 +5077,7 @@ proc buildOptimizedIr*(cb: CodeBlock, exec: JitExec = nil):
   pruneDeadCode(fn)
   hoistConstants(fn)
   eliminateBoundsChecks(fn)
+  computeBlockLiveness(fn)
   result.ok = true
   result.fn = fn
 

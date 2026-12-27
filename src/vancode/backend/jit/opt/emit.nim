@@ -6074,13 +6074,17 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
     let doneLbl = ctx.newLabel("iDone")
     let b = fn.blocks.data[int(blkId)]
     # End position from the completing ioMove recorded at translation
-    # time (fn.inlineEnds): block-local position just past that move,
-    # by global inst index order (passes preserve in-block order and
-    # may compact the list, so guard.flags recorded during
-    # translation goes stale, and a pc-scan cannot survive nesting:
-    # inner-body insts carry the inner call pc, stopping the outer
-    # scan early). If the move itself was compacted away, the count
-    # of surviving insts up to its index is still the right spot.
+    # time (fn.inlineEnds): block-local position just past that move
+    # (guard.flags recorded during translation goes stale under
+    # compaction, and a pc-scan cannot survive nesting: inner-body
+    # insts carry the inner call pc, stopping the outer scan early).
+    # Block order is authoritative: sunk conversions carry
+    # materialize-time global indices above every translate-time
+    # index, so an index-ordered scan breaks at a sunk inst sitting
+    # ahead of the guard and never pops the inline stack (unknown
+    # iDyn label at finalize). If the move itself was compacted
+    # away, the last surviving inst at or below its index is the
+    # right spot.
     var endPos = int32(b.insts.len)
     var foundEnd = false
     for e in 0 ..< fn.inlineEnds.len:
@@ -6089,10 +6093,11 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         foundEnd = true
         endPos = 0
         for p in 0 ..< b.insts.len:
+          if b.insts.data[p] == entry.moveIdx:
+            endPos = int32(p + 1)
+            break
           if b.insts.data[p] <= entry.moveIdx:
             endPos = int32(p + 1)
-          else:
-            break
         break
     if not foundEnd:
       endPos = int32(b.insts.len)
@@ -8091,6 +8096,22 @@ proc emitOsrStub(ctx: var EmitCtx, header: int32, offsets: ptr UncheckedArray[in
   var unsupported = false
 
   computeOsrLiveIn(fn, header, liveIn)
+  when defined(features.vancode.jitLog):
+    # Slice-1 validation: the general block liveness (which also
+    # counts snapshot slotMap uses) must be a superset of the
+    # OSR-specific live-in set at every loop header.
+    if fn.liveWords > 0:
+      var osrOnly = 0
+      var genOnly = 0
+      for v in 0 ..< fn.numValues:
+        let gen = liveInHas(fn[], header, int32(v))
+        if liveIn[v] and not gen:
+          inc osrOnly
+        elif gen and not liveIn[v]:
+          inc genOnly
+      if osrOnly > 0 or genOnly > 0:
+        stderr.writeLine("opt liveness header=" & $header &
+          " osrOnly=" & $osrOnly & " generalOnly=" & $genOnly)
   for bi in 0 ..< fn.blocks.len:
     let b = fn.blocks.data[bi]
     for j in 0 ..< int(b.phiCount):
