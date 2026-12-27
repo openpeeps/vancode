@@ -6602,26 +6602,60 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
     let hasGuard = calleeVal >= 0 and int(calleeVal) < fn.numValues
     let hasThisEmit = inst.b >= 0 and int(inst.b) < int(fn.numValues)
     let thisOffEmit = if hasThisEmit: spillOff(inst.b) else: 0
+    let calleeOff = if hasGuard: spillOff(calleeVal) else: 0
     let dynLbl = ctx.newLabel("cDyn")
     let finishLbl = ctx.newLabel("cFin")
+    # Guard: cell-identity compare. (A code-id compare was
+    # tried and reverted: it misdirected calls in concarne
+    # dispatch-shaped tiered code under load while passing
+    # isolated probes; identity hits remain the safe default.
+    # Fast-entry self-calls additionally require identity
+    # because their body reads the caller activation's env.)
+    let identityGuard = true
     if hasGuard:
-      let calleeOff = spillOff(calleeVal)
-      when defined(amd64):
-        dynasm ctx.a:
-          arch x64
-          mov rax, [rbp + calleeOff]
-          movabs rcx, calleeBits
-          cmp rax, rcx
-          jne fwd(dynLbl)
-      elif defined(arm64):
-        dynasm ctx.a:
-          arch aarch64
-          ldr x9, [x24, calleeOff]
-        armLoadImm64X10(ctx.a, target.calleeBits)
-        dynasm ctx.a:
-          arch aarch64
-          cmp x9, x10
-          b.ne fwd(dynLbl)
+      if identityGuard:
+        when defined(amd64):
+          dynasm ctx.a:
+            arch x64
+            mov rax, [rbp + calleeOff]
+            movabs rcx, calleeBits
+            cmp rax, rcx
+            jne fwd(dynLbl)
+        elif defined(arm64):
+          dynasm ctx.a:
+            arch aarch64
+            ldr x9, [x24, calleeOff]
+          armLoadImm64X10(ctx.a, target.calleeBits)
+          dynasm ctx.a:
+            arch aarch64
+            cmp x9, x10
+            b.ne fwd(dynLbl)
+      else:
+        let cid = int32(targetCb.id)
+        when defined(amd64):
+          dynasm ctx.a:
+            arch x64
+            mov rax, [rbp + calleeOff]
+            movabs rcx, optNotCellMaskU
+            test rax, rcx
+            jnz fwd(dynLbl)
+            cmp dword [rax + offFunctionCodeId], cid
+            jne fwd(dynLbl)
+        elif defined(arm64):
+          dynasm ctx.a:
+            arch aarch64
+            ldr x9, [x24, calleeOff]
+          armLoadImm64X10(ctx.a, optNotCellMaskU)
+          dynasm ctx.a:
+            arch aarch64
+            tst x9, x10
+            b.ne fwd(dynLbl)
+            ldr w9, [x9, offFunctionCodeId]
+          armLoadImm64X10(ctx.a, uint64(targetCb.id))
+          dynasm ctx.a:
+            arch aarch64
+            cmp w9, w10
+            b.ne fwd(dynLbl)
     if ctx.hasFastEntry and isSelf:
       if not ctx.tailCall[int(idx)]:
         emitPushRoots(ctx, idx)
@@ -6814,8 +6848,16 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         mov [rbp + offCb], rdx
         mov [rbp + offFrame], rax
         mov qword [rbp + offPc], 0
-        movabs rdx, calleeBits
-        mov [rbp + offCallee], rdx
+      if hasGuard:
+        dynasm ctx.a:
+          arch x64
+          mov rdx, [rbp + calleeOff]
+          mov [rbp + offCallee], rdx
+      else:
+        dynasm ctx.a:
+          arch x64
+          movabs rdx, calleeBits
+          mov [rbp + offCallee], rdx
       if hasThisEmit:
         dynasm ctx.a:
           arch x64
@@ -6972,10 +7014,16 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         str x9, [x24, offFrame]
         mov w13, 0
         str w13, [x24, offPc]
-      armLoadImm64X13(ctx.a, cast[uint64](calleeBits))
-      dynasm ctx.a:
-        arch aarch64
-        str x13, [x24, offCallee]
+      if hasGuard:
+        dynasm ctx.a:
+          arch aarch64
+          ldr x13, [x24, calleeOff]
+          str x13, [x24, offCallee]
+      else:
+        armLoadImm64X13(ctx.a, cast[uint64](calleeBits))
+        dynasm ctx.a:
+          arch aarch64
+          str x13, [x24, offCallee]
       if hasThisEmit:
         dynasm ctx.a:
           arch aarch64

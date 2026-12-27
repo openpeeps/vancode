@@ -445,10 +445,12 @@ proc findInlineReturn(callee: CodeBlock, endPc: var int32,
     let ins = callee.unlinked.instrs[pc]
     case ins.op
     of opJump, opJumpIfFalse, opJumpIfTrue, opPushHandler, opPopHandler,
-       opThrow, opHalt:
-      # Control flow cannot inline straight-line; everything else
-      # is attempted and declines via translate rollback when the
-      # opt tier cannot represent it in an inlined body.
+       opThrow, opHalt, opLoadCapture, opStoreCapture, opNewEnvScope:
+      # Control flow cannot inline straight-line; capture-env ops
+      # need the callee env threaded into the inlined frame
+      # (not yet modeled). Everything else is attempted and
+      # declines via translate rollback when the opt tier cannot
+      # represent it in an inlined body.
       return false
     of opCall:
       if not allowCalls or ins.a < 0 or ins.imm < 0 or
