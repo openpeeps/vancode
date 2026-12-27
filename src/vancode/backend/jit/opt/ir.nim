@@ -571,18 +571,6 @@ proc pureIntArithAt(ctx: TranslateCtx, site: int32): bool =
     arithFlagNonNumeric or arithFlagNegativeZero or
     arithFlagNonIntegral)) == 0
 
-proc pureIntCompareAt(ctx: TranslateCtx, site: int32): bool =
-  ## Same gate as pureIntArithAt for comparison sites, whose operand
-  ## masks are recorded by `recordCompareAt` (resultTypes unused
-  ## there). Re-enabling it was stress-validated for correctness but
-  ## regressed JS-shaped loops (binary_search 0.05s -> 0.18s): the
-  ## per-compare guard conversions for double-valued operands cost
-  ## far more than the ucomisd they replace. It stays off; origin-
-  ## based specialization (operands already int-typed, no conversion)
-  ## covers the typed-frontend cases. recordCompareAt recording is
-  ## kept in the interpreter so the gate can be revisited cheaply.
-  false
-
 proc isIntOrigin(fn: var IrFunction, v: int32, depth: int32): bool =
   ## Heuristic: the value's definition chain consists only of int32
   ## constants, int32-specialized results, moves, and phis over those.
@@ -613,6 +601,53 @@ proc isIntOrigin(fn: var IrFunction, v: int32, depth: int32): bool =
     true
   else:
     false
+
+proc liveIntCompareAt(ctx: TranslateCtx, site: int32, fn: var IrFunction,
+    va, vb: int32): bool =
+  ## Int-compare specialization gate: fires when exactly one
+  ## operand is int-origin at translate time (the other side is a
+  ## tagged phi/param) and the site profile is integral
+  ## numeric-only. The blanket pure-int gate this replaces
+  ## regressed binary_search by adding double-to-int guard
+  ## conversions on live double operands; requiring a no-conversion
+  ## int side and a tagged other side avoids that shape. Phi-vs-
+  ## param loop bounds (both sides opaque at translate time) stay
+  ## on the double path pending liveness-based phi typing.
+  if not ctx.allowIntSpec:
+    return false
+  if site < 0 or int(site) >= ctx.srcCb.feedbackCount:
+    return false
+  let p = feedbackAt(ctx.srcCb, int(site)).binaryArith
+  if p.samples < 8:
+    return false
+  let numMask = uint32(tmInt32 or tmDouble)
+  if (uint32(p.lhsTypes) and not numMask) != 0:
+    return false
+  if (uint32(p.rhsTypes) and not numMask) != 0:
+    return false
+  if (p.flags and uint16(arithFlagNonIntegral or
+      arithFlagNonNumeric)) != 0:
+    return false
+  let aInt = isIntOrigin(fn, va, 0)
+  let bInt = isIntOrigin(fn, vb, 0)
+  if aInt == bInt:
+    return false
+  let other = if aInt: vb else: va
+  if other < 0 or int(other) >= int(fn.numValues):
+    return false
+  if fn.valType.data[int(other)] != uint8(otTagged):
+    return false
+  # Demanding otInt32 on a loop phi breaks version-exit snapshot
+  # materialization in call-containing loops (status-4 resumes);
+  # phis stay on the double path until liveness-based phi typing.
+  # The compare operand is typically a move of the phi, so chase
+  # moves to the defining instruction.
+  var ov = other
+  var di = findDefInst(fn, ov)
+  while di >= 0 and fn.insts.data[int(di)].op == ioMove:
+    ov = fn.insts.data[int(di)].a
+    di = findDefInst(fn, ov)
+  di < 0 or fn.insts.data[int(di)].op != ioPhi
 
 proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     ins: Instr, slots: ptr UncheckedArray[int32]): TranslateOutcome
@@ -956,6 +991,32 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
         optNoValue, 0)
       slots[int(ins.dst)] = res
       return trOk
+    if ins.op == opDivNumber:
+      # Division by a power-of-two constant strength-reduces to
+      # multiplication by its exact reciprocal (bit-identical for
+      # every input, including subnormal results and overflow).
+      var cbits: uint64 = 0
+      if constValueOf(fn, vb, cbits):
+        let cv = fromBits(cbits)
+        if isNumber(cv):
+          let dbits = cast[uint64](asNumber(cv))
+          let expBits = (dbits shr 52) and 0x7FF'u64
+          let frac = dbits and ((1'u64 shl 52) - 1'u64)
+          if frac == 0'u64 and expBits != 0'u64 and expBits != 0x7FF'u64:
+            var recipBits = dbits and (1'u64 shl 63)
+            if expBits == 2046'u64:
+              recipBits = recipBits or (1'u64 shl 51)
+            else:
+              recipBits = recipBits or ((2046'u64 - expBits) shl 52)
+            let rc = newValue(fn, otDouble, blk, snapPc)
+            discard makeInst(ioConst, rc, optNoValue, optNoValue,
+              bitsOf(doubleValue(cast[float64](recipBits))), syncDst,
+              snapPc, optNoValue, 0)
+            let res = newValue(fn, otDouble, blk, snapPc)
+            discard makeInst(ioMulD, res, va, rc, 0, syncDst, snapPc,
+              optNoValue, 0)
+            slots[int(ins.dst)] = res
+            return trOk
     let op =
       case ins.op
       of opSubNumber: ioSubD
@@ -1253,7 +1314,7 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     let va = slots[int(ins.a)]
     let vb = slots[int(ins.b)]
     if ctx.allowIntSpec and
-        (pureIntCompareAt(ctx, ins.site) or
+        (liveIntCompareAt(ctx, ins.site, fn, va, vb) or
           (isIntOrigin(fn, va, 0) and isIntOrigin(fn, vb, 0))):
       let iop =
         case ins.op
