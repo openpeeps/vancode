@@ -613,6 +613,11 @@ proc isIntOrigin(fn: var IrFunction, v: int32, depth: int32): bool =
   case inst.op
   of ioConst:
     isInt32(fromBits(inst.imm))
+  of ioStringCharCodeAt:
+    # Integer code units when in range; materializeTypes types the
+    # result otInt32 on int demand and the emitter deopts out-of-range
+    # (NaN) back to Baseline at the host-call pc.
+    true
   of ioMove:
     isIntOrigin(fn, inst.a, depth + 1)
   of ioPhi:
@@ -988,7 +993,9 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
       if ctx.inlined: fn.insts.data[int(idx)].flags = irFlagInlined
       slots[int(ins.dst)] = res
       return trOk
-    if pureIntArithAt(ctx, ins.site):
+    if pureIntArithAt(ctx, ins.site) or
+        (ctx.allowIntSpec and isIntOrigin(fn, va, 0) and
+          isIntOrigin(fn, vb, 0)):
       let res = newValue(fn, otInt32, blk, snapPc)
       discard makeInst(ioAddI, res, va, vb, 0, syncDst, snapPc,
         optNoValue, 0)
@@ -1006,7 +1013,10 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     # JS `/` is floating-point division: never specialize it to
     # truncating int division. `ioDivI` exists for a future
     # opDivInt32 translation only.
-    if ins.op != opDivNumber and pureIntArithAt(ctx, ins.site):
+    if ins.op != opDivNumber and
+        (pureIntArithAt(ctx, ins.site) or
+          (ctx.allowIntSpec and isIntOrigin(fn, va, 0) and
+            isIntOrigin(fn, vb, 0))):
       let iop =
         case ins.op
         of opSubNumber: ioSubI
@@ -1887,7 +1897,63 @@ proc placePhis(fn: var IrFunction, df: RawVec[uint64]): bool =
     alloc0(n * fs * sizeof(uint8)))
   let inWork = cast[ptr UncheckedArray[bool]](
     alloc0(n * sizeof(bool)))
+  let handlerSlots = cast[ptr UncheckedArray[bool]](
+    alloc0(max(fs, 1) * sizeof(bool)))
   let cb = fn.cb
+  if hasPhi == nil or inWork == nil or handlerSlots == nil:
+    if hasPhi != nil: dealloc(cast[pointer](hasPhi))
+    if inWork != nil: dealloc(cast[pointer](inWork))
+    if handlerSlots != nil: dealloc(cast[pointer](handlerSlots))
+    return false
+  # Exception handlers are outside the optimized CFG (throws transfer
+  # to Baseline at the catch pc), so their slot writes are invisible to
+  # normal dominance-frontier phi placement. A handler inside a loop can
+  # update locals that are then re-entered through OSR at the loop
+  # header. Force phis for such slots at every loop header so OSR
+  # materializes the current canonical frame values and later deopts do
+  # not write stale pre-loop constants back into the frame.
+  let ic = int(cb.unlinked.instrCount)
+  let covered = cast[ptr UncheckedArray[bool]](
+    alloc0(max(ic, 1) * sizeof(bool)))
+  if covered == nil:
+    dealloc(cast[pointer](hasPhi))
+    dealloc(cast[pointer](inWork))
+    dealloc(cast[pointer](handlerSlots))
+    return false
+  for bi in 0 ..< n:
+    let b = fn.blocks.data[bi]
+    for pc in int(b.startPc) .. int(b.endPc):
+      if pc >= 0 and pc < ic:
+        covered[pc] = true
+  var hasHandlers = false
+  for pc in 0 ..< ic:
+    if cb.unlinked.instrs[pc].op == opPushHandler:
+      hasHandlers = true
+      break
+  if hasHandlers:
+    for pc in 0 ..< ic:
+      if covered[pc]:
+        continue
+      let ins = cb.unlinked.instrs[pc]
+      if writesDstSlot(ins.op) and ins.dst >= 0 and int(ins.dst) < fs:
+        handlerSlots[int(ins.dst)] = true
+  dealloc(cast[pointer](covered))
+  template addPhiAt(slot, y: int) =
+    let res = newValue(fn, otTagged, int32(y),
+      fn.blocks.data[y].startPc)
+    let off = fn.phiIns.len
+    let predCount = fn.blocks.data[y].preds.len
+    for pi in 0 ..< predCount:
+      fn.phiIns.add(PhiIncoming(pred: fn.blocks.data[y].preds.data[pi],
+        value: optNoValue))
+    let phiIdx = int32(fn.insts.len)
+    fn.insts.add(IrInst(op: ioPhi, result: res, a: optNoValue,
+      b: optNoValue, imm: uint64(slot), pc: fn.blocks.data[y].startPc,
+      resumePc: fn.blocks.data[y].startPc, syncSlot: -1, site: -1,
+      aux: int32(off), aux2: int32(predCount), nextConv: optNoValue,
+      flags: 0))
+    fn.blocks.data[y].insts.add(phiIdx)
+    fn.blocks.data[y].phiCount += 1
   for slot in 0 ..< fs:
     var work = initRawVec[int32]()
     for i in 0 ..< n:
@@ -1899,6 +1965,14 @@ proc placePhis(fn: var IrFunction, df: RawVec[uint64]): bool =
       if blockDefinesSlot(fn, b, slot):
         work.add(int32(b))
         inWork[b] = true
+    if handlerSlots[slot]:
+      for y in 1 ..< n:
+        if fn.blocks.data[y].isLoopHeader and hasPhi[y * fs + slot] == 0:
+          hasPhi[y * fs + slot] = 1
+          addPhiAt(slot, y)
+          if not inWork[y]:
+            inWork[y] = true
+            work.add(int32(y))
     while work.len > 0:
       let b = work.data[work.len - 1]
       work.len -= 1
@@ -1915,29 +1989,17 @@ proc placePhis(fn: var IrFunction, df: RawVec[uint64]): bool =
           freeRawVec(work)
           dealloc(cast[pointer](hasPhi))
           dealloc(cast[pointer](inWork))
+          dealloc(cast[pointer](handlerSlots))
           return false
         # Create the phi instruction at the start of block y.
-        let res = newValue(fn, otTagged, int32(y),
-          fn.blocks.data[y].startPc)
-        let off = fn.phiIns.len
-        let predCount = fn.blocks.data[y].preds.len
-        for pi in 0 ..< predCount:
-          fn.phiIns.add(PhiIncoming(pred: fn.blocks.data[y].preds.data[pi],
-            value: optNoValue))
-        let phiIdx = int32(fn.insts.len)
-        fn.insts.add(IrInst(op: ioPhi, result: res, a: optNoValue,
-          b: optNoValue, imm: uint64(slot), pc: fn.blocks.data[y].startPc,
-          resumePc: fn.blocks.data[y].startPc, syncSlot: -1, site: -1,
-          aux: int32(off), aux2: int32(predCount), nextConv: optNoValue,
-          flags: 0))
-        fn.blocks.data[y].insts.add(phiIdx)
-        fn.blocks.data[y].phiCount += 1
+        addPhiAt(slot, y)
         if not inWork[y]:
           inWork[y] = true
           work.add(int32(y))
     freeRawVec(work)
   dealloc(cast[pointer](hasPhi))
   dealloc(cast[pointer](inWork))
+  dealloc(cast[pointer](handlerSlots))
   true
 
 type
@@ -2272,6 +2334,8 @@ proc intShaped(fn: var IrFunction, v: int32,
       asDouble(vv) == float64(int32(asDouble(vv))))
   of ioMove:
     shaped = intShaped(fn, inst.a, state, depth + 1)
+  of ioStringCharCodeAt:
+    shaped = true
   of ioPhi:
     let off = int(inst.aux)
     let cnt = int(inst.aux2)
@@ -3074,12 +3138,45 @@ proc materializeTypes(fn: var IrFunction): bool =
       of ioStoreGlobal, ioStoreModuleGlobal:
         inst.a = versionOf(mc, inst.a, otTagged)
         if inst.a < 0: ok = false
-      of ioGetLength, ioIsNumber:
+      of ioGetLength:
         inst.a = versionOf(mc, inst.a, otTagged)
         if inst.a < 0: ok = false
-      of ioStringConcat, ioStringIndex:
+      of ioIsNumber:
+        let src = inst.a
+        if src >= 0 and int(src) < nv:
+          let st = baseType[int(src)]
+          if st == uint8(otInt32) or st == uint8(otDouble):
+            # Typed numeric SSA values are numbers by construction; do
+            # not box them to tagged only to fold isNumber back to true.
+            inst.op = ioConst
+            inst.a = optNoValue
+            inst.b = optNoValue
+            inst.imm = 1'u64
+          elif st == uint8(otBool):
+            inst.op = ioConst
+            inst.a = optNoValue
+            inst.b = optNoValue
+            inst.imm = 0'u64
+          else:
+            inst.a = versionOf(mc, inst.a, otTagged)
+            if inst.a < 0: ok = false
+        else:
+          inst.a = versionOf(mc, inst.a, otTagged)
+          if inst.a < 0: ok = false
+      of ioStringConcat:
         inst.a = versionOf(mc, inst.a, otTagged)
         inst.b = versionOf(mc, inst.b, otTagged)
+        if inst.a < 0 or inst.b < 0: ok = false
+      of ioStringIndex:
+        inst.a = versionOf(mc, inst.a, otTagged)
+        # Integral-typed indices use the raw-int index path in the
+        # emitter, mirroring charCodeAt; tagged indices keep the
+        # generic tagged fast path.
+        inst.b = (if baseType[inst.b] == uint8(otDouble) or
+            baseType[inst.b] == uint8(otInt32):
+          versionOf(mc, inst.b, otInt32)
+        else:
+          versionOf(mc, inst.b, otTagged))
         if inst.a < 0 or inst.b < 0: ok = false
       of ioStringCharCodeAt:
         inst.a = versionOf(mc, inst.a, otTagged)
@@ -3688,6 +3785,8 @@ proc pruneDeadCode(fn: var IrFunction) =
     alloc0(max(nInsts, 1) * sizeof(bool)))
   let liveVal = cast[ptr UncheckedArray[bool]](
     alloc0(max(nVals, 1) * sizeof(bool)))
+  let inBlock = cast[ptr UncheckedArray[bool]](
+    alloc0(max(nInsts, 1) * sizeof(bool)))
   let defInst = cast[ptr UncheckedArray[int32]](
     alloc0(max(nVals, 1) * sizeof(int32)))
   for v in 0 ..< nVals:
@@ -3696,6 +3795,12 @@ proc pruneDeadCode(fn: var IrFunction) =
     let r = fn.insts.data[i].result
     if r >= 0 and r < nVals:
       defInst[r] = int32(i)
+  for bi in 0 ..< fn.blocks.len:
+    let b = fn.blocks.data[bi]
+    for k in 0 ..< b.insts.len:
+      let idx = int(b.insts.data[k])
+      if idx >= 0 and idx < nInsts:
+        inBlock[idx] = true
 
   var work = initRawVec[int32]()
   proc markInst(idx: int32) =
@@ -3712,8 +3817,12 @@ proc pruneDeadCode(fn: var IrFunction) =
     if di >= 0:
       markInst(di)
 
-  # Seed with side-effecting instructions and terminators.
+  # Seed with side-effecting instructions and terminators. Only
+  # instructions still present in a reachable block participate; orphan
+  # instructions left behind by block removal must not keep values live.
   for i in 0 ..< nInsts:
+    if not inBlock[i]:
+      continue
     let op = fn.insts.data[i].op
     case op
     of ioStoreGlobal, ioStoreModuleGlobal, ioGetLength, ioIsNumber,
@@ -3817,6 +3926,7 @@ proc pruneDeadCode(fn: var IrFunction) =
     fn.liveVal.add(if liveVal[v]: 1'u8 else: 0'u8)
   dealloc(cast[pointer](liveInst))
   dealloc(cast[pointer](liveVal))
+  dealloc(cast[pointer](inBlock))
   dealloc(cast[pointer](defInst))
 
 proc isPureArithOp(op: IrOp): bool {.inline.} =
@@ -4652,6 +4762,294 @@ proc foldIsNumberBoxes(fn: var IrFunction) =
         inst.imm = uint64(folded)
         fn.insts.data[idx] = inst
   dealloc(cast[pointer](defOf))
+
+proc foldConstantBranches(fn: var IrFunction) =
+  ## Fold branches on constant bool values (notably `ioIsNumber` of a
+  ## typed numeric SSA value folded to true) and remove the now
+  ## unreachable fallback blocks. Keeps phi incoming lists, predecessor
+  ## lists, block ids/valDefBlock, and loop-header flags consistent for
+  ## emission and OSR.
+  let n0 = fn.blocks.len
+  let nv = int(fn.numValues)
+  if n0 <= 0 or nv <= 0 or fn.insts.len <= 0:
+    return
+  let defOf = cast[ptr UncheckedArray[int32]](
+    alloc0(max(nv, 1) * sizeof(int32)))
+  if defOf == nil:
+    return
+  for v in 0 ..< nv:
+    defOf[v] = -1'i32
+  for i in 0 ..< fn.insts.len:
+    let r = fn.insts.data[i].result
+    if r >= 0 and int(r) < nv:
+      defOf[int(r)] = int32(i)
+  var folded = false
+  for bi in 0 ..< n0:
+    let b = addr fn.blocks.data[bi]
+    if b.insts.len == 0 or b.succCount < 1:
+      continue
+    let lastIdx = int(b.insts.data[b.insts.len - 1])
+    var inst = fn.insts.data[lastIdx]
+    if inst.op notin {ioBranchFalse, ioBranchTrue}:
+      continue
+    let cond = inst.a
+    if cond < 0 or int(cond) >= nv:
+      continue
+    if fn.valType.data[int(cond)] != uint8(otBool):
+      continue
+    let di = int(defOf[int(cond)])
+    if di < 0 or di >= fn.insts.len:
+      continue
+    let cdef = fn.insts.data[di]
+    if cdef.op != ioConst:
+      continue
+    let truthy = cdef.imm != 0'u64
+    var taken: int32 = -1
+    case inst.op
+    of ioBranchFalse:
+      if truthy:
+        if b.succCount >= 2:
+          taken = b.succ[1]
+      else:
+        taken = b.succ[0]
+    of ioBranchTrue:
+      if truthy:
+        taken = b.succ[0]
+      elif b.succCount >= 2:
+        taken = b.succ[1]
+    else:
+      discard
+    if taken < 0:
+      continue
+    inst.op = ioJump
+    inst.a = optNoValue
+    inst.b = optNoValue
+    inst.aux = taken
+    inst.imm = 0
+    fn.insts.data[lastIdx] = inst
+    b.succ[0] = taken
+    b.succCount = 1
+    b.succ[1] = -1
+    folded = true
+  dealloc(cast[pointer](defOf))
+  if not folded:
+    return
+  let reach = cast[ptr UncheckedArray[bool]](
+    alloc0(max(n0, 1) * sizeof(bool)))
+  let remap = cast[ptr UncheckedArray[int32]](
+    alloc0(max(n0, 1) * sizeof(int32)))
+  if reach == nil or remap == nil:
+    if reach != nil: dealloc(cast[pointer](reach))
+    if remap != nil: dealloc(cast[pointer](remap))
+    return
+  var work = initRawVec[int32]()
+  reach[0] = true
+  work.add(0)
+  while work.len > 0:
+    let x = work.data[work.len - 1]
+    work.len -= 1
+    let b = fn.blocks.data[int(x)]
+    for s in 0 ..< int(b.succCount):
+      let y = b.succ[s]
+      if y >= 0 and int(y) < n0 and not reach[int(y)]:
+        reach[int(y)] = true
+        work.add(y)
+  freeRawVec(work)
+  var newN = 0
+  for i in 0 ..< n0:
+    if reach[i]:
+      remap[i] = int32(newN)
+      inc newN
+    else:
+      remap[i] = -1
+  let oldId = cast[ptr UncheckedArray[int32]](
+    alloc0(max(newN, 1) * sizeof(int32)))
+  var newBlocks = initRawVec[IrBlock]()
+  if oldId != nil:
+    for i in 0 ..< n0:
+      if not reach[i]:
+        continue
+      let ni = int(remap[i])
+      oldId[ni] = int32(i)
+      var copy = fn.blocks.data[i]
+      copy.insts = initRawVec[int32]()
+      copy.preds = initRawVec[int32]()
+      for k in 0 ..< fn.blocks.data[i].insts.len:
+        copy.insts.add(fn.blocks.data[i].insts.data[k])
+      copy.id = int32(ni)
+      copy.idom = -1
+      copy.rpoIdx = -1
+      copy.succCount = 0
+      copy.succ[0] = -1
+      copy.succ[1] = -1
+      newBlocks.add(copy)
+    # Remap successor ids against the reachable set.
+    for ni in 0 ..< newN:
+      let oldB = fn.blocks.data[int(oldId[ni])]
+      let dst = addr newBlocks.data[ni]
+      var sc = 0
+      for s in 0 ..< int(oldB.succCount):
+        let t = oldB.succ[s]
+        if t >= 0 and int(t) < n0 and remap[int(t)] >= 0:
+          if sc >= 2: break
+          dst.succ[sc] = remap[int(t)]
+          inc sc
+      dst.succCount = int32(sc)
+    # Rebuild predecessor lists from the new edges.
+    for ni in 0 ..< newN:
+      let dst = newBlocks.data[ni]
+      for s in 0 ..< int(dst.succCount):
+        let t = int(dst.succ[s])
+        if t >= 0 and t < newN:
+          newBlocks.data[t].preds.add(int32(ni))
+    # Compact phi incoming entries to surviving predecessor edges.
+    var newPhiIns = initRawVec[PhiIncoming]()
+    for ni in 0 ..< newN:
+      let oldBi = int(oldId[ni])
+      let copy = addr newBlocks.data[ni]
+      for k in 0 ..< copy.insts.len:
+        let idx = int(copy.insts.data[k])
+        var inst = fn.insts.data[idx]
+        if inst.op != ioPhi:
+          continue
+        let off = int(inst.aux)
+        let cnt = int(inst.aux2)
+        let newOff = newPhiIns.len
+        var kept = 0
+        for pi in 0 ..< cnt:
+          if off + pi < 0 or off + pi >= fn.phiIns.len:
+            continue
+          let inc = fn.phiIns.data[off + pi]
+          if inc.pred < 0 or int(inc.pred) >= n0 or
+              remap[int(inc.pred)] < 0:
+            continue
+          let pb = fn.blocks.data[int(inc.pred)]
+          var edgeLive = false
+          for s in 0 ..< int(pb.succCount):
+            if pb.succ[s] == int32(oldBi):
+              edgeLive = true
+              break
+          if not edgeLive:
+            continue
+          newPhiIns.add(PhiIncoming(pred: remap[int(inc.pred)],
+            value: inc.value))
+          inc kept
+        inst.aux = int32(newOff)
+        inst.aux2 = int32(kept)
+        fn.insts.data[idx] = inst
+    for ni in 0 ..< newN:
+      newBlocks.data[ni].isLoopHeader = false
+    for ni in 0 ..< newN:
+      let b = newBlocks.data[ni]
+      for pi in 0 ..< b.preds.len:
+        let p = b.preds.data[pi]
+        if p >= 0 and int(p) < newN and
+            newBlocks.data[int(p)].startPc > b.startPc:
+          newBlocks.data[ni].isLoopHeader = true
+    # Replace blocks; old blocks' RawVec storage is released here.
+    for i in 0 ..< n0:
+      freeRawVec(fn.blocks.data[i].insts)
+      freeRawVec(fn.blocks.data[i].preds)
+    freeRawVec(fn.blocks)
+    fn.blocks = newBlocks
+    fn.entryBlock = 0
+    freeRawVec(fn.phiIns)
+    fn.phiIns = newPhiIns
+    for ni in 0 ..< newN:
+      let b = fn.blocks.data[ni]
+      for k in 0 ..< b.insts.len:
+        var inst = fn.insts.data[int(b.insts.data[k])]
+        if inst.op in {ioJump, ioBranchFalse, ioBranchTrue}:
+          let oldT = int(inst.aux)
+          if oldT >= 0 and oldT < n0 and remap[oldT] >= 0:
+            inst.aux = remap[oldT]
+            fn.insts.data[int(b.insts.data[k])] = inst
+        if inst.result >= 0 and int(inst.result) < nv:
+          fn.valDefBlock.data[int(inst.result)] = int32(ni)
+  if oldId != nil:
+    dealloc(cast[pointer](oldId))
+  dealloc(cast[pointer](reach))
+  dealloc(cast[pointer](remap))
+
+proc collapseTrivialPhis(fn: var IrFunction) =
+  ## Replace single-incoming phis of matching type with their incoming
+  ## value when no conversion chain is attached to the phi result.
+  ## Later DCE removes the now-dead phi instructions. Rewrites operands,
+  ## phi edges, call arguments, and snapshot slot maps through aliases.
+  let nv = int(fn.numValues)
+  if nv <= 0:
+    return
+  let alias = cast[ptr UncheckedArray[int32]](
+    alloc0(max(nv, 1) * sizeof(int32)))
+  if alias == nil:
+    return
+  for v in 0 ..< nv:
+    alias[v] = int32(v)
+  var changed = false
+  for bi in 0 ..< fn.blocks.len:
+    let b = fn.blocks.data[bi]
+    for pi in 0 ..< int(b.phiCount):
+      let phi = fn.insts.data[int(b.insts.data[pi])]
+      if phi.op != ioPhi or phi.result < 0 or int(phi.result) >= nv:
+        continue
+      if phi.aux2 != 1:
+        continue
+      let off = int(phi.aux)
+      if off < 0 or off >= fn.phiIns.len:
+        continue
+      let inc = fn.phiIns.data[off].value
+      if inc < 0 or int(inc) >= nv:
+        continue
+      let res = int(phi.result)
+      let src = foldResolve(alias, inc, nv)
+      if src == int32(res) or src < 0 or int(src) >= nv:
+        continue
+      if fn.valType.data[res] != fn.valType.data[int(src)]:
+        continue
+      if fn.valConvHead.data[res] != optNoValue or
+          fn.valConvTail.data[res] != optNoValue:
+        continue
+      # Avoid aliasing a value that still resolves back to the phi.
+      if foldResolve(alias, src, nv) == int32(res):
+        continue
+      alias[res] = src
+      changed = true
+  if changed:
+    for i in 0 ..< fn.insts.len:
+      var inst = fn.insts.data[i]
+      if inst.op == ioPhi:
+        continue
+      if inst.a >= 0:
+        inst.a = foldResolve(alias, inst.a, nv)
+      if inst.b >= 0:
+        inst.b = foldResolve(alias, inst.b, nv)
+      if inst.op == ioArraySet and inst.aux >= 0:
+        inst.aux = foldResolve(alias, inst.aux, nv)
+      if inst.op == ioDefineAccessor:
+        if inst.aux >= 0:
+          inst.aux = foldResolve(alias, inst.aux, nv)
+        if inst.aux2 >= 0:
+          inst.aux2 = foldResolve(alias, inst.aux2, nv)
+      if inst.op == ioInlineGuard and inst.thisVal > 0:
+        let tv = foldResolve(alias, inst.thisVal - 1, nv)
+        if tv >= 0:
+          inst.thisVal = tv + 1
+      fn.insts.data[i] = inst
+    for k in 0 ..< fn.phiIns.len:
+      let v = fn.phiIns.data[k].value
+      if v >= 0:
+        fn.phiIns.data[k].value = foldResolve(alias, v, nv)
+    for k in 0 ..< fn.callArgs.len:
+      let v = fn.callArgs.data[k]
+      if v >= 0:
+        fn.callArgs.data[k] = foldResolve(alias, v, nv)
+    if fn.slotMap != nil:
+      let total = (int(fn.instrCount) + 1) * int(fn.frameSize)
+      for i in 0 ..< total:
+        let v = fn.slotMap[i]
+        if v >= 0:
+          fn.slotMap[i] = foldResolve(alias, v, nv)
+  dealloc(cast[pointer](alias))
 
 proc domDominates(fn: ptr IrFunction, d, b: int32): bool =
   var x = b
@@ -5489,6 +5887,10 @@ proc buildOptimizedIr*(cb: CodeBlock, exec: JitExec = nil):
   hoistLoopInvariants(fn)
   pruneDeadCode(fn)
   hoistConstants(fn)
+  foldConstantBranches(fn)
+  pruneDeadCode(fn)
+  collapseTrivialPhis(fn)
+  pruneDeadCode(fn)
   eliminateBoundsChecks(fn)
   computeBlockLiveness(fn)
   result.ok = true

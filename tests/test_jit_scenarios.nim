@@ -21,6 +21,19 @@ proc runProg(nodes: seq[Node]): Value =
   gen.genScript(Ast(sourcePath: "test", nodes: nodes))
   interpret(script)
 
+proc runProgWithBoom(nodes: seq[Node]): Value =
+  ## Friendly pipeline with a `boom()` host proc that always throws,
+  ## used to exercise host-call throw routing across tiers.
+  let script = newScript()
+  let module = newModule("test", some("test"))
+  module.initSystemTypes()
+  script.addProc(module, "boom", @[], ttyVoid,
+    proc (rt: client.Runtime, args: StackView, argc: int): Value =
+      raise newException(CatchableError, "kaboom"))
+  let gen = initCompiler(script, module)
+  gen.genScript(Ast(sourcePath: "test", nodes: nodes))
+  interpret(script)
+
 proc classifyRoundTrunc(ctx: pointer, rt: client.Runtime, callee: Value,
     argc: int32): client.HostIntrinsic {.cdecl.} =
   ## Session intrinsic classifier for the round/trunc scenario:
@@ -158,6 +171,27 @@ suite "jit scenarios (tier-up correctness)":
         cdBody),
       newCall(newIdent("cd"), newIntLit(100_000))])
     check asNumber(res) == 0.0
+
+  test "two-argument tail recursion stays exact":
+    # cd2(n, acc) = n == 0 ? acc : cd2(n - 1, acc + n); cd2(20000, 0)
+    # Both computed args are segment-local to the tail-call block;
+    # the second arg's arithmetic must not reuse the first arg's
+    # register while it is still live for the call.
+    let cd2Body = blk(
+      newTree(nkIf, binOp("==", newIdent("n"), newIntLit(0)),
+        blk(newTree(nkReturn, newIdent("acc")))),
+      newTree(nkReturn,
+        newCall(newIdent("cd2"),
+          binOp("-", newIdent("n"), newIntLit(1)),
+          binOp("+", newIdent("acc"), newIdent("n")))))
+    let cd2Res = runProg(@[
+      newTree(nkProc, newIdent("cd2"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("n")], newEmpty()),
+          newIdentDefs(@[newIdent("acc")], newEmpty())),
+        cd2Body),
+      newCall(newIdent("cd2"), newIntLit(20_000), newIntLit(0))])
+    check asNumber(cd2Res) == 200010000.0
 
   test "deep cold call chain overflows catchably, not by crashing":
     # f0 -> f1 -> ... -> fN, each called once (never tiers up, so
@@ -398,6 +432,109 @@ suite "jit scenarios (tier-up correctness)":
       newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(2000)), outerBody),
       newIdent("s")])
     check asNumber(allocRes) == 126751000.0
+
+  test "segment allocation around calls stays exact":
+    # proc h(x) { return x * 0.5 }
+    # s:float = 0; i = 0;
+    # while i < 5000 {
+    #   s = s + h(i * 3.0) * 2.0 + h((i + 1) * 0.25)
+    #   i = i + 1 } s == 39055312.5
+    # The loop body block contains ioCalls between segments of
+    # double arithmetic: values defined and consumed inside one
+    # segment may take registers, phis crossing calls stay
+    # spill-resident, and pre-clobber sync keeps snapshots exact.
+    let hBody = blk(newTree(nkReturn,
+      binOp("*", newIdent("x"), newFloatLit(0.5))))
+    let segBody = blk(
+      assign("s", binOp("+", newIdent("s"),
+        binOp("+",
+          binOp("*",
+            newCall(newIdent("h"),
+              binOp("*", newIdent("i"), newFloatLit(3.0))),
+            newFloatLit(2.0)),
+          newCall(newIdent("h"),
+            binOp("*", binOp("+", newIdent("i"), newIntLit(1)),
+              newFloatLit(0.25)))))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let segRes = runProg(@[
+      newTree(nkProc, newIdent("h"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())), hBody),
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("s")], newIdent("float"),
+          newFloatLit(0.0)))),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(5000)), segBody),
+      newIdent("s")])
+    check asNumber(segRes) == 39055312.5
+
+  test "segment-local NaN through a call stays NaN":
+    # proc idf(x) { return x }
+    # nan:float = 0; i = 0;
+    # while i < 5000 {
+    #   nan = idf(zero(i) / zero(i)); i = i + 1 } nan is NaN
+    # The 0.0/0.0 argument is computed segment-locally and boxed
+    # for the call; raw NaN payloads must purify at the boundary.
+    proc mkZ(): Node =
+      binOp("-", binOp("*", newIdent("i"), newFloatLit(1.0)),
+        binOp("*", newIdent("i"), newFloatLit(1.0)))
+    let idfBody = blk(newTree(nkReturn, newIdent("x")))
+    let nanBody = blk(
+      assign("nan", newCall(newIdent("idf"), binOp("/", mkZ(), mkZ()))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let nanRes = runProg(@[
+      newTree(nkProc, newIdent("idf"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())), idfBody),
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("nan")], newIdent("float"),
+          newFloatLit(0.0)))),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(5000)), nanBody),
+      newIdent("nan")])
+    check isNumber(nanRes)
+    check asNumber(nanRes) != asNumber(nanRes)
+
+  test "callee flip with segment-local call arg stays exact":
+    # proc apply(fn, n) { s:float=0; i=0;
+    #   while i<n { s += fn(i * 1.0) * 2.0; i++ } return s }
+    # apply(inc, 4000) + apply(dbl, 4000) == 47996000. The arg is
+    # computed in the same block as the clobbering call; the flip
+    # deopts at the header and rebinds the site callee mid-run, so
+    # snapshot reads of the synced segment values must stay exact.
+    let incBody3 = blk(newTree(nkReturn,
+      binOp("+", newIdent("x"), newIntLit(1))))
+    let dblBody3 = blk(newTree(nkReturn,
+      binOp("*", newIdent("x"), newIntLit(2))))
+    let applyBody3 = blk(
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("s")], newIdent("float"),
+          newFloatLit(0.0)))),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIdent("n")), blk(
+        assign("s", binOp("+", newIdent("s"),
+          binOp("*",
+            newCall(newIdent("fn"),
+              binOp("*", newIdent("i"), newFloatLit(1.0))),
+            newFloatLit(2.0)))),
+        assign("i", binOp("+", newIdent("i"), newIntLit(1))))),
+      newTree(nkReturn, newIdent("s")))
+    let flipSegRes = runProg(@[
+      newTree(nkProc, newIdent("inc"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())), incBody3),
+      newTree(nkProc, newIdent("dbl"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())), dblBody3),
+      newTree(nkProc, newIdent("apply"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("fn")], newEmpty()),
+          newIdentDefs(@[newIdent("n")], newEmpty())),
+        applyBody3),
+      binOp("+",
+        newCall(newIdent("apply"), newIdent("inc"), newIntLit(4000)),
+        newCall(newIdent("apply"), newIdent("dbl"), newIntLit(4000)))])
+    check asNumber(flipSegRes) == 47996000.0
 
   test "depth-2 inlining stays exact":
     # proc leaf(x) { return x + 1 }
@@ -659,6 +796,31 @@ suite "jit scenarios (tier-up correctness)":
       newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(20_000)), body),
       newIdent("n")])
     check asNumber(res) == 20000.0
+
+  test "host throw inside try in a function loop stays exact":
+    # proc f() { n = 0; i = 0
+    #   while i < 20000 { try { boom() } catch e { n = n + 1 } i = i + 1 }
+    #   return n }
+    # f() == 20000
+    let loopBody = blk(
+      newTree(nkTry,
+        blk(newCall(newIdent("boom"))),
+        newIdent("e"),
+        blk(assign("n", binOp("+", newIdent("n"), newIntLit(1)))),
+        newEmpty()),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let fnBody = blk(
+      declVar("n", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(20_000)),
+        loopBody),
+      newTree(nkReturn, newIdent("n")))
+    let res = runProgWithBoom(@[
+      newTree(nkProc,
+        newIdent("f"), newEmpty(),
+        newTree(nkFormalParams, newEmpty()), fnBody),
+      newCall(newIdent("f"))])
+    check asNumber(res) == 20_000.0
 
   test "array get/set hot loop stays exact":
     # a = [0,0,0,0]; s = 0; i = 0

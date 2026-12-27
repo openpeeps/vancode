@@ -544,7 +544,11 @@ so layout changes fail at compile time, never silently miscompile).
   require integer conversion they specialize inside inlined bodies too;
   `ioUShr` stays on the double path because its unsigned 32-bit result
   can exceed int32 range. The interpreter records `binaryArith`
-  profiles for bitwise ops as well.
+  profiles for bitwise ops as well. Number arithmetic also takes the
+  int path when both operands are int-origin (`isIntOrigin`: int32
+  constants/results, moves and phis over those, and `ioStringCharCodeAt`
+  results), which needs no profile samples and inserts no guard on a
+  live double.
   `opDivNumber` by a power-of-two constant strength-reduces to an exact
   reciprocal `ioMulD` (bit-identical for every input, including
   subnormal results and overflow). x64 `ioDivI`/`ioModI` with an
@@ -581,7 +585,11 @@ so layout changes fail at compile time, never silently miscompile).
   returns the raw int32 char code for flat in-range strings and deopts
   to Baseline for out-of-range/NaN or slow string shapes; the tagged
   double result path (NaN out of range) remains the default for other
-  consumers.
+  consumers. `ioStringCharCodeAt` results count as int-origin and
+  int-shaped, so compares and arithmetic over them specialize without
+  profile samples. `ioStringIndex` likewise takes the raw-int index
+  path for integral-typed indices (the emitter already had it; the
+  materializer now demands `otInt32` there too).
 - **Conversion folding and global forwarding:** `forwardGlobalLoads`
   forwards block-local module-global loads from a prior store/load of
   the same slot while no side-effecting op can clobber globals, turning
@@ -592,11 +600,19 @@ so layout changes fail at compile time, never silently miscompile).
   `ioBoxInt32`, `ioGuardInt32D` over `ioIntToDouble`), rebuilds the
   conversion chains, and aliases sole-use intermediates so snapshot slot
   maps keep a live value. `foldIsNumberBoxes` folds `ioIsNumber` on
-  numeric boxes/constants; `sinkConversions` sinks non-failing
-  conversions to the nearest common dominator of their use blocks;
-  `pruneDeadCode` keeps constant and entry-slot values referenced by
-  snapshot rows live because Baseline resume of a folded host-call setup
-  can still read those canonical slots.
+  numeric boxes/constants, and `materializeTypes` folds it directly on
+  typed numeric/bool SSA values without boxing them to tagged first.
+  `foldConstantBranches` then folds branches on constant bools, removes
+  the unreachable fallback blocks, remaps block ids, phi edges,
+  predecessor lists, branch targets, and `valDefBlock`, and recomputes
+  loop-header flags; `collapseTrivialPhis` replaces single-incoming
+  phis with their (same-typed, conversion-free) incoming value.
+  `sinkConversions` sinks non-failing conversions to the nearest common
+  dominator of their use blocks; `pruneDeadCode` keeps constant and
+  entry-slot values referenced by snapshot rows live because Baseline
+  resume of a folded host-call setup can still read those canonical
+  slots, and seeds only from instructions still present in a reachable
+  block (orphans left by block removal must not keep values live).
 - **Array index paths:** integral-typed indices (`otInt32` versions,
   demanded for `ioArrayGet`/`ioArraySet` when the index base type is
   double/int32) emit a raw-int index path with no tag dispatch or
@@ -616,6 +632,18 @@ so layout changes fail at compile time, never silently miscompile).
   caller-saved xmm registers, but call-free blocks of a function that
   has calls elsewhere (inner loops of sieve/mat_mul shaped code)
   allocate. Cross-block values remain spill-resident in every block.
+  Blocks whose only safepoint ops are `ioCall`/`ioHostCall`/
+  `ioInlineGuard` run in segment mode (`blockSeg`): allocation is
+  restricted to values whose live range does not cross an
+  `ioCall`/`ioHostCall` clobber (uses at the clobber itself count as
+  segment-local; clobber results and direct `otDouble` `ioCall` args
+  stay unallocated), and `emitSegPreSpill` syncs allocated registers
+  to their spills before each clobber so spill-reading call paths and
+  snapshots stay exact. Deferred `ioBoxDouble` sources are exempt
+  from conversion-source spill residency because their boxing paths
+  are register-aware (`emitBox`, `emitBoxValueToScratch`, fast args,
+  returns). Loop headers whose loops contain segment blocks are
+  excluded from phi pinning.
   (Excluding `ioInlineGuard` blocks regressed collatz 0.16s -> 0.20s:
   its hot block inlines `isEven` behind a guard whose mismatch path is
   as rare as the other slow paths.) Loop-header `otDouble` phis are
@@ -636,22 +664,47 @@ so layout changes fail at compile time, never silently miscompile).
   unboxed double/int parameters. A separate entry point after the
   epilogue takes args in xmm0..3/d0..3 and returns an unboxed double in
   xmm0/d0 with a status register: 0 for a converted result, nonzero
-  tells the fast-entry caller to deopt to Baseline at the call pc. Its
-  prologue builds the inline frame/info scratch, zeroes entry spills,
-  boxes params into canonical entry slots, and runs entry guard
-  conversion chains; self tail calls jump to the shared restart path.
-  `markDeferredBoxes` skips eager `ioBoxDouble` spills whose result is
-  used only as a fast-entry call argument or fast return; the fast path
-  reads the unboxed source directly while the dynamic-call fallback and
-  regular return box on demand.
+  tells the fast-entry caller to deopt to Baseline at the call pc. The
+  hot prologue does not materialize the canonical `Frame`/`EntryArgs`:
+  `rbx` points at the scratch frame-slots area, the entry-info block is
+  built only when a live `ioEntryValue` reads `this`, parameters are
+  boxed into raw entry slots only when a live use reads them (the
+  skipped top `ioGuardNumber` serves numeric params from xmm directly),
+  and unused entry slots are not zero-filled. Any deopt while
+  `fastMode` is set returns status 1 through the epilogue instead of
+  calling the deopt helper, because there is no canonical frame to
+  resume from; the caller re-executes the pure call in Baseline.
+  Self tail calls jump to the shared restart path under the same rules.
+  `unboxFastCallResults` types a fast self-call result `otDouble` when
+  its only use is an immediate `ioGuardNumber` (the caller then stores
+  the raw xmm0 result instead of boxing and re-guarding), and
+  `typeFastEntryReturnValues` retypes return-only phis/constants over
+  boxed doubles or guarded params to raw `otDouble` so the fast return
+  needs no untag. `markDeferredBoxes` skips eager `ioBoxDouble` spills
+  whose result is used only as a fast-entry call argument or fast
+  return; the fast path reads the unboxed source directly while the
+  dynamic-call fallback and regular return box on demand. Fast
+  self-calls also skip root push/pop: analyzed bodies are
+  allocation-free, so no GC safepoint can occur across them.
+- **Deferred NaN purification:** unboxed double spills may carry raw
+  IEEE NaN payloads internally. `purifyNanInReg` runs only at observable
+  boundaries: `ioBoxDouble` emission, `emitBoxValueToScratch` (call and
+  host arguments), tagged fast-entry call results, deferred-box fast
+  returns, and raw entry-slot boxing in the fast restart. Double
+  arithmetic, modulo, and intrinsic ops no longer purify per operation;
+  comparisons already handle unordered operands, and snapshot
+  materialization re-encodes through `doubleValue`, which purifies.
 - **Guards:** kind/shape/index guards exit to Baseline at the failing
   instruction’s pc with an exit kind recorded per site
-  (`exit*` constants in `feedback.nim`).
+  (`exit*` constants in `feedback.nim`). In fast-entry mode a guard
+  exit instead returns status 1 to the fast-entry caller, which deopts
+  at its call pc (see below).
 - **Optimizations today:** the `buildOptimizedIr` pipeline is
   `specializeIntCompares` -> `materializeTypes` -> `forwardGlobalLoads`
   -> `foldConversionRoundtrips` -> `eliminateMoves` -> DCE ->
   `foldIsNumberBoxes` -> `sinkConversions` -> `lowerStringBuilders` ->
-  CSE -> LICM -> `hoistConstants` -> `eliminateBoundsChecks` ->
+  CSE -> LICM -> `hoistConstants` -> `foldConstantBranches` ->
+  `collapseTrivialPhis` -> `eliminateBoundsChecks` ->
   `computeBlockLiveness`. Dominator-ordered CSE runs over pure
   arithmetic with alias rewriting (uses, call args, phi edges,
   conversions, slot maps); LICM hoists pure invariant ops to the loop
@@ -679,7 +732,12 @@ so layout changes fail at compile time, never silently miscompile).
   entry. `computeBlockLiveness` computes per-block `liveIn`/`liveOut`
   bitsets including every snapshot slotMap row; compare specialization
   consults it for phi live-range coverage, and jitLog validates that the
-  OSR live-in set agrees with it.
+  OSR live-in set agrees with it. Exception handlers sit outside the
+  optimized CFG (throws resume Baseline at the catch pc), so
+  `placePhis` forces loop-header phis for slots written only in
+  uncovered handler pcs; without them OSR would materialize pre-loop
+  constants and later deopts would write stale values back into the
+  frame (the `hostthrow2` bug: a catch counter stalled at 503).
 - **Self tail calls:** in typed builds, direct self-recursive
   `return f(args)` is lowered to argument moves plus a jump to the
   prologue (disabled in try bodies, coroutines, dynamic builds, and
@@ -1094,7 +1152,12 @@ misbehavior or rare crashes. Treat this list as review checklist material.
    `foldConversionRoundtrips` rewrites slotMap aliases when folding a
    conversion across a move. A missing snapshot value surfaces as a
    status-4 error when Baseline resume re-executes a host call whose
-   callee/setup slot materialized empty.
+   callee/setup slot materialized empty. Two related cases: handler
+   blocks are outside the CFG, so slots they write need forced
+   loop-header phis (`placePhis`) or OSR/deopt resurrects pre-loop
+   values; and in fast-entry mode there is no canonical frame, so
+   `emitDeopt` must return status 1 to the caller instead of calling
+   the deopt helper (calling it materializes garbage frame slots).
 5. **IC learning bumps the feedback version.** Any `record*At` that
    changes observed facts (new shape, new host IC, new call target)
    must bump so compiled code built on old facts retires. Forgetting
