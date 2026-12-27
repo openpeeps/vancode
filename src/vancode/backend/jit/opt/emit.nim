@@ -61,6 +61,7 @@ type
     calleeFrameBase: int
     boxSrc: ptr UncheckedArray[int32]
     tailCall: ptr UncheckedArray[bool]
+    deferBox: ptr UncheckedArray[bool]
     hasFastEntry: bool
     hasHandlers: bool
     catchPcAt: ptr UncheckedArray[int32]
@@ -1956,10 +1957,13 @@ proc emitConversionChain(ctx: var EmitCtx, value: int32, osrMode: bool,
   var c = ctx.fn.valConvHead.data[int(value)]
   while c != optNoValue:
     let conv = ctx.fn.insts.data[int(c)]
-    emitConversion(ctx, c, osrMode, failLbl)
-    if conv.result >= 0:
-      emitConversionChain(ctx, conv.result, osrMode, failLbl)
-    c = conv.nextConv
+    let nxt = conv.nextConv
+    if ctx.deferBox == nil or int(c) >= int(ctx.fn.insts.len) or
+        not ctx.deferBox[int(c)]:
+      emitConversion(ctx, c, osrMode, failLbl)
+      if conv.result >= 0:
+        emitConversionChain(ctx, conv.result, osrMode, failLbl)
+    c = nxt
 
 proc emitPhiEdgeCopies(ctx: var EmitCtx, fromBlk, toBlk: int32) =
   let fn = ctx.fn
@@ -2552,7 +2556,10 @@ proc emitDynamicCall(ctx: var EmitCtx, inst: IrInst, finishLbl: LabelName,
   when defined(amd64):
     for j in 0 ..< argc:
       let v = fn.callArgs.data[argOff + j]
-      emitBoxValueToScratch(ctx, v, argBase + j * 8)
+      let bs = if v >= 0 and int(v) < int(fn.numValues):
+        ctx.boxSrc[int(v)] else: -1
+      emitBoxValueToScratch(ctx, (if bs >= 0: bs else: v),
+        argBase + j * 8)
     dynasm ctx.a:
       arch x64
       mov rax, [rbp + calleeOff]
@@ -2631,7 +2638,10 @@ proc emitDynamicCall(ctx: var EmitCtx, inst: IrInst, finishLbl: LabelName,
   elif defined(arm64):
     for j in 0 ..< argc:
       let v = fn.callArgs.data[argOff + j]
-      emitBoxValueToScratch(ctx, v, argBase + j * 8)
+      let bs = if v >= 0 and int(v) < int(fn.numValues):
+        ctx.boxSrc[int(v)] else: -1
+      emitBoxValueToScratch(ctx, (if bs >= 0: bs else: v),
+        argBase + j * 8)
     dynasm ctx.a:
       arch aarch64
       ldr x9, [x24, calleeOff]
@@ -3243,6 +3253,9 @@ proc emitStringCharOp(ctx: var EmitCtx, idx: int32, inst: IrInst,
   let idxOff = spillOff(inst.b)
   let resOff = spillOff(inst.result)
   let outScratch = ctx.hostOutBase
+  let intIndex = ctx.fn.valType.data[int(inst.b)] == uint8(otInt32)
+  let intResult = wantCode and inst.result >= 0 and
+    ctx.fn.valType.data[int(inst.result)] == uint8(otInt32)
   let flatLbl = ctx.newLabel("scF")
   let intIdxLbl = ctx.newLabel("scI")
   let idxOkLbl = ctx.newLabel("scX")
@@ -3279,31 +3292,38 @@ proc emitStringCharOp(ctx: var EmitCtx, idx: int32, inst: IrInst,
       jz fwd(slowLbl)
       mov rax, [rax + offStringPayload]
     ctx.a.localLabel(flatLbl)
-    dynasm ctx.a:
-      arch x64
-      mov rcx, rdx
-      `shr` rcx, 49
-      cmp ecx, 0x7fff
-      je fwd(intIdxLbl)
-      test ecx, ecx
-      jz fwd(slowLbl)
-      movabs r9, optDoubleOffsetU
-      sub rdx, r9
-      movq xmm0, rdx
-      cvttsd2si r8, xmm0
-      test r8, r8
-      js fwd(slowLbl)
-      cvtsi2sd xmm1, r8
-      ucomisd xmm0, xmm1
-      jp fwd(slowLbl)
-      jne fwd(slowLbl)
-      jmp fwd(idxOkLbl)
-    ctx.a.localLabel(intIdxLbl)
-    dynasm ctx.a:
-      arch x64
-      mov r8d, edx
-      test r8d, r8d
-      js fwd(slowLbl)
+    if intIndex:
+      dynasm ctx.a:
+        arch x64
+        mov r8d, edx
+        test r8d, r8d
+        js fwd(slowLbl)
+    else:
+      dynasm ctx.a:
+        arch x64
+        mov rcx, rdx
+        `shr` rcx, 49
+        cmp ecx, 0x7fff
+        je fwd(intIdxLbl)
+        test ecx, ecx
+        jz fwd(slowLbl)
+        movabs r9, optDoubleOffsetU
+        sub rdx, r9
+        movq xmm0, rdx
+        cvttsd2si r8, xmm0
+        test r8, r8
+        js fwd(slowLbl)
+        cvtsi2sd xmm1, r8
+        ucomisd xmm0, xmm1
+        jp fwd(slowLbl)
+        jne fwd(slowLbl)
+        jmp fwd(idxOkLbl)
+      ctx.a.localLabel(intIdxLbl)
+      dynasm ctx.a:
+        arch x64
+        mov r8d, edx
+        test r8d, r8d
+        js fwd(slowLbl)
     ctx.a.localLabel(idxOkLbl)
     dynasm ctx.a:
       arch x64
@@ -3323,14 +3343,20 @@ proc emitStringCharOp(ctx: var EmitCtx, idx: int32, inst: IrInst,
       movzx r9d, word [r10 + r8*1]
     ctx.a.localLabel(unitDoneLbl)
     if wantCode:
-      dynasm ctx.a:
-        arch x64
-        cvtsi2sd xmm0, r9d
-        movq rax, xmm0
-        movabs rcx, optDoubleOffsetU
-        add rax, rcx
-        mov [rbp + resOff], rax
-        jmp fwd(doneLbl)
+      if intResult:
+        dynasm ctx.a:
+          arch x64
+          mov [rbp + resOff], r9
+          jmp fwd(doneLbl)
+      else:
+        dynasm ctx.a:
+          arch x64
+          cvtsi2sd xmm0, r9d
+          movq rax, xmm0
+          movabs rcx, optDoubleOffsetU
+          add rax, rcx
+          mov [rbp + resOff], rax
+          jmp fwd(doneLbl)
     else:
       dynasm ctx.a:
         arch x64
@@ -3367,32 +3393,39 @@ proc emitStringCharOp(ctx: var EmitCtx, idx: int32, inst: IrInst,
       b.eq fwd(slowLbl)
       ldr x9, [x9, offStringPayload]
     ctx.a.localLabel(flatLbl)
-    dynasm ctx.a:
-      arch aarch64
-      lsr x11, x10, 49
-      movz x12, 0x7fff
-      cmp x11, x12
-      b.eq fwd(intIdxLbl)
-      cbz w11, fwd(slowLbl)
-    armLoadImm64X11(ctx.a, optDoubleOffsetU)
-    dynasm ctx.a:
-      arch aarch64
-      sub x10, x10, x11
-      fmov d0, x10
-      fcvtzs x13, d0
-      cmp x13, 0
-      b.lt fwd(slowLbl)
-      scvtf d1, x13
-      fcmp d0, d1
-      b.vs fwd(slowLbl)
-      b.ne fwd(slowLbl)
-      b fwd(idxOkLbl)
-    ctx.a.localLabel(intIdxLbl)
-    dynasm ctx.a:
-      arch aarch64
-      ldr w13, [x24, idxOff]
-      cmp w13, 0
-      b.lt fwd(slowLbl)
+    if intIndex:
+      dynasm ctx.a:
+        arch aarch64
+        ldr w13, [x24, idxOff]
+        cmp w13, 0
+        b.lt fwd(slowLbl)
+    else:
+      dynasm ctx.a:
+        arch aarch64
+        lsr x11, x10, 49
+        movz x12, 0x7fff
+        cmp x11, x12
+        b.eq fwd(intIdxLbl)
+        cbz w11, fwd(slowLbl)
+      armLoadImm64X11(ctx.a, optDoubleOffsetU)
+      dynasm ctx.a:
+        arch aarch64
+        sub x10, x10, x11
+        fmov d0, x10
+        fcvtzs x13, d0
+        cmp x13, 0
+        b.lt fwd(slowLbl)
+        scvtf d1, x13
+        fcmp d0, d1
+        b.vs fwd(slowLbl)
+        b.ne fwd(slowLbl)
+        b fwd(idxOkLbl)
+      ctx.a.localLabel(intIdxLbl)
+      dynasm ctx.a:
+        arch aarch64
+        ldr w13, [x24, idxOff]
+        cmp w13, 0
+        b.lt fwd(slowLbl)
     ctx.a.localLabel(idxOkLbl)
     dynasm ctx.a:
       arch aarch64
@@ -3418,16 +3451,22 @@ proc emitStringCharOp(ctx: var EmitCtx, idx: int32, inst: IrInst,
       orr w12, w12, w14
     ctx.a.localLabel(unitDoneLbl)
     if wantCode:
-      dynasm ctx.a:
-        arch aarch64
-        scvtf d0, w12
-        fmov x9, d0
-      armLoadImm64X10(ctx.a, optDoubleOffsetU)
-      dynasm ctx.a:
-        arch aarch64
-        add x9, x9, x10
-        str x9, [x24, resOff]
-        b fwd(doneLbl)
+      if intResult:
+        dynasm ctx.a:
+          arch aarch64
+          str x12, [x24, resOff]
+          b fwd(doneLbl)
+      else:
+        dynasm ctx.a:
+          arch aarch64
+          scvtf d0, w12
+          fmov x9, d0
+        armLoadImm64X10(ctx.a, optDoubleOffsetU)
+        dynasm ctx.a:
+          arch aarch64
+          add x9, x9, x10
+          str x9, [x24, resOff]
+          b fwd(doneLbl)
     else:
       dynasm ctx.a:
         arch aarch64
@@ -3442,7 +3481,9 @@ proc emitStringCharOp(ctx: var EmitCtx, idx: int32, inst: IrInst,
         str x11, [x24, resOff]
         b fwd(doneLbl)
   ctx.a.localLabel(slowLbl)
-  if (inst.flags and irFlagInlined) != 0:
+  if intIndex or intResult:
+    emitDeopt(ctx, inst.pc, exitBadIndexing)
+  elif (inst.flags and irFlagInlined) != 0:
     emitDeopt(ctx, inst.pc, exitBadIndexing)
   else:
     when defined(amd64):
@@ -6040,7 +6081,11 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
   of ioIntToBool:
     emitIntToBool(ctx, inst)
   of ioBoxDouble, ioBoxBool, ioBoxInt32:
-    emitBox(ctx, inst)
+    if inst.op == ioBoxDouble and ctx.deferBox != nil and
+        int(idx) < int(ctx.fn.insts.len) and ctx.deferBox[int(idx)]:
+      discard
+    else:
+      emitBox(ctx, inst)
   of ioGuardValue:
     let inOff = spillOff(inst.a)
     let expected = cast[int64](inst.imm)
@@ -7264,12 +7309,12 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
           str x9, [x24, resOff]
   of ioReturn:
     let inOff = spillOff(inst.a)
+    var src: int32 = -1
+    if inst.a >= 0 and inst.a < fn.numValues:
+      src = ctx.boxSrc[int(inst.a)]
     if ctx.hasFastEntry:
       let normalLbl = ctx.newLabel("rtN")
       let fmOff = ctx.fastModeOff
-      var src: int32 = -1
-      if inst.a >= 0 and inst.a < fn.numValues:
-        src = ctx.boxSrc[int(inst.a)]
       when defined(amd64):
         dynasm ctx.a:
           arch x64
@@ -7377,11 +7422,23 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
             b fwd("optEpi")
       ctx.a.localLabel(normalLbl)
     when defined(amd64):
-      dynasm ctx.a:
-        arch x64
-        mov rax, [rbp + inOff]
-        mov rcx, [r15 + offEntryOut]
-        mov [rcx], rax
+      if src >= 0:
+        # Deferred box for a fast-entry return: box the source double
+        # on demand for the regular entry path.
+        loadDoubleToReg(ctx, src, 0)
+        encMovqGprXmm(ctx.a, rax, Rx(0))
+        dynasm ctx.a:
+          arch x64
+          movabs rcx, cast[int64](optDoubleOffsetU)
+          add rax, rcx
+          mov rcx, [r15 + offEntryOut]
+          mov [rcx], rax
+      else:
+        dynasm ctx.a:
+          arch x64
+          mov rax, [rbp + inOff]
+          mov rcx, [r15 + offEntryOut]
+          mov [rcx], rax
       if ctx.hasHandlers:
         emitPopFrameHandlersCall(ctx)
       dynasm ctx.a:
@@ -7389,9 +7446,20 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         mov eax, runReturn
         jmp fwd("optEpi")
     elif defined(arm64):
+      if src >= 0:
+        loadDoubleToReg(ctx, src, 0)
+        armFmovXFromD(ctx.a, 9, 0)
+      else:
+        dynasm ctx.a:
+          arch aarch64
+          ldr x9, [x24, inOff]
+      if src >= 0:
+        armLoadImm64X10(ctx.a, optDoubleOffsetU)
+        dynasm ctx.a:
+          arch aarch64
+          add x9, x9, x10
       dynasm ctx.a:
         arch aarch64
-        ldr x9, [x24, inOff]
         ldr x10, [x23, offEntryOut]
         str x9, [x10]
       if ctx.hasHandlers:
@@ -7877,7 +7945,43 @@ proc computeOsrLiveIn(fn: ptr IrFunction, header: int32,
         setBit(defSet, bi, int(inst.result))
         processConvs(bi, inst.result)
   freeRawVec(convStack)
-
+  # Constant and entry-slot snapshot values must be materialized at OSR
+  # entry when a deopt snapshot inside the loop references them.
+  if fn.slotMap != nil and fn.frameSize > 0 and fn.liveVal.len > 0:
+    let snapKeep = cast[ptr UncheckedArray[bool]](
+      alloc0(max(nv, 1) * sizeof(bool)))
+    if snapKeep != nil:
+      for bi in 0 ..< n:
+        let b = fn.blocks.data[bi]
+        for ii in 0 ..< b.insts.len:
+          let inst = fn.insts.data[int(b.insts.data[ii])]
+          if inst.result >= 0 and int(inst.result) < nv and
+              inst.op in {ioConst, ioEntrySlot, ioEntryValue}:
+            snapKeep[int(inst.result)] = true
+      let npc = int(fn.instrCount) + 1
+      let blockOfPc = cast[ptr UncheckedArray[int32]](
+        alloc0(max(npc, 1) * sizeof(int32)))
+      if blockOfPc != nil:
+        for i in 0 ..< npc:
+          blockOfPc[i] = -1
+        for bi in 0 ..< n:
+          let b = fn.blocks.data[bi]
+          var pc = int(b.startPc)
+          while pc >= 0 and pc <= int(b.endPc) and pc < npc:
+            blockOfPc[pc] = int32(bi)
+            inc pc
+        let fs = int(fn.frameSize)
+        for pc in 0 ..< npc:
+          let blk = blockOfPc[pc]
+          if blk < 0:
+            continue
+          for slot in 0 ..< fs:
+            let v = fn.slotMap[pc * fs + slot]
+            if v >= 0 and int(v) < nv and int(v) < fn.liveVal.len and
+                fn.liveVal.data[int(v)] != 0'u8 and snapKeep[int(v)]:
+              setBit(useSet, blk, int(v))
+        dealloc(cast[pointer](blockOfPc))
+      dealloc(cast[pointer](snapKeep))
   var changed = true
   while changed:
     changed = false
@@ -8095,6 +8199,12 @@ proc emitOsrStub(ctx: var EmitCtx, header: int32, offsets: ptr UncheckedArray[in
     alloc0(fn.numValues * sizeof(bool)))
   var unsupported = false
 
+  for bi in 0 ..< fn.blocks.len:
+    let b = fn.blocks.data[bi]
+    for j in 0 ..< int(b.phiCount):
+      let phi = fn.insts.data[int(b.insts.data[j])]
+      if phi.result >= 0:
+        isPhi[int(phi.result)] = true
   computeOsrLiveIn(fn, header, liveIn)
   when defined(features.vancode.jitLog):
     # Slice-1 validation: the general block liveness (which also
@@ -8112,12 +8222,6 @@ proc emitOsrStub(ctx: var EmitCtx, header: int32, offsets: ptr UncheckedArray[in
       if osrOnly > 0 or genOnly > 0:
         stderr.writeLine("opt liveness header=" & $header &
           " osrOnly=" & $osrOnly & " generalOnly=" & $genOnly)
-  for bi in 0 ..< fn.blocks.len:
-    let b = fn.blocks.data[bi]
-    for j in 0 ..< int(b.phiCount):
-      let phi = fn.insts.data[int(b.insts.data[j])]
-      if phi.result >= 0:
-        isPhi[int(phi.result)] = true
 
   for v in 0 ..< fn.numValues:
     if liveIn[v] and not isPhi[v] and
@@ -8308,6 +8412,94 @@ proc analyzeRegisterAllocation(fn: ptr IrFunction,
       if inst.result >= 0:
         markConvUses(fn, int32(bi), emitBlock, crossBlock, inst.result)
   true
+
+proc markDeferredBoxes(fn: var IrFunction,
+    deferBox: ptr UncheckedArray[bool]) =
+  ## Mark ioBoxDouble conversions whose result is used solely as a
+  ## call argument of an eligible fast-entry self-call or as the return
+  ## value. Fast entry and fast return read the unboxed source directly;
+  ## the dynamic-call fallback and regular return box the source on
+  ## demand, so the eager tagged spill is dead on the hot path.
+  let ni = fn.insts.len
+  let nv = int(fn.numValues)
+  for i in 0 ..< ni:
+    deferBox[i] = false
+  if nv <= 0 or ni <= 0:
+    return
+  let normal = cast[ptr UncheckedArray[uint32]](
+    alloc0(max(nv, 1) * sizeof(uint32)))
+  let allowed = cast[ptr UncheckedArray[bool]](
+    alloc0(max(nv, 1) * sizeof(bool)))
+  if normal == nil or allowed == nil:
+    if normal != nil: dealloc(cast[pointer](normal))
+    if allowed != nil: dealloc(cast[pointer](allowed))
+    return
+  template addNormal(v: int32) =
+    if v >= 0 and int(v) < nv:
+      inc normal[int(v)]
+  template addAllowed(v: int32) =
+    if v >= 0 and int(v) < nv:
+      allowed[int(v)] = true
+  for bi in 0 ..< fn.blocks.len:
+    let b = fn.blocks.data[bi]
+    for ii in 0 ..< b.insts.len:
+      let inst = fn.insts.data[int(b.insts.data[ii])]
+      case inst.op
+      of ioPhi:
+        let off = int(inst.aux)
+        let cnt = int(inst.aux2)
+        for k in 0 ..< cnt:
+          addNormal(fn.phiIns.data[off + k].value)
+      of ioCall:
+        addNormal(inst.a)
+        addNormal(inst.b)
+        let ti = int(inst.imm)
+        let isSelf = ti >= 0 and ti < fn.callTargets.len and
+          cast[pointer](fn.callTargets.data[ti].cb) == cast[pointer](fn.cb)
+        let off = int(inst.aux)
+        let cnt = int(inst.aux2)
+        for k in 0 ..< cnt:
+          let v = fn.callArgs.data[off + k]
+          if isSelf: addAllowed(v) else: addNormal(v)
+      of ioReturn:
+        addAllowed(inst.a)
+      of ioHostCall, ioInlineGuard, ioNewArray, ioBarrierDeopt,
+          ioExtensionCall:
+        addNormal(inst.a)
+        addNormal(inst.b)
+        if inst.op == ioInlineGuard and inst.thisVal > 0:
+          addNormal(inst.thisVal - 1)
+        let off = int(inst.aux)
+        let cnt = int(inst.aux2)
+        for k in 0 ..< cnt:
+          addNormal(fn.callArgs.data[off + k])
+      else:
+        addNormal(inst.a)
+        addNormal(inst.b)
+        if inst.op == ioArraySet:
+          addNormal(inst.aux)
+        if inst.op == ioDefineAccessor:
+          addNormal(inst.aux)
+          addNormal(inst.aux2)
+  # Unsunk conversion chains are emitted directly from their owner's
+  # definition; their operands are uses too.
+  for v in 0 ..< nv:
+    var c = fn.valConvHead.data[v]
+    var steps = 0
+    while c != optNoValue and steps < 64:
+      inc steps
+      let conv = fn.insts.data[int(c)]
+      addNormal(conv.a)
+      c = conv.nextConv
+  for i in 0 ..< ni:
+    let inst = fn.insts.data[i]
+    if inst.op == ioBoxDouble and inst.result >= 0 and
+        int(inst.result) < nv:
+      let r = int(inst.result)
+      if allowed[r] and normal[r] == 0'u32:
+        deferBox[i] = true
+  dealloc(cast[pointer](normal))
+  dealloc(cast[pointer](allowed))
 
 proc analyzeFastEntry(fn: ptr IrFunction, boxSrc: ptr UncheckedArray[int32],
     tailCall: ptr UncheckedArray[bool]): bool =
@@ -8533,13 +8725,19 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
     alloc0(max(numValues, 1) * sizeof(int32)))
   let tailCallArr = cast[ptr UncheckedArray[bool]](
     alloc0(max(fn.insts.len, 1) * sizeof(bool)))
-  if boxSrcArr == nil or tailCallArr == nil:
+  let deferBoxArr = cast[ptr UncheckedArray[bool]](
+    alloc0(max(fn.insts.len, 1) * sizeof(bool)))
+  if boxSrcArr == nil or tailCallArr == nil or deferBoxArr == nil:
     if boxSrcArr != nil: dealloc(cast[pointer](boxSrcArr))
     if tailCallArr != nil: dealloc(cast[pointer](tailCallArr))
+    if deferBoxArr != nil: dealloc(cast[pointer](deferBoxArr))
     return
   ctx.boxSrc = boxSrcArr
   ctx.tailCall = tailCallArr
+  ctx.deferBox = deferBoxArr
   ctx.hasFastEntry = analyzeFastEntry(addr fn, boxSrcArr, tailCallArr)
+  if ctx.hasFastEntry:
+    markDeferredBoxes(fn, deferBoxArr)
   for i in 0 ..< fn.insts.len:
     let scanOp = fn.insts.data[i].op
     if scanOp == ioPushHandler:
@@ -8560,6 +8758,7 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
       if slotArr != nil: dealloc(cast[pointer](slotArr))
       dealloc(cast[pointer](boxSrcArr))
       dealloc(cast[pointer](tailCallArr))
+      dealloc(cast[pointer](deferBoxArr))
       return
     var stackPc = initRawVec[int32]()
     var stackSlot = initRawVec[int32]()
@@ -9218,6 +9417,7 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
     dealloc(cast[pointer](ctx.pinMask))
   dealloc(cast[pointer](boxSrcArr))
   dealloc(cast[pointer](tailCallArr))
+  dealloc(cast[pointer](deferBoxArr))
   if ctx.catchPcAt != nil:
     dealloc(cast[pointer](ctx.catchPcAt))
   if ctx.catchSlotAt != nil:

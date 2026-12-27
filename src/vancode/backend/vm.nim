@@ -984,6 +984,8 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           of opShl: int32Value(cast[int32](cast[uint32](ia) shl sh))
           of opShr: int32Value(ashr(ia, int(sh)))
           else: doubleValue(float64(cast[uint32](ia) shr sh))
+        recordBinaryArithAt(ctx.code, int(instr.site), a, b, computed,
+          false)
         if not storeDest(ctx, instr, computed):
           ctx.status = runError
           break

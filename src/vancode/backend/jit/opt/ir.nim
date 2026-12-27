@@ -553,18 +553,25 @@ proc translateCallFallback(fn: var IrFunction, ctx: var TranslateCtx,
     slots[int(ins.dst)] = res
   outcome = trOk
 
-proc pureIntArithAt(ctx: TranslateCtx, site: int32): bool =
-  ## Feedback gate for int32 specialization of arithmetic sites: enough
-  ## samples, operands always numeric, result always numeric, and no
-  ## overflow / non-integral / negative-zero fact ever recorded.
-  ## `opAddNumber` results are always double-tagged in the interpreter
-  ## (loop slots therefore carry integral doubles), so operand/result
-  ## masks accept int32-or-double; the non-integral poison flag keeps
-  ## float loops on the double path. Runtime guards still protect
-  ## every execution; this gate only chooses the specialized shape.
-  if not ctx.allowIntSpec:
+proc intSpecPoisoned(cb: CodeBlock, site: int32): bool {.inline.} =
+  ## True when optimizing-tier exits at `site` already proved that the
+  ## int32 specialization overflows or produces a deopt-guarded -0.0.
+  ## Recompiling the same specialization after feedback-free exits would
+  ## deopt again; the double path is the correct shape.
+  if cb == nil or site < 0 or int(site) >= cb.feedbackCount:
     return false
+  let sf = feedbackAt(cb, int(site))
+  sf.exitTotal > 0'u32 and
+    (sf.lastExitKind == exitOverflow or
+      sf.lastExitKind == exitNegativeZero)
+
+proc intArithProfileOk(ctx: TranslateCtx, site: int32): bool =
+  ## Profile gate for int32 specialization of arithmetic/bitwise sites:
+  ## enough samples, operands always numeric, result always numeric, and
+  ## no overflow / non-integral / negative-zero fact ever recorded.
   if site < 0 or int(site) >= ctx.srcCb.feedbackCount:
+    return false
+  if intSpecPoisoned(ctx.srcCb, site):
     return false
   let p = feedbackAt(ctx.srcCb, int(site)).binaryArith
   if p.samples < 8:
@@ -580,6 +587,14 @@ proc pureIntArithAt(ctx: TranslateCtx, site: int32): bool =
   (p.flags and uint16(arithFlagOverflow or arithFlagInt32Overflow or
     arithFlagNonNumeric or arithFlagNegativeZero or
     arithFlagNonIntegral)) == 0
+
+proc pureIntArithAt(ctx: TranslateCtx, site: int32): bool =
+  ## `opAddNumber` results are always double-tagged in the interpreter
+  ## (loop slots therefore carry integral doubles), so operand/result
+  ## masks accept int32-or-double; the non-integral poison flag keeps
+  ## float loops on the double path. Runtime guards still protect
+  ## every execution; this gate only chooses the specialized shape.
+  ctx.allowIntSpec and intArithProfileOk(ctx, site)
 
 proc isIntOrigin(fn: var IrFunction, v: int32, depth: int32): bool =
   ## Heuristic: the value's definition chain consists only of int32
@@ -1276,8 +1291,8 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
       return trUnsupported
     let va = slots[int(ins.a)]
     let vb = slots[int(ins.b)]
-    if ins.op != opUShr and ctx.allowIntSpec and
-        (pureIntArithAt(ctx, ins.site) or
+    if ins.op != opUShr and (ctx.allowIntSpec or ctx.inlined) and
+        (intArithProfileOk(ctx, ins.site) or
           (isIntOrigin(fn, va, 0) and isIntOrigin(fn, vb, 0))):
       let iop =
         case ins.op
@@ -2912,12 +2927,20 @@ proc materializeTypes(fn: var IrFunction): bool =
       else:
         baseType[v] = uint8(otTagged)
     of ioEntrySlot, ioLoadGlobal, ioLoadModuleGlobal, ioGetLength,
-        ioStringConcat, ioStringIndex, ioStringCharCodeAt, ioArrayGet,
+        ioStringConcat, ioStringIndex, ioArrayGet,
         ioPropGet, ioNotGen, ioTypeofGen, ioEntryValue, ioNewArray, ioNewObject,
         ioNewFunction,
         ioNewEnvScope, ioLoadCapture, ioBarrierDeopt, ioExtensionCall,
         ioBuilderLength, ioBuilderFreeze, ioHostCall, ioCall:
       baseType[v] = uint8(otTagged)
+    of ioStringCharCodeAt:
+      # charCodeAt yields an integer code (or NaN out of range). When
+      # the result is consumed as int32, emit a raw int32 fast path and
+      # deopt to Baseline for NaN / slow string shapes.
+      if needI[v]:
+        baseType[v] = uint8(otInt32)
+      else:
+        baseType[v] = uint8(otTagged)
     of ioBuilderNew:
       baseType[v] = uint8(otBuilder)
     of ioAddD, ioSubD, ioMulD, ioDivD, ioModD, ioNegD, ioBitAnd, ioBitOr,
@@ -3054,9 +3077,17 @@ proc materializeTypes(fn: var IrFunction): bool =
       of ioGetLength, ioIsNumber:
         inst.a = versionOf(mc, inst.a, otTagged)
         if inst.a < 0: ok = false
-      of ioStringConcat, ioStringIndex, ioStringCharCodeAt:
+      of ioStringConcat, ioStringIndex:
         inst.a = versionOf(mc, inst.a, otTagged)
         inst.b = versionOf(mc, inst.b, otTagged)
+        if inst.a < 0 or inst.b < 0: ok = false
+      of ioStringCharCodeAt:
+        inst.a = versionOf(mc, inst.a, otTagged)
+        inst.b = (if baseType[inst.b] == uint8(otDouble) or
+            baseType[inst.b] == uint8(otInt32):
+          versionOf(mc, inst.b, otInt32)
+        else:
+          versionOf(mc, inst.b, otTagged))
         if inst.a < 0 or inst.b < 0: ok = false
       of ioArrayGet:
         inst.a = versionOf(mc, inst.a, otTagged)
@@ -3166,6 +3197,344 @@ proc resolveAlias(alias: ptr UncheckedArray[int32], v: int32): int32 {.inline.} 
     x = alias[int(x)]
     inc steps
   x
+
+proc mayClobberModuleGlobals(op: IrOp): bool =
+  ## Conservative side-effect test for block-local global load forwarding.
+  ## Guards/conversions either fall through or exit the optimized code;
+  ## pure arithmetic and moves cannot write module globals.
+  case op
+  of ioNop, ioConst, ioMove, ioPhi, ioGuardNumber, ioGuardBool,
+      ioGuardValue, ioGuardInt32, ioGuardInt32D, ioToBool, ioIntToBool,
+      ioIntToDouble, ioBoxDouble, ioBoxBool, ioBoxInt32, ioBranchFalse,
+      ioBranchTrue, ioAddD, ioSubD, ioMulD, ioDivD, ioModD, ioAddI,
+      ioSubI, ioMulI, ioDivI, ioModI, ioNegD, ioBitAnd, ioBitOr,
+      ioBitXor, ioShl, ioShr, ioUShr, ioBitNot, ioBitAndI, ioBitOrI,
+      ioBitXorI, ioShlI, ioShrI, ioBitNotI, ioEqD, ioNeD, ioLtD,
+      ioLeD, ioGtD, ioGeD, ioEqI, ioNeI, ioLtI, ioLeI, ioGtI, ioGeI,
+      ioIntrinsicFloor, ioIntrinsicCeil, ioIntrinsicAbs,
+      ioIntrinsicSqrt, ioIntrinsicRound, ioIntrinsicTrunc:
+    false
+  else:
+    true
+
+proc forwardGlobalLoads(fn: var IrFunction) =
+  ## Forward block-local module-global loads from prior stores/loads of
+  ## the same slot while no side-effecting instruction intervenes. Turns
+  ## the redundant ioLoadGlobal into an ioMove so conversion folding and
+  ## move elimination can drop the reload and its guards.
+  var maxSlot = -1
+  for i in 0 ..< fn.insts.len:
+    let inst = fn.insts.data[i]
+    if inst.op in {ioLoadGlobal, ioStoreGlobal} and inst.imm <= 0x100000'u64:
+      let sl = int(inst.imm)
+      if sl > maxSlot:
+        maxSlot = sl
+  if maxSlot < 0:
+    return
+  let slotVal = cast[ptr UncheckedArray[int32]](
+    alloc0((maxSlot + 1) * sizeof(int32)))
+  if slotVal == nil:
+    return
+  for bi in 0 ..< fn.blocks.len:
+    for s in 0 .. maxSlot:
+      slotVal[s] = optNoValue
+    let b = fn.blocks.data[bi]
+    for ii in 0 ..< b.insts.len:
+      let idx = int(b.insts.data[ii])
+      var inst = fn.insts.data[idx]
+      if inst.op == ioLoadGlobal and inst.result >= 0 and
+          inst.imm <= 0x100000'u64:
+        let sl = int(inst.imm)
+        let have = slotVal[sl]
+        if have >= 0 and have != inst.result and
+            int(have) < int(fn.numValues) and
+            fn.valType.data[int(have)] == uint8(otTagged) and
+            fn.valType.data[int(inst.result)] == uint8(otTagged):
+          inst.op = ioMove
+          inst.a = have
+          inst.b = optNoValue
+          inst.imm = 0
+          fn.insts.data[idx] = inst
+        else:
+          slotVal[sl] = inst.result
+      elif inst.op == ioStoreGlobal and inst.a >= 0 and
+          inst.imm <= 0x100000'u64:
+        let sl = int(inst.imm)
+        slotVal[sl] = inst.a
+      elif mayClobberModuleGlobals(inst.op):
+        for s in 0 .. maxSlot:
+          slotVal[s] = optNoValue
+  dealloc(cast[pointer](slotVal))
+
+proc foldResolve(alias: ptr UncheckedArray[int32], v: int32,
+    nv: int): int32 {.inline.} =
+  if v < 0 or v >= nv:
+    return v
+  var x = v
+  var steps = 0
+  while x >= 0 and x < nv and alias[int(x)] != x and steps < 64:
+    x = alias[int(x)]
+    inc steps
+  x
+
+proc foldRewriteOperands(fn: var IrFunction,
+    alias: ptr UncheckedArray[int32], nv: int) =
+  for i in 0 ..< fn.insts.len:
+    var inst = fn.insts.data[i]
+    if inst.op == ioPhi:
+      let off = int(inst.aux)
+      let cnt = int(inst.aux2)
+      for k in 0 ..< cnt:
+        let v = fn.phiIns.data[off + k].value
+        if v >= 0:
+          fn.phiIns.data[off + k].value = foldResolve(alias, v, nv)
+      continue
+    if inst.op in {ioHostCall, ioCall, ioInlineGuard, ioNewArray,
+        ioBarrierDeopt, ioExtensionCall}:
+      if inst.op in {ioCall, ioBarrierDeopt, ioHostCall} and inst.a >= 0:
+        inst.a = foldResolve(alias, inst.a, nv)
+      if inst.op in {ioCall, ioBarrierDeopt} and inst.b >= 0:
+        inst.b = foldResolve(alias, inst.b, nv)
+      if inst.op == ioInlineGuard:
+        if inst.a >= 0:
+          inst.a = foldResolve(alias, inst.a, nv)
+        if inst.b >= 0:
+          inst.b = foldResolve(alias, inst.b, nv)
+        if inst.thisVal > 0:
+          let tv = foldResolve(alias, inst.thisVal - 1, nv)
+          if tv >= 0:
+            inst.thisVal = tv + 1
+      let off = int(inst.aux)
+      let cnt = int(inst.aux2)
+      for k in 0 ..< cnt:
+        let v = fn.callArgs.data[off + k]
+        if v >= 0:
+          fn.callArgs.data[off + k] = foldResolve(alias, v, nv)
+      fn.insts.data[i] = inst
+    else:
+      if inst.a >= 0:
+        inst.a = foldResolve(alias, inst.a, nv)
+      if inst.b >= 0:
+        inst.b = foldResolve(alias, inst.b, nv)
+      if inst.op == ioArraySet and inst.aux >= 0:
+        inst.aux = foldResolve(alias, inst.aux, nv)
+      if inst.op == ioDefineAccessor:
+        if inst.aux >= 0:
+          inst.aux = foldResolve(alias, inst.aux, nv)
+        if inst.aux2 >= 0:
+          inst.aux2 = foldResolve(alias, inst.aux2, nv)
+      fn.insts.data[i] = inst
+
+proc foldCountUses(fn: var IrFunction,
+    alias: ptr UncheckedArray[int32], nv: int,
+    uses: ptr UncheckedArray[int32]) =
+  for v in 0 ..< nv:
+    uses[v] = 0
+  for i in 0 ..< fn.insts.len:
+    let inst = fn.insts.data[i]
+    if inst.result >= 0 and int(inst.result) < nv and
+        alias[int(inst.result)] != inst.result:
+      continue
+    if inst.op == ioPhi:
+      let off = int(inst.aux)
+      let cnt = int(inst.aux2)
+      for k in 0 ..< cnt:
+        let v = foldResolve(alias, fn.phiIns.data[off + k].value, nv)
+        if v >= 0 and v < nv:
+          inc uses[int(v)]
+      continue
+    template bump(v: int32) =
+      let rv = foldResolve(alias, v, nv)
+      if rv >= 0 and rv < nv:
+        inc uses[int(rv)]
+    if inst.a >= 0:
+      bump(inst.a)
+    if inst.b >= 0:
+      bump(inst.b)
+    if inst.op == ioArraySet and inst.aux >= 0:
+      bump(inst.aux)
+    if inst.op == ioDefineAccessor:
+      if inst.aux >= 0:
+        bump(inst.aux)
+      if inst.aux2 >= 0:
+        bump(inst.aux2)
+    if inst.op == ioInlineGuard and inst.thisVal > 0:
+      bump(inst.thisVal - 1)
+    if inst.op in {ioHostCall, ioCall, ioInlineGuard, ioNewArray,
+        ioBarrierDeopt, ioExtensionCall}:
+      let off = int(inst.aux)
+      let cnt = int(inst.aux2)
+      for k in 0 ..< cnt:
+        let v = fn.callArgs.data[off + k]
+        if v >= 0:
+          bump(v)
+
+proc foldConversionRoundtrips(fn: var IrFunction) =
+  ## Fold exact conversion round-trips such as `ioToBool(ioBoxBool(x))`,
+  ## `ioGuardNumber(ioBoxDouble(x))`, `ioGuardInt32(ioBoxInt32(x))`,
+  ## and `ioGuardInt32D(ioIntToDouble(x))` (including through ioMove
+  ## chains). Done before eliminateMoves, which then reattaches any
+  ## surviving conversion chains to the folded source.
+  const convOps = {ioGuardNumber, ioGuardBool, ioGuardInt32,
+    ioGuardInt32D, ioToBool, ioIntToBool, ioIntToDouble, ioBoxDouble,
+    ioBoxBool, ioBoxInt32}
+  let nv = int(fn.numValues)
+  if nv <= 0:
+    return
+  let defOf = cast[ptr UncheckedArray[int32]](
+    alloc0(max(nv, 1) * sizeof(int32)))
+  let alias = cast[ptr UncheckedArray[int32]](
+    alloc0(max(nv, 1) * sizeof(int32)))
+  let uses = cast[ptr UncheckedArray[int32]](
+    alloc0(max(nv, 1) * sizeof(int32)))
+  let fallback = cast[ptr UncheckedArray[int32]](
+    alloc0(max(nv, 1) * sizeof(int32)))
+  if defOf == nil or alias == nil or uses == nil or fallback == nil:
+    if defOf != nil: dealloc(cast[pointer](defOf))
+    if alias != nil: dealloc(cast[pointer](alias))
+    if uses != nil: dealloc(cast[pointer](uses))
+    if fallback != nil: dealloc(cast[pointer](fallback))
+    return
+  for v in 0 ..< nv:
+    defOf[v] = optNoValue
+    alias[v] = int32(v)
+    fallback[v] = optNoValue
+  for i in 0 ..< fn.insts.len:
+    let r = fn.insts.data[i].result
+    if r >= 0 and int(r) < nv:
+      defOf[int(r)] = int32(i)
+  var folded = initRawVec[tuple[res, target: int32]]()
+  for i in 0 ..< fn.insts.len:
+    let inst = fn.insts.data[i]
+    if inst.op notin {ioGuardNumber, ioGuardBool, ioGuardInt32,
+        ioGuardInt32D, ioToBool}:
+      continue
+    let r = inst.result
+    if r < 0 or int(r) >= nv or inst.a < 0 or int(inst.a) >= nv:
+      continue
+    var mids: array[33, int32]
+    var midCount = 0
+    let ov = foldResolve(alias, inst.a, nv)
+    if ov < 0 or ov >= nv:
+      continue
+    mids[0] = ov
+    midCount = 1
+    var cur = ov
+    var target: int32 = optNoValue
+    var steps = 0
+    while steps < 32:
+      let di = if cur >= 0 and cur < nv: defOf[int(cur)] else: optNoValue
+      if di < 0:
+        break
+      let dinst = fn.insts.data[int(di)]
+      if dinst.op == ioMove:
+        let msrc = foldResolve(alias, dinst.a, nv)
+        if msrc < 0 or msrc >= nv or msrc == cur or
+            fn.valType.data[int(cur)] != fn.valType.data[int(msrc)]:
+          break
+        cur = msrc
+        mids[midCount] = cur
+        inc midCount
+        inc steps
+        continue
+      let xs = foldResolve(alias, dinst.a, nv)
+      if xs >= 0 and xs < nv and
+          fn.valType.data[int(r)] == fn.valType.data[int(xs)]:
+        case inst.op
+        of ioToBool, ioGuardBool:
+          if dinst.op == ioBoxBool and
+              fn.valType.data[int(xs)] == uint8(otBool):
+            target = xs
+        of ioGuardNumber:
+          if dinst.op == ioBoxDouble and
+              fn.valType.data[int(xs)] == uint8(otDouble):
+            target = xs
+        of ioGuardInt32:
+          if dinst.op == ioBoxInt32 and
+              fn.valType.data[int(xs)] == uint8(otInt32):
+            target = xs
+        of ioGuardInt32D:
+          if dinst.op == ioIntToDouble and
+              fn.valType.data[int(xs)] == uint8(otInt32):
+            target = xs
+        else:
+          discard
+      break
+    if target == optNoValue or target == r:
+      continue
+    let tgt = foldResolve(alias, target, nv)
+    if tgt < 0 or tgt >= nv or tgt == r:
+      continue
+    alias[int(r)] = tgt
+    folded.add((r, tgt))
+    for k in 0 ..< midCount:
+      let mv = mids[k]
+      if mv != tgt and mv != r:
+        let t = fallback[int(mv)]
+        if t == optNoValue:
+          fallback[int(mv)] = tgt
+        elif t != tgt:
+          fallback[int(mv)] = -2
+  if folded.len == 0:
+    freeRawVec(folded)
+    dealloc(cast[pointer](defOf))
+    dealloc(cast[pointer](alias))
+    dealloc(cast[pointer](uses))
+    dealloc(cast[pointer](fallback))
+    return
+  # Alias sole-use intermediates (box conversion results or moves that
+  # only fed the folded guard) so snapshot slot maps keep a live value.
+  for _ in 0 ..< 8:
+    foldCountUses(fn, alias, nv, uses)
+    var changed = false
+    for v in 0 ..< nv:
+      if alias[v] != v or fallback[v] < 0 or uses[v] != 0:
+        continue
+      let tgt = foldResolve(alias, fallback[v], nv)
+      if tgt < 0 or tgt >= nv or tgt == v:
+        continue
+      alias[v] = tgt
+      changed = true
+    if not changed:
+      break
+  foldRewriteOperands(fn, alias, nv)
+  if fn.slotMap != nil:
+    let total = (int(fn.instrCount) + 1) * int(fn.frameSize)
+    for i in 0 ..< total:
+      let v = fn.slotMap[i]
+      if v >= 0 and int(v) < nv:
+        fn.slotMap[i] = foldResolve(alias, v, nv)
+  # Rebuild conversion chains from surviving conversion instructions.
+  for v in 0 ..< nv:
+    fn.valConvHead.data[v] = optNoValue
+    fn.valConvTail.data[v] = optNoValue
+  for i in 0 ..< fn.insts.len:
+    var inst = fn.insts.data[i]
+    if inst.op notin convOps:
+      continue
+    let r = inst.result
+    if r >= 0 and int(r) < nv and alias[int(r)] != r:
+      inst.nextConv = optNoValue
+      fn.insts.data[i] = inst
+      continue
+    if r < 0 or int(r) >= nv:
+      continue
+    inst.nextConv = optNoValue
+    fn.insts.data[i] = inst
+    let owner = inst.a
+    if owner >= 0 and owner < nv:
+      let tail = fn.valConvTail.data[int(owner)]
+      if tail == optNoValue:
+        fn.valConvHead.data[int(owner)] = int32(i)
+        fn.valConvTail.data[int(owner)] = int32(i)
+      else:
+        fn.insts.data[int(tail)].nextConv = int32(i)
+        fn.valConvTail.data[int(owner)] = int32(i)
+  freeRawVec(folded)
+  dealloc(cast[pointer](defOf))
+  dealloc(cast[pointer](alias))
+  dealloc(cast[pointer](uses))
+  dealloc(cast[pointer](fallback))
 
 proc eliminateMoves(fn: var IrFunction) =
   let nv = int(fn.numValues)
@@ -3363,6 +3732,19 @@ proc pruneDeadCode(fn: var IrFunction) =
       markInst(int32(i))
     else:
       discard
+  # Keep constant / entry-slot values referenced by snapshot rows live:
+  # deopt materialization reads their spill, and for ops whose callee or
+  # setup slots are folded out of SSA (e.g. host calls) the Baseline
+  # resume needs the slot value.
+  if fn.slotMap != nil and fn.frameSize > 0:
+    let total = (int(fn.instrCount) + 1) * int(fn.frameSize)
+    for i in 0 ..< total:
+      let v = fn.slotMap[i]
+      if v >= 0 and int(v) < nVals:
+        let di = defInst[int(v)]
+        if di >= 0 and fn.insts.data[int(di)].op in
+            {ioConst, ioEntrySlot, ioEntryValue}:
+          markVal(v)
 
   while work.len > 0:
     let idx = work.data[work.len - 1]
@@ -4644,6 +5026,35 @@ proc lowerStringBuilders(fn: var IrFunction) =
         continue
       for mi in 0 ..< members.len:
         inComp[int(members.data[mi])] = true
+      # Absorb alias phis whose incoming values are all builder members
+      # (compound assignment can leave duplicate slot-sync phis outside
+      # the accumulator SCC).
+      var grew = true
+      while grew:
+        grew = false
+        for bi in 0 ..< fn.blocks.len:
+          let b = fn.blocks.data[bi]
+          for ii in 0 ..< b.insts.len:
+            let inst = fn.insts.data[int(b.insts.data[ii])]
+            if inst.op != ioPhi:
+              continue
+            let r = inst.result
+            if r < 0 or int(r) >= nv or inComp[int(r)]:
+              continue
+            let off = int(inst.aux)
+            let cnt = int(inst.aux2)
+            if cnt == 0:
+              continue
+            var allIn = true
+            for k in 0 ..< cnt:
+              let v = fn.phiIns.data[off + k].value
+              if v < 0 or int(v) >= nv or not inComp[int(v)]:
+                allIn = false
+                break
+            if allIn:
+              inComp[int(r)] = true
+              members.add(r)
+              grew = true
       if tryLowerStringBuilderComp(fn, defInst, members, inComp, nv):
         inc transformed
       for mi in 0 ..< members.len:
@@ -5063,6 +5474,8 @@ proc buildOptimizedIr*(cb: CodeBlock, exec: JitExec = nil):
       stderr.writeLine("opt ir materialize failed cb=" & $cb.id)
     freeIrFunction(fn)
     return
+  forwardGlobalLoads(fn)
+  foldConversionRoundtrips(fn)
   eliminateMoves(fn)
   pruneDeadCode(fn)
   foldIsNumberBoxes(fn)
