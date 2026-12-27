@@ -477,6 +477,20 @@ proc emitCmpSlow(a: var Assembler, pc: int32) =
       arch aarch64
       cbnz w0, fwd("jitEpi")
 
+proc emitNamedOpCall(a: var Assembler, fn: pointer, pc: int32) =
+  ## Direct helper call for named construction ops (status
+  ## checked exactly like emitCallOp).
+  emitCall5(a, fn, pc)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      test eax, eax
+      jnz fwd("jitEpi")
+  elif defined(arm64):
+    dynasm a:
+      arch aarch64
+      cbnz w0, fwd("jitEpi")
+
 proc emitCallOp(a: var Assembler, pc: int32) =
   emitCall5(a, cast[pointer](jitCallOpHelper), pc)
   when defined(amd64):
@@ -3235,6 +3249,31 @@ proc emitInstr(a: var Assembler, cb: CodeBlock, pc: int, instr: Instr,
       emitFallback(a, pc32)
     else:
       emitLoadCapture(a, instr, pc)
+  of opNewObject:
+    if instr.dst < 0:
+      emitFallback(a, pc32)
+    else:
+      emitNamedOpCall(a, cast[pointer](jitNewObjectHelper), pc32)
+  of opNewArray:
+    if instr.dst < 0:
+      emitFallback(a, pc32)
+    else:
+      emitNamedOpCall(a, cast[pointer](jitNewArrayHelper), pc32)
+  of opNewFunction:
+    if instr.dst < 0:
+      emitFallback(a, pc32)
+    else:
+      emitNamedOpCall(a, cast[pointer](jitNewFunctionHelper), pc32)
+  of opNewEnvScope:
+    if instr.dst < 0:
+      emitFallback(a, pc32)
+    else:
+      emitNamedOpCall(a, cast[pointer](jitNewEnvScopeHelper), pc32)
+  of opStoreCapture:
+    if instr.dst < 0 or instr.a < 0:
+      emitFallback(a, pc32)
+    else:
+      emitNamedOpCall(a, cast[pointer](jitStoreCaptureHelper), pc32)
   of opExtension:
     emitExtensionSlow(a, pc32)
   else:

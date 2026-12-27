@@ -629,6 +629,89 @@ proc jitLoadCaptureHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     return st
   0
 
+## Named-op direct helpers (opNewObject/opNewArray/opNewFunction/
+## opNewEnvScope/opStoreCapture): heap construction semantics
+## identical to the generic runtime hook bodies, without the
+## synthesized-context hook round-trip. Decline conditions
+## mirror the hook's (runUnhandledOp replays through the
+## interpreter, which reports the same error).
+proc jitNamedOpCommon(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    pc: int32): tuple[exec: JitExec, instr: Instr, ok: bool] =
+  if execPtr == nil or cb == nil or cb.unlinked == nil or frame == nil:
+    return (nil, Instr(), false)
+  if pc < 0 or pc >= cb.unlinked.instrCount:
+    return (nil, Instr(), false)
+  let exec = cast[JitExec](execPtr)
+  let instr = instrAt(cb.unlinked, int(pc))
+  (exec, instr, true)
+
+proc jitNewObjectHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    pc: int32, entryArgsPtr: pointer): cint {.cdecl.} =
+  let (exec, instr, ok) = jitNamedOpCommon(execPtr, cb, frame, pc)
+  if not ok:
+    return runError
+  storeHelperResult(cb, frame, instr, newObjectValue(exec.rt))
+
+proc jitNewArrayHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    pc: int32, entryArgsPtr: pointer): cint {.cdecl.} =
+  let (exec, instr, ok) = jitNamedOpCommon(execPtr, cb, frame, pc)
+  if not ok:
+    return runError
+  let count = int(instr.imm)
+  if count < 0 or instr.a < 0 or int(instr.a) + count > frame.count:
+    return runUnhandledOp
+  let arr = newArrayValue(exec.rt, count)
+  for i in 0 ..< count:
+    arrayPush(arr, frame.slots[int(instr.a) + i])
+  storeHelperResult(cb, frame, instr, arr)
+
+proc jitNewFunctionHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    pc: int32, entryArgsPtr: pointer): cint {.cdecl.} =
+  let (exec, instr, ok) = jitNamedOpCommon(execPtr, cb, frame, pc)
+  if not ok:
+    return runError
+  let calleeCb = findCodeBlock(exec.rt, uint32(instr.imm))
+  if calleeCb == nil:
+    return runUnhandledOp
+  var envVal = emptyValue()
+  if instr.a >= 0:
+    if validSlot(frame, instr.a):
+      envVal = frame.slots[int(instr.a)]
+  elif entryArgsPtr != nil:
+    let args = cast[ptr JitEntryArgs](entryArgsPtr)
+    if isCell(args.callee) and kindOfCell(args.callee) == cellFunction:
+      envVal = functionEnv(args.callee)
+  storeHelperResult(cb, frame, instr,
+    newFunctionValue(exec.rt, cast[pointer](calleeCb), calleeCb.id,
+      envVal))
+
+proc jitNewEnvScopeHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    pc: int32, entryArgsPtr: pointer): cint {.cdecl.} =
+  let (exec, instr, ok) = jitNamedOpCommon(execPtr, cb, frame, pc)
+  if not ok:
+    return runError
+  var proto = emptyValue()
+  if entryArgsPtr != nil:
+    let args = cast[ptr JitEntryArgs](entryArgsPtr)
+    if isCell(args.callee) and kindOfCell(args.callee) == cellFunction:
+      proto = functionEnv(args.callee)
+  let shape = if isCell(proto) and kindOfCell(proto) == cellObject:
+    shapeWithPrototype(exec.rt, emptyShape(exec.rt), proto)
+  else:
+    emptyShape(exec.rt)
+  storeHelperResult(cb, frame, instr, newObjectValue(exec.rt, shape))
+
+proc jitStoreCaptureHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
+    pc: int32, entryArgsPtr: pointer): cint {.cdecl.} =
+  let (exec, instr, ok) = jitNamedOpCommon(execPtr, cb, frame, pc)
+  if not ok:
+    return runError
+  if not validSlot(frame, instr.a) or not validSlot(frame, instr.dst):
+    return runError
+  let stored = jitOptStoreCapture(exec.rt, frame.slots[int(instr.a)],
+    instr.key, frame.slots[int(instr.dst)])
+  if stored == 1: 0 else: runUnhandledOp
+
 ## Property-write slow path for compiled code.
 proc jitSetPropertySlowHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     pc: int32, entryArgsPtr: pointer): cint {.cdecl.} =
