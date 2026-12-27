@@ -4557,9 +4557,10 @@ proc emitExtensionCallOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
         mov rdx, r12
         lea r8, [rbp + frameBase]
         mov r9d, inst.pc
-        mov r9, [r15 + offEntryThis]
-        lea rax, [rbp + outScratch]
+        mov rax, [r15 + offEntryThis]
         mov [rsp + 32], rax
+        lea rax, [rbp + outScratch]
+        mov [rsp + 40], rax
         movabs rax, fnAddr
         call rax
     else:
