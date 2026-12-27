@@ -1020,6 +1020,11 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
         ctx.status = runError
         break
       inc ctx.pc
+    of opThis:
+      if not storeDest(ctx, instr, ctx.thisValue):
+        ctx.status = runError
+        break
+      inc ctx.pc
     of opBitNot:
       if not slotOk(ctx, instr.a):
         ctx.status = runError

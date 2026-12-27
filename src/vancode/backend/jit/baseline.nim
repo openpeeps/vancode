@@ -1443,6 +1443,23 @@ proc emitTypeof(a: var Assembler, instr: Instr, pc: int) =
       blr x16
       str x0, [x19, dDst]
 
+proc emitThis(a: var Assembler, instr: Instr, pc: int) =
+  ## Baseline `opThis`: receiver from the entry-args block pinned
+  ## in r15 (x64) / x23 (ARM64) by the prologue for the whole
+  ## activation (the handler-epilogue clobber of that register
+  ## runs only on function-exit paths).
+  let dDst = int(instr.dst) * 8
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      mov rax, [r15 + offEntryThis]
+      mov [rbx + dDst], rax
+  elif defined(arm64):
+    dynasm a:
+      arch aarch64
+      ldr x9, [x23, offEntryThis]
+      str x9, [x19, dDst]
+
 proc emitLogicalNot(a: var Assembler, instr: Instr, pc: int) =
   ## Baseline `opNot`: truthiness (1/0 in eax/w0 from
   ## emitTruthyResult) inverted and boxed as a bool value.
@@ -2677,6 +2694,11 @@ proc emitInstr(a: var Assembler, cb: CodeBlock, pc: int, instr: Instr,
       emitFallback(a, pc32)
     else:
       emitTypeof(a, instr, pc)
+  of opThis:
+    if instr.dst < 0:
+      emitFallback(a, pc32)
+    else:
+      emitThis(a, instr, pc)
   of opEq, opNe, opLt, opLe, opGt, opGe:
     if instr.dst < 0 or instr.a < 0 or instr.b < 0:
       emitFallback(a, pc32)

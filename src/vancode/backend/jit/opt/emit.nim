@@ -5730,6 +5730,20 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         arch aarch64
         ldr x9, [x19, slotOff]
         str x9, [x24, resOff]
+  of ioThis:
+    # Receiver load from the entry-args block (r15 / x23 pinned by
+    # the prologue); spill-only like ioEntrySlot (otTagged values
+    # are never register-allocated).
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov rax, [r15 + offEntryThis]
+        mov [rbp + resOff], rax
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x9, [x23, offEntryThis]
+        str x9, [x24, resOff]
   of ioConst:
     let tr = valRegOf(ctx, res)
     if tr >= 0:
@@ -7466,7 +7480,7 @@ proc osrMaterializable(fn: ptr IrFunction, v: int32,
       let idx = b.insts.data[ii]
       if fn.insts.data[int(idx)].result == v:
         let op = fn.insts.data[int(idx)].op
-        if op == ioConst or op == ioEntrySlot:
+        if op == ioConst or op == ioEntrySlot or op == ioThis:
           return true
         break
     return findSlotForValue(fn, headerPc, v) >= 0
@@ -7534,6 +7548,22 @@ proc emitOsrMaterialize(ctx: var EmitCtx, fn: ptr IrFunction, v: int32,
         return true
       elif inst.op == ioEntrySlot:
         emitOsrFrameToValue(ctx, int(inst.imm), v, uint8(otTagged), failLbl)
+        return true
+      elif inst.op == ioThis:
+        # Receiver from the entry-args block pinned in r15 / x23
+        # (OSR stubs are entered from Baseline code, which keeps
+        # that register intact for the whole activation).
+        let outOff = spillOff(v)
+        when defined(amd64):
+          dynasm ctx.a:
+            arch x64
+            mov rax, [r15 + offEntryThis]
+            mov [rbp + outOff], rax
+        elif defined(arm64):
+          dynasm ctx.a:
+            arch aarch64
+            ldr x9, [x23, offEntryThis]
+            str x9, [x24, outOff]
         return true
       else:
         let slot = findSlotForValue(fn, headerPc, v)

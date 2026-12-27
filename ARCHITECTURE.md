@@ -294,7 +294,7 @@ Operand conventions worth memorizing (full per-opcode list is in
 
 | Range | Meaning |
 |---|---|
-| 0–46 | Core opcodes (`opNop` … `opTypeof`): loads, int32/number arithmetic, comparison, jumps, return/throw, loop hint, halt, host call, index/property access, script call, bitwise ops, `opNe`, `opIsNumber`, `opDefineAccessor` (accessor definition, section 3.3), `opNegNumber` (numeric negation; int32 zero negates to double `-0.0`, non-numbers delegate to the extension hook), `opNot` (core truthiness negation), `opTypeof` (core typeof result string) |
+| 0–47 | Core opcodes (`opNop` … `opThis`): loads, int32/number arithmetic, comparison, jumps, return/throw, loop hint, halt, host call, index/property access, script call, bitwise ops, `opNe`, `opIsNumber`, `opDefineAccessor` (accessor definition, section 3.3), `opNegNumber` (numeric negation; int32 zero negates to double `-0.0`, non-numbers delegate to the extension hook), `opNot` (core truthiness negation), `opTypeof` (core typeof result string), `opThis` (current call receiver from entry args) |
 | 1000+ | Host-extension opcodes (`opExtension`): dispatch to the extension hook; declined everywhere yields `runUnhandledOp` |
 | 2100–2111 | Named extension ops used by the generic frontend: module globals (2100/2101, 2110/2111 cross-module), array/object/function construction (2102/2103/2106), handlers (2104/2105), captures (2107/2108), env scopes (2109) |
 

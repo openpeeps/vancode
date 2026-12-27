@@ -81,6 +81,9 @@ const
   opTypeof* = OpcodeId(46)
     ## `dst := typeof(a)`: JS typeof result string for every value
     ## kind (core-defined; no hook involved).
+  opThis* = OpcodeId(47)
+    ## `dst := thisValue`: the current call's receiver value
+    ## (core-defined; threaded through entry args in every tier).
 
   opExtension* = OpcodeId(1000) ## First host-extension opcode id; extension opcodes dispatch to the extension hook.
   opLoadGlobal* = OpcodeId(2100) ## `dst := moduleGlobals[imm]` of the executing code's module.

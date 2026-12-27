@@ -153,6 +153,7 @@ type
     ioNegD
     ioNotGen
     ioTypeofGen
+    ioThis
 
   IrInst* = object
     ## One SSA instruction. `a`/`b` are SSA value ids (or frame slots for
@@ -252,6 +253,9 @@ type
       ## Entry block id.
     entrySlots*: RawVec[int32]
       ## Frame slot per SSA value at entry (inlined frames).
+    entryThis*: int32
+      ## SSA value for the entry `thisValue` (single ioThis def in
+      ## the entry block; -1 until created in buildOptimizedIr).
     slotMap*: ptr UncheckedArray[int32]
       ## Slot -> SSA value map for the entry frame.
     liveVal*: RawVec[uint8]
@@ -971,6 +975,16 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     discard makeInst(ioTypeofGen, res, v, optNoValue, 0, syncDst,
       snapPc, optNoValue, 0)
     slots[int(ins.dst)] = res
+    return trOk
+  of opThis:
+    # The receiver is a single entry-block value (fn.entryThis);
+    # reads remap the dst slot to it with no per-use inst. Inlined
+    # bodies decline: receiver-`this` calls do not inline yet, so
+    # a callee `this` cannot be bound to the call-site SSA value
+    # (the inline attempt rolls back to the dynamic call).
+    if ins.dst < 0 or ctx.inlined or fn.entryThis < 0:
+      return trUnsupported
+    slots[int(ins.dst)] = fn.entryThis
     return trOk
   of opGetIndex:
     if ins.dst < 0 or ins.a < 0 or ins.b < 0:
@@ -2251,7 +2265,7 @@ proc materializeTypes(fn: var IrFunction): bool =
         baseType[v] = uint8(otTagged)
     of ioEntrySlot, ioLoadGlobal, ioLoadModuleGlobal, ioGetLength,
         ioStringConcat, ioStringIndex, ioStringCharCodeAt, ioArrayGet,
-        ioPropGet, ioNotGen, ioTypeofGen, ioNewArray, ioNewObject,
+        ioPropGet, ioNotGen, ioTypeofGen, ioThis, ioNewArray, ioNewObject,
         ioNewFunction,
         ioNewEnvScope, ioLoadCapture, ioBarrierDeopt, ioExtensionCall,
         ioBuilderLength, ioBuilderFreeze, ioHostCall, ioCall:
@@ -2662,7 +2676,8 @@ proc pruneDeadCode(fn: var IrFunction) =
     of ioStoreGlobal, ioStoreModuleGlobal, ioGetLength, ioIsNumber,
         ioStringConcat,
         ioStringIndex, ioStringCharCodeAt, ioArrayGet, ioArraySet,
-        ioPropGet, ioPropSet, ioDefineAccessor, ioTypeofGen, ioNewArray,
+        ioPropGet, ioPropSet, ioDefineAccessor, ioTypeofGen, ioThis,
+        ioNewArray,
         ioNewObject,
         ioNewFunction,
         ioNewEnvScope, ioLoadCapture, ioStoreCapture, ioBuilderNew,
@@ -3928,6 +3943,7 @@ proc eliminateBoundsChecks(fn: var IrFunction) =
 proc buildOptimizedIr*(cb: CodeBlock, exec: JitExec = nil):
     tuple[ok: bool, fn: IrFunction] =
   var fn = IrFunction(cb: cb)
+  fn.entryThis = -1
   result.ok = false
   if cb == nil or cb.unlinked == nil:
     return
@@ -4004,6 +4020,20 @@ proc buildOptimizedIr*(cb: CodeBlock, exec: JitExec = nil):
     for i in 0 ..< entryCount:
       insts[i] = tmp[i]
     dealloc(cast[pointer](tmp))
+  # Single receiver value for opThis reads, inserted right after
+  # the entry slot insts at the front of the entry block.
+  fn.entryThis = newValue(fn, otTagged, entryBlk, 0)
+  let thisIdx = int32(fn.insts.len)
+  fn.insts.add(IrInst(op: ioThis, result: fn.entryThis, a: optNoValue,
+    b: optNoValue, imm: 0, pc: 0, resumePc: 0, syncSlot: -1,
+    site: -1, aux: optNoValue, aux2: 0, nextConv: optNoValue, flags: 0))
+  let eblk = addr fn.blocks.data[entryBlk]
+  eblk.insts.add(thisIdx)
+  var shiftI = int(eblk.insts.len) - 1
+  while shiftI > frameSize:
+    eblk.insts.data[shiftI] = eblk.insts.data[shiftI - 1]
+    dec shiftI
+  eblk.insts.data[frameSize] = thisIdx
 
   let currentDef = cast[ptr UncheckedArray[int32]](
     alloc0(frameSize * sizeof(int32)))
