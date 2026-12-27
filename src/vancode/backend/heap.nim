@@ -9,6 +9,7 @@ import std/math
 
 import ../abi/value
 import ../abi/types
+import ../abi/instr
 
 const
   pageSize* = 65536 ## Bytes per heap page.
@@ -167,6 +168,12 @@ type
     bytes*: ptr UncheckedArray[char]
     length*: uint32
     hash*: uint32
+
+  CustomOpEntry = object
+    ## One identifier binding for `opCustom` (key 0 = empty slot;
+    ## interned keys start at 1).
+    key: uint32
+    kind: uint8
 
   Shape* = object
     ## Dense property shape. Slot offsets are the index of each key in
@@ -401,6 +408,13 @@ type
       ## Hash table capacity (power of two).
     keyTableUsed*: int
       ## Occupied hash slots.
+    customOps*: ptr UncheckedArray[CustomOpEntry]
+      ## `opCustom` identifier bindings (linear scan; hosts
+      ## register a handful before execution).
+    customOpLen*: int
+      ## Bindings registered.
+    customOpCap*: int
+      ## Binding array capacity.
     shapes*: ptr UncheckedArray[ptr Shape]
       ## Shapes by id (index = shape id; 0 reserved).
     shapeLen*: int
@@ -965,6 +979,46 @@ proc internKeyZ*(rt: Runtime, s: cstring): KeyId =
     while cast[ptr UncheckedArray[char]](s)[len] != '\0':
       inc len
   internKey(rt, cast[ptr UncheckedArray[char]](s), len)
+
+proc registerCustomOp*(rt: Runtime, key: KeyId,
+    kind: CustomOpKind): bool =
+  ## Bind an `opCustom` identifier to a generic behavior.
+  ## Register-once: returns true when the binding newly applies
+  ## or already matches; false for the zero key or a conflicting
+  ## rebind. Compiled tiers bake the kind at compile time, so
+  ## bindings must never change after registration.
+  if rt == nil or key == KeyId(0):
+    return false
+  let k = uint32(key)
+  for i in 0 ..< rt.customOpLen:
+    if rt.customOps[i].key == k:
+      return rt.customOps[i].kind == uint8(kind)
+  if rt.customOpLen >= rt.customOpCap:
+    let newCap = if rt.customOpCap == 0: 16 else: rt.customOpCap * 2
+    let mem = alloc0(newCap * sizeof(CustomOpEntry))
+    if mem == nil:
+      return false
+    let fresh = cast[ptr UncheckedArray[CustomOpEntry]](mem)
+    for i in 0 ..< rt.customOpLen:
+      fresh[i] = rt.customOps[i]
+    if rt.customOps != nil:
+      dealloc(cast[pointer](rt.customOps))
+    rt.customOps = fresh
+    rt.customOpCap = newCap
+  rt.customOps[rt.customOpLen].key = k
+  rt.customOps[rt.customOpLen].kind = uint8(kind)
+  inc rt.customOpLen
+  true
+
+proc findCustomOp*(rt: Runtime, key: KeyId): tuple[found: bool,
+    kind: CustomOpKind] =
+  ## Binding for an `opCustom` identifier, if registered.
+  if rt != nil and key != KeyId(0):
+    let k = uint32(key)
+    for i in 0 ..< rt.customOpLen:
+      if rt.customOps[i].key == k:
+        return (true, CustomOpKind(rt.customOps[i].kind))
+  (false, ckEntryThis)
 
 proc keyEntryOf(rt: Runtime, key: KeyId): ptr KeyEntry {.inline.} =
   assert rt != nil
@@ -1590,6 +1644,8 @@ proc destroyRuntime*(rt: Runtime) =
     dealloc(cast[pointer](rt.codeBlocks))
   if rt.codeById != nil:
     dealloc(cast[pointer](rt.codeById))
+  if rt.customOps != nil:
+    dealloc(cast[pointer](rt.customOps))
 
   var cell = rt.allocated
   while cell != nil:

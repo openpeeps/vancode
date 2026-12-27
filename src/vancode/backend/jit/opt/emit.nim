@@ -5730,9 +5730,10 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         arch aarch64
         ldr x9, [x19, slotOff]
         str x9, [x24, resOff]
-  of ioThis:
-    # Receiver load from the entry-args block (r15 / x23 pinned by
-    # the prologue); spill-only like ioEntrySlot (otTagged values
+  of ioEntryValue:
+    # Entry-value load (imm = CustomOpKind ordinal; ckEntryThis
+    # today) from the entry-args block (r15 / x23 pinned by the
+    # prologue); spill-only like ioEntrySlot (otTagged values
     # are never register-allocated).
     when defined(amd64):
       dynasm ctx.a:
@@ -7480,7 +7481,7 @@ proc osrMaterializable(fn: ptr IrFunction, v: int32,
       let idx = b.insts.data[ii]
       if fn.insts.data[int(idx)].result == v:
         let op = fn.insts.data[int(idx)].op
-        if op == ioConst or op == ioEntrySlot or op == ioThis:
+        if op == ioConst or op == ioEntrySlot or op == ioEntryValue:
           return true
         break
     return findSlotForValue(fn, headerPc, v) >= 0
@@ -7549,7 +7550,7 @@ proc emitOsrMaterialize(ctx: var EmitCtx, fn: ptr IrFunction, v: int32,
       elif inst.op == ioEntrySlot:
         emitOsrFrameToValue(ctx, int(inst.imm), v, uint8(otTagged), failLbl)
         return true
-      elif inst.op == ioThis:
+      elif inst.op == ioEntryValue:
         # Receiver from the entry-args block pinned in r15 / x23
         # (OSR stubs are entered from Baseline code, which keeps
         # that register intact for the whole activation).

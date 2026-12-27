@@ -230,6 +230,9 @@ proc vancodeNewObject(rt: pointer, shapeId: uint64): uint64 {.importc: "vancode_
   cdecl, vcLib, raises: [].}
 proc vancodeObjectAddProperty(rt: pointer, obj, key, value: uint64): uint64 {.importc: "vancode_object_add_property",
   cdecl, vcLib, raises: [].}
+proc vancodeRegisterCustomOp(rt: pointer, name: cstring,
+    kind: int64): cint {.importc: "vancode_register_custom_op",
+  cdecl, vcLib, raises: [].}
 proc vancodeObjectLookup(rt: pointer, obj, key: uint64, outValue: ptr uint64): cint {.importc: "vancode_object_lookup",
   cdecl, vcLib, raises: [].}
 proc vancodeObjectLookupOwn(rt: pointer, obj, key: uint64, outValue: ptr uint64): cint {.importc: "vancode_object_lookup_own",
@@ -739,6 +742,14 @@ proc transitionShape*(rt: Runtime, parent: uint32, key: KeyId): uint32 =
 ## New object with the given shape id.
 proc newObjectValue*(rt: Runtime, shapeId: uint32 = 0): Value =
   fromBits(vancodeNewObject(rt, uint64(shapeId)))
+
+## Bind an `opCustom` identifier name to a generic behavior
+## kind on this runtime (register-once; true when the binding
+## applies). Call before executing code that uses the op.
+proc registerCustomOp*(rt: Runtime, name: string,
+    kind: CustomOpKind): bool =
+  rt != nil and vancodeRegisterCustomOp(rt, name.cstring,
+    int64(kind)) != 0
 
 ## Add/replace a property (transitions shape); returns the updated object.
 proc objectAddProperty*(rt: Runtime, obj: Value, key: KeyId,

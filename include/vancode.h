@@ -366,6 +366,18 @@ uint64_t vancode_new_object_with_prototype(VanCodeRuntime *rt,
 uint64_t vancode_object_add_property(VanCodeRuntime *rt, uint64_t obj,
                                      uint64_t key, uint64_t value);
 
+/* Generic behaviors a host can bind to an opCustom identifier
+ * (register-once per runtime). New kinds append at the end. */
+typedef enum VanCodeCustomOpKind {
+  VANCODE_CUSTOM_ENTRY_THIS = 0 /* dst := current call's receiver */
+} VanCodeCustomOpKind;
+
+/* Bind an opCustom identifier name to a generic behavior kind.
+ * Returns 1 when the binding applies (new or already matching),
+ * 0 on a conflicting rebind or bad arguments. */
+int vancode_register_custom_op(VanCodeRuntime *rt, const char *name,
+                               int64_t kind);
+
 /* Set an object's prototype, preserving its own slots. Returns 1 on
  * success, 0 when `obj` is not an object cell. */
 int vancode_set_object_prototype(VanCodeRuntime *rt, uint64_t obj,

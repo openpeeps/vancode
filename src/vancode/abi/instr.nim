@@ -81,11 +81,13 @@ const
   opTypeof* = OpcodeId(46)
     ## `dst := typeof(a)`: JS typeof result string for every value
     ## kind (core-defined; no hook involved).
-  opThis* = OpcodeId(47)
-    ## `dst := thisValue`: the current call's receiver value
-    ## (core-defined; threaded through entry args in every tier).
-
   opExtension* = OpcodeId(1000) ## First host-extension opcode id; extension opcodes dispatch to the extension hook.
+  opCustom* = OpcodeId(1001)
+    ## `dst := custom(key, a, b, imm)`: frontend-defined operation
+    ## identified by the interned `key`. The host binds identifiers
+    ## to generic `CustomOpKind` behaviors per runtime (see
+    ## `registerCustomOp`); unregistered identifiers dispatch to
+    ## the extension hook like any other extension opcode.
   opLoadGlobal* = OpcodeId(2100) ## `dst := moduleGlobals[imm]` of the executing code's module.
   opStoreGlobal* = OpcodeId(2101) ## `moduleGlobals[imm] := a` (source slot in `a`).
   opNewArray* = OpcodeId(2102) ## `dst := new array of `imm` elements copied from slot block `a`.
@@ -116,6 +118,18 @@ const
   hostCallThrow* = 2'i32
     ## Host hooks may signal a language-level throw with the thrown value
     ## in `outValue`; the VM routes it through normal exception handling.
+
+type
+  CustomOpKind* = enum
+    ## Generic behaviors a host can bind to an `opCustom`
+    ## identifier (per runtime, register-once; see
+    ## `registerCustomOp`). Kinds are core-implemented pure loads:
+    ## they cannot decline, throw, or deopt once registered.
+    ## Append new kinds at the end; registered bindings and the
+    ## C ABI ordinal space stay stable.
+    ckEntryThis
+      ## `dst :=` the current call's receiver (`thisValue` from
+      ## the entry args, threaded through every tier).
 
 proc isRunOk*(s: int32): bool {.inline.} =
   ## True for the ordinary run-completion statuses (done/return).

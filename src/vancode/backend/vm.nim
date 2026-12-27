@@ -1020,11 +1020,28 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
         ctx.status = runError
         break
       inc ctx.pc
-    of opThis:
-      if not storeDest(ctx, instr, ctx.thisValue):
-        ctx.status = runError
-        break
-      inc ctx.pc
+    of opCustom:
+      # Frontend-defined operation by identifier. Registered
+      # kinds are core-implemented pure loads; anything else
+      # falls through to the extension hook below (the else
+      # branch re-dispatches there via dispatchExtension).
+      let (found, kind) = findCustomOp(ctx.rt, instr.key)
+      if found and kind == ckEntryThis:
+        if not storeDest(ctx, instr, ctx.thisValue):
+          ctx.status = runError
+          break
+        inc ctx.pc
+      else:
+        let extRes = dispatchExtension(ctx, instr, false)
+        if extRes == 1:
+          inc ctx.pc
+        elif extRes == 2:
+          if ctx.status == runRunning:
+            continue
+          break
+        else:
+          ctx.status = runUnhandledOp
+          break
     of opBitNot:
       if not slotOk(ctx, instr.a):
         ctx.status = runError

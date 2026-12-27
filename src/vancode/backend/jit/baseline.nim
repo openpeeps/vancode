@@ -1443,11 +1443,11 @@ proc emitTypeof(a: var Assembler, instr: Instr, pc: int) =
       blr x16
       str x0, [x19, dDst]
 
-proc emitThis(a: var Assembler, instr: Instr, pc: int) =
-  ## Baseline `opThis`: receiver from the entry-args block pinned
-  ## in r15 (x64) / x23 (ARM64) by the prologue for the whole
-  ## activation (the handler-epilogue clobber of that register
-  ## runs only on function-exit paths).
+proc emitEntryThisLoad(a: var Assembler, instr: Instr, pc: int) =
+  ## Receiver load for a registered `ckEntryThis` custom op:
+  ## from the entry-args block pinned in r15 (x64) / x23 (ARM64)
+  ## by the prologue for the whole activation (the handler-
+  ## epilogue clobber of that register runs only on exit paths).
   let dDst = int(instr.dst) * 8
   when defined(amd64):
     dynasm a:
@@ -2393,7 +2393,7 @@ proc emitHandlerEpilogue(a: var Assembler) =
       mov w0, w23
 
 proc emitInstr(a: var Assembler, cb: CodeBlock, pc: int, instr: Instr,
-    stringAdd: bool = false) =
+    stringAdd: bool = false, exec: JitExec = nil) =
   let pc32 = int32(pc)
   case instr.op
   of opNop:
@@ -2694,11 +2694,22 @@ proc emitInstr(a: var Assembler, cb: CodeBlock, pc: int, instr: Instr,
       emitFallback(a, pc32)
     else:
       emitTypeof(a, instr, pc)
-  of opThis:
+  of opCustom:
+    # Registered kinds bake at compile time; anything else takes
+    # the extension slow path (hook fallthrough) as before.
     if instr.dst < 0:
       emitFallback(a, pc32)
     else:
-      emitThis(a, instr, pc)
+      var customKind = ckEntryThis
+      var customFound = false
+      if exec != nil and exec.rt != nil:
+        let co = findCustomOp(exec.rt, instr.key)
+        customFound = co.found
+        customKind = co.kind
+      if customFound and customKind == ckEntryThis:
+        emitEntryThisLoad(a, instr, pc)
+      else:
+        emitExtensionSlow(a, pc32)
   of opEq, opNe, opLt, opLe, opGt, opGe:
     if instr.dst < 0 or instr.a < 0 or instr.b < 0:
       emitFallback(a, pc32)
@@ -2902,7 +2913,7 @@ proc compileBaseline*(cb: CodeBlock, exec: JitExec = nil): JitCode =
         " dst=" & $ins.dst & " a=" & $ins.a & " b=" & $ins.b &
         " imm=" & $ins.imm)
     a.localLabel(pcLabel(pc))
-    emitInstr(a, cb, pc, cb.unlinked.instrs[pc], stringAdd)
+    emitInstr(a, cb, pc, cb.unlinked.instrs[pc], stringAdd, exec)
   a.localLabel("jitEpi")
   if hasHandlers:
     emitHandlerEpilogue(a)

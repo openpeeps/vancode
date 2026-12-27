@@ -11,6 +11,7 @@
 
 import ../abi/value
 import ../abi/types
+import ../abi/instr
 import ./heap
 import ./code
 import ./vm
@@ -204,6 +205,20 @@ proc vancodeObjectAddProperty*(rt: pointer, obj: uint64, key: uint64, value: uin
     return 0
   try:
     result = bitsOf(objectAddProperty(toRuntime(rt), fromBits(obj), KeyId(uint32(key)), fromBits(value)))
+  except CatchableError:
+    result = 0
+
+## C ABI: bind an `opCustom` identifier name to a generic
+## behavior kind (0 = entry-this load). Register-once per
+## runtime; returns 1 when the binding applies.
+proc vancodeRegisterCustomOp*(rt: pointer, name: cstring,
+    kind: int64): cint {.cdecl, exportc: "vancode_register_custom_op", dynlib, raises: [].} =
+  if rt == nil or name == nil:
+    return 0
+  try:
+    let runtime = toRuntime(rt)
+    let key = internKeyZ(runtime, name)
+    result = if registerCustomOp(runtime, key, CustomOpKind(kind)): 1 else: 0
   except CatchableError:
     result = 0
 
