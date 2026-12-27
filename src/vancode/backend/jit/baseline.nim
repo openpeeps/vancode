@@ -1553,15 +1553,19 @@ proc emitNumberCmp(a: var Assembler, instr: Instr, pc: int) =
   let intB = makeLabelName("cIntB", pc)
   let doneA = makeLabelName("cDoneA", pc)
   let doneB = makeLabelName("cDoneB", pc)
+  let bitsLbl = makeLabelName("cBit", pc)
+  let bitsNcLbl = makeLabelName("cBitN", pc)
+  let bitsEqLbl = makeLabelName("cBitE", pc)
+  let afterBitsLbl = makeLabelName("cBitX", pc)
   let dDst = int(instr.dst) * 8
+  let dA = int(instr.a) * 8
+  let dB = int(instr.b) * 8
   when defined(amd64):
     if instr.op in {opEq, opNe}:
       # String-cell fast path: both operands string cells -> content
       # equality via helper (the common JS `===`/`!==` on strings,
       # previously a full compare-slow round trip per site).
       let numLbl = makeLabelName("cNum", pc)
-      let dA = int(instr.a) * 8
-      let dB = int(instr.b) * 8
       let fnAddr = cast[int64](cast[pointer](jitStringEqHelper))
       dynasm a:
         arch x64
@@ -1611,8 +1615,9 @@ proc emitNumberCmp(a: var Assembler, instr: Instr, pc: int) =
         mov [rbx + dDst], rcx
         jmp fwd(joinLbl)
       a.localLabel(numLbl)
-    emitLoadNumberX64(a, instr.a, 0, slowLbl, intA, doneA)
-    emitLoadNumberX64(a, instr.b, 1, slowLbl, intB, doneB)
+    let numFailLbl = if instr.op in {opEq, opNe}: bitsLbl else: slowLbl
+    emitLoadNumberX64(a, instr.a, 0, numFailLbl, intA, doneA)
+    emitLoadNumberX64(a, instr.b, 1, numFailLbl, intB, doneB)
     dynasm a:
       arch x64
       `xor` eax, eax
@@ -1667,13 +1672,51 @@ proc emitNumberCmp(a: var Assembler, instr: Instr, pc: int) =
     a.localLabel(slowLbl)
     emitCmpSlow(a, pc32)
     a.localLabel(joinLbl)
+    if instr.op in {opEq, opNe}:
+      # Bits-compare path (placed after the join; the skip jump
+      # keeps normal fallthrough out of it): non-number/non-
+      # string operands compare by encoding, matching strict-eq
+      # semantics, with a cell/non-cell class guard.
+      dynasm a:
+        arch x64
+        jmp fwd(afterBitsLbl)
+      a.localLabel(bitsLbl)
+      dynasm a:
+        arch x64
+        mov rax, [rbx + dA]
+        mov rcx, [rbx + dB]
+        movabs r11, notCellMaskU
+        test rax, r11
+        jnz fwd(bitsNcLbl)
+        test rcx, r11
+        jnz bwd(slowLbl)
+        jmp fwd(bitsEqLbl)
+      a.localLabel(bitsNcLbl)
+      dynasm a:
+        arch x64
+        test rcx, r11
+        jz bwd(slowLbl)
+      a.localLabel(bitsEqLbl)
+      dynasm a:
+        arch x64
+        cmp rax, rcx
+        sete cl
+        movzx eax, cl
+      if instr.op == opNe:
+        dynasm a:
+          arch x64
+          `xor` eax, 1
+      dynasm a:
+        arch x64
+        mov edx, falseBitsU
+        add rax, rdx
+        mov [rbx + dDst], rax
+      a.localLabel(afterBitsLbl)
   elif defined(arm64):
     let falseLbl = makeLabelName("cFalse", pc)
     if instr.op in {opEq, opNe}:
       # String-cell fast path (see the x64 branch).
       let numLbl = makeLabelName("cNumA", pc)
-      let dA = int(instr.a) * 8
-      let dB = int(instr.b) * 8
       let fnAddr = cast[int64](cast[pointer](jitStringEqHelper))
       armLoadImm64X10(a, notCellMaskU)
       dynasm a:
@@ -1712,8 +1755,9 @@ proc emitNumberCmp(a: var Assembler, instr: Instr, pc: int) =
         str x9, [x19, dDst]
         b fwd(joinLbl)
       a.localLabel(numLbl)
-    emitLoadNumberArm(a, instr.a, 0, slowLbl, intA, doneA)
-    emitLoadNumberArm(a, instr.b, 1, slowLbl, intB, doneB)
+    let numFailLbl = if instr.op in {opEq, opNe}: bitsLbl else: slowLbl
+    emitLoadNumberArm(a, instr.a, 0, numFailLbl, intA, doneA)
+    emitLoadNumberArm(a, instr.b, 1, numFailLbl, intB, doneB)
     dynasm a:
       arch aarch64
       movz x10, 6
@@ -1758,6 +1802,45 @@ proc emitNumberCmp(a: var Assembler, instr: Instr, pc: int) =
     a.localLabel(slowLbl)
     emitCmpSlow(a, pc32)
     a.localLabel(joinLbl)
+    if instr.op in {opEq, opNe}:
+      # Bits-compare path (see the x64 branch).
+      dynasm a:
+        arch aarch64
+        b fwd(afterBitsLbl)
+      a.localLabel(bitsLbl)
+      armLoadImm64X10(a, notCellMaskU)
+      dynasm a:
+        arch aarch64
+        ldr x9, [x19, dA]
+        ldr x11, [x19, dB]
+        tst x9, x10
+        b.ne fwd(bitsNcLbl)
+        tst x11, x10
+        b.ne bwd(slowLbl)
+        b fwd(bitsEqLbl)
+      a.localLabel(bitsNcLbl)
+      dynasm a:
+        arch aarch64
+        tst x11, x10
+        b.eq bwd(slowLbl)
+      a.localLabel(bitsEqLbl)
+      dynasm a:
+        arch aarch64
+        cmp x9, x11
+      if instr.op == opNe:
+        dynasm a:
+          arch aarch64
+          cset w9, ne
+      else:
+        dynasm a:
+          arch aarch64
+          cset w9, eq
+      dynasm a:
+        arch aarch64
+        movz x10, 6
+        add x9, x10, x9
+        str x9, [x19, dDst]
+      a.localLabel(afterBitsLbl)
 
 proc emitGetLength(a: var Assembler, instr: Instr, pc: int) =
   let pc32 = int32(pc)
