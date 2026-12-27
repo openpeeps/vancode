@@ -638,14 +638,14 @@ so layout changes fail at compile time, never silently miscompile).
   caller-saved xmm registers, but call-free blocks of a function that
   has calls elsewhere (inner loops of sieve/mat_mul shaped code)
   allocate. Cross-block values remain spill-resident in every block.
-  Blocks whose only safepoint ops are `ioCall`/`ioHostCall`/
-  `ioInlineGuard` run in segment mode (`blockSeg`): allocation is
-  restricted to values whose live range does not cross an
-  `ioCall`/`ioHostCall` clobber (uses at the clobber itself count as
-  segment-local; clobber results and direct `otDouble` `ioCall` args
-  stay unallocated), and `emitSegPreSpill` syncs allocated registers
-  to their spills before each clobber so spill-reading call paths and
-  snapshots stay exact. Deferred `ioBoxDouble` sources are exempt
+  Blocks containing safepoint ops other than `ioInlineGuard` run
+  in segment mode (`blockSeg`): allocation is restricted to values
+  whose live range does not cross a safepoint clobber (uses at the
+  clobber itself count as segment-local; clobber results and direct
+  `otDouble` `ioCall` args stay unallocated), and
+  `emitSegPreSpill` syncs allocated registers to their spills
+  before each clobber so spill-reading paths and snapshots stay
+  exact. Deferred `ioBoxDouble` sources are exempt
   from conversion-source spill residency because their boxing paths
   are register-aware (`emitBox`, `emitBoxValueToScratch`, fast args,
   returns). Loop headers whose loops contain segment blocks are

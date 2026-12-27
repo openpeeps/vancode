@@ -93,11 +93,11 @@ type
       ## dynamic call spills/reloads allocated doubles around the
       ## call (see the inline pop section in block emission).
     blockSeg: ptr UncheckedArray[bool]
-      ## Segment-allocation blocks: allocation runs in blocks whose
-      ## only safepoint ops are ioCall/ioHostCall/ioInlineGuard, but
-      ## only values whose live range does not cross a clobber
-      ## (ioCall/ioHostCall) may take registers; allocated registers
-      ## are synced to spills before each clobber (emitSegPreSpill).
+      ## Segment-allocation blocks: allocation runs in blocks with
+      ## safepoint clobbers (any isSafepointOp except ioInlineGuard),
+      ## but only values whose live range does not cross a clobber
+      ## may take registers; allocated registers are synced to
+      ## spills before each clobber (emitSegPreSpill).
     clobberPos: ptr UncheckedArray[int32]
       ## Per-instruction clobber event position within the block
       ## currently being prepared (-1 = not a clobber).
@@ -447,9 +447,12 @@ proc emitPinReloads(ctx: var EmitCtx, blkId: int32) =
     else:
       discard
 
+proc isSafepointOp(op: IrOp): bool
+
 proc emitSegPreSpill(ctx: var EmitCtx, blkId: int32, idx: int32) =
   ## Segment mode: sync every allocated otDouble register defined
-  ## before this clobber (ioCall/ioHostCall) to its spill, so the
+  ## before this clobber (any safepoint op except ioInlineGuard)
+  ## to its spill, so the
   ## call's spill-reading paths (generic arg copy, host/dynamic
   ## boxing, root push) and deopt snapshots at the call pc observe
   ## current values. No reload follows: segment-local values are
@@ -596,7 +599,8 @@ proc prepareBlockRegs(ctx: var EmitCtx, blkId: int32) =
     let inst = fn.insts.data[int(idx)]
     markDefVal(inst.result)
     markEventUses(idx)
-    if ctx.clobberPos != nil and inst.op in {ioCall, ioHostCall}:
+    if ctx.clobberPos != nil and isSafepointOp(inst.op) and
+        inst.op != ioInlineGuard:
       ctx.clobberPos[int(idx)] = pos
     inc pos
     processConvEvents(inst.result)
@@ -8938,22 +8942,23 @@ proc analyzeRegisterAllocation(fn: ptr IrFunction,
     blockAlloc[int(bi)] = true
     if blockSeg != nil:
       blockSeg[int(bi)] = false
-  # Segment mode: blocks whose only safepoint ops are
-  # ioCall/ioHostCall/ioInlineGuard also run the allocator;
-  # prepareBlockRegs then restricts registers to values that do
-  # not cross an ioCall/ioHostCall clobber.
+  # Segment mode: blocks containing any safepoint op other than
+  # ioInlineGuard also run the allocator; prepareBlockRegs then
+  # restricts registers to values that do not cross a safepoint
+  # clobber, and emitSegPreSpill syncs allocated registers to
+  # spills before each clobber. ioInlineGuard keeps its separate
+  # full-allocation semantics (its pop code spills/reloads around
+  # the mismatch dynamic call).
   if blockSeg != nil:
     for bi in 0 ..< fn.blocks.len:
       let b = fn.blocks.data[bi]
-      var disq = false
       var hasClob = false
       for ii in 0 ..< b.insts.len:
         let op = fn.insts.data[int(b.insts.data[ii])].op
-        if op in {ioCall, ioHostCall}:
+        if isSafepointOp(op) and op != ioInlineGuard:
           hasClob = true
-        elif isSafepointOp(op) and op != ioInlineGuard:
-          disq = true
-      if hasClob and not disq:
+          break
+      if hasClob:
         blockAlloc[int(bi)] = true
         blockSeg[int(bi)] = true
   # First pass: definition block for every value and phi/edge constraints.
@@ -8963,7 +8968,7 @@ proc analyzeRegisterAllocation(fn: ptr IrFunction,
       let idx = b.insts.data[ii]
       let inst = fn.insts.data[int(idx)]
       if isSafepointOp(inst.op) and inst.op != ioInlineGuard and
-          inst.op notin {ioCall, ioHostCall}:
+          (blockSeg == nil or not blockSeg[int(bi)]):
         blockAlloc[int(bi)] = false
       if inst.result >= 0:
         emitBlock[int(inst.result)] = int32(bi)
