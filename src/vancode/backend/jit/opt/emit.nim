@@ -402,6 +402,41 @@ proc clearBlockRegs(ctx: var EmitCtx) =
     ctx.regOwner[i] = optNoValue
     ctx.pinRegActive[i] = false
 
+proc emitPinReloads(ctx: var EmitCtx, blkId: int32) =
+  ## Reload pinned phi registers from their spills when this
+  ## block follows an allocation-off predecessor (whose calls
+  ## clobbered caller-saved registers). Edge copies from
+  ## allocation-on predecessors already loaded the registers.
+  if ctx.phiReg == nil or not ctx.regAllocOn or ctx.blockAlloc == nil or
+      not ctx.blockAlloc[int(blkId)]:
+    return
+  let fn = ctx.fn
+  let nb = int(fn.blocks.len)
+  let preds = fn.blocks.data[int(blkId)].preds
+  var needReload = false
+  for pi in 0 ..< preds.len:
+    if not ctx.blockAlloc[int(preds.data[int(pi)])]:
+      needReload = true
+      break
+  if not needReload:
+    return
+  for pi in 0 ..< ctx.pinCount:
+    if not ctx.pinMask[int(pi) * nb + int(blkId)]:
+      continue
+    let pv = ctx.pinVals[int(pi)]
+    let enc = int(ctx.pinRegs[int(pi)])
+    let off = spillOff(pv)
+    if enc >= 0:
+      when defined(amd64):
+        x64LoadSpillXmm(ctx.a, enc, off)
+      elif defined(arm64):
+        dynasm ctx.a:
+          arch aarch64
+          ldr x9, [x24, off]
+        armFmovDFromX(ctx.a, enc, 9)
+    else:
+      discard
+
 proc prepareBlockRegs(ctx: var EmitCtx, blkId: int32) =
   clearBlockRegs(ctx)
   ctx.curBlock = blkId
@@ -5853,7 +5888,11 @@ proc emitIntCompare(ctx: var EmitCtx, inst: IrInst) =
     dynasm ctx.a:
       arch x64
       mov rax, [rbp + aOff]
+    dynasm ctx.a:
+      arch x64
       mov rcx, [rbp + bOff]
+    dynasm ctx.a:
+      arch x64
       `xor` edx, edx
       cmp rax, rcx
     case inst.op
@@ -8372,17 +8411,9 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
           break
         let hb = headers.data[int(hi)]
         computeLoopBlocks(addr fn, hb, inLoopTmp)
-        # Pinned registers cannot survive calls: only pin when
-        # every loop block is allocation-on (safepoint blocks
-        # receive spill-only values and their calls clobber
-        # caller-saved xmm registers).
-        var callFree = true
-        for bi2 in 0 ..< nBlocks:
-          if inLoopTmp[int(bi2)] and not blockAllocArr[int(bi2)]:
-            callFree = false
-            break
-        if not callFree:
-          continue
+        # Allocation-off (safepoint) member blocks read spills
+        # only; pinned registers reload at allocation-on block
+        # entries that follow them (emitPinReloads).
         let hblk = fn.blocks.data[int(hb)]
         for j in 0 ..< int(hblk.phiCount):
           if ctx.pinCount >= maxPins:
@@ -8594,6 +8625,7 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
     let blkId = int32(bi)
     prepareBlockRegs(ctx, blkId)
     ctx.a.localLabel(blockLabel(blkId))
+    emitPinReloads(ctx, blkId)
     for j in 0 ..< int(b.phiCount):
       let phi = fn.insts.data[int(b.insts.data[j])]
       emitConversionChain(ctx, phi.result, false, default(LabelName))
