@@ -5445,36 +5445,135 @@ proc emitIntOp(ctx: var EmitCtx, inst: IrInst) =
         cmp rax, rcx
         jne fwd(failLbl)
     of ioDivI, ioModI:
-      dynasm ctx.a:
-        arch x64
-        test rcx, rcx
-        jz fwd(failLbl)
-        cmp rcx, -1
-        jne fwd(divLbl)
-        movabs rdx, intMin64
-        cmp rax, rdx
-        je fwd(failLbl)
-      ctx.a.localLabel(divLbl)
-      if inst.op == ioDivI:
-        dynasm ctx.a:
-          arch x64
-          cqo
-          idiv rcx
-      else:
-        # JS: negative % divisible = -0.0 when remainder is 0.
-        let mdOk = ctx.newLabel("iMd")
+      # Constant-divisor magic multiplication (x64): q_abs from
+      # (ax * ceil(2^63/|d|)) >> 63 via mulhi/lolo reconstruction,
+      # exact for all int32 dividends (verified exhaustively for
+      # |d| <= 2000 plus int32 edges). Avoids idiv (~25 cycles)
+      # on hot modulo loops. |d| == 1 handled directly.
+      var constDiv = 0'i64
+      var hasConstDiv = false
+      block:
+        var cBits: uint64 = 0
+        if constValueOf(ctx.fn[], inst.b, cBits):
+          constDiv = cast[int64](cBits)
+          hasConstDiv = constDiv != 0 and
+            constDiv >= int64(low(int32)) and
+            constDiv <= int64(high(int32))
+      if hasConstDiv and constDiv == 1:
+        if inst.op == ioModI:
+          let mdOk1 = ctx.newLabel("iMd1")
+          dynasm ctx.a:
+            arch x64
+            test rax, rax
+            jge fwd(mdOk1)
+            jmp fwd(failLbl)
+          ctx.a.localLabel(mdOk1)
+          dynasm ctx.a:
+            arch x64
+            `xor` eax, eax
+        # ioDivI by 1: rax already holds the quotient.
+      elif hasConstDiv and constDiv == -1:
+        if inst.op == ioDivI:
+          dynasm ctx.a:
+            arch x64
+            movabs rdx, intMin64
+            cmp rax, rdx
+            je fwd(failLbl)
+            neg rax
+        else:
+          let mdOk2 = ctx.newLabel("iMd2")
+          dynasm ctx.a:
+            arch x64
+            test rax, rax
+            jge fwd(mdOk2)
+            jmp fwd(failLbl)
+          ctx.a.localLabel(mdOk2)
+          dynasm ctx.a:
+            arch x64
+            `xor` eax, eax
+      elif hasConstDiv:
+        let ad = uint64(if constDiv < 0: -constDiv else: constDiv)
+        let magic = (9223372036854775808'u64 + ad - 1) div ad
+        let mPos = ctx.newLabel("iMP")
+        let mNeg = ctx.newLabel("iMN")
+        let mRem = ctx.newLabel("iMR")
         dynasm ctx.a:
           arch x64
           mov r8, rax
-          cqo
-          idiv rcx
-          mov rax, rdx
           test rax, rax
-          jnz fwd(mdOk)
-          cmp r8, 0
-          jge fwd(mdOk)
-          jmp fwd(failLbl)
-        ctx.a.localLabel(mdOk)
+          jns fwd(mPos)
+          neg rax
+        ctx.a.localLabel(mPos)
+        dynasm ctx.a:
+          arch x64
+          mov r9, rax
+          movabs rdx, magic
+          mul rdx
+          `shl` rdx, 1
+          `shr` rax, 63
+          `or` rax, rdx
+        if inst.op == ioDivI:
+          if constDiv < 0:
+            dynasm ctx.a:
+              arch x64
+              test r8, r8
+              js fwd(mNeg)
+              neg rax
+            ctx.a.localLabel(mNeg)
+          else:
+            dynasm ctx.a:
+              arch x64
+              test r8, r8
+              jns fwd(mNeg)
+              neg rax
+            ctx.a.localLabel(mNeg)
+        else:
+          dynasm ctx.a:
+            arch x64
+            movabs rdx, ad
+            imul rax, rdx
+            sub r9, rax
+            test r8, r8
+            jns fwd(mRem)
+            neg r9
+            test r9, r9
+            jnz fwd(mRem)
+            jmp fwd(failLbl)
+          ctx.a.localLabel(mRem)
+          dynasm ctx.a:
+            arch x64
+            mov rax, r9
+      else:
+        dynasm ctx.a:
+          arch x64
+          test rcx, rcx
+          jz fwd(failLbl)
+          cmp rcx, -1
+          jne fwd(divLbl)
+          movabs rdx, intMin64
+          cmp rax, rdx
+          je fwd(failLbl)
+        ctx.a.localLabel(divLbl)
+        if inst.op == ioDivI:
+          dynasm ctx.a:
+            arch x64
+            cqo
+            idiv rcx
+        else:
+          # JS: negative % divisible = -0.0 when remainder is 0.
+          let mdOk = ctx.newLabel("iMd")
+          dynasm ctx.a:
+            arch x64
+            mov r8, rax
+            cqo
+            idiv rcx
+            mov rax, rdx
+            test rax, rax
+            jnz fwd(mdOk)
+            cmp r8, 0
+            jge fwd(mdOk)
+            jmp fwd(failLbl)
+          ctx.a.localLabel(mdOk)
     of ioBitAndI:
       dynasm ctx.a:
         arch x64

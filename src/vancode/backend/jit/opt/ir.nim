@@ -375,7 +375,7 @@ proc findDefInst(fn: var IrFunction, v: int32): int32 =
       return idx
   -1
 
-proc constValueOf(fn: var IrFunction, v: int32,
+proc constValueOf*(fn: var IrFunction, v: int32,
     outBits: var uint64): bool =
   var cur = v
   for _ in 0 ..< 16:
