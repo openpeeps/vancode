@@ -300,6 +300,18 @@ elif defined(arm64):
     a64Word(a, 0x1E602000'u32 or (uint32(m and 31) shl 16) or
       (uint32(n and 31) shl 5))
 
+  proc armAsrImm(a: var Assembler, d, n, imm: int) =
+    ## ASR (immediate) 64-bit: SBFM with imms=63.
+    a64Word(a, 0x9340FC00'u32 or (uint32(imm and 63) shl 16) or
+      (uint32(n and 31) shl 5) or uint32(d and 31))
+
+  proc armLslImm(a: var Assembler, d, n, imm: int) =
+    ## LSL (immediate) 64-bit: UBFM with immr=-imm, imms=63-imm.
+    a64Word(a, 0xD3400000'u32 or
+      (uint32((-imm) and 63) shl 16) or
+      (uint32((63 - imm) and 63) shl 10) or
+      (uint32(n and 31) shl 5) or uint32(d and 31))
+
 proc valRegOf(ctx: EmitCtx, v: int32): int {.inline.} =
   if v < 0 or v >= ctx.fn.numValues:
     return -1
@@ -1995,10 +2007,151 @@ proc emitGuardInt32(ctx: var EmitCtx, inst: IrInst, osrMode: bool,
       emitDeopt(ctx, int32(inst.resumePc), exitBadType)
     ctx.a.localLabel(doneLbl)
 
+proc pow2ConstExpE(fn: ptr IrFunction, v: int32): int32 =
+  ## Emit-time twin of pow2ConstExp (ir.nim) using defInstOf chases:
+  ## constValueOf relies on valDefBlock, which CFG rebuilds leave
+  ## stale for hoisted constants by emission time.
+  var cur = v
+  for steps in 0 ..< 16:
+    let di = defInstOf(fn, cur)
+    if di < 0:
+      return int32.high
+    let inst = fn.insts.data[int(di)]
+    if inst.op == ioMove and inst.a >= 0:
+      cur = inst.a
+      continue
+    if inst.op != ioConst:
+      return int32.high
+    let vv = fromBits(inst.imm)
+    if isDouble(vv):
+      # By emission time double constants carry raw float64 bits
+      # in imm (materializeTypes rewrites the tagged pool encoding);
+      # read them directly instead of through the tagged accessor.
+      let db = inst.imm
+      if (db and 0x8000000000000000'u64) != 0:
+        return int32.high
+      if (db and 0x000FFFFFFFFFFFFF'u64) != 0:
+        return int32.high
+      let e = int32((db shr 52) and 0x7FF'u64) - 1023
+      if e < -30 or e > 30:
+        return int32.high
+      return e
+    if isInt32(vv):
+      let n = asInt32(vv)
+      if n <= 0 or (n and (n - 1)) != 0:
+        return int32.high
+      var e: int32 = 0
+      var m = n
+      while m > 1:
+        m = m shr 1
+        inc e
+      return e
+    return int32.high
+  int32.high
+
+proc pow2MulIntSrc(fn: ptr IrFunction, v: int32): tuple[k: int32, src: int32] =
+  ## If v (through moves) is a multiply/divide by 2^-k of
+  ## ioIntToDouble(s) with s otInt32-typed, returns (k, s); else
+  ## (-1, -1). Used to fuse ioGuardInt32D checks on scaled values:
+  ## integrality of s * 2^-k is (s >> k) << k == s, and the int32
+  ## range check is implied by s being int32.
+  result = (-1'i32, -1'i32)
+  var cur = v
+  var md = -1
+  for steps in 0 ..< 8:
+    md = defInstOf(fn, cur)
+    if md < 0:
+      return
+    let d = fn.insts.data[int(md)]
+    if d.op == ioMove and d.a >= 0:
+      cur = d.a
+      continue
+    break
+  if md < 0:
+    return
+  let mul = fn.insts.data[int(md)]
+  if mul.op notin {ioMulD, ioDivD}:
+    return
+  var intSide: int32 = optNoValue
+  var fk: int32 = -1
+  if mul.op == ioMulD:
+    let ea = pow2ConstExpE(fn, mul.a)
+    let eb = pow2ConstExpE(fn, mul.b)
+    if ea != int32.high and ea < 0:
+      fk = -ea
+      intSide = mul.b
+    elif eb != int32.high and eb < 0:
+      fk = -eb
+      intSide = mul.a
+    else:
+      return
+  else:
+    let eb = pow2ConstExpE(fn, mul.b)
+    if eb == int32.high or eb <= 0:
+      return
+    fk = eb
+    intSide = mul.a
+  var cur2 = intSide
+  for steps in 0 ..< 8:
+    let d2 = defInstOf(fn, cur2)
+    if d2 < 0:
+      return
+    let di2 = fn.insts.data[int(d2)]
+    if di2.op == ioMove and di2.a >= 0:
+      cur2 = di2.a
+      continue
+    if di2.op == ioIntToDouble and di2.a >= 0 and
+        int(di2.a) < int(fn.numValues) and
+        fn.valType.data[int(di2.a)] == uint8(otInt32):
+      return (fk, di2.a)
+    return
+  return
+
 proc emitGuardInt32D(ctx: var EmitCtx, inst: IrInst, osrMode: bool,
     failLbl: LabelName) =
   ## Double spill -> sign-extended int64 spill; deopts unless the double
   ## is integral and inside int32 range (NaN deopts via unordered cmp).
+  if not osrMode:
+    let (fk, srcVal) = pow2MulIntSrc(ctx.fn, inst.a)
+    if fk > 0 and srcVal >= 0:
+      # Fused path: the source is s * 2^-k for int32 s, so the
+      # guarded result is s >> k when (s >> k) << k == s (exact
+      # divisibility); anything else deopts like the generic guard.
+      # The multiply's own spill stays written by its emission.
+      let sOff = spillOff(srcVal)
+      let outOff2 = spillOff(inst.result)
+      let failLbl2 = ctx.newLabel("gdF")
+      let doneLbl = ctx.newLabel("gdD")
+      when defined(amd64):
+        dynasm ctx.a:
+          arch x64
+          mov rax, [rbp + sOff]
+          mov rcx, rax
+          sar rcx, fk
+          mov rdx, rcx
+          `shl` rdx, fk
+          cmp rdx, rax
+          jne fwd(failLbl2)
+          mov [rbp + outOff2], rcx
+          jmp fwd(doneLbl)
+      elif defined(arm64):
+        dynasm ctx.a:
+          arch aarch64
+          ldr x9, [x24, sOff]
+        armAsrImm(ctx.a, 10, 9, fk)
+        armLslImm(ctx.a, 11, 10, fk)
+        dynasm ctx.a:
+          arch aarch64
+          cmp x11, x9
+          b.ne fwd(failLbl2)
+          str x10, [x24, outOff2]
+          b fwd(doneLbl)
+      ctx.a.localLabel(failLbl2)
+      emitDeopt(ctx, inst.resumePc, exitBadType)
+      ctx.a.localLabel(doneLbl)
+      when defined(features.vancode.jitLog):
+        stderr.writeLine("opt guardpow2 fused k=" & $fk & " src=" & $srcVal)
+      return
   let inOff = spillOff(inst.a)
   let outOff = spillOff(inst.result)
   when defined(amd64):
@@ -6600,7 +6753,7 @@ proc emitIntOp(ctx: var EmitCtx, inst: IrInst) =
     emitDeopt(ctx, inst.pc, exitOverflow)
     ctx.a.localLabel(doneLbl)
 
-proc emitIntCompare(ctx: var EmitCtx, inst: IrInst) =
+proc emitIntCompare(ctx: var EmitCtx, inst: IrInst, fused: bool = false) =
   let aOff = spillOff(inst.a)
   let bOff = spillOff(inst.b)
   let resOff = spillOff(inst.result)
@@ -6611,10 +6764,15 @@ proc emitIntCompare(ctx: var EmitCtx, inst: IrInst) =
     dynasm ctx.a:
       arch x64
       mov rcx, [rbp + bOff]
+    if not fused:
+      dynasm ctx.a:
+        arch x64
+        `xor` edx, edx
     dynasm ctx.a:
       arch x64
-      `xor` edx, edx
       cmp rax, rcx
+    if fused:
+      return
     case inst.op
     of ioEqI:
       dynasm ctx.a:
@@ -6649,6 +6807,8 @@ proc emitIntCompare(ctx: var EmitCtx, inst: IrInst) =
       ldr x9, [x24, aOff]
       ldr x10, [x24, bOff]
       cmp x9, x10
+    if fused:
+      return
     case inst.op
     of ioEqI:
       dynasm ctx.a:
@@ -6706,6 +6866,36 @@ proc doubleCmpFusedAt(fn: ptr IrFunction, blkId: int32, pos: int,
     return false
   let cmpInst = fn.insts.data[int(idx)]
   if cmpInst.op notin {ioEqD, ioNeD, ioLtD, ioLeD, ioGtD, ioGeD}:
+    return false
+  let nxt = fn.insts.data[int(b.insts.data[pos + 1])]
+  if nxt.op notin {ioBranchFalse, ioBranchTrue}:
+    return false
+  if nxt.a != cmpInst.result:
+    return false
+  if not doubleCmpResultOnlyBranched(fn, cmpInst.result):
+    return false
+  for e in 0 ..< fn.inlineEnds.len:
+    if fn.inlineEnds.data[e].moveIdx == idx:
+      return false
+  for q in pos + 1 ..< b.insts.len:
+    if fn.insts.data[int(b.insts.data[q])].op == ioEntrySlot:
+      return false
+  true
+
+proc intCmpFusedAt(fn: ptr IrFunction, blkId: int32, pos: int,
+    idx: int32): bool =
+  ## Int twin of doubleCmpFusedAt: whether the int compare at block
+  ## position `pos` can skip its set/store and leave the flags live
+  ## for the branch immediately following it. The branch side
+  ## already consumes the flags (see the fusedOp path in branch
+  ## emission); conditions mirror it exactly (non-entry block, no
+  ## conversion chain) plus the double twin's sole-branch-use and
+  ## snapshot-absence checks.
+  let b = fn.blocks.data[int(blkId)]
+  if blkId == fn.entryBlock or pos < 0 or pos + 1 >= b.insts.len:
+    return false
+  let cmpInst = fn.insts.data[int(idx)]
+  if cmpInst.op notin {ioEqI, ioNeI, ioLtI, ioLeI, ioGtI, ioGeI}:
     return false
   let nxt = fn.insts.data[int(b.insts.data[pos + 1])]
   if nxt.op notin {ioBranchFalse, ioBranchTrue}:
@@ -7089,7 +7279,19 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
       ioBitXorI, ioShlI, ioShrI, ioBitNotI:
     emitIntOp(ctx, inst)
   of ioEqI, ioNeI, ioLtI, ioLeI, ioGtI, ioGeI:
-    emitIntCompare(ctx, inst)
+    # Fused with the following branch: leave the compare flags live
+    # for the branch emission (no set/store of the bool result).
+    var fusedCmp = false
+    block:
+      let b = fn.blocks.data[int(blkId)]
+      var pos = -1
+      for ii in 0 ..< b.insts.len:
+        if b.insts.data[ii] == idx:
+          pos = ii
+          break
+      if pos >= 0:
+        fusedCmp = intCmpFusedAt(fn, blkId, pos, idx)
+    emitIntCompare(ctx, inst, fusedCmp)
   of ioCompareGen:
     emitCompareGenOp(ctx, idx, inst)
   of ioEqD, ioNeD, ioLtD, ioLeD, ioGtD, ioGeD:

@@ -744,7 +744,13 @@ so layout changes fail at compile time, never silently miscompile).
   instruction’s pc with an exit kind recorded per site
   (`exit*` constants in `feedback.nim`). In fast-entry mode a guard
   exit instead returns status 1 to the fast-entry caller, which deopts
-  at its call pc (see below).
+  at its call pc (see below). `ioGuardInt32D` fuses when its source
+  is a multiply/divide by `2^-k` of an `otInt32` value converted to
+  double: integrality is `(s >> k) << k == s` checked with integer
+  shifts (the range check is implied), avoiding the FP convert
+  round-trip on the loop-carried path. Int compares fused with a
+  following branch skip the bool set/store on both architectures
+  (`intCmpFusedAt`, mirroring the double-compare fusion).
 - **Optimizations today:** the `buildOptimizedIr` pipeline is
   `specializeIntCompares` -> `promoteLoopGlobals` ->
   `specializeFloorScales` -> `materializeTypes` -> `forwardGlobalLoads`
