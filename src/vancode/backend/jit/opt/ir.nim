@@ -2802,7 +2802,9 @@ proc insertShiftConst(fn: var IrFunction, blk: int32, beforeIdx: int32,
       break
   if bp >= 0:
     ensureCap(bl[], bl[].len + 1)
-    copyMem(addr bl[].data[bp + 1], addr bl[].data[bp],
+    # Overlapping shift: moveMem (memmove), not copyMem (memcpy
+    # smears the tail on some libcs/compilers).
+    moveMem(addr bl[].data[bp + 1], addr bl[].data[bp],
       (bl[].len - bp) * sizeof(int32))
     bl[].data[bp] = cIdx
     inc bl[].len
@@ -4780,6 +4782,24 @@ proc foldConversionRoundtrips(fn: var IrFunction) =
     let r = fn.insts.data[i].result
     if r >= 0 and int(r) < nv:
       defOf[int(r)] = int32(i)
+  # Inline-guard results arrive tagged from the fallback dynamic
+  # call regardless of their typed move result, so a conversion
+  # chain rooted at a guard result must survive: folding through
+  # the guard's completing move would rewire typed uses to the
+  # inlined body value and leave the fallback writing a slot
+  # nothing reads. Never fold through a guard-result move.
+  let guardB = cast[ptr UncheckedArray[bool]](
+    alloc0(max(nv, 1) * sizeof(bool)))
+  if guardB == nil:
+    dealloc(cast[pointer](defOf))
+    dealloc(cast[pointer](alias))
+    dealloc(cast[pointer](uses))
+    dealloc(cast[pointer](fallback))
+    return
+  for i in 0 ..< fn.insts.len:
+    let gi = fn.insts.data[i]
+    if gi.op == ioInlineGuard and gi.b >= 0 and int(gi.b) < nv:
+      guardB[int(gi.b)] = true
   var folded = initRawVec[tuple[res, target: int32]]()
   for i in 0 ..< fn.insts.len:
     let inst = fn.insts.data[i]
@@ -4805,6 +4825,8 @@ proc foldConversionRoundtrips(fn: var IrFunction) =
         break
       let dinst = fn.insts.data[int(di)]
       if dinst.op == ioMove:
+        if guardB[int(cur)]:
+          break
         let msrc = foldResolve(alias, dinst.a, nv)
         if msrc < 0 or msrc >= nv or msrc == cur or
             fn.valType.data[int(cur)] != fn.valType.data[int(msrc)]:
@@ -4862,6 +4884,7 @@ proc foldConversionRoundtrips(fn: var IrFunction) =
           fallback[int(mv)] = -2
   if folded.len == 0:
     freeRawVec(folded)
+    dealloc(cast[pointer](guardB))
     dealloc(cast[pointer](defOf))
     dealloc(cast[pointer](alias))
     dealloc(cast[pointer](uses))
@@ -4916,6 +4939,7 @@ proc foldConversionRoundtrips(fn: var IrFunction) =
         fn.insts.data[int(tail)].nextConv = int32(i)
         fn.valConvTail.data[int(owner)] = int32(i)
   freeRawVec(folded)
+  dealloc(cast[pointer](guardB))
   dealloc(cast[pointer](defOf))
   dealloc(cast[pointer](alias))
   dealloc(cast[pointer](uses))
