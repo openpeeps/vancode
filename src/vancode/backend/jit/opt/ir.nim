@@ -3645,6 +3645,268 @@ proc promoteLoopGlobals(fn: var IrFunction) =
     dealloc(cast[pointer](availOut))
     dealloc(cast[pointer](stubFor))
 
+proc hoistLoopGuardLoads(fn: var IrFunction) =
+  ## Hoist the module-global load feeding a loop's only inline
+  ## guard to the loop's single entry predecessor: the in-loop
+  ## load becomes a move from the preheader load. Eligibility:
+  ## the load's sole use is that guard, no store to the same slot
+  ## anywhere in the loop blocks, and no other user-code-observing
+  ## op in the loop (the guard's own dynamic fallback is the only
+  ## execution that could rebind the slot, on a mismatch; the
+  ## fallback reloads the current cell before calling, see the
+  ## inline pop section in emit). Runs after the
+  ## first pruneDeadCode (dead extension markers already gone,
+  ## dominators still valid); OSR stubs materialize the
+  ## preheader load (ioLoadGlobal is materializable in
+  ## emitOsrMaterialize).
+  let nb = fn.blocks.len
+  let nv = int(fn.numValues)
+  if nb < 3 or nv < 1:
+    return
+  let inLoop = cast[ptr UncheckedArray[bool]](
+    alloc0(max(nb, 1) * sizeof(bool)))
+  let reachH = cast[ptr UncheckedArray[bool]](
+    alloc0(max(nb, 1) * sizeof(bool)))
+  if inLoop == nil or reachH == nil:
+    if inLoop != nil: dealloc(cast[pointer](inLoop))
+    if reachH != nil: dealloc(cast[pointer](reachH))
+    return
+  for hi in 0 ..< nb:
+    let hb = fn.blocks.data[hi]
+    if not hb.isLoopHeader:
+      continue
+    for i in 0 ..< nb:
+      inLoop[int(i)] = false
+      reachH[int(i)] = false
+    reachH[hi] = true
+    var work = initRawVec[int32]()
+    work.add(int32(hi))
+    while work.len > 0:
+      let x = work.data[work.len - 1]
+      work.len -= 1
+      let pb = fn.blocks.data[int(x)].preds
+      for pi in 0 ..< pb.len:
+        let p = pb.data[pi]
+        if p >= 0 and int(p) < nb and not reachH[int(p)]:
+          reachH[int(p)] = true
+          work.add(p)
+    freeRawVec(work)
+    for i in 0 ..< nb:
+      if reachH[int(i)] and domDominates(addr fn, int32(hi), int32(i)):
+        inLoop[int(i)] = true
+    inLoop[hi] = true
+    var entryPred = -1
+    var outsideCount = 0
+    let hpreds = fn.blocks.data[hi].preds
+    for pi in 0 ..< hpreds.len:
+      let p = hpreds.data[pi]
+      if p < 0 or int(p) >= nb or not inLoop[int(p)]:
+        inc outsideCount
+        entryPred = p
+    if outsideCount != 1 or entryPred < 0:
+      continue
+    var guardIdx = -1
+    var guardCount = 0
+    var badLoop = false
+    for bi in 0 ..< nb:
+      if not inLoop[int(bi)]:
+        continue
+      let b = fn.blocks.data[bi]
+      for ii in 0 ..< b.insts.len:
+        let idx = b.insts.data[ii]
+        let inst = fn.insts.data[int(idx)]
+        case inst.op
+        of ioCall, ioHostCall, ioBarrierDeopt,
+            ioPropGet, ioPropSet, ioDefineAccessor, ioThrow,
+            ioReturn, ioReturnEmpty, ioNewFunction, ioNewEnvScope,
+            ioLoadCapture, ioStoreCapture:
+          when defined(features.vancode.jitLog):
+            stderr.writeLine("hoistguard badop blk=" & $bi & " op=" & $inst.op &
+              " imm=" & $inst.imm & " pc=" & $inst.pc &
+              " predCount=" & $fn.blocks.data[bi].preds.len)
+          badLoop = true
+        of ioExtensionCall:
+          # A result-unused extension call is a removable marker
+          # (pruneDeadCode drops it later); only a used result can
+          # carry hook side effects that matter here.
+          if inst.result >= 0:
+            var extUses = 0
+            for bj in 0 ..< nb:
+              let bb2 = fn.blocks.data[bj]
+              for jj in 0 ..< bb2.insts.len:
+                let ins2 = fn.insts.data[int(bb2.insts.data[jj])]
+                template cntExt(v: int32) =
+                  if v == inst.result:
+                    inc extUses
+                case ins2.op
+                of ioPhi:
+                  let off2 = int(ins2.aux)
+                  let cnt2 = int(ins2.aux2)
+                  for k in 0 ..< cnt2:
+                    cntExt(fn.phiIns.data[off2 + k].value)
+                of ioCall, ioHostCall, ioNewArray, ioBarrierDeopt,
+                    ioExtensionCall, ioInlineGuard:
+                  cntExt(ins2.a)
+                  cntExt(ins2.b)
+                  if ins2.op == ioInlineGuard and ins2.thisVal > 0:
+                    cntExt(ins2.thisVal - 1)
+                  let off2 = int(ins2.aux)
+                  let cnt2 = int(ins2.aux2)
+                  for k in 0 ..< cnt2:
+                    if off2 + k >= 0 and off2 + k < fn.callArgs.len:
+                      cntExt(fn.callArgs.data[off2 + k])
+                of ioArraySet:
+                  cntExt(ins2.a)
+                  cntExt(ins2.b)
+                  cntExt(ins2.aux)
+                of ioDefineAccessor:
+                  cntExt(ins2.a)
+                  cntExt(ins2.b)
+                  cntExt(ins2.aux)
+                  cntExt(ins2.aux2)
+                else:
+                  cntExt(ins2.a)
+                  cntExt(ins2.b)
+            if extUses > 0:
+              when defined(features.vancode.jitLog):
+                stderr.writeLine("hoistguard badop blk=" & $bi &
+                  " op=" & $inst.op & " imm=" & $inst.imm &
+                  " pc=" & $inst.pc &
+                  " predCount=" & $fn.blocks.data[bi].preds.len)
+              badLoop = true
+        of ioInlineGuard:
+          inc guardCount
+          guardIdx = idx
+        else:
+          discard
+      if badLoop:
+        break
+    when defined(features.vancode.jitLog):
+      stderr.writeLine("hoistguard hi=" & $hi & " bad=" & $badLoop &
+        " guards=" & $guardCount)
+    if badLoop or guardCount != 1 or guardIdx < 0:
+      continue
+    let guard = fn.insts.data[int(guardIdx)]
+    let loadVal = guard.a
+    if loadVal < 0 or int(loadVal) >= nv:
+      continue
+    let md = findDefInst(fn, loadVal)
+    if md < 0:
+      continue
+    let loadInst = fn.insts.data[int(md)]
+    if loadInst.op != ioLoadGlobal or loadInst.imm > 0xffffff'u64:
+      continue
+    let loadBlk = fn.valDefBlock.data[int(loadVal)]
+    if loadBlk < 0 or int(loadBlk) >= nb or not inLoop[int(loadBlk)]:
+      continue
+    let slot = loadInst.imm
+    # Sole use must be the guard itself.
+    var useCount = 0
+    var badUse = false
+    for bi in 0 ..< nb:
+      if badUse:
+        break
+      let b = fn.blocks.data[bi]
+      for ii in 0 ..< b.insts.len:
+        let idx = b.insts.data[ii]
+        let inst = fn.insts.data[int(idx)]
+        template checkUse(v: int32, isGuardA: bool) =
+          if v == loadVal:
+            inc useCount
+            if not isGuardA:
+              badUse = true
+        case inst.op
+        of ioPhi:
+          let off = int(inst.aux)
+          let cnt = int(inst.aux2)
+          for k in 0 ..< cnt:
+            checkUse(fn.phiIns.data[off + k].value, false)
+        of ioCall, ioHostCall, ioNewArray, ioBarrierDeopt,
+            ioExtensionCall:
+          checkUse(inst.a, false)
+          checkUse(inst.b, false)
+          let off = int(inst.aux)
+          let cnt = int(inst.aux2)
+          for k in 0 ..< cnt:
+            if off + k >= 0 and off + k < fn.callArgs.len:
+              checkUse(fn.callArgs.data[off + k], false)
+        of ioInlineGuard:
+          checkUse(inst.a, idx == guardIdx)
+          checkUse(inst.b, false)
+          if inst.thisVal > 0:
+            checkUse(inst.thisVal - 1, false)
+          let off = int(inst.aux)
+          let cnt = int(inst.aux2)
+          for k in 0 ..< cnt:
+            if off + k >= 0 and off + k < fn.callArgs.len:
+              checkUse(fn.callArgs.data[off + k], false)
+        of ioArraySet:
+          checkUse(inst.a, false)
+          checkUse(inst.b, false)
+          checkUse(inst.aux, false)
+        of ioDefineAccessor:
+          checkUse(inst.a, false)
+          checkUse(inst.b, false)
+          checkUse(inst.aux, false)
+          checkUse(inst.aux2, false)
+        else:
+          checkUse(inst.a, false)
+          checkUse(inst.b, false)
+        if badUse:
+          break
+    when defined(features.vancode.jitLog):
+      stderr.writeLine("hoistguard hi=" & $hi & " badUse=" & $badUse &
+        " uses=" & $useCount & " slot=" & $slot)
+    if badUse or useCount != 1:
+      continue
+    # No store to the slot inside the loop.
+    var slotStored = false
+    for bi in 0 ..< nb:
+      if not inLoop[int(bi)]:
+        continue
+      let b = fn.blocks.data[bi]
+      for ii in 0 ..< b.insts.len:
+        let inst = fn.insts.data[int(b.insts.data[ii])]
+        if inst.op == ioStoreGlobal and inst.imm == slot:
+          slotStored = true
+          break
+      if slotStored:
+        break
+    when defined(features.vancode.jitLog):
+      stderr.writeLine("hoistguard hi=" & $hi & " stored=" & $slotStored)
+    if slotStored:
+      continue
+    # Preheader load + in-loop move.
+    let entryBlk = fn.blocks.data[int(entryPred)]
+    let initPc = entryBlk.endPc
+    let initVal = newValue(fn, otTagged, int32(entryPred), initPc)
+    let initInst = IrInst(op: ioLoadGlobal, result: initVal,
+      a: optNoValue, b: optNoValue, imm: slot, pc: initPc,
+      resumePc: initPc + 1, syncSlot: -1, site: -1, aux: optNoValue,
+      aux2: 0, nextConv: optNoValue, flags: 0)
+    let initIdx = int32(fn.insts.len)
+    fn.insts.add(initInst)
+    block:
+      var eb = fn.blocks.data[int(entryPred)]
+      if eb.insts.len > 0:
+        let at = eb.insts.len - 1
+        eb.insts.add(initIdx)
+        for k in countdown(eb.insts.len - 2, at):
+          eb.insts.data[k + 1] = eb.insts.data[k]
+        eb.insts.data[at] = initIdx
+        fn.blocks.data[int(entryPred)] = eb
+    var mv = fn.insts.data[int(md)]
+    mv.op = ioMove
+    mv.a = initVal
+    mv.b = optNoValue
+    mv.imm = 0
+    fn.insts.data[int(md)] = mv
+    when defined(features.vancode.jitLog):
+      stderr.writeLine("hoistguard fired hi=" & $hi & " slot=" & $slot &
+        " entry=" & $entryPred)
+  dealloc(cast[pointer](inLoop))
+  dealloc(cast[pointer](reachH))
+
 proc materializeTypes(fn: var IrFunction): bool =
   let nv = int(fn.numValues)
   let fs = int(fn.frameSize)
@@ -7076,6 +7338,7 @@ proc buildOptimizedIr*(cb: CodeBlock, exec: JitExec = nil):
   foldConversionRoundtrips(fn)
   eliminateMoves(fn)
   pruneDeadCode(fn)
+  hoistLoopGuardLoads(fn)
   foldIsNumberBoxes(fn)
   pruneDeadCode(fn)
   sinkConversions(fn)

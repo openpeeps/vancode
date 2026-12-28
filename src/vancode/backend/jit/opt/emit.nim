@@ -9171,7 +9171,8 @@ proc osrMaterializable(fn: ptr IrFunction, v: int32,
       let idx = b.insts.data[ii]
       if fn.insts.data[int(idx)].result == v:
         let op = fn.insts.data[int(idx)].op
-        if op == ioConst or op == ioEntrySlot or op == ioEntryValue:
+        if op == ioConst or op == ioEntrySlot or op == ioEntryValue or
+            op == ioLoadGlobal:
           return true
         break
     return findSlotForValue(fn, headerPc, v) >= 0
@@ -9254,6 +9255,28 @@ proc emitOsrMaterialize(ctx: var EmitCtx, fn: ptr IrFunction, v: int32,
           dynasm ctx.a:
             arch aarch64
             ldr x9, [x23, offEntryThis]
+            str x9, [x24, outOff]
+        return true
+      elif inst.op == ioLoadGlobal:
+        # Hoisted loop-guard cell load (hoistLoopGuardLoads): reload
+        # the cell from the module globals array into the spill.
+        let gsl = int32(inst.imm)
+        let outOff = spillOff(v)
+        when defined(amd64):
+          dynasm ctx.a:
+            arch x64
+            mov rax, [r12 + offCodeModule]
+            mov rax, [rax + offModuleGlobals]
+            mov ecx, gsl
+            mov rax, [rax + rcx*8]
+            mov [rbp + outOff], rax
+        elif defined(arm64):
+          dynasm ctx.a:
+            arch aarch64
+            ldr x9, [x20, offCodeModule]
+            ldr x9, [x9, offModuleGlobals]
+            mov x10, gsl
+            ldr x9, [x9, x10, lsl, 3]
             str x9, [x24, outOff]
         return true
       else:
@@ -10880,6 +10903,41 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
               armFmovXFromD(ctx.a, 9, vr)
               dynasm ctx.a:
                 arch aarch64
+                str x9, [x24, off]
+        # The guard's cell load may have been hoisted to the loop
+        # preheader (hoistLoopGuardLoads, via an in-loop move); a
+        # previous dynamic callee in this loop may have rebound the
+        # global, so reload the current cell into the guard operand
+        # spill for the dynamic call. Reloading is idempotent when
+        # the load was not hoisted (cold mismatch path only).
+        block:
+          var gsl: int32 = -1
+          let gd = defInstOf(addr fn, guard.a)
+          if gd >= 0:
+            var ginst = fn.insts.data[int(gd)]
+            if ginst.op == ioMove and ginst.a >= 0:
+              let hd = defInstOf(addr fn, ginst.a)
+              if hd >= 0:
+                ginst = fn.insts.data[int(hd)]
+            if ginst.op == ioLoadGlobal:
+              gsl = int32(ginst.imm)
+          if gsl >= 0:
+            let off = spillOff(guard.a)
+            when defined(amd64):
+              dynasm ctx.a:
+                arch x64
+                mov rax, [r12 + offCodeModule]
+                mov rax, [rax + offModuleGlobals]
+                mov ecx, gsl
+                mov rax, [rax + rcx*8]
+                mov [rbp + off], rax
+            elif defined(arm64):
+              dynasm ctx.a:
+                arch aarch64
+                ldr x9, [x20, offCodeModule]
+                ldr x9, [x9, offModuleGlobals]
+                mov x10, gsl
+                ldr x9, [x9, x10, lsl, 3]
                 str x9, [x24, off]
         emitDynamicCall(ctx, fake, convLbl, top.guardIdx)
         ctx.a.localLabel(convLbl)

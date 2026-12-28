@@ -743,6 +743,55 @@ suite "jit scenarios (tier-up correctness)":
         xm6 += 0.5
     check asNumber(flipRes) == expected6
 
+  test "hoisted guard cell reloads on dynamic fallback rebind":
+    # proc a(x) { return x }
+    # proc b(x) { if x == 10000 { f = a } return x + 100 }
+    # f = a; s = 0; i = 0
+    # while i < 20000 { s = s + f(i); i = i + 1 }
+    # f = b; i = 0
+    # while i < 20000 { s = s + f(i); i = i + 1 }
+    # s
+    # Phase 1 tiers up with the guard embedding `a` and the cell
+    # load hoisted to the loop preheader. Phase 2 mismatches to
+    # `b`; `b` rebinds f = a mid-loop, after which the dynamic
+    # fallback must call the current cell (`a`), not the hoisted
+    # `b` cell.
+    let aBody7 = blk(newTree(nkReturn, newIdent("x")))
+    let bBody7 = blk(
+      newTree(nkIf, binOp("==", newIdent("x"), newIntLit(10_000)),
+        blk(assign("f", newIdent("a")))),
+      newTree(nkReturn, binOp("+", newIdent("x"), newIntLit(100))))
+    proc mkLoop7(): Node =
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(20_000)), blk(
+        assign("s", binOp("+", newIdent("s"),
+          newCall(newIdent("f"), newIdent("i")))),
+        assign("i", binOp("+", newIdent("i"), newIntLit(1)))))
+    let rebindRes = runProg(@[
+      newTree(nkProc, newIdent("a"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())), aBody7),
+      newTree(nkProc, newIdent("b"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())), bBody7),
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("f")], newIdent("any"), newIdent("a")))),
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      mkLoop7(),
+      assign("f", newIdent("b")),
+      assign("i", newIntLit(0)),
+      mkLoop7(),
+      newIdent("s")])
+    var expected7 = 0.0
+    for i in 0 ..< 20_000:
+      expected7 += float64(i)
+    for i in 0 ..< 20_000:
+      if i <= 10_000:
+        expected7 += float64(i + 100)
+      else:
+        expected7 += float64(i)
+    check asNumber(rebindRes) == expected7
+
   test "unsigned xorshift sequence stays exact":
     # var xs = 123456789;
     # proc xrand() { xs = xs ^ (xs << 13); xs = xs ^ (xs >>> 17);

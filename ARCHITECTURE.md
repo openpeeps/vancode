@@ -675,7 +675,17 @@ so layout changes fail at compile time, never silently miscompile).
   stub blocks, and deopt snapshots carry kind 9-12 writeback
   entries so mid-loop deopts restore the global before resuming
   Baseline. Dominators are refreshed after the transform (new stub
-  blocks would otherwise stall `domNcd` walks). Promotion is
+  blocks would otherwise stall `domNcd` walks). A loop whose only
+  inline guard loads its callee cell from a module global gets that
+  load hoisted to the single entry predecessor by
+  `hoistLoopGuardLoads` (after the first post-typing prune, so dead
+  extension markers are already gone): the in-loop load becomes a
+  move from the preheader load, eligibility requires no store to
+  the slot and no other user-code-observing op in the loop, OSR
+  stubs materialize the preheader load (`ioLoadGlobal` is an
+  OSR-materializable def), and the guard-mismatch dynamic fallback
+  reloads the current cell before calling so a mid-loop rebind by
+  a previous dynamic callee is honored. Promotion is
   default-on, disabled by `-d:features.vancode.globalPromoteDisable`.
   (Excluding `ioInlineGuard` blocks regressed collatz 0.16s -> 0.20s:
   its hot block inlines `isEven` behind a guard whose mismatch path is
@@ -736,7 +746,8 @@ so layout changes fail at compile time, never silently miscompile).
   `specializeIntCompares` -> `promoteLoopGlobals` ->
   `specializeFloorScales` -> `materializeTypes` -> `forwardGlobalLoads`
   -> `foldConversionRoundtrips` -> `eliminateMoves` -> DCE ->
-  `foldIsNumberBoxes` -> `sinkConversions` -> `lowerStringBuilders` ->
+  `hoistLoopGuardLoads` -> `foldIsNumberBoxes` -> `sinkConversions` ->
+  `lowerStringBuilders` ->
   CSE -> LICM -> `hoistConstants` -> `foldConstantBranches` ->
   `collapseTrivialPhis` -> `bypassTrivialBlocks` ->
   `eliminateBoundsChecks` ->
