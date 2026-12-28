@@ -8145,6 +8145,14 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
           inc preCount
     ctx.inlineStack[ctx.inlineDepth] =
       (endPos, idx, dynLbl, doneLbl, preVals, preRegs, preCount)
+    block:
+      var snapStr = ""
+      for i in 0 ..< int(preCount):
+        snapStr &= $preVals[i] & "/" & $preRegs[i] & "/" &
+          $spillOff(preVals[i]) & ","
+      stderr.writeLine("opt inlinesnap cb=" & $fn.cb.id & " blk=" &
+        $blkId & " guard=" & $idx & " endPos=" & $endPos &
+        " a=" & $inst.a & " b=" & $inst.b & " snap=" & snapStr)
     inc ctx.inlineDepth
     when defined(amd64):
       dynasm ctx.a:
@@ -12795,3 +12803,17 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
   result.snapBlock = ctx.snapBase
   result.rootBlock = rootBase
   result.ok = true
+  block:
+    var hasGuard = false
+    for i in 0 ..< fn.insts.len:
+      if fn.insts.data[i].op == ioInlineGuard:
+        hasGuard = true
+        break
+    if hasGuard and buf.mem != nil and buf.length > 0:
+      let bytes = cast[ptr UncheckedArray[byte]](buf.mem)
+      var hexStr = ""
+      let hexd = "0123456789abcdef"
+      for i in 0 ..< int(buf.length):
+        hexStr &= hexd[int(bytes[i] shr 4)] & hexd[int(bytes[i] and 15)]
+      stderr.writeLine("opt codehex cb=" & $fn.cb.id & " len=" &
+        $buf.length & " hex=" & hexStr)

@@ -1027,6 +1027,32 @@ suite "jit scenarios (tier-up correctness)":
       binOp("+",
         newCall(newIdent("apply"), newIdent("leaf"), newIntLit(5000)),
         newCall(newIdent("apply"), newIdent("dbl"), newIntLit(5000)))])
+    echo "stage leaf5000=", asNumber(runProg(@[
+      newTree(nkProc, newIdent("leaf"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())), leafBody2),
+      newTree(nkProc, newIdent("mid"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("fn")], newEmpty()),
+          newIdentDefs(@[newIdent("x")], newEmpty())), midBody2),
+      newTree(nkProc, newIdent("apply"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("fn")], newEmpty()),
+          newIdentDefs(@[newIdent("n")], newEmpty())), applyBody2),
+      newCall(newIdent("apply"), newIdent("leaf"), newIntLit(5000))]))
+    echo "stage dbl5000=", asNumber(runProg(@[
+      newTree(nkProc, newIdent("dbl"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())), dblBody2),
+      newTree(nkProc, newIdent("mid"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("fn")], newEmpty()),
+          newIdentDefs(@[newIdent("x")], newEmpty())), midBody2),
+      newTree(nkProc, newIdent("apply"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("fn")], newEmpty()),
+          newIdentDefs(@[newIdent("n")], newEmpty())), applyBody2),
+      newCall(newIdent("apply"), newIdent("dbl"), newIntLit(5000))]))
     check asNumber(flip2Res) == 74995000.0
 
   # Raw-bytecode helpers for the typed int32 opcodes: no frontend
