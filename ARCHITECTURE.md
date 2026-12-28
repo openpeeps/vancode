@@ -571,7 +571,16 @@ so layout changes fail at compile time, never silently miscompile).
   compares for phi-shaped loop bounds using `intShaped`,
   `guardableShape`, `phiIntCandidate`, and `phiSnapshotCovered` block
   liveness so every snapshot row referencing a phi lies in its live
-  range. `ioGuardInt32` accepts integral double-tagged sources as well
+  range. `specializeFloorScales` then strength-reduces power-of-two
+  scaling of int32-origin values (`int32Origin`: int32-domain chains,
+  with guardable phi-edge incomings): `floor(v * 2^-k)` and
+  `floor(v / 2^k)` become arithmetic shifts (which round toward
+  negative infinity, matching floor), `floor(v * 2^k)` becomes a
+  shift left, and a standalone `v * 2^k` becomes a shift left. The
+  flipped ops demand `otInt32` from the version machinery, so
+  non-int32 runtime values deopt to the exact double computation;
+  int32-origin values cannot be negative zero, so `-0.0` semantics
+  are preserved. `ioGuardInt32` accepts integral double-tagged sources as well
   as int32-tagged ones, so tagged-source operands of int arith do not
   deopt-churn. Double modulo (`numberArith` in the interpreter,
   Baseline `opModNumber`, optimizing `ioModD`) preserves `-0.0`:
@@ -724,7 +733,8 @@ so layout changes fail at compile time, never silently miscompile).
   exit instead returns status 1 to the fast-entry caller, which deopts
   at its call pc (see below).
 - **Optimizations today:** the `buildOptimizedIr` pipeline is
-  `specializeIntCompares` -> `materializeTypes` -> `forwardGlobalLoads`
+  `specializeIntCompares` -> `promoteLoopGlobals` ->
+  `specializeFloorScales` -> `materializeTypes` -> `forwardGlobalLoads`
   -> `foldConversionRoundtrips` -> `eliminateMoves` -> DCE ->
   `foldIsNumberBoxes` -> `sinkConversions` -> `lowerStringBuilders` ->
   CSE -> LICM -> `hoistConstants` -> `foldConstantBranches` ->

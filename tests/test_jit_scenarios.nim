@@ -76,6 +76,42 @@ proc runProgWithRoundTrunc(nodes: seq[Node]): Value =
   check status == runReturn or status == runDone
   outVal
 
+proc classifyFloor(ctx: pointer, rt: client.Runtime, callee: Value,
+    argc: int32): client.HostIntrinsic {.cdecl.} =
+  ## Session intrinsic classifier for the floor-scale scenarios:
+  ## maps the registered host proc "floor" to hiFloorDouble.
+  if argc != 1 or not isInt32(callee):
+    return client.hiNone
+  let script = cast[Script](ctx)
+  let id = asInt32(callee)
+  if script == nil or id < 0 or id >= script.hostProcs.len:
+    return client.hiNone
+  if script.hostProcs[int(id)].name == "floor":
+    client.hiFloorDouble
+  else:
+    client.hiNone
+
+proc runProgWithFloor(nodes: seq[Node]): Value =
+  ## Like runProgWithRoundTrunc, for programs calling floor(x).
+  let script = newScript()
+  let module = newModule("test", some("test"))
+  module.initSystemTypes()
+  script.addProc(module, "floor", @[p("x", ttyFloat)], ttyFloat,
+    proc (rt: client.Runtime, args: StackView, argc: int): Value =
+      initValue(math.floor(args[0].floatVal)))
+  let session = newRuntimeSession(script,
+    intrinsic = cast[pointer](classifyFloor),
+    externalHookCtx = cast[pointer](script))
+  check session != nil
+  let loaded = session.compileAndLoadModule(module,
+    Ast(sourcePath: "test", nodes: nodes))
+  let res = session.executeModule(loaded)
+  let outVal = res.result
+  let status = res.status
+  closeRuntimeSession(session)
+  check status == runReturn or status == runDone
+  outVal
+
 proc declVar(name: string, init: Node): Node =
   newTree(nkVar, newTree(nkBlock,
     newIdentDefs([newIdent(name)], newEmpty(), init)))
@@ -606,6 +642,106 @@ suite "jit scenarios (tier-up correctness)":
       else:
         expected4 = (expected4 + float64(i) + b4) + b4 * 2.0
     check asNumber(crossRes) == expected4
+
+  test "floor of scaled int loop var stays exact (negatives)":
+    # proc f(n) { s:float = 0; x = -10000; i = 0
+    #   while i < n { if x - floor(x / 2) * 2 == 0 { s += x }
+    #                 else { s += 1 }
+    #                 x = x + 1; i = i + 1 }
+    #   return s }
+    # f(20000)
+    # The int32-origin x phi lets specializeFloorScales rewrite
+    # floor(x / 2) to x >> 1 and the *2 to << 1 across tier-up,
+    # including negative odd x (arithmetic shift == floor).
+    let parity = binOp("==",
+      binOp("-", newIdent("x"),
+        binOp("*",
+          newCall(newIdent("floor"),
+            binOp("/", newIdent("x"), newIntLit(2))),
+          newIntLit(2))),
+      newIntLit(0))
+    let fBody5 = blk(
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("s")], newIdent("float"),
+          newFloatLit(0.0)))),
+      declVar("x", binOp("-", newIntLit(0), newIntLit(10_000))),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIdent("n")), blk(
+        newTree(nkIf, parity,
+          blk(assign("s", binOp("+", newIdent("s"), newIdent("x")))),
+          blk(assign("s", binOp("+", newIdent("s"), newIntLit(1))))),
+        assign("x", binOp("+", newIdent("x"), newIntLit(1))),
+        assign("i", binOp("+", newIdent("i"), newIntLit(1))))),
+      newTree(nkReturn, newIdent("s")))
+    let negRes = runProgWithFloor(@[
+      newTree(nkProc, newIdent("f"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("n")], newEmpty())), fBody5),
+      newCall(newIdent("f"), newIntLit(20_000))])
+    var expected5 = 0.0
+    var xm5 = -10000.0
+    for i in 0 ..< 20_000:
+      if xm5 - math.floor(xm5 / 2.0) * 2.0 == 0.0:
+        expected5 += xm5
+      else:
+        expected5 += 1.0
+      xm5 += 1.0
+    check asNumber(negRes) == expected5
+
+  test "floor scale rewrite deopts exact on float flip":
+    # proc f(n) { s:float = 0; x = -10000; i = 0
+    #   while i < n { if x - floor(x / 2) * 2 == 0 { s += x }
+    #                 else { s += 1 }
+    #                 x = x + 1
+    #                 if i % 5000 == 4999 { x = x + 0.5 }
+    #                 i = i + 1 }
+    #   return s }
+    # f(20000)
+    # x turns non-integral periodically: the shift rewrite's
+    # int32 guard must deopt to the exact double computation.
+    let parity2 = binOp("==",
+      binOp("-", newIdent("x"),
+        binOp("*",
+          newCall(newIdent("floor"),
+            binOp("/", newIdent("x"), newIntLit(2))),
+          newIntLit(2))),
+      newIntLit(0))
+    let flip2 = newTree(nkIf,
+      binOp("==", binOp("%", newIdent("i"), newIntLit(5000)),
+        newIntLit(4999)),
+      blk(assign("x", binOp("+", newIdent("x"), newFloatLit(0.5)))))
+    let fBody6 = blk(
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("s")], newIdent("float"),
+          newFloatLit(0.0)))),
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("x")], newIdent("float"),
+          binOp("-", newFloatLit(0.0), newFloatLit(10_000.0))))),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIdent("n")), blk(
+        newTree(nkIf, parity2,
+          blk(assign("s", binOp("+", newIdent("s"), newIdent("x")))),
+          blk(assign("s", binOp("+", newIdent("s"), newIntLit(1))))),
+        assign("x", binOp("+", newIdent("x"), newIntLit(1))),
+        flip2,
+        assign("i", binOp("+", newIdent("i"), newIntLit(1))))),
+      newTree(nkReturn, newIdent("s")))
+    let flipRes = runProgWithFloor(@[
+      newTree(nkProc, newIdent("f"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("n")], newEmpty())), fBody6),
+      newCall(newIdent("f"), newIntLit(20_000))])
+    var expected6 = 0.0
+    var xm6 = -10000.0
+    for i in 0 ..< 20_000:
+      if xm6 - math.floor(xm6 / 2.0) * 2.0 == 0.0:
+        expected6 += xm6
+      else:
+        expected6 += 1.0
+      xm6 += 1.0
+      if i mod 5000 == 4999:
+        xm6 += 0.5
+    check asNumber(flipRes) == expected6
 
   test "unsigned xorshift sequence stays exact":
     # var xs = 123456789;

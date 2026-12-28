@@ -2682,6 +2682,289 @@ proc specializeIntCompares(fn: var IrFunction) =
   if blockOfPc != nil:
     dealloc(cast[pointer](blockOfPc))
 
+proc pow2ConstExp(fn: var IrFunction, v: int32): int32 =
+  ## Exponent e when v is a constant exactly 2^e (e in -30..30),
+  ## else int32.high. Accepts positive double constants with zero
+  ## mantissa and positive int32 constants.
+  var bits: uint64
+  if not constValueOf(fn, v, bits):
+    return int32.high
+  let vv = fromBits(bits)
+  if isDouble(vv):
+    let db = cast[uint64](asDouble(vv))
+    if (db and 0x8000000000000000'u64) != 0:
+      return int32.high
+    if (db and 0x000FFFFFFFFFFFFF'u64) != 0:
+      return int32.high
+    let e = int32((db shr 52) and 0x7FF'u64) - 1023
+    if e < -30 or e > 30:
+      return int32.high
+    return e
+  if isInt32(vv):
+    let n = asInt32(vv)
+    if n <= 0 or (n and (n - 1)) != 0:
+      return int32.high
+    var e: int32 = 0
+    var m = n
+    while m > 1:
+      m = m shr 1
+      inc e
+    return e
+  int32.high
+
+proc int32Origin(fn: var IrFunction, v: int32,
+    state: ptr UncheckedArray[int8], gstate: ptr UncheckedArray[int8],
+    depth: int32): bool =
+  ## True when v's value is int32-domain after versioning: defined
+  ## by an int32 arithmetic op, an int32-producing guard/
+  ## conversion, an int32 constant, or a phi/move over such values
+  ## (greatest fixpoint through backedges). Phi incomings may also
+  ## be merely guardable-shaped (see guardableShape): they are
+  ## guarded to int32 on the phi edge. Runtime guards inserted by
+  ## materializeTypes carry correctness for other shapes; this
+  ## predicate additionally excludes negative-zero-sensitive
+  ## doubles, which an int32-domain value cannot be.
+  if v < 0 or int(v) >= int(fn.numValues) or depth > 64:
+    return false
+  case state[int(v)]
+  of 2: return true
+  of 3: return false
+  of 1: return true
+  else: discard
+  let di = findDefInst(fn, v)
+  if di < 0:
+    state[int(v)] = 3
+    return false
+  let inst = fn.insts.data[int(di)]
+  state[int(v)] = 1
+  var ok = false
+  case inst.op
+  of ioAddI, ioSubI, ioMulI, ioDivI, ioModI, ioBitAndI, ioBitOrI,
+      ioBitXorI, ioShlI, ioShrI, ioUShrI, ioBitNotI,
+      ioGuardInt32, ioGuardInt32D, ioUIntToInt32:
+    ok = true
+  of ioConst:
+    ok = isInt32(fromBits(inst.imm))
+  of ioMove:
+    ok = int32Origin(fn, inst.a, state, gstate, depth + 1)
+  of ioPhi:
+    ok = true
+    let off = int(inst.aux)
+    let cnt = int(inst.aux2)
+    if cnt <= 0:
+      ok = false
+    else:
+      for k in 0 ..< cnt:
+        let iv = fn.phiIns.data[off + k].value
+        if iv < 0:
+          ok = false
+          break
+        if int32Origin(fn, iv, state, gstate, depth + 1):
+          continue
+        # Guardable incomings (parameters, loads, arithmetic over
+        # shaped operands feeding the edge guard) become int32 on
+        # the phi edge under materializeTypes, so the phi's int32
+        # version is int32-domain (the same reading as
+        # phiIntCandidate).
+        if not guardableShape(fn, iv, gstate, 0):
+          ok = false
+          break
+  else:
+    ok = false
+  state[int(v)] = (if ok: 2'i8 else: 3'i8)
+  ok
+
+proc blockOfInst(fn: var IrFunction, idx: int32): int32 =
+  for bi in 0 ..< fn.blocks.len:
+    let b = fn.blocks.data[bi]
+    for ii in 0 ..< b.insts.len:
+      if b.insts.data[ii] == idx:
+        return int32(bi)
+  -1
+
+proc insertShiftConst(fn: var IrFunction, blk: int32, beforeIdx: int32,
+    pc: int32, k: int32): int32 =
+  ## Create an int32 constant value for shift count k and insert
+  ## its ioConst definition just before beforeIdx in blk's
+  ## instruction list (emission order matters: the shift reads the
+  ## constant's spill).
+  result = newValue(fn, otTagged, blk, pc)
+  let cIdx = int32(fn.insts.len)
+  fn.insts.add(IrInst(op: ioConst, result: result, a: optNoValue,
+    b: optNoValue, imm: cast[uint64](int32Value(k)), pc: pc,
+    resumePc: pc, syncSlot: -1, site: -1, aux: optNoValue, aux2: 0,
+    nextConv: optNoValue, flags: 0))
+  let bl = addr fn.blocks.data[int(blk)].insts
+  var bp = -1
+  for i in 0 ..< bl[].len:
+    if bl[].data[i] == beforeIdx:
+      bp = i
+      break
+  if bp >= 0:
+    ensureCap(bl[], bl[].len + 1)
+    copyMem(addr bl[].data[bp + 1], addr bl[].data[bp],
+      (bl[].len - bp) * sizeof(int32))
+    bl[].data[bp] = cIdx
+    inc bl[].len
+
+proc specializeFloorScales(fn: var IrFunction) =
+  ## Strength-reduce power-of-two scaling of int32-domain values:
+  ## floor(v * 2^-k) becomes v >> k and floor(v * 2^k) becomes
+  ## v << k (arithmetic shift rounds toward -inf, matching
+  ## floor); a standalone v * 2^k becomes v << k. Runs before
+  ## materializeTypes, so flipped ops demand otInt32 through the
+  ## normal version machinery and non-int32 runtime values deopt
+  ## via the inserted guards. The operand must be int32-origin
+  ## (see int32Origin), which also keeps -0.0 semantics intact:
+  ## int32-domain values cannot be negative zero.
+  let nv0 = int(fn.numValues)
+  if nv0 <= 0:
+    return
+  let state = cast[ptr UncheckedArray[int8]](
+    alloc0(max(nv0, 1) * sizeof(int8)))
+  let gstate = cast[ptr UncheckedArray[int8]](
+    alloc0(max(nv0, 1) * sizeof(int8)))
+  let counts = cast[ptr UncheckedArray[int32]](
+    alloc0(max(nv0, 1) * sizeof(int32)))
+  if state == nil or gstate == nil or counts == nil:
+    if state != nil: dealloc(cast[pointer](state))
+    if gstate != nil: dealloc(cast[pointer](gstate))
+    if counts != nil: dealloc(cast[pointer](counts))
+    return
+  template cntUse(v: int32) =
+    if v >= 0 and int(v) < nv0:
+      inc counts[int(v)]
+  template countAllUses() =
+    for i in 0 ..< nv0:
+      counts[i] = 0
+    for bi in 0 ..< fn.blocks.len:
+      let bb = fn.blocks.data[bi]
+      for ii in 0 ..< bb.insts.len:
+        let ins = fn.insts.data[int(bb.insts.data[ii])]
+        case ins.op
+        of ioPhi:
+          let off = int(ins.aux)
+          let cnt2 = int(ins.aux2)
+          for k in 0 ..< cnt2:
+            cntUse(fn.phiIns.data[off + k].value)
+        of ioCall, ioHostCall, ioNewArray, ioBarrierDeopt,
+            ioExtensionCall:
+          cntUse(ins.a)
+          cntUse(ins.b)
+          let off = int(ins.aux)
+          let cnt2 = int(ins.aux2)
+          for k in 0 ..< cnt2:
+            if off + k >= 0 and off + k < fn.callArgs.len:
+              cntUse(fn.callArgs.data[off + k])
+        of ioInlineGuard:
+          cntUse(ins.a)
+          cntUse(ins.b)
+          if ins.thisVal > 0:
+            cntUse(ins.thisVal - 1)
+          let off = int(ins.aux)
+          let cnt2 = int(ins.aux2)
+          for k in 0 ..< cnt2:
+            if off + k >= 0 and off + k < fn.callArgs.len:
+              cntUse(fn.callArgs.data[off + k])
+        of ioArraySet:
+          cntUse(ins.a)
+          cntUse(ins.b)
+          cntUse(ins.aux)
+        of ioDefineAccessor:
+          cntUse(ins.a)
+          cntUse(ins.b)
+          cntUse(ins.aux)
+          cntUse(ins.aux2)
+        else:
+          cntUse(ins.a)
+          cntUse(ins.b)
+  # Floor of a scaled int32-origin value.
+  countAllUses()
+  let initNi = fn.insts.len
+  for idx in 0 ..< initNi:
+    let inst = fn.insts.data[idx]
+    if inst.op != ioIntrinsicFloor or inst.a < 0:
+      continue
+    # Chase moves to the multiply feeding the floor.
+    var mulVal = inst.a
+    var md = -1
+    for steps in 0 ..< 16:
+      md = findDefInst(fn, mulVal)
+      if md < 0:
+        break
+      let d = fn.insts.data[int(md)]
+      if d.op == ioMove and d.a >= 0:
+        mulVal = d.a
+        continue
+      break
+    if md < 0:
+      continue
+    let mul = fn.insts.data[int(md)]
+    if mul.op notin {ioMulD, ioDivD} or mul.result < 0 or
+        int(mul.result) >= nv0 or counts[int(mul.result)] != 1:
+      continue
+    var intSide: int32 = optNoValue
+    var e: int32 = 0
+    if mul.op == ioMulD:
+      let ea = pow2ConstExp(fn, mul.a)
+      let eb = pow2ConstExp(fn, mul.b)
+      if ea != int32.high and ea != 0 and
+          int32Origin(fn, mul.b, state, gstate, 0):
+        intSide = mul.b
+        e = ea
+      elif eb != int32.high and eb != 0 and
+          int32Origin(fn, mul.a, state, gstate, 0):
+        intSide = mul.a
+        e = eb
+    else:
+      let eb = pow2ConstExp(fn, mul.b)
+      if eb != int32.high and int32Origin(fn, mul.a, state, gstate, 0):
+        intSide = mul.a
+        e = -eb
+    if intSide < 0:
+      continue
+    let blk = blockOfInst(fn, int32(idx))
+    if blk < 0:
+      continue
+    let shift = if e < 0: -e else: e
+    let cv = insertShiftConst(fn, blk, int32(idx), inst.pc, shift)
+    fn.insts.data[idx].op = (if e < 0: ioShrI else: ioShlI)
+    fn.insts.data[idx].a = intSide
+    fn.insts.data[idx].b = cv
+  # Standalone multiply by a positive power of two.
+  zeroMem(cast[pointer](state), max(nv0, 1) * sizeof(int8))
+  zeroMem(cast[pointer](gstate), max(nv0, 1) * sizeof(int8))
+  countAllUses()
+  for idx in 0 ..< fn.insts.len:
+    let inst = fn.insts.data[idx]
+    if inst.op != ioMulD or inst.result < 0 or
+        int(inst.result) >= nv0 or counts[int(inst.result)] == 0:
+      continue
+    var intSide: int32 = optNoValue
+    var e: int32 = 0
+    let ea = pow2ConstExp(fn, inst.a)
+    let eb = pow2ConstExp(fn, inst.b)
+    if eb != int32.high and eb > 0 and
+        int32Origin(fn, inst.a, state, gstate, 0):
+      intSide = inst.a
+      e = eb
+    elif ea != int32.high and ea > 0 and
+        int32Origin(fn, inst.b, state, gstate, 0):
+      intSide = inst.b
+      e = ea
+    if intSide < 0:
+      continue
+    let blk = blockOfInst(fn, int32(idx))
+    if blk < 0:
+      continue
+    let cv = insertShiftConst(fn, blk, int32(idx), inst.pc, e)
+    fn.insts.data[idx].op = ioShlI
+    fn.insts.data[idx].a = intSide
+    fn.insts.data[idx].b = cv
+  dealloc(cast[pointer](state))
+  dealloc(cast[pointer](gstate))
+  dealloc(cast[pointer](counts))
+
 # --------------------------------------------------------------------------
 # Demand analysis and typed materialization
 # --------------------------------------------------------------------------
@@ -6783,6 +7066,7 @@ proc buildOptimizedIr*(cb: CodeBlock, exec: JitExec = nil):
   fn.slotMap = slotMap
   specializeIntCompares(fn)
   promoteLoopGlobals(fn)
+  specializeFloorScales(fn)
   if not materializeTypes(fn):
     when defined(features.vancode.jitLog):
       stderr.writeLine("opt ir materialize failed cb=" & $cb.id)
