@@ -6434,6 +6434,27 @@ proc emitBuilderFreezeOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
   emitDeopt(ctx, inst.pc)
   ctx.a.localLabel(doneLbl)
 
+proc constInt32ValE(fn: ptr IrFunction, v: int32): tuple[ok: bool, val: int32] =
+  ## Emit-time int32 constant chase via defInstOf (valDefBlock can be
+  ## stale for hoisted constants; see pow2ConstExpE).
+  var cur = v
+  for steps in 0 ..< 16:
+    let di = defInstOf(fn, cur)
+    if di < 0:
+      return (false, 0)
+    let inst = fn.insts.data[int(di)]
+    if inst.op == ioMove and inst.a >= 0:
+      cur = inst.a
+      continue
+    if inst.op == ioConst:
+      # Int32 constants carry raw sign-extended payloads in imm by
+      # emission time (tagged only at translate time).
+      let v64 = cast[int64](inst.imm)
+      if v64 == int64(int32(v64)):
+        return (true, int32(v64))
+    return (false, 0)
+  (false, 0)
+
 proc emitIntOp(ctx: var EmitCtx, inst: IrInst) =
   ## Unboxed int32 arithmetic/bitwise on sign-extended int64 spills.
   ## Add/Sub/Mul range-check int32 after the 64-bit op (operands are
@@ -6458,28 +6479,64 @@ proc emitIntOp(ctx: var EmitCtx, inst: IrInst) =
         mov [rbp + resOff], rax
       return
     let bOff = spillOff(inst.b)
-    dynasm ctx.a:
-      arch x64
-      mov rcx, [rbp + bOff]
+    # Inc/dec peephole: add/subtract of constant 1 needs only a
+    # boundary compare instead of the shift-pair range check
+    # (both operands are int32-range by invariant, so the result
+    # stays sign-extended unless it crosses the boundary).
+    var incDec: int32 = 0
+    if inst.op in {ioAddI, ioSubI}:
+      let (cok2, cval2) = constInt32ValE(ctx.fn, inst.b)
+      if cok2 and (cval2 == 1 or cval2 == -1):
+        incDec = (if (inst.op == ioAddI) == (cval2 == 1): 1'i32 else: -1'i32)
+    if incDec == 0:
+      dynasm ctx.a:
+        arch x64
+        mov rcx, [rbp + bOff]
     case inst.op
     of ioAddI:
-      dynasm ctx.a:
-        arch x64
-        add rax, rcx
-        mov rcx, rax
-        `shl` rcx, 32
-        `sar` rcx, 32
-        cmp rax, rcx
-        jne fwd(failLbl)
+      if incDec == 1:
+        dynasm ctx.a:
+          arch x64
+          cmp rax, 2147483647
+          je fwd(failLbl)
+          inc rax
+      elif incDec == -1:
+        dynasm ctx.a:
+          arch x64
+          cmp rax, -2147483648
+          je fwd(failLbl)
+          dec rax
+      else:
+        dynasm ctx.a:
+          arch x64
+          add rax, rcx
+          mov rcx, rax
+          `shl` rcx, 32
+          `sar` rcx, 32
+          cmp rax, rcx
+          jne fwd(failLbl)
     of ioSubI:
-      dynasm ctx.a:
-        arch x64
-        sub rax, rcx
-        mov rcx, rax
-        `shl` rcx, 32
-        `sar` rcx, 32
-        cmp rax, rcx
-        jne fwd(failLbl)
+      if incDec == 1:
+        dynasm ctx.a:
+          arch x64
+          cmp rax, 2147483647
+          je fwd(failLbl)
+          inc rax
+      elif incDec == -1:
+        dynasm ctx.a:
+          arch x64
+          cmp rax, -2147483648
+          je fwd(failLbl)
+          dec rax
+      else:
+        dynasm ctx.a:
+          arch x64
+          sub rax, rcx
+          mov rcx, rax
+          `shl` rcx, 32
+          `sar` rcx, 32
+          cmp rax, rcx
+          jne fwd(failLbl)
     of ioMulI:
       # JS: 0 * negative = -0.0; int arithmetic yields +0. Deopt so
       # Baseline reproduces the exact double result.
@@ -6686,26 +6743,66 @@ proc emitIntOp(ctx: var EmitCtx, inst: IrInst) =
         str x9, [x24, resOff]
       return
     let bOff = spillOff(inst.b)
-    dynasm ctx.a:
-      arch aarch64
-      ldr x10, [x24, bOff]
+    var incDecA: int32 = 0
+    if inst.op in {ioAddI, ioSubI}:
+      let (cok3, cval3) = constInt32ValE(ctx.fn, inst.b)
+      if cok3 and (cval3 == 1 or cval3 == -1):
+        incDecA = (if (inst.op == ioAddI) == (cval3 == 1): 1'i32 else: -1'i32)
+    if incDecA == 0:
+      dynasm ctx.a:
+        arch aarch64
+        ldr x10, [x24, bOff]
     case inst.op
     of ioAddI:
-      dynasm ctx.a:
-        arch aarch64
-        add x11, x9, x10
-        sxtw x12, w11
-        cmp x11, x12
-        b.ne fwd(failLbl)
-        str x11, [x24, resOff]
+      if incDecA == 1:
+        armLoadImm64X13(ctx.a, 2147483647'u64)
+        dynasm ctx.a:
+          arch aarch64
+          cmp x9, x13
+          b.eq fwd(failLbl)
+          add x11, x9, 1
+          str x11, [x24, resOff]
+      elif incDecA == -1:
+        armLoadImm64X13(ctx.a, 0xffffffff80000000'u64)
+        dynasm ctx.a:
+          arch aarch64
+          cmp x9, x13
+          b.eq fwd(failLbl)
+          sub x11, x9, 1
+          str x11, [x24, resOff]
+      else:
+        dynasm ctx.a:
+          arch aarch64
+          add x11, x9, x10
+          sxtw x12, w11
+          cmp x11, x12
+          b.ne fwd(failLbl)
+          str x11, [x24, resOff]
     of ioSubI:
-      dynasm ctx.a:
-        arch aarch64
-        sub x11, x9, x10
-        sxtw x12, w11
-        cmp x11, x12
-        b.ne fwd(failLbl)
-        str x11, [x24, resOff]
+      if incDecA == 1:
+        armLoadImm64X13(ctx.a, 2147483647'u64)
+        dynasm ctx.a:
+          arch aarch64
+          cmp x9, x13
+          b.eq fwd(failLbl)
+          add x11, x9, 1
+          str x11, [x24, resOff]
+      elif incDecA == -1:
+        armLoadImm64X13(ctx.a, 0xffffffff80000000'u64)
+        dynasm ctx.a:
+          arch aarch64
+          cmp x9, x13
+          b.eq fwd(failLbl)
+          sub x11, x9, 1
+          str x11, [x24, resOff]
+      else:
+        dynasm ctx.a:
+          arch aarch64
+          sub x11, x9, x10
+          sxtw x12, w11
+          cmp x11, x12
+          b.ne fwd(failLbl)
+          str x11, [x24, resOff]
     of ioMulI:
       # JS: 0 * negative = -0.0; see x64 path.
       let mOkA = ctx.newLabel("iMOk")
@@ -7181,27 +7278,6 @@ proc mulPow2SkipOk(ctx: EmitCtx, blkId: int32, idx: int32,
             int32(pc) < guardResume:
           return false
   true
-
-proc constInt32ValE(fn: ptr IrFunction, v: int32): tuple[ok: bool, val: int32] =
-  ## Emit-time int32 constant chase via defInstOf (valDefBlock can be
-  ## stale for hoisted constants; see pow2ConstExpE).
-  var cur = v
-  for steps in 0 ..< 16:
-    let di = defInstOf(fn, cur)
-    if di < 0:
-      return (false, 0)
-    let inst = fn.insts.data[int(di)]
-    if inst.op == ioMove and inst.a >= 0:
-      cur = inst.a
-      continue
-    if inst.op == ioConst:
-      # Int32 constants carry raw sign-extended payloads in imm by
-      # emission time (tagged only at translate time).
-      let v64 = cast[int64](inst.imm)
-      if v64 == int64(int32(v64)):
-        return (true, int32(v64))
-    return (false, 0)
-  (false, 0)
 
 proc modEqZeroFusedAt(ctx: EmitCtx, blkId: int32, idx: int32,
     inst: IrInst): tuple[ok: bool, d: int32, eqIdx: int32] =

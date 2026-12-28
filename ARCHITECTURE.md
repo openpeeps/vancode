@@ -770,7 +770,11 @@ so layout changes fail at compile time, never silently miscompile).
   rows stay correct. Note int32/double constant `imm` payloads are
   tagged at translate time but raw (sign-extended int / float64
   bits) by emission time; emit-side constant readers must use the
-  raw interpretation.
+  raw interpretation. Add/subtract of constant 1 (`ioAddI`/`ioSubI`
+  counter increments) peephole to a boundary compare plus
+  `inc`/`dec` instead of the shift-pair range check (a generalized
+  constant bound-compare variant measured layout-worse and was
+  not kept).
 - **Optimizations today:** the `buildOptimizedIr` pipeline is
   `specializeIntCompares` -> `promoteLoopGlobals` ->
   `specializeFloorScales` -> `materializeTypes` -> `forwardGlobalLoads`
