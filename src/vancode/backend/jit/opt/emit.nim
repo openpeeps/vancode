@@ -124,6 +124,10 @@ type
     clobberPos: ptr UncheckedArray[int32]
       ## Per-instruction clobber event position within the block
       ## currently being prepared (-1 = not a clobber).
+    guardEventPos: ptr UncheckedArray[int32]
+      ## Per-instruction event position of ioInlineGuard insts
+      ## within the block currently being prepared (-1 = not a
+      ## guard); the inline dynamic-fallback snapshot keys off it.
     crossBlock: ptr UncheckedArray[bool]
     emitBlock: ptr UncheckedArray[int32]
     phiReg: ptr UncheckedArray[int8]
@@ -769,6 +773,9 @@ proc prepareBlockRegs(ctx: var EmitCtx, blkId: int32) =
   if ctx.clobberPos != nil:
     for ii in int(b.phiCount) ..< b.insts.len:
       ctx.clobberPos[int(b.insts.data[ii])] = -1
+  if ctx.guardEventPos != nil:
+    for ii in int(b.phiCount) ..< b.insts.len:
+      ctx.guardEventPos[int(b.insts.data[ii])] = -1
   # Instruction and conversion events.
   for ii in int(b.phiCount) ..< b.insts.len:
     let idx = b.insts.data[ii]
@@ -778,6 +785,8 @@ proc prepareBlockRegs(ctx: var EmitCtx, blkId: int32) =
     if ctx.clobberPos != nil and isSafepointOp(inst.op) and
         inst.op != ioInlineGuard:
       ctx.clobberPos[int(idx)] = pos
+    if ctx.guardEventPos != nil and inst.op == ioInlineGuard:
+      ctx.guardEventPos[int(idx)] = pos
     inc pos
     processConvEvents(inst.result)
   freeRawVec(convStack)
@@ -8094,52 +8103,44 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
     if ctx.inlineDepth >= ctx.inlineStack.len:
       ctx.failed = true
       return
-    # Snapshot the allocated doubles live across this guard (defined
-    # before it in this block, used at/after it). The dynamic
-    # fallback spills and reloads exactly this set: classifying by
-    # global inst index instead misjudges inlined-body values
-    # (callee insts predate the guard), letting stale body temps
-    # clobber live registers or shared coalesced spill slots on
-    # the mismatch path.
+    # Snapshot the allocated doubles live across this guard. The
+    # dynamic fallback spills and reloads exactly this set:
+    # classifying by global inst index instead misjudges inlined-body
+    # values (callee insts predate the guard), letting stale body temps
+    # clobber live registers or shared coalesced spill slots on the
+    # mismatch path. Membership keys off the block's event positions
+    # (prepareBlockRegs): defined before the guard's event and last
+    # used at or after it (or live out of the block). Pinned loop
+    # phis active in this block ride along even though their defPos
+    # is -1 here (defined in the header block): they hold registers
+    # across the whole loop, and the dynamic call clobbers the
+    # volatile ones.
     var preVals: array[24, int32]
     var preRegs: array[24, int32]
     var preCount: int32 = 0
-    var guardPos = -1
-    for p in 0 ..< b.insts.len:
-      if b.insts.data[p] == idx:
-        guardPos = p
-        break
-    if guardPos > 0:
-      for p in 0 ..< guardPos:
-        let v = fn.insts.data[int(b.insts.data[p])].result
-        if v < 0 or int(v) >= int(fn.numValues):
+    let guardEventPos = if ctx.guardEventPos != nil:
+        ctx.guardEventPos[int(idx)] else: -1
+    if guardEventPos >= 0 and ctx.defPos != nil and ctx.lastUse != nil:
+      let nb = int(fn.blocks.len)
+      for v in 0 ..< int(fn.numValues):
+        let vr = valRegOf(ctx, int32(v))
+        if vr < 0 or fn.valType.data[v] != uint8(otDouble):
           continue
-        let vr = valRegOf(ctx, v)
-        if vr < 0 or fn.valType.data[int(v)] != uint8(otDouble):
+        var pinned = false
+        if ctx.pinMask != nil and int(blkId) >= 0 and int(blkId) < nb:
+          for pi in 0 ..< ctx.pinCount:
+            if ctx.pinVals[int(pi)] == int32(v) and
+                ctx.pinMask[int(pi) * nb + int(blkId)]:
+              pinned = true
+              break
+        let defPos = ctx.defPos[v]
+        if not pinned and (defPos < 0 or defPos >= guardEventPos):
           continue
-        var live = liveOutHas(fn[], blkId, v)
-        if not live:
-          for q in guardPos ..< b.insts.len:
-            let u = fn.insts.data[int(b.insts.data[q])]
-            if u.a == v or u.b == v or u.thisVal == v + 1:
-              live = true
-              break
-            if u.op == ioArraySet and u.aux == v:
-              live = true
-              break
-            if u.op == ioDefineAccessor and
-                (u.aux == v or u.aux2 == v):
-              live = true
-              break
-            if u.op in {ioCall, ioHostCall} and u.aux >= 0:
-              for k in 0 ..< int(u.aux2):
-                if fn.callArgs.data[int(u.aux) + k] == v:
-                  live = true
-                  break
-            if live:
-              break
-        if live and preCount < 24:
-          preVals[int(preCount)] = v
+        if not liveOutHas(fn[], blkId, int32(v)) and
+            ctx.lastUse[v] < guardEventPos:
+          continue
+        if preCount < 24:
+          preVals[int(preCount)] = int32(v)
           preRegs[int(preCount)] = int32(vr)
           inc preCount
     ctx.inlineStack[ctx.inlineDepth] =
@@ -11936,11 +11937,14 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
     alloc0(max(int(fn.blocks.len), 1) * sizeof(bool)))
   let clobberPosArr = cast[ptr UncheckedArray[int32]](
     alloc0(max(fn.insts.len, 1) * sizeof(int32)))
+  let guardEventPosArr = cast[ptr UncheckedArray[int32]](
+    alloc0(max(fn.insts.len, 1) * sizeof(int32)))
   let phiRegArr = cast[ptr UncheckedArray[int8]](
     alloc0(max(nvAlloc, 1) * sizeof(int8)))
   if emitBlockArr == nil or crossBlockArr == nil or valRegArr == nil or
       defPosArr == nil or lastUseArr == nil or blockAllocArr == nil or
-      blockSegArr == nil or clobberPosArr == nil or phiRegArr == nil:
+      blockSegArr == nil or clobberPosArr == nil or
+      guardEventPosArr == nil or phiRegArr == nil:
     if emitBlockArr != nil: dealloc(cast[pointer](emitBlockArr))
     if crossBlockArr != nil: dealloc(cast[pointer](crossBlockArr))
     if valRegArr != nil: dealloc(cast[pointer](valRegArr))
@@ -11949,6 +11953,7 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
     if blockAllocArr != nil: dealloc(cast[pointer](blockAllocArr))
     if blockSegArr != nil: dealloc(cast[pointer](blockSegArr))
     if clobberPosArr != nil: dealloc(cast[pointer](clobberPosArr))
+    if guardEventPosArr != nil: dealloc(cast[pointer](guardEventPosArr))
     if phiRegArr != nil: dealloc(cast[pointer](phiRegArr))
     return
   for i in 0 ..< nvAlloc:
@@ -11958,6 +11963,7 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
     phiRegArr[i] = -1'i8
   for i in 0 ..< fn.insts.len:
     clobberPosArr[i] = -1
+    guardEventPosArr[i] = -1
   ctx.regFirst = 3
   when defined(amd64):
     when defined(windows):
@@ -11972,6 +11978,7 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
   ctx.blockAlloc = blockAllocArr
   ctx.blockSeg = blockSegArr
   ctx.clobberPos = clobberPosArr
+  ctx.guardEventPos = guardEventPosArr
   ctx.defPos = defPosArr
   ctx.lastUse = lastUseArr
   ctx.phiReg = phiRegArr
@@ -12747,6 +12754,7 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
   dealloc(cast[pointer](blockAllocArr))
   dealloc(cast[pointer](blockSegArr))
   dealloc(cast[pointer](clobberPosArr))
+  dealloc(cast[pointer](guardEventPosArr))
   dealloc(cast[pointer](valRegArr))
   dealloc(cast[pointer](defPosArr))
   dealloc(cast[pointer](lastUseArr))
