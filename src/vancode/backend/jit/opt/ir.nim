@@ -2561,8 +2561,8 @@ proc specializeIntCompares(fn: var IrFunction) =
   ## Gates: integral numeric-only site profile; shaped operands (see
   ## `intShaped`); the non-shaped side tagged (its guard replaces
   ## the double compare's conversion instead of adding one on a
-  ## live double); no flip inside inlined ranges or self-recursive
-  ## functions; and, from block liveness, every snapshot block
+  ## live double); no flip inside inlined ranges or functions with
+  ## syntactic tail calls; and, from block liveness, every snapshot block
   ## referencing a phi operand (plus the compare block) lies in the
   ## phi's live range, so version-exit and deopt snapshots always
   ## materialize from a live spill.
@@ -7425,9 +7425,13 @@ proc buildOptimizedIr*(cb: CodeBlock, exec: JitExec = nil):
     # functions: promoting a tail accumulator (e.g. acc + n over
     # 200k tail calls) overflows int32 mid-loop, deopts to Baseline,
     # and Baseline's ordinary nested calls then grow the C stack
-    # without bound (segfault). Typed int ops (opAddInt32 etc.)
-    # still emit int ops directly, and fast-entry analysis accepts
-    # otInt32 self-call args from those bodies.
+    # without bound (segfault). Non-tail self-recursion (fib-shaped)
+    # was also measured worse with promotion through the xmm
+    # fast-entry ABI (conversions at every boundary); it needs a
+    # GPR int-arg fast-entry ABI with a recompilation version check
+    # before promotion can pay there. Typed int ops (opAddInt32
+    # etc.) still emit int ops directly, and fast-entry analysis
+    # accepts otInt32 self-call args from those bodies.
     allowIntSpec: not hasSelfCallSite(cb))
   renameBlock(rc, fn.entryBlock)
   let failed = rc.failed

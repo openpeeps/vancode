@@ -8438,7 +8438,7 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
     let unboxedResult = ctx.hasFastEntry and isSelf and
       not ctx.tailCall[int(idx)] and res >= 0 and
       int(res) < int(fn.numValues) and
-      fn.valType.data[int(res)] == uint8(otDouble)
+      fn.valType.data[int(res)] in {uint8(otDouble), uint8(otInt32)}
     let calleeVal = inst.a
     let hasGuard = calleeVal >= 0 and int(calleeVal) < fn.numValues
     let hasThisEmit = inst.b >= 0 and int(inst.b) < int(fn.numValues)
@@ -8565,7 +8565,31 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
             jz fwd(okLbl)
           emitDeopt(ctx, inst.pc)
           ctx.a.localLabel(okLbl)
-          if unboxedResult:
+          if unboxedResult and
+              fn.valType.data[int(res)] == uint8(otInt32):
+            # Guarded int result: convert with the ioGuardInt32D
+            # checks (a recompiled double-typed callee could
+            # return a non-integral double here).
+            let iFail = ctx.newLabel("fcIF")
+            let iDone = ctx.newLabel("fcID")
+            dynasm ctx.a:
+              arch x64
+              cvttsd2si rax, xmm0
+              cvtsi2sd xmm1, rax
+              ucomisd xmm0, xmm1
+              jp fwd(iFail)
+              jne fwd(iFail)
+              mov rcx, rax
+              `shl` rcx, 32
+              `sar` rcx, 32
+              cmp rax, rcx
+              jne fwd(iFail)
+              mov [rbp + resOff], rax
+              jmp fwd(iDone)
+            ctx.a.localLabel(iFail)
+            emitDeopt(ctx, inst.pc)
+            ctx.a.localLabel(iDone)
+          elif unboxedResult:
             storeDoubleFromReg(ctx, res, 0)
           else:
             let dOff = cast[int64](optDoubleOffsetU)
@@ -8587,7 +8611,26 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
             cbz w0, fwd(okLbl)
           emitDeopt(ctx, inst.pc)
           ctx.a.localLabel(okLbl)
-          if unboxedResult:
+          if unboxedResult and
+              fn.valType.data[int(res)] == uint8(otInt32):
+            let iFail = ctx.newLabel("fcIF")
+            let iDone = ctx.newLabel("fcID")
+            dynasm ctx.a:
+              arch aarch64
+              fcvtzs x9, d0
+              scvtf d1, x9
+              fcmp d0, d1
+              b.vs fwd(iFail)
+              b.ne fwd(iFail)
+              sxtw x10, w9
+              cmp x9, x10
+              b.ne fwd(iFail)
+              str x9, [x24, resOff]
+              b fwd(iDone)
+            ctx.a.localLabel(iFail)
+            emitDeopt(ctx, inst.pc)
+            ctx.a.localLabel(iDone)
+          elif unboxedResult:
             storeDoubleFromReg(ctx, res, 0)
           else:
             purifyNanInReg(ctx, 0)
@@ -10588,7 +10631,7 @@ proc analyzeFastEntry(fn: ptr IrFunction, boxSrc: ptr UncheckedArray[int32],
     var c = fn.valConvHead.data[int(ev)]
     while c != optNoValue:
       let conv = fn.insts.data[int(c)]
-      if conv.op == ioGuardNumber and conv.result >= 0 and
+      if conv.op in {ioGuardNumber, ioGuardInt32} and conv.result >= 0 and
           int(conv.result) < fn.liveVal.len and
           fn.liveVal.data[int(conv.result)] != 0'u8:
         found = true
@@ -10734,14 +10777,16 @@ proc unboxFastCallResults(fn: var IrFunction,
       if gIdx == optNoValue or int(gIdx) >= ni:
         continue
       let guard = fn.insts.data[int(gIdx)]
-      if guard.op != ioGuardNumber or guard.a != r or
+      if guard.op notin {ioGuardNumber, ioGuardInt32} or guard.a != r or
           guard.nextConv != optNoValue or
           fn.valConvTail.data[int(r)] != gIdx:
         continue
       let d = guard.result
       if d < 0 or int(d) >= nv or d == r:
         continue
-      if fn.valType.data[int(d)] != uint8(otDouble):
+      let wantType = (if guard.op == ioGuardNumber: uint8(otDouble)
+                      else: uint8(otInt32))
+      if fn.valType.data[int(d)] != wantType:
         continue
       folded.add((r, d, gIdx))
   if folded.len == 0:
@@ -10799,7 +10844,7 @@ proc unboxFastCallResults(fn: var IrFunction,
     fn.valConvTail.data[r] = fn.valConvTail.data[d]
     fn.valConvHead.data[d] = optNoValue
     fn.valConvTail.data[d] = optNoValue
-    fn.valType.data[r] = uint8(otDouble)
+    fn.valType.data[r] = fn.valType.data[d]
     fn.insts.data[int(ent.guardIdx)].nextConv = optNoValue
     for v in 0 ..< nv:
       if boxSrc[v] == ent.d:
@@ -11125,7 +11170,8 @@ proc fastEntryNeedsRawSlot(fn: var IrFunction, slot, paramCount: int): bool =
     let h = int(fn.valConvHead.data[int(ev)])
     if h != int(optNoValue) and h < fn.insts.len:
       let guard = fn.insts.data[h]
-      if guard.op == ioGuardNumber and guard.nextConv == optNoValue:
+      if guard.op in {ioGuardNumber, ioGuardInt32} and
+          guard.nextConv == optNoValue:
         dec uses
   uses > 0
 
@@ -11136,7 +11182,47 @@ proc emitFastEntryConvChain(ctx: var EmitCtx, value: int32, slot: int,
   var c = ctx.fn.valConvHead.data[int(value)]
   while c != optNoValue:
     let conv = ctx.fn.insts.data[int(c)]
-    if skipTopGuard and conv.op == ioGuardNumber:
+    if skipTopGuard and conv.op == ioGuardInt32:
+      # Int param arrived as an exact double in xmm<slot> (callers
+      # convert int32 args via cvtsi2sd); convert straight to the
+      # int32 spill without the raw-slot boxing round-trip.
+      let outOff = spillOff(conv.result)
+      when defined(amd64):
+        # cvttsd2si rax, xmm<slot> (manual encoding; slot < 8)
+        ctx.a.push(0xF2'u8)
+        ctx.a.push(0x48'u8)
+        ctx.a.push(0x0F'u8)
+        ctx.a.push(0x2C'u8)
+        ctx.a.push(uint8(0xC0 or ((slot and 7) shl 3)))
+        dynasm ctx.a:
+          arch x64
+          mov [rbp + outOff], rax
+      elif defined(arm64):
+        if slot == 0:
+          dynasm ctx.a:
+            arch aarch64
+            fcvtzs x9, d0
+        elif slot == 1:
+          dynasm ctx.a:
+            arch aarch64
+            fcvtzs x9, d1
+        elif slot == 2:
+          dynasm ctx.a:
+            arch aarch64
+            fcvtzs x9, d2
+        elif slot == 3:
+          dynasm ctx.a:
+            arch aarch64
+            fcvtzs x9, d3
+        else:
+          ctx.failed = true
+          return
+        dynasm ctx.a:
+          arch aarch64
+          str x9, [x24, outOff]
+      if conv.result >= 0:
+        emitFastEntryConvChain(ctx, conv.result, slot, false)
+    elif skipTopGuard and conv.op == ioGuardNumber:
       let outOff = spillOff(conv.result)
       when defined(amd64):
         encMovqGprXmm(ctx.a, rax, Rx(slot))
