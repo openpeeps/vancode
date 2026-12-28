@@ -18,10 +18,8 @@ requires "dynasm >= 0.1.0"
 
 # Tasks
 
-task buildStatic, "Build the vancode static library":
+task build_lib, "Build the vancode library":
   exec "nim c --path:src --app:staticlib --mm:none -d:release --nimMainPrefix:vancode --out:dist/libvancode.a src/vancode_embed.nim"
-
-task buildShared, "Build the vancode shared library":
   exec "nim c --path:src --app:lib --mm:none -d:release --nimMainPrefix:vancode --out:dist/libvancode.dylib src/vancode_embed.nim"
 
 task embedSpike, "Build the static library and run the C embed spike":
