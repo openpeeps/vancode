@@ -6455,6 +6455,78 @@ proc constInt32ValE(fn: ptr IrFunction, v: int32): tuple[ok: bool, val: int32] =
     return (false, 0)
   (false, 0)
 
+proc nonnegIntValue(fn: ptr IrFunction, v: int32,
+    state: ptr UncheckedArray[int8], depth: int32): bool =
+  ## True when otInt32 value `v` is provably >= 0 on every path:
+  ## nonnegative int32 constants, moves, and phis whose incomings
+  ## are nonnegative constants/values or addI(self, const >= 0)
+  ## self-steps (greatest fixpoint through backedges).
+  if v < 0 or int(v) >= int(fn.numValues) or depth > 64:
+    return false
+  if fn.valType.data[int(v)] != uint8(otInt32):
+    return false
+  case state[int(v)]
+  of 2: return true
+  of 3: return false
+  of 1: return true
+  else: discard
+  let di = defInstOf(fn, v)
+  if di < 0:
+    state[int(v)] = 3
+    return false
+  let inst = fn.insts.data[int(di)]
+  state[int(v)] = 1
+  var ok = false
+  case inst.op
+  of ioConst:
+    let (cok4, cval4) = constInt32ValE(fn, v)
+    ok = cok4 and cval4 >= 0
+  of ioMove:
+    ok = nonnegIntValue(fn, inst.a, state, depth + 1)
+  of ioPhi:
+    ok = true
+    let off = int(inst.aux)
+    let cnt = int(inst.aux2)
+    if cnt <= 0:
+      ok = false
+    else:
+      for k in 0 ..< cnt:
+        let iv = fn.phiIns.data[off + k].value
+        if iv < 0 or int(iv) >= int(fn.numValues):
+          ok = false
+          break
+        let (cok5, cval5) = constInt32ValE(fn, iv)
+        if cok5:
+          if cval5 < 0:
+            ok = false
+            break
+          continue
+        let di2 = defInstOf(fn, iv)
+        if di2 >= 0:
+          let in2 = fn.insts.data[int(di2)]
+          if in2.op == ioAddI and in2.a == v:
+            let (cok6, cval6) = constInt32ValE(fn, in2.b)
+            if cok6 and cval6 >= 0:
+              continue
+        if not nonnegIntValue(fn, iv, state, depth + 1):
+          ok = false
+          break
+  else:
+    ok = false
+  state[int(v)] = (if ok: 2'i8 else: 3'i8)
+  ok
+
+proc dividendNonneg(fn: ptr IrFunction, v: int32): bool =
+  ## Allocation wrapper for nonnegIntValue (compile-time only).
+  if v < 0 or int(v) >= int(fn.numValues):
+    return false
+  let state = cast[ptr UncheckedArray[int8]](
+    alloc0(max(int(fn.numValues), 1) * sizeof(int8)))
+  if state == nil:
+    return false
+  result = nonnegIntValue(fn, v, state, 0)
+  dealloc(cast[pointer](state))
+
 proc emitIntOp(ctx: var EmitCtx, inst: IrInst) =
   ## Unboxed int32 arithmetic/bitwise on sign-extended int64 spills.
   ## Add/Sub/Mul range-check int32 after the 64-bit op (operands are
@@ -6619,52 +6691,68 @@ proc emitIntOp(ctx: var EmitCtx, inst: IrInst) =
         let mPos = ctx.newLabel("iMP")
         let mNeg = ctx.newLabel("iMN")
         let mRem = ctx.newLabel("iMR")
-        dynasm ctx.a:
-          arch x64
-          mov r8, rax
-          test rax, rax
-          jns fwd(mPos)
-          neg rax
-        ctx.a.localLabel(mPos)
-        dynasm ctx.a:
-          arch x64
-          mov r9, rax
-          movabs rdx, magic
-          mul rdx
-          `shl` rdx, 1
-          `shr` rax, 63
-          `or` rax, rdx
-        if inst.op == ioDivI:
-          if constDiv < 0:
-            dynasm ctx.a:
-              arch x64
-              test r8, r8
-              js fwd(mNeg)
-              neg rax
-            ctx.a.localLabel(mNeg)
-          else:
-            dynasm ctx.a:
-              arch x64
-              test r8, r8
-              jns fwd(mNeg)
-              neg rax
-            ctx.a.localLabel(mNeg)
-        else:
+        if inst.op == ioModI and dividendNonneg(ctx.fn, inst.a):
+          # Dividend provably >= 0: skip abs and sign fixup (and
+          # the negative-zero remainder exit cannot trigger).
           dynasm ctx.a:
             arch x64
+            mov r9, rax
+            movabs rdx, magic
+            mul rdx
+            `shl` rdx, 1
+            `shr` rax, 63
+            `or` rax, rdx
             movabs rdx, ad
             imul rax, rdx
             sub r9, rax
-            test r8, r8
-            jns fwd(mRem)
-            neg r9
-            test r9, r9
-            jnz fwd(mRem)
-            jmp fwd(failLbl)
-          ctx.a.localLabel(mRem)
+            mov rax, r9
+        else:
           dynasm ctx.a:
             arch x64
-            mov rax, r9
+            mov r8, rax
+            test rax, rax
+            jns fwd(mPos)
+            neg rax
+          ctx.a.localLabel(mPos)
+          dynasm ctx.a:
+            arch x64
+            mov r9, rax
+            movabs rdx, magic
+            mul rdx
+            `shl` rdx, 1
+            `shr` rax, 63
+            `or` rax, rdx
+          if inst.op == ioDivI:
+            if constDiv < 0:
+              dynasm ctx.a:
+                arch x64
+                test r8, r8
+                js fwd(mNeg)
+                neg rax
+              ctx.a.localLabel(mNeg)
+            else:
+              dynasm ctx.a:
+                arch x64
+                test r8, r8
+                jns fwd(mNeg)
+                neg rax
+              ctx.a.localLabel(mNeg)
+          else:
+            dynasm ctx.a:
+              arch x64
+              movabs rdx, ad
+              imul rax, rdx
+              sub r9, rax
+              test r8, r8
+              jns fwd(mRem)
+              neg r9
+              test r9, r9
+              jnz fwd(mRem)
+              jmp fwd(failLbl)
+            ctx.a.localLabel(mRem)
+            dynasm ctx.a:
+              arch x64
+              mov rax, r9
       else:
         dynasm ctx.a:
           arch x64
@@ -7337,14 +7425,18 @@ proc emitModEqZeroFused(ctx: var EmitCtx, inst: IrInst, dval: int32,
     let ad = uint64(if dval < 0: -int64(dval) else: int64(dval))
     let magic = (9223372036854775808'u64 + ad - 1) div ad
     let mPos = ctx.newLabel("mFZ")
+    let nnFused = dividendNonneg(ctx.fn, inst.a)
     dynasm ctx.a:
       arch x64
       mov rax, [rbp + aOff]
-      mov r8, rax
-      test rax, rax
-      jns fwd(mPos)
-      neg rax
-    ctx.a.localLabel(mPos)
+    if not nnFused:
+      dynasm ctx.a:
+        arch x64
+        mov r8, rax
+        test rax, rax
+        jns fwd(mPos)
+        neg rax
+      ctx.a.localLabel(mPos)
     dynasm ctx.a:
       arch x64
       mov r9, rax
@@ -7366,15 +7458,22 @@ proc emitModEqZeroFused(ctx: var EmitCtx, inst: IrInst, dval: int32,
       dynasm ctx.a:
         arch x64
         setne dl
-    dynasm ctx.a:
-      arch x64
-      mov rax, rcx
-      neg rax
-      test r8, r8
-      cmovl rcx, rax
-      cmp rcx, 0
-      mov [rbp + modResOff], rcx
-      mov [rbp + eqResOff], rdx
+    if nnFused:
+      dynasm ctx.a:
+        arch x64
+        cmp rcx, 0
+        mov [rbp + modResOff], rcx
+        mov [rbp + eqResOff], rdx
+    else:
+      dynasm ctx.a:
+        arch x64
+        mov rax, rcx
+        neg rax
+        test r8, r8
+        cmovl rcx, rax
+        cmp rcx, 0
+        mov [rbp + modResOff], rcx
+        mov [rbp + eqResOff], rdx
   elif defined(arm64):
     let bOff = spillOff(inst.b)
     dynasm ctx.a:

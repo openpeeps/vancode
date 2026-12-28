@@ -767,7 +767,9 @@ so layout changes fail at compile time, never silently miscompile).
   `== 0`/`!= 0` compare and branch computes quotient, signed
   remainder, and bool in one sequence, leaving EQ flags for the
   branch (`modEqZeroFusedAt`); both spills are written so snapshot
-  rows stay correct. Note int32/double constant `imm` payloads are
+  rows stay correct. Dividends proven nonnegative (`nonnegIntValue`:
+  nonnegative constants and self-stepping phis) skip the magic-mod
+  absolute-value and sign-fixup sequences on amd64. Note int32/double constant `imm` payloads are
   tagged at translate time but raw (sign-extended int / float64
   bits) by emission time; emit-side constant readers must use the
   raw interpretation. Add/subtract of constant 1 (`ioAddI`/`ioSubI`
