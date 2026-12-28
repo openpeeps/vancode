@@ -149,6 +149,26 @@ hyperfine (warmup 2, min-runs 3) unless noted; startup floor is ~24ms.
   uses. The implementation sketch above is recoverable from git
   history around this commit if that evidence appears.
 
+## 9. Eliminating the hoisted guard-load move (Dec 2026)
+
+- What: remove the in-loop `ioMove` that copies the preheader
+  guard-cell load into the original load's spill (2 spill movs per
+  iteration in collatz), by rewiring the inline guard operand and
+  slotMap rows directly to the preheader load value (targeted
+  version) or by re-running `eliminateMoves` after
+  `hoistLoopGuardLoads` (global version).
+- Evidence: both variants measured collatz at 95.8-96.4ms vs
+  92.9-93.0ms with the move kept (repeated hyperfine, tight
+  sigmas). The move is not dead weight: rewiring changes snapshot
+  liveness/OSR materialization sets and hot spill locality, and
+  the net effect is reliably negative.
+- Decision: reverted both variants (byte-identical restore,
+  md5-verified). The move stays.
+- Revival condition: only with new evidence that spill locality
+  of the guard operand is not the cause (e.g. a layout-controlled
+  A/B). Do not retry move elimination for hoisted guard loads on
+  instruction-count reasoning alone.
+
 ## Standing rules distilled from the above
 
 - Profile with lldb/`sample` first; a plausible mechanism is not
