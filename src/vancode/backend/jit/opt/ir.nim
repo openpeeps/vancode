@@ -5278,6 +5278,7 @@ type
     cseOp: ptr UncheckedArray[int32]
     cseA: ptr UncheckedArray[int32]
     cseB: ptr UncheckedArray[int32]
+    cseImm: ptr UncheckedArray[uint64]
     cseRes: ptr UncheckedArray[int32]
     availCount: int
     anyAlias: bool
@@ -5295,12 +5296,17 @@ proc cseVisit(ctx: var CseCtx, blk: int32) =
   let b = addr fn.blocks.data[int(blk)]
   for ii in 0 ..< b.insts.len:
     let inst = fn.insts.data[int(b.insts.data[ii])]
-    if not isPureArithOp(inst.op) or inst.result < 0:
+    if inst.result < 0:
+      continue
+    if not isPureArithOp(inst.op) and inst.op != ioConst:
+      continue
+    if inst.op == ioConst and hasFailingGuardConv(fn[], inst.result):
       continue
     var hit = -1
     for e in 0 ..< ctx.availCount:
       if ctx.cseOp[e] == int32(inst.op) and ctx.cseA[e] == inst.a and
           ctx.cseB[e] == inst.b and
+          (inst.op != ioConst or ctx.cseImm[e] == inst.imm) and
           fn.valType.data[int(ctx.cseRes[e])] ==
             fn.valType.data[int(inst.result)]:
         hit = e
@@ -5312,6 +5318,7 @@ proc cseVisit(ctx: var CseCtx, blk: int32) =
       ctx.cseOp[ctx.availCount] = int32(inst.op)
       ctx.cseA[ctx.availCount] = inst.a
       ctx.cseB[ctx.availCount] = inst.b
+      ctx.cseImm[ctx.availCount] = inst.imm
       ctx.cseRes[ctx.availCount] = inst.result
       inc ctx.availCount
   for child in 0 ..< fn.blocks.len:
@@ -5334,26 +5341,31 @@ proc eliminateCommonSubexpressions(fn: var IrFunction) =
     alloc0(max(fn.insts.len, 1) * sizeof(int32)))
   let cseB = cast[ptr UncheckedArray[int32]](
     alloc0(max(fn.insts.len, 1) * sizeof(int32)))
+  let cseImm = cast[ptr UncheckedArray[uint64]](
+    alloc0(max(fn.insts.len, 1) * sizeof(uint64)))
   let cseRes = cast[ptr UncheckedArray[int32]](
     alloc0(max(fn.insts.len, 1) * sizeof(int32)))
   if alias == nil or cseOp == nil or cseA == nil or cseB == nil or
-      cseRes == nil:
+      cseImm == nil or cseRes == nil:
     if alias != nil: dealloc(cast[pointer](alias))
     if cseOp != nil: dealloc(cast[pointer](cseOp))
     if cseA != nil: dealloc(cast[pointer](cseA))
     if cseB != nil: dealloc(cast[pointer](cseB))
+    if cseImm != nil: dealloc(cast[pointer](cseImm))
     if cseRes != nil: dealloc(cast[pointer](cseRes))
     return
   for v in 0 ..< nv:
     alias[v] = int32(v)
   var ctx = CseCtx(fn: addr fn, alias: alias, cseOp: cseOp, cseA: cseA,
-    cseB: cseB, cseRes: cseRes, availCount: 0, anyAlias: false)
+    cseB: cseB, cseImm: cseImm, cseRes: cseRes, availCount: 0,
+    anyAlias: false)
   cseVisit(ctx, fn.entryBlock)
   if not ctx.anyAlias:
     dealloc(cast[pointer](alias))
     dealloc(cast[pointer](cseOp))
     dealloc(cast[pointer](cseA))
     dealloc(cast[pointer](cseB))
+    dealloc(cast[pointer](cseImm))
     dealloc(cast[pointer](cseRes))
     return
   # Splice conversion chains of aliased-away values onto the surviving
@@ -5424,6 +5436,7 @@ proc eliminateCommonSubexpressions(fn: var IrFunction) =
   dealloc(cast[pointer](cseOp))
   dealloc(cast[pointer](cseA))
   dealloc(cast[pointer](cseB))
+  dealloc(cast[pointer](cseImm))
   dealloc(cast[pointer](cseRes))
 
 proc blockDominates(fn: ptr IrFunction, a, b: int32): bool
