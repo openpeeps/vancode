@@ -245,7 +245,10 @@ dangerous if a value was not rooted (see 3.4).
   (`vancode_string_concat`), materialized on demand by
   `flattenString`. Encodings are Latin-1 bytes (id 1) or UTF-16 units
   (id 2); `stringLength` counts per encoding, `stringUnitAt` reads one
-  unit, `stringEquals` compares through rope structure. The optimizing
+  unit, `stringEquals` compares through rope structure, and
+  `vancode_string_copy_utf8` decodes a whole string to UTF-8 in one
+  backend pass (ASCII payloads memcpy; lone surrogates become
+  U+FFFD) so hosts need no per-unit reads. The optimizing
   tier additionally recognizes string-builder patterns and lowers them to
   rope-builder cells instead of repeated concatenation. Builder SCC
   discovery also absorbs alias phis whose incoming values are all

@@ -204,6 +204,9 @@ proc vancodeStringConcat(rt: pointer, a, b: uint64): uint64 {.importc: "vancode_
   cdecl, vcLib, raises: [].}
 proc vancodeStringFlatten(rt: pointer, v: uint64): uint64 {.importc: "vancode_string_flatten",
   cdecl, vcLib, raises: [].}
+proc vancodeStringCopyUtf8(rt: pointer, v: uint64, outData: pointer,
+    cap: int64): int64 {.importc: "vancode_string_copy_utf8",
+  cdecl, vcLib, raises: [].}
 proc vancodeStringChar(rt: pointer, unit: int32): uint64 {.importc: "vancode_string_char",
   cdecl, vcLib, raises: [].}
 proc vancodeStringCharCodeAt(rt: pointer, v: uint64, idx: int64): cint {.importc: "vancode_string_char_code_at",
@@ -285,6 +288,9 @@ proc vancodeShapeKeyAt(rt: pointer, shapeId: uint64, idx: int64): uint64 {.impor
 proc vancodeKeyLength(rt: pointer, key: uint64): int64 {.importc: "vancode_key_length",
   cdecl, vcLib, raises: [].}
 proc vancodeKeyByteAt(rt: pointer, key: uint64, idx: int64): cint {.importc: "vancode_key_byte_at",
+  cdecl, vcLib, raises: [].}
+proc vancodeKeyCopyBytes(rt: pointer, key: uint64, outData: pointer,
+    cap: int64): int64 {.importc: "vancode_key_copy_bytes",
   cdecl, vcLib, raises: [].}
 
 proc vancodeNewArray(rt: pointer, capacity: int64): uint64 {.importc: "vancode_new_array",
@@ -888,6 +894,26 @@ proc keyLength*(rt: Runtime, key: KeyId): int =
 ## Byte of a key's name, or -1 when invalid.
 proc keyByteAt*(rt: Runtime, key: KeyId, idx: int): char =
   char(uint8(vancodeKeyByteAt(rt, uint64(uint32(key)), int64(idx))))
+
+## Decoded flat UTF-8 text of a string value in one backend pass
+## (ropes flattened backend-side; lone surrogates become U+FFFD).
+## "" for non-string values.
+proc stringCopyUtf8*(rt: Runtime, v: Value): string =
+  let need = vancodeStringCopyUtf8(rt, bitsOf(v), nil, 0)
+  if need <= 0:
+    return ""
+  result = newString(int(need))
+  discard vancodeStringCopyUtf8(rt, bitsOf(v),
+    cast[pointer](addr result[0]), need)
+
+## Bulk copy of a key's name bytes. "" for invalid keys.
+proc keyCopyBytes*(rt: Runtime, key: KeyId): string =
+  let need = vancodeKeyCopyBytes(rt, uint64(uint32(key)), nil, 0)
+  if need <= 0:
+    return ""
+  result = newString(int(need))
+  discard vancodeKeyCopyBytes(rt, uint64(uint32(key)),
+    cast[pointer](addr result[0]), need)
 
 ## Frame slot read by index (empty value when out of range).
 proc frameSlot*(ctx: pointer, idx: int): Value =

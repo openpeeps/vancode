@@ -1040,6 +1040,16 @@ proc keyByteAt*(rt: Runtime, key: KeyId, idx: int): char {.inline.} =
   assert idx >= 0 and idx < int(entry.length)
   entry.bytes[idx]
 
+## Bulk copy of a key's name bytes (bounded by `cap`); returns the
+## full name length.
+proc keyCopyBytes*(rt: Runtime, key: KeyId,
+    outData: ptr UncheckedArray[char], cap: int): int =
+  let entry = keyEntryOf(rt, key)
+  let len = int(entry.length)
+  if outData != nil and cap >= len and len > 0:
+    copyMem(outData, entry.bytes, len)
+  len
+
 ## Key identity equality (ids are canonical per runtime).
 proc keyEquals*(rt: Runtime, a, b: KeyId): bool {.inline.} =
   a == b
@@ -2302,6 +2312,54 @@ proc flattenString*(rt: Runtime, v: Value): Value =
     cell.flags = cell.flags or stringAsciiFlag
   discard popRoot(rt)
   flatValue
+
+proc copyStringUtf8*(rt: Runtime, v: Value,
+    outData: ptr UncheckedArray[char], cap: int): int =
+  ## Decoded UTF-8 byte length of string `v` (ropes flattened,
+  ## lone surrogates become U+FFFD). When `outData` is non-nil the
+  ## bytes are written (bounded by `cap`); callers size the buffer
+  ## from a first call with nil `outData`.
+  let flat = flattenString(rt, v)
+  let cell = stringCell(flat)
+  let len = int(cell.length)
+  if cell.encoding != stringUtf16Encoding and
+      (cell.flags and stringAsciiFlag) != 0:
+    if outData != nil and cap >= len and len > 0:
+      copyMem(outData, stringDataPtr(cell), len)
+    return len
+  var pos = 0
+  var i = 0
+  while i < len:
+    var cp = leafUnitAt(cell, i)
+    inc i
+    if cp >= 0xD800 and cp <= 0xDBFF and i < len:
+      let lo = leafUnitAt(cell, i)
+      if lo >= 0xDC00 and lo <= 0xDFFF:
+        cp = 0x10000 + ((cp - 0xD800) shl 10) + (lo - 0xDC00)
+        inc i
+      else:
+        cp = 0xFFFD
+    elif cp >= 0xD800 and cp <= 0xDFFF:
+      cp = 0xFFFD
+    let size = if cp < 0x80: 1 elif cp < 0x800: 2
+      elif cp < 0x10000: 3 else: 4
+    if outData != nil and pos + size <= cap:
+      if size == 1:
+        outData[pos] = char(cp)
+      elif size == 2:
+        outData[pos] = char(0xC0 or (cp shr 6))
+        outData[pos + 1] = char(0x80 or (cp and 0x3F))
+      elif size == 3:
+        outData[pos] = char(0xE0 or (cp shr 12))
+        outData[pos + 1] = char(0x80 or ((cp shr 6) and 0x3F))
+        outData[pos + 2] = char(0x80 or (cp and 0x3F))
+      else:
+        outData[pos] = char(0xF0 or (cp shr 18))
+        outData[pos + 1] = char(0x80 or ((cp shr 12) and 0x3F))
+        outData[pos + 2] = char(0x80 or ((cp shr 6) and 0x3F))
+        outData[pos + 3] = char(0x80 or (cp and 0x3F))
+    pos += size
+  pos
 
 proc builderEnsureCapacity(cell: ptr BuilderCell, need: int,
     targetEnc: uint8) =

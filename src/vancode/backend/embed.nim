@@ -761,6 +761,27 @@ proc vancodeStringFlatten*(rt: pointer, v: uint64): uint64 {.cdecl, exportc: "va
     return 0
   bitsOf(flattenString(toRuntime(rt), value))
 
+proc vancodeStringCopyUtf8*(rt: pointer, v: uint64, outData: pointer,
+    cap: int64): int64 {.cdecl, exportc: "vancode_string_copy_utf8", dynlib, raises: [].} =
+  ## Decoded UTF-8 length of a string value (ropes flattened, lone
+  ## surrogates become U+FFFD); writes the bytes when `outData` fits
+  ## `cap`. Null `outData` just reports the needed length. -1 when
+  ## `v` is not a string.
+  if rt == nil:
+    return -1
+  try:
+    let value = fromBits(v)
+    if not isCell(value) or kindOfCell(value) != cellString:
+      return -1
+    let r = toRuntime(rt)
+    let need = copyStringUtf8(r, value, nil, 0)
+    if outData != nil and cap >= int64(need):
+      discard copyStringUtf8(r, value,
+        cast[ptr UncheckedArray[char]](outData), int(cap))
+    result = int64(need)
+  except CatchableError:
+    result = -1
+
 proc vancodeStringChar*(rt: pointer, unit: int32): uint64 {.cdecl, exportc: "vancode_string_char", dynlib, raises: [].} =
   ## Return a cached one-code-unit string cell.
   if rt == nil or unit < 0 or unit > 0xFFFF:
@@ -1339,6 +1360,23 @@ proc vancodeKeyByteAt*(rt: pointer, key: uint64, idx: int64): cint {.cdecl, expo
     cint(uint8(keyByteAt(toRuntime(rt), k, int(idx))))
   except CatchableError:
     -1
+
+## C ABI: bulk copy of a key's name bytes; returns the full length
+## (-1 invalid). Null `outData` just reports the length.
+proc vancodeKeyCopyBytes*(rt: pointer, key: uint64, outData: pointer,
+    cap: int64): int64 {.cdecl, exportc: "vancode_key_copy_bytes", dynlib, raises: [].} =
+  if rt == nil:
+    return -1
+  try:
+    let r = toRuntime(rt)
+    let k = KeyId(uint32(key))
+    let need = keyCopyBytes(r, k, nil, 0)
+    if outData != nil and cap >= int64(need):
+      discard keyCopyBytes(r, k,
+        cast[ptr UncheckedArray[char]](outData), int(cap))
+    result = int64(need)
+  except CatchableError:
+    result = -1
 
 ## C ABI: intern a key from explicit byte length (0 on failure).
 proc vancodeInternKeyBytes*(rt: pointer, data: pointer, length: int64): uint64 {.cdecl, exportc: "vancode_intern_key_bytes", dynlib, raises: [].} =
