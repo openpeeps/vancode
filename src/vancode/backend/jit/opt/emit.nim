@@ -169,7 +169,104 @@ proc newLabel(ctx: var EmitCtx, prefix: string): LabelName =
 proc blockLabel(blk: int32): LabelName {.inline.} =
   makeLabelName("ob", int(blk))
 
-proc spillOff(v: int32): int {.inline.} = int(v) * 8
+var spillMapTls {.threadvar.}: ptr UncheckedArray[int32]
+var spillMapSizeTls {.threadvar.}: int
+  ## Phi-coalescing spill-slot remap for the compile in progress
+  ## (value id -> slot owner id), nil for identity layout. Set at
+  ## snapshot build time in emitFunction, cleared before return;
+  ## compilation is synchronous per thread.
+
+proc spillOff(v: int32): int {.inline.} =
+  if v >= 0 and spillMapTls != nil and int(v) < spillMapSizeTls:
+    int(spillMapTls[int(v)]) * 8
+  else:
+    int(v) * 8
+
+proc spillInterferes(fn: ptr IrFunction, a, b: int32): bool =
+  ## Block-granular live-range overlap via liveIn/liveOut sets
+  ## (which include snapshot slotMap uses): true when some block
+  ## has both values live at entry or exit.
+  for bi in 0 ..< fn.blocks.len:
+    let bb = int32(bi)
+    if (liveInHas(fn[], bb, a) or liveOutHas(fn[], bb, a)) and
+        (liveInHas(fn[], bb, b) or liveOutHas(fn[], bb, b)):
+      return true
+  false
+
+proc computeSpillCoalesce(fn: ptr IrFunction): ptr UncheckedArray[int32] =
+  ## Phi spill-slot coalescing: merge a phi result's spill slot
+  ## with an incoming value's slot when the whole equivalence
+  ## classes are pairwise interference-free (block-level liveness,
+  ## same type required). Phi edge copies between coalesced slots
+  ## become no-ops. Loop-header otDouble phis (pin-eligible) and
+  ## otBuilder values are excluded. Returns nil (identity layout)
+  ## when liveness is unavailable or the function is too large.
+  if fn.liveWords <= 0:
+    return nil
+  when defined(features.vancode.jitLog):
+    if fn.cb != nil:
+      stderr.writeLine("opt coalesce cb=" & $fn.cb.id)
+  let nv = int(fn.numValues)
+  let nb = fn.blocks.len
+  if nv <= 0 or nv > 4000 or nb > 400:
+    return nil
+  let classOf = cast[ptr UncheckedArray[int32]](
+    alloc0(max(nv, 1) * sizeof(int32)))
+  if classOf == nil:
+    return nil
+  for i in 0 ..< nv:
+    classOf[int(i)] = int32(i)
+  var mergedAny = false
+  for bi in 0 ..< nb:
+    let blk = fn.blocks.data[bi]
+    for pj in 0 ..< int(blk.phiCount):
+      let phi = fn.insts.data[int(blk.insts.data[pj])]
+      let pres = phi.result
+      if pres < 0 or int(pres) >= nv:
+        continue
+      let pt = fn.valType.data[int(pres)]
+      if pt == uint8(otBuilder):
+        continue
+      if blk.isLoopHeader and pt == uint8(otDouble):
+        continue
+      let off = int(phi.aux)
+      let cnt = int(phi.aux2)
+      for k in 0 ..< cnt:
+        if off + k < 0 or off + k >= fn.phiIns.len:
+          continue
+        let v = fn.phiIns.data[off + k].value
+        if v < 0 or int(v) >= nv or v == pres:
+          continue
+        if fn.valType.data[int(v)] != pt:
+          continue
+        if classOf[int(v)] == classOf[int(pres)]:
+          continue
+        var bad = false
+        for u in 0 ..< nv:
+          if bad:
+            break
+          let cu = classOf[int(u)]
+          if cu == classOf[int(pres)] and u != int(pres) and
+              spillInterferes(fn, int32(u), v):
+            bad = true
+          elif cu == classOf[int(v)] and
+              spillInterferes(fn, int32(u), pres):
+            bad = true
+        if bad:
+          continue
+        let rootV = classOf[int(v)]
+        let rootP = classOf[int(pres)]
+        when defined(features.vancode.jitLog):
+          stderr.writeLine("opt coalesce merge phi=" & $pres &
+            " in=" & $v & " root=" & $rootP)
+        for u in 0 ..< nv:
+          if classOf[int(u)] == rootV:
+            classOf[int(u)] = rootP
+        mergedAny = true
+  if not mergedAny:
+    dealloc(cast[pointer](classOf))
+    return nil
+  result = classOf
 
 when defined(arm64):
   proc armLoadImm64X9(a: var Assembler, bits: uint64) =
@@ -2699,8 +2796,23 @@ proc emitPhiEdgeCopies(ctx: var EmitCtx, fromBlk, toBlk: int32) =
       ctx.failed = true
       return
     for k in 0 ..< int(tb.phiCount):
+      if k == j:
+        continue
       let other = fn.insts.data[int(tb.insts.data[k])]
       if other.result == val:
+        needsTemp = true
+        break
+      # Coalesced slots: another phi's incoming sharing this phi's
+      # slot (cross-phi alias) still needs staging; the self-pair
+      # (this phi's own incoming in its slot) is a no-op copy.
+      let off2 = int(other.aux)
+      let cnt2 = int(other.aux2)
+      var val2: int32 = optNoValue
+      for q in 0 ..< cnt2:
+        if fn.phiIns.data[off2 + q].pred == fromBlk:
+          val2 = fn.phiIns.data[off2 + q].value
+          break
+      if val2 >= 0 and spillOff(val2) == spillOff(phi.result):
         needsTemp = true
         break
     if needsTemp:
@@ -2717,6 +2829,8 @@ proc emitPhiEdgeCopies(ctx: var EmitCtx, fromBlk, toBlk: int32) =
           break
       let srcOff = spillOff(val)
       let dstOff = spillOff(phi.result)
+      if srcOff == dstOff:
+        continue
       when defined(amd64):
         dynasm ctx.a:
           arch x64
@@ -10943,6 +11057,8 @@ proc emitFastEntryConvChain(ctx: var EmitCtx, value: int32, slot: int,
 
 ## Emit native code for a translated IR function (amd64/arm64; declines elsewhere).
 proc emitOptimized*(fn: var IrFunction): EmitResult =
+  spillMapTls = nil
+  spillMapSizeTls = 0
   result.ok = false
   result.buf = ExecutableBuffer(mem: nil, mappedSize: 0, length: 0)
   result.osrOffsets = nil
@@ -11271,8 +11387,14 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
       if promBlockOfPc != nil: dealloc(cast[pointer](promBlockOfPc))
       promLoopMask = nil
       promBlockOfPc = nil
+  let spillMapArr = computeSpillCoalesce(addr fn)
+  spillMapTls = spillMapArr
+  spillMapSizeTls = (if spillMapArr != nil: int(fn.numValues) else: 0)
   let snapMem = alloc0(max((instrCountI + 1) * stride, 1))
   if snapMem == nil:
+    spillMapTls = nil
+    spillMapSizeTls = 0
+    if spillMapArr != nil: dealloc(cast[pointer](spillMapArr))
     return
   zeroMem(snapMem, max((instrCountI + 1) * stride, 1))
   let used = cast[ptr UncheckedArray[bool]](
@@ -11336,7 +11458,7 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
       let v = fn.slotMap[pc * int(fn.frameSize) + slot]
       if v >= 0 and v < int(fn.numValues):
         if int(v) < fn.liveVal.len and fn.liveVal.data[int(v)] != 0'u8:
-          e.value = v
+          e.value = (if spillMapArr != nil: spillMapArr[int(v)] else: v)
           let t = fn.valType.data[int(v)]
           if t == uint8(otDouble):
             e.kind = 2'u8
@@ -11363,7 +11485,9 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
             elif pt == uint8(otInt32): 11'u8
             elif pt == uint8(otUInt32): 12'u8
             else: 9'u8
-          entries[w] = SnapshotEntry(slot: pg.slot, value: pg.phi,
+          entries[w] = SnapshotEntry(slot: pg.slot,
+            value: (if spillMapArr != nil: spillMapArr[int(pg.phi)]
+                    else: pg.phi),
             kind: kind)
           inc w
   if promLoopMask != nil: dealloc(cast[pointer](promLoopMask))
@@ -11850,6 +11974,10 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
   if rootOffs != nil:
     dealloc(cast[pointer](rootOffs))
     rootOffs = nil
+  spillMapTls = nil
+  spillMapSizeTls = 0
+  if spillMapArr != nil:
+    dealloc(cast[pointer](spillMapArr))
   if ctx.failed:
     ctx.a.destroy()
     dealloc(ctx.snapBase)

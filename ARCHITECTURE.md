@@ -672,7 +672,14 @@ so layout changes fail at compile time, never silently miscompile).
   `otDouble` `ioCall` args stay unallocated), and
   `emitSegPreSpill` syncs allocated registers to their spills
   before each clobber so spill-reading paths and snapshots stay
-  exact. Deferred `ioBoxDouble` sources are exempt
+  exact. Phi results may share a spill slot with an incoming
+  value (`computeSpillCoalesce`: same type, pairwise
+  block-liveness-disjoint equivalence classes, pin-eligible
+  header double phis excluded) via a threadvar remap consulted by
+  `spillOff`; snapshot entries store the slot owner id, and edge
+  copies between coalesced slots are skipped. The remap is
+  bounds-guarded and cleared at `emitOptimized` entry/exit so a
+  failed compile cannot leak it into the next one. Deferred `ioBoxDouble` sources are exempt
   from conversion-source spill residency because their boxing paths
   are register-aware (`emitBox`, `emitBoxValueToScratch`, fast args,
   returns). Loop headers whose loops contain segment blocks are
