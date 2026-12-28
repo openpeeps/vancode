@@ -763,6 +763,14 @@ so layout changes fail at compile time, never silently miscompile).
   snapshot (`mulPow2SkipOk`). Int compares fused with a
   following branch skip the bool set/store on both architectures
   (`intCmpFusedAt`, mirroring the double-compare fusion).
+  `ioModI` by a constant divisor fused with a following
+  `== 0`/`!= 0` compare and branch computes quotient, signed
+  remainder, and bool in one sequence, leaving EQ flags for the
+  branch (`modEqZeroFusedAt`); both spills are written so snapshot
+  rows stay correct. Note int32/double constant `imm` payloads are
+  tagged at translate time but raw (sign-extended int / float64
+  bits) by emission time; emit-side constant readers must use the
+  raw interpretation.
 - **Optimizations today:** the `buildOptimizedIr` pipeline is
   `specializeIntCompares` -> `promoteLoopGlobals` ->
   `specializeFloorScales` -> `materializeTypes` -> `forwardGlobalLoads`

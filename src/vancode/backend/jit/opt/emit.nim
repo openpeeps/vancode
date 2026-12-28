@@ -135,6 +135,11 @@ type
       ## Block-local instruction index of an ioBuilderAppend already
       ## emitted fused with its preceding ioStringIndex (skip when
       ## the emission loop reaches it); -1 outside that window.
+    fusedModEqIdx: int32
+      ## Instruction index of an ioEqI/ioNeI already fused into the
+      ## preceding ioModI emission (modEqZeroFusedAt); that compare
+      ## emits nothing and the branch consumes its flags. -1 when
+      ## no fusion is pending.
     skipMulResult: int32
       ## Result of a pow2 mul/div whose emission was skipped because
       ## its only use is a fused ioGuardInt32D (mulPow2SkipOk); the
@@ -2044,8 +2049,9 @@ proc pow2ConstExpE(fn: ptr IrFunction, v: int32): int32 =
       if e < -30 or e > 30:
         return int32.high
       return e
-    if isInt32(vv):
-      let n = asInt32(vv)
+    let v64 = cast[int64](inst.imm)
+    if v64 == int64(int32(v64)):
+      let n = int32(v64)
       if n <= 0 or (n and (n - 1)) != 0:
         return int32.high
       var e: int32 = 0
@@ -7176,6 +7182,145 @@ proc mulPow2SkipOk(ctx: EmitCtx, blkId: int32, idx: int32,
           return false
   true
 
+proc constInt32ValE(fn: ptr IrFunction, v: int32): tuple[ok: bool, val: int32] =
+  ## Emit-time int32 constant chase via defInstOf (valDefBlock can be
+  ## stale for hoisted constants; see pow2ConstExpE).
+  var cur = v
+  for steps in 0 ..< 16:
+    let di = defInstOf(fn, cur)
+    if di < 0:
+      return (false, 0)
+    let inst = fn.insts.data[int(di)]
+    if inst.op == ioMove and inst.a >= 0:
+      cur = inst.a
+      continue
+    if inst.op == ioConst:
+      # Int32 constants carry raw sign-extended payloads in imm by
+      # emission time (tagged only at translate time).
+      let v64 = cast[int64](inst.imm)
+      if v64 == int64(int32(v64)):
+        return (true, int32(v64))
+    return (false, 0)
+  (false, 0)
+
+proc modEqZeroFusedAt(ctx: EmitCtx, blkId: int32, idx: int32,
+    inst: IrInst): tuple[ok: bool, d: int32, eqIdx: int32] =
+  ## Whether ioModI at (blkId, idx) fuses with the following
+  ## ioEqI/ioNeI against constant zero and its branch: the fused
+  ## emission computes the quotient and remainder in one sequence,
+  ## stores both spills, and leaves EQ flags for the branch (a % d
+  ## == 0 needs no -0.0 deopt: zero compares equal either way).
+  ## Requires the branch to end the block, right after the compare.
+  result = (false, 0'i32, -1'i32)
+  let fn = ctx.fn
+  if inst.op != ioModI or inst.result < 0:
+    return
+  let (dok, dval) = constInt32ValE(fn, inst.b)
+  if not dok or dval == 0 or dval == 1 or dval == -1:
+    return
+  let b = fn.blocks.data[int(blkId)]
+  var pos = -1
+  for ii in 0 ..< b.insts.len:
+    if b.insts.data[ii] == idx:
+      pos = ii
+      break
+  if pos < 0 or pos + 2 != b.insts.len - 1:
+    return
+  let eqIdx = b.insts.data[pos + 1]
+  let eq = fn.insts.data[int(eqIdx)]
+  if eq.op notin {ioEqI, ioNeI}:
+    return
+  var zeroSide = optNoValue
+  if eq.a == inst.result:
+    zeroSide = eq.b
+  elif eq.b == inst.result:
+    zeroSide = eq.a
+  else:
+    return
+  let (zok, zval) = constInt32ValE(fn, zeroSide)
+  if not zok or zval != 0:
+    return
+  if liveValueUseCount(fn[], inst.result) != 1:
+    return
+  result = (true, dval, eqIdx)
+
+proc emitModEqZeroFused(ctx: var EmitCtx, inst: IrInst, dval: int32,
+    eqRes: int32, isEq: bool) =
+  ## Fused ioModI + compare-against-zero: compute |q| by the same
+  ## magic sequence as emitIntOp (amd64) or sdiv (arm64), derive the
+  ## signed remainder and the equality bool, store both spills (so
+  ## snapshot rows stay correct), and leave EQ flags from a final
+  ## compare against zero for the branch. The generic mod path's
+  ## negative-zero-remainder deopt is unneeded here: a zero
+  ## remainder compares equal regardless of sign, and the int32
+  ## remainder value materializes as plain 0.
+  let aOff = spillOff(inst.a)
+  let modResOff = spillOff(inst.result)
+  let eqResOff = spillOff(eqRes)
+  when defined(amd64):
+    let ad = uint64(if dval < 0: -int64(dval) else: int64(dval))
+    let magic = (9223372036854775808'u64 + ad - 1) div ad
+    let mPos = ctx.newLabel("mFZ")
+    dynasm ctx.a:
+      arch x64
+      mov rax, [rbp + aOff]
+      mov r8, rax
+      test rax, rax
+      jns fwd(mPos)
+      neg rax
+    ctx.a.localLabel(mPos)
+    dynasm ctx.a:
+      arch x64
+      mov r9, rax
+      movabs rdx, magic
+      mul rdx
+      `shl` rdx, 1
+      `shr` rax, 63
+      `or` rax, rdx
+      movabs rdx, ad
+      imul rax, rdx
+      mov rcx, r9
+      `xor` edx, edx
+      sub rcx, rax
+    if isEq:
+      dynasm ctx.a:
+        arch x64
+        sete dl
+    else:
+      dynasm ctx.a:
+        arch x64
+        setne dl
+    dynasm ctx.a:
+      arch x64
+      mov rax, rcx
+      neg rax
+      test r8, r8
+      cmovl rcx, rax
+      cmp rcx, 0
+      mov [rbp + modResOff], rcx
+      mov [rbp + eqResOff], rdx
+  elif defined(arm64):
+    let bOff = spillOff(inst.b)
+    dynasm ctx.a:
+      arch aarch64
+      ldr x9, [x24, aOff]
+      ldr x10, [x24, bOff]
+      sdiv x11, x9, x10
+      msub x11, x10, x11, x9
+      cmp x11, 0
+    if isEq:
+      dynasm ctx.a:
+        arch aarch64
+        cset w12, eq
+    else:
+      dynasm ctx.a:
+        arch aarch64
+        cset w12, ne
+    dynasm ctx.a:
+      arch aarch64
+      str x11, [x24, modResOff]
+      str x12, [x24, eqResOff]
+
 proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
   let fn = ctx.fn
   let inst = fn.insts.data[int(idx)]
@@ -7380,8 +7525,25 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
     emitBitwiseDoubleOp(ctx, inst)
   of ioAddI, ioSubI, ioMulI, ioDivI, ioModI, ioBitAndI, ioBitOrI,
       ioBitXorI, ioShlI, ioShrI, ioBitNotI:
-    emitIntOp(ctx, inst)
+    if inst.op == ioModI:
+      let (fok, fd, feq) = modEqZeroFusedAt(ctx, blkId, idx, inst)
+      if fok:
+        let eqInst = fn.insts.data[int(feq)]
+        emitModEqZeroFused(ctx, inst, fd, eqInst.result,
+          eqInst.op == ioEqI)
+        ctx.fusedModEqIdx = feq
+        when defined(features.vancode.jitLog):
+          stderr.writeLine("opt modeq fused d=" & $fd & " blk=" & $blkId)
+      else:
+        emitIntOp(ctx, inst)
+    else:
+      emitIntOp(ctx, inst)
   of ioEqI, ioNeI, ioLtI, ioLeI, ioGtI, ioGeI:
+    if idx == ctx.fusedModEqIdx:
+      # Compare already fused into the preceding ioModI emission;
+      # its flags are live for the branch.
+      ctx.fusedModEqIdx = -1
+      return
     # Fused with the following branch: leave the compare flags live
     # for the branch emission (no set/store of the bool result).
     var fusedCmp = false
@@ -11150,6 +11312,7 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
     var pendingEntryChains = initRawVec[int32]()
     ctx.fusedAppendIdx = -1
     ctx.skipMulResult = -1
+    ctx.fusedModEqIdx = -1
     for ii in int(b.phiCount) ..< b.insts.len:
       let curInst = fn.insts.data[int(b.insts.data[ii])]
       if curInst.op == ioEntrySlot and curInst.result >= 0:
