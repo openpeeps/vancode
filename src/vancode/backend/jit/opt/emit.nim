@@ -8153,6 +8153,7 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
       stderr.writeLine("opt inlinesnap cb=" & $fn.cb.id & " blk=" &
         $blkId & " guard=" & $idx & " endPos=" & $endPos &
         " a=" & $inst.a & " b=" & $inst.b & " snap=" & snapStr)
+      flushFile(stderr)
     inc ctx.inlineDepth
     when defined(amd64):
       dynasm ctx.a:
@@ -11767,6 +11768,7 @@ proc emitFastEntryConvChain(ctx: var EmitCtx, value: int32, slot: int,
 ## Emit native code for a translated IR function (amd64/arm64; declines elsewhere).
 proc emitOptimized*(fn: var IrFunction): EmitResult =
   stderr.writeLine("opt attempt cb=" & $fn.cb.id)
+  flushFile(stderr)
   spillMapTls = nil
   spillMapSizeTls = 0
   if snapUsedTls != nil:
@@ -12795,6 +12797,7 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
     dealloc(cast[pointer](spillMapArr))
   if ctx.failed:
     stderr.writeLine("opt FAIL cb=" & $fn.cb.id)
+    flushFile(stderr)
     ctx.a.destroy()
     dealloc(ctx.snapBase)
     if rootBase != nil:
@@ -12812,6 +12815,7 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
         inc guardCount
     stderr.writeLine("opt compile cb=" & $fn.cb.id & " len=" &
       $buf.length & " guards=" & $guardCount)
+    flushFile(stderr)
     if guardCount > 0 and buf.mem != nil and buf.length > 0:
       let bytes = cast[ptr UncheckedArray[byte]](buf.mem)
       var hexStr = ""
@@ -12820,3 +12824,4 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
         hexStr &= hexd[int(bytes[i] shr 4)] & hexd[int(bytes[i] and 15)]
       stderr.writeLine("opt codehex cb=" & $fn.cb.id & " len=" &
         $buf.length & " hex=" & hexStr)
+      flushFile(stderr)
