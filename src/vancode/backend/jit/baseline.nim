@@ -3343,8 +3343,6 @@ proc compileBaseline*(cb: CodeBlock, exec: JitExec = nil): JitCode =
     emitHandlerEpilogue(a)
   emitEpilogue(a)
   var buf = a.finalize()
-  stderr.writeLine("base compile cb=" & $cb.id & " len=" & $buf.length)
-  flushFile(stderr)
   let tableMem = alloc0(instrCount * sizeof(pointer))
   if tableMem == nil:
     dealloc(offsetsMem)
