@@ -95,6 +95,12 @@ type
       ## Whether the code installs exception handlers.
     fastEntry*: pointer
       ## Fast-path entry for monomorphic calls (Baseline).
+    fastEntryAbi*: int32
+      ## Fast-entry ABI version: 0 = xmm double args/result (int
+      ## args converted through xmm), 1 = GPR int args/result.
+      ## Callers compare against their own compiled expectation
+      ## so a recompiled callee with different typing falls back
+      ## to the dynamic path instead of being misread.
     snapBlock*: pointer
       ## Snapshot block backing deopt frame materialization.
     rootBlock*: pointer
@@ -185,6 +191,7 @@ const
   offJitCodePcTable* = offsetof(JitCodeObj, pcTable)
   offJitCodeEntry* = offsetof(JitCodeObj, entry)
   offJitCodeFastEntry* = offsetof(JitCodeObj, fastEntry)
+  offJitCodeFastEntryAbi* = offsetof(JitCodeObj, fastEntryAbi)
 
   offExecRt* = offsetof(JitExecObj, rt)
   offExecGlobals* = offsetof(JitExecObj, globals)

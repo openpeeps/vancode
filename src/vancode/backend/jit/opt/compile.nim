@@ -57,6 +57,7 @@ proc compileOptimizing*(exec: JitExec, cb: CodeBlock): JitCode =
     result.fastEntry = cast[pointer](base + int(em.fastEntryOffset))
   else:
     result.fastEntry = nil
+  result.fastEntryAbi = em.fastEntryAbi
   result.pcTable = table
   result.pcCount = int32(instrCount)
   result.frameSize = fn.frameSize

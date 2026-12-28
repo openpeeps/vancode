@@ -735,6 +735,15 @@ so layout changes fail at compile time, never silently miscompile).
   calling the deopt helper, because there is no canonical frame to
   resume from; the caller re-executes the pure call in Baseline.
   Self tail calls jump to the shared restart path under the same rules.
+  Functions whose parameters and return are int32-typed use ABI 1
+  (`JitCode.fastEntryAbi`): int args travel in GPRs (amd64 r8-r11,
+  arm64 x12-x15, by int ordinal) and an int result in r10/x16, with
+  no conversions at the boundary; callers compare the target's ABI
+  word against their own compiled expectation and fall back to the
+  dynamic path on mismatch (e.g. after a recompile with different
+  typing). ABI 0 keeps the xmm conversions. Number-op int promotion
+  nevertheless stays off for self-recursive functions (overflow
+  checks outweigh double-op savings there, measured on fib).
   `unboxFastCallResults` types a fast self-call result `otDouble` when
   its only use is an immediate `ioGuardNumber` (the caller then stores
   the raw xmm0 result instead of boxing and re-guarding), and

@@ -7425,13 +7425,11 @@ proc buildOptimizedIr*(cb: CodeBlock, exec: JitExec = nil):
     # functions: promoting a tail accumulator (e.g. acc + n over
     # 200k tail calls) overflows int32 mid-loop, deopts to Baseline,
     # and Baseline's ordinary nested calls then grow the C stack
-    # without bound (segfault). Non-tail self-recursion (fib-shaped)
-    # was also measured worse with promotion through the xmm
-    # fast-entry ABI (conversions at every boundary); it needs a
-    # GPR int-arg fast-entry ABI with a recompilation version check
-    # before promotion can pay there. Typed int ops (opAddInt32
-    # etc.) still emit int ops directly, and fast-entry analysis
-    # accepts otInt32 self-call args from those bodies.
+    # without bound (segfault). Non-tail self-recursion measured
+    # worse with promotion even through the GPR fast-entry ABI
+    # (overflow checks outweigh double-op savings). Typed int ops
+    # (opAddInt32 etc.) still emit int ops directly, and the
+    # GPR fast-entry ABI serves typed int self-calls.
     allowIntSpec: not hasSelfCallSite(cb))
   renameBlock(rc, fn.entryBlock)
   let failed = rc.failed
