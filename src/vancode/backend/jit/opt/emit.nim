@@ -146,7 +146,9 @@ type
     regCount: int
     curBlock: int32
     inlineStack: array[4, tuple[endPos: int32, guardIdx: int32,
-        dynLbl: LabelName, doneLbl: LabelName]]
+        dynLbl: LabelName, doneLbl: LabelName,
+        preVals: array[24, int32], preRegs: array[24, int32],
+        preCount: int32]]
       ## Active inline guards, innermost last (nesting depth is
       ## bounded by optMaxInlineDepth; sequential inlines in one
       ## block push/pop in order). endPos is the block-local inst
@@ -8092,7 +8094,56 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
     if ctx.inlineDepth >= ctx.inlineStack.len:
       ctx.failed = true
       return
-    ctx.inlineStack[ctx.inlineDepth] = (endPos, idx, dynLbl, doneLbl)
+    # Snapshot the allocated doubles live across this guard (defined
+    # before it in this block, used at/after it). The dynamic
+    # fallback spills and reloads exactly this set: classifying by
+    # global inst index instead misjudges inlined-body values
+    # (callee insts predate the guard), letting stale body temps
+    # clobber live registers or shared coalesced spill slots on
+    # the mismatch path.
+    var preVals: array[24, int32]
+    var preRegs: array[24, int32]
+    var preCount: int32 = 0
+    var guardPos = -1
+    for p in 0 ..< b.insts.len:
+      if b.insts.data[p] == idx:
+        guardPos = p
+        break
+    if guardPos > 0:
+      for p in 0 ..< guardPos:
+        let v = fn.insts.data[int(b.insts.data[p])].result
+        if v < 0 or int(v) >= int(fn.numValues):
+          continue
+        let vr = valRegOf(ctx, v)
+        if vr < 0 or fn.valType.data[int(v)] != uint8(otDouble):
+          continue
+        var live = liveOutHas(fn[], blkId, v)
+        if not live:
+          for q in guardPos ..< b.insts.len:
+            let u = fn.insts.data[int(b.insts.data[q])]
+            if u.a == v or u.b == v or u.thisVal == v + 1:
+              live = true
+              break
+            if u.op == ioArraySet and u.aux == v:
+              live = true
+              break
+            if u.op == ioDefineAccessor and
+                (u.aux == v or u.aux2 == v):
+              live = true
+              break
+            if u.op in {ioCall, ioHostCall} and u.aux >= 0:
+              for k in 0 ..< int(u.aux2):
+                if fn.callArgs.data[int(u.aux) + k] == v:
+                  live = true
+                  break
+            if live:
+              break
+        if live and preCount < 24:
+          preVals[int(preCount)] = v
+          preRegs[int(preCount)] = int32(vr)
+          inc preCount
+    ctx.inlineStack[ctx.inlineDepth] =
+      (endPos, idx, dynLbl, doneLbl, preVals, preRegs, preCount)
     inc ctx.inlineDepth
     when defined(amd64):
       dynasm ctx.a:
@@ -12333,17 +12384,16 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
         # the call and reload the pre-guard values after it (values
         # defined by the conversion chain below keep their fresh
         # register writes and are not reloaded from spill).
-        for v in 0 ..< int(fn.numValues):
-          let vr = valRegOf(ctx, int32(v))
-          if vr >= 0 and fn.valType.data[v] == uint8(otDouble):
-            let off = spillOff(int32(v))
-            when defined(amd64):
-              x64StoreSpillXmm(ctx.a, vr, off)
-            elif defined(arm64):
-              armFmovXFromD(ctx.a, 9, vr)
-              dynasm ctx.a:
-                arch aarch64
-                str x9, [x24, off]
+        for i in 0 ..< int(top.preCount):
+          let vr = int(top.preRegs[i])
+          let off = spillOff(top.preVals[i])
+          when defined(amd64):
+            x64StoreSpillXmm(ctx.a, vr, off)
+          elif defined(arm64):
+            armFmovXFromD(ctx.a, 9, vr)
+            dynasm ctx.a:
+              arch aarch64
+              str x9, [x24, off]
         # The guard's cell load may have been hoisted to the loop
         # preheader (hoistLoopGuardLoads, via an in-loop move); a
         # previous dynamic callee in this loop may have rebound the
@@ -12382,19 +12432,16 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
         emitDynamicCall(ctx, fake, convLbl, top.guardIdx)
         ctx.a.localLabel(convLbl)
         emitConversionChain(ctx, guard.b, false, default(LabelName))
-        for v in 0 ..< int(fn.numValues):
-          let vr = valRegOf(ctx, int32(v))
-          if vr >= 0 and fn.valType.data[v] == uint8(otDouble):
-            let defIdx = defInstOf(addr fn, int32(v))
-            if defIdx >= 0 and defIdx < top.guardIdx:
-              let off = spillOff(int32(v))
-              when defined(amd64):
-                x64LoadSpillXmm(ctx.a, vr, off)
-              elif defined(arm64):
-                dynasm ctx.a:
-                  arch aarch64
-                  ldr x9, [x24, off]
-                armFmovDFromX(ctx.a, vr, 9)
+        for i in 0 ..< int(top.preCount):
+          let vr = int(top.preRegs[i])
+          let off = spillOff(top.preVals[i])
+          when defined(amd64):
+            x64LoadSpillXmm(ctx.a, vr, off)
+          elif defined(arm64):
+            dynasm ctx.a:
+              arch aarch64
+              ldr x9, [x24, off]
+            armFmovDFromX(ctx.a, vr, 9)
         ctx.a.localLabel(top.doneLbl)
     if pendingEntryChains.len > 0:
       for pend in 0 ..< pendingEntryChains.len:
