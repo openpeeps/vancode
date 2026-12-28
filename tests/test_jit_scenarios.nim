@@ -812,6 +812,62 @@ suite "jit scenarios (tier-up correctness)":
         inc expected9
     check asNumber(skipRes) == float64(expected9)
 
+  test "restart-if loop phi edges stay exact":
+    # proc f(n) { s:float = 0; x:any = 837799; i = 0
+    #   while i < n { if x <= 1 { x = 837799 }
+    #                 if x - floor(x / 2) * 2 == 0 { x = x / 2 }
+    #                 else { x = x * 3 + 1 }
+    #                 s = s + x; i = i + 1 }
+    #   return s }
+    # f(6000)
+    # The reset block is jump-only after const hoisting and the
+    # branch block edges directly to the merge block: bypassing
+    # the reset block would merge both branch edges into the
+    # merge (succCount 1 at a branch, ambiguous phi incomings)
+    # and fail emission. The bypass must decline here.
+    let parity9 = binOp("==",
+      binOp("-", newIdent("x"),
+        binOp("*",
+          newCall(newIdent("floor"),
+            binOp("/", newIdent("x"), newIntLit(2))),
+          newIntLit(2))),
+      newIntLit(0))
+    let fBody9 = blk(
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("s")], newIdent("float"),
+          newFloatLit(0.0)))),
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("x")], newIdent("any"),
+          newIntLit(837_799)))),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIdent("n")), blk(
+        newTree(nkIf, binOp("<=", newIdent("x"), newIntLit(1)),
+          blk(assign("x", newIntLit(837_799)))),
+        newTree(nkIf, parity9,
+          blk(assign("x", binOp("/", newIdent("x"), newIntLit(2)))),
+          blk(assign("x", binOp("+",
+            binOp("*", newIdent("x"), newIntLit(3)),
+            newIntLit(1))))),
+        assign("s", binOp("+", newIdent("s"), newIdent("x"))),
+        assign("i", binOp("+", newIdent("i"), newIntLit(1))))),
+      newTree(nkReturn, newIdent("s")))
+    let restartRes = runProgWithFloor(@[
+      newTree(nkProc, newIdent("f"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("n")], newEmpty())), fBody9),
+      newCall(newIdent("f"), newIntLit(6000))])
+    var expected10 = 0.0
+    var xm10 = 837799.0
+    for i in 0 ..< 6000:
+      if xm10 <= 1.0:
+        xm10 = 837799.0
+      if xm10 - math.floor(xm10 / 2.0) * 2.0 == 0.0:
+        xm10 = xm10 / 2.0
+      else:
+        xm10 = xm10 * 3.0 + 1.0
+      expected10 += xm10
+    check asNumber(restartRes) == expected10
+
   test "hoisted guard cell reloads on dynamic fallback rebind":
     # proc a(x) { return x }
     # proc b(x) { if x == 10000 { f = a } return x + 100 }

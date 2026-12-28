@@ -2619,6 +2619,9 @@ proc emitPhiEdgeCopies(ctx: var EmitCtx, fromBlk, toBlk: int32) =
             val = fn.phiIns.data[off + k].value
             break
         if val < 0:
+          when defined(features.vancode.jitLog):
+            stderr.writeLine("opt emit fail phiedge from=" & $fromBlk &
+              " to=" & $toBlk)
           ctx.failed = true
           return
         let tmpOff = ctx.phiTempBase + j * 8
@@ -9142,6 +9145,10 @@ proc emitInstWithConvs(ctx: var EmitCtx, blkId: int32, idx: int32) =
   if tryEmitFusedAppend(ctx, blkId, idx):
     return
   emitSingleInst(ctx, blkId, idx)
+  when defined(features.vancode.jitLog):
+    if ctx.failed:
+      stderr.writeLine("opt emit fail inst blk=" & $blkId & " idx=" & $idx &
+        " op=" & $inst.op)
   if ctx.failed:
     return
   if inst.result >= 0:

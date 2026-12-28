@@ -3057,6 +3057,23 @@ type
     intVer: ptr UncheckedArray[int32]
     uintVer: ptr UncheckedArray[int32]
 
+proc resumePcFor(fn: ptr IrFunction, v: int32): int32 =
+  ## Snapshot resume pc for a conversion of v: v's def pc, clamped
+  ## back one pc when it lands on a different block's phi start.
+  ## The row at a phi block start holds phi versions whose edge
+  ## copies have not run on a guard-fail path jumping out of v's
+  ## block, so the snapshot would read stale phi spills; the
+  ## previous pc's row holds the pre-edge slot versions instead.
+  result = fn.valDefPc.data[int(v)]
+  if result <= 0:
+    return
+  let defBlk = fn.valDefBlock.data[int(v)]
+  for bi in 0 ..< fn.blocks.len:
+    let b = fn.blocks.data[bi]
+    if b.startPc == result and b.phiCount > 0 and int32(bi) != defBlk:
+      dec result
+      break
+
 proc versionOf(mc: var MatCtx, v: int32, typ: OptType): int32 =
   if v < 0 or v >= mc.nv:
     return optNoValue
@@ -3076,7 +3093,7 @@ proc versionOf(mc: var MatCtx, v: int32, typ: OptType): int32 =
     if mc.guardD[v] != optNoValue:
       return mc.guardD[v]
     if bt == uint8(otInt32) or bt == uint8(otUInt32):
-      let resume = fn.valDefPc.data[v]
+      let resume = resumePcFor(fn, v)
       let res = newValue(fn[], otDouble, -1, resume)
       if res >= mc.nv:
         return optNoValue
@@ -3094,7 +3111,7 @@ proc versionOf(mc: var MatCtx, v: int32, typ: OptType): int32 =
       mc.guardD[v] = res
       attachConv(fn[], v, idx)
       return res
-    let resume = fn.valDefPc.data[v]
+    let resume = resumePcFor(fn, v)
     let res = newValue(fn[], otDouble, -1, resume)
     if res >= mc.nv:
       return optNoValue
@@ -3116,7 +3133,7 @@ proc versionOf(mc: var MatCtx, v: int32, typ: OptType): int32 =
       return v
     if mc.boolVer[v] != optNoValue:
       return mc.boolVer[v]
-    let resume = fn.valDefPc.data[v]
+    let resume = resumePcFor(fn, v)
     let res = newValue(fn[], otBool, -1, resume)
     if res >= mc.nv:
       return optNoValue
@@ -3145,7 +3162,7 @@ proc versionOf(mc: var MatCtx, v: int32, typ: OptType): int32 =
       return optNoValue
     if mc.intVer[v] != optNoValue:
       return mc.intVer[v]
-    let resume = fn.valDefPc.data[v]
+    let resume = resumePcFor(fn, v)
     let res = newValue(fn[], otInt32, -1, resume)
     if res >= mc.nv:
       return optNoValue
@@ -3171,7 +3188,7 @@ proc versionOf(mc: var MatCtx, v: int32, typ: OptType): int32 =
       return optNoValue
     if mc.uintVer[v] != optNoValue:
       return mc.uintVer[v]
-    let resume = fn.valDefPc.data[v]
+    let resume = resumePcFor(fn, v)
     let res = newValue(fn[], otUInt32, -1, resume)
     if res >= mc.nv:
       return optNoValue
@@ -3195,7 +3212,7 @@ proc versionOf(mc: var MatCtx, v: int32, typ: OptType): int32 =
     return v
   if mc.boxVer[v] != optNoValue:
     return mc.boxVer[v]
-  let resume = fn.valDefPc.data[v]
+  let resume = resumePcFor(fn, v)
   let res = newValue(fn[], otTagged, -1, resume)
   if res >= mc.nv:
     return optNoValue
@@ -6376,6 +6393,28 @@ proc bypassTrivialBlocks(fn: var IrFunction) =
       var predsOfB = initRawVec[int32]()
       for pi in 0 ..< b.preds.len:
         predsOfB.add(b.preds.data[pi])
+      # A predecessor that already edges directly to the successor
+      # would end up with both edges merged into the successor:
+      # its branch emission then sees succCount == 1 (and phi edge
+      # copies cannot distinguish the two edges by predecessor).
+      # Decline the bypass for such blocks.
+      var predDirectSucc = false
+      block:
+        let sp = fn.blocks.data[int(succId)].preds
+        for pi in 0 ..< predsOfB.len:
+          let p = predsOfB.data[pi]
+          if p == succId:
+            predDirectSucc = true
+            break
+          for qi in 0 ..< sp.len:
+            if sp.data[qi] == p:
+              predDirectSucc = true
+              break
+          if predDirectSucc:
+            break
+      if predDirectSucc:
+        freeRawVec(predsOfB)
+        continue
       # Validate bypass phi results.
       var bad = false
       for j in 0 ..< int(b.phiCount):

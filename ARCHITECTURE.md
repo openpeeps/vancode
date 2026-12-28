@@ -632,7 +632,14 @@ so layout changes fail at compile time, never silently miscompile).
   predecessor (and retargeting predecessor terminators), so merge
   chains copy each value once instead of once per merge block. The
   bypassed block remains as dead code with no predecessors, and the
-  emitter skips its outgoing phi copies.
+  emitter skips its outgoing phi copies. Bypass is declined when a
+  predecessor already edges directly to the successor (both branch
+  edges would merge into one, breaking branch emission and making
+  phi incomings ambiguous by predecessor). Conversion resume pcs
+  (`resumePcFor`) clamp back one pc when they would land on another
+  block's phi start: that snapshot row holds phi versions whose
+  edge copies have not run on a guard-fail path out of the source
+  block.
   `sinkConversions` sinks non-failing conversions to the nearest common
   dominator of their use blocks; `pruneDeadCode` keeps constant and
   entry-slot values referenced by snapshot rows live because Baseline
