@@ -12804,12 +12804,13 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
   result.rootBlock = rootBase
   result.ok = true
   block:
-    var hasGuard = false
+    var guardCount = 0
     for i in 0 ..< fn.insts.len:
       if fn.insts.data[i].op == ioInlineGuard:
-        hasGuard = true
-        break
-    if hasGuard and buf.mem != nil and buf.length > 0:
+        inc guardCount
+    stderr.writeLine("opt compile cb=" & $fn.cb.id & " len=" &
+      $buf.length & " guards=" & $guardCount)
+    if guardCount > 0 and buf.mem != nil and buf.length > 0:
       let bytes = cast[ptr UncheckedArray[byte]](buf.mem)
       var hexStr = ""
       let hexd = "0123456789abcdef"
