@@ -60,6 +60,24 @@ type
     hostOutBase: int
     callInfoBase: int
     callOutOff: int
+    chaseEntryOff: int
+      ## Scratch qword: cached verified fast-entry pointer for
+      ## the same-block chase cache (see ioCall emission). Zero
+      ## means invalid; dynamic-call returns zero it.
+    chaseBitsOff: int
+      ## Scratch qword: cached expected callee bits for the
+      ## identity guard. The bits are immutable for a compiled
+      ## code object, so the cache survives calls; it resets per
+      ## block only because a block can be entered (OSR, branch)
+      ## without executing the filling site.
+    chaseBitsVal: uint64
+    chaseBitsReady: bool
+    fastChaseSlot: int32
+      ## Global slot of the emission-time chase cache (-1 = none);
+      ## reset at every block boundary and after intervening calls.
+    fastChaseReady: bool
+      ## Emission-time flag: an earlier site in this block filled
+      ## the chase cache and nothing invalidating intervened.
     calleeFrameBase: int
     boxSrc: ptr UncheckedArray[int32]
     tailCall: ptr UncheckedArray[bool]
@@ -176,6 +194,14 @@ proc blockLabel(blk: int32): LabelName {.inline.} =
 
 var spillMapTls {.threadvar.}: ptr UncheckedArray[int32]
 var spillMapSizeTls {.threadvar.}: int
+var snapUsedTls {.threadvar.}: ptr UncheckedArray[bool]
+var snapUsedFnTls {.threadvar.}: pointer
+var snapUsedLenTls {.threadvar.}: int
+  ## Lazily computed snapshot-used pc set for the compile in
+  ## progress (see snapUsedSet); cleared at emitOptimized entry
+  ## and exit like the spill map above.
+
+proc snapUsedSet(fn: ptr IrFunction): ptr UncheckedArray[bool]
   ## Phi-coalescing spill-slot remap for the compile in progress
   ## (value id -> slot owner id), nil for identity layout. Set at
   ## snapshot build time in emitFunction, cleared before return;
@@ -375,6 +401,20 @@ when defined(amd64):
 
   proc x64AluXmm(a: var Assembler, opcode: uint8, dst, src: int) =
     encSseRegReg(a, 0xF2'u8, opcode, Rx(dst), Rx(src))
+
+  proc x64AluXmmMem(a: var Assembler, opcode: uint8, dst, off: int) =
+    ## dst = dst <op> qword [rbp + off] (spill base is rbp).
+    let rex = 0x40'u8 or (if dst >= 8: 4'u8 else: 0'u8)
+    a.push(0xF2'u8)
+    a.push(rex)
+    a.push(0x0F'u8)
+    a.push(opcode)
+    a.push(uint8(0x80 or ((dst and 7) shl 3) or 0x05))
+    let d = cast[uint32](int32(off))
+    a.push(uint8(d and 0xFF'u32))
+    a.push(uint8((d shr 8) and 0xFF'u32))
+    a.push(uint8((d shr 16) and 0xFF'u32))
+    a.push(uint8((d shr 24) and 0xFF'u32))
 
   proc x64Roundsd(a: var Assembler, dst, src: int, mode: uint8) =
     let rex = 0x40'u8 or (if dst >= 8: 4'u8 else: 0'u8) or
@@ -2968,23 +3008,24 @@ proc emitBinaryDoubleOp(ctx: var EmitCtx, inst: IrInst) =
       else: 0x5E'u8
     if t == 0:
       loadDoubleToReg(ctx, inst.a, 0)
-      loadDoubleToReg(ctx, inst.b, 1)
-      x64AluXmm(ctx.a, opcode, 0, 1)
+      if rb >= 0:
+        loadDoubleToReg(ctx, inst.b, 1)
+        x64AluXmm(ctx.a, opcode, 0, 1)
+      else:
+        x64AluXmmMem(ctx.a, opcode, 0, spillOff(inst.b))
       x64StoreSpillXmm(ctx.a, 0, spillOff(res))
     else:
       if t == ra:
         if rb >= 0:
           x64AluXmm(ctx.a, opcode, t, rb)
         else:
-          loadDoubleToReg(ctx, inst.b, 1)
-          x64AluXmm(ctx.a, opcode, t, 1)
+          x64AluXmmMem(ctx.a, opcode, t, spillOff(inst.b))
       elif t == rb:
         if inst.op == ioAddD or inst.op == ioMulD:
           if ra >= 0:
             x64AluXmm(ctx.a, opcode, t, ra)
           else:
-            loadDoubleToReg(ctx, inst.a, 1)
-            x64AluXmm(ctx.a, opcode, t, 1)
+            x64AluXmmMem(ctx.a, opcode, t, spillOff(inst.a))
         else:
           loadDoubleToReg(ctx, inst.a, 0)
           x64AluXmm(ctx.a, opcode, 0, t)
@@ -2994,8 +3035,7 @@ proc emitBinaryDoubleOp(ctx: var EmitCtx, inst: IrInst) =
         if rb >= 0:
           x64AluXmm(ctx.a, opcode, t, rb)
         else:
-          loadDoubleToReg(ctx, inst.b, 1)
-          x64AluXmm(ctx.a, opcode, t, 1)
+          x64AluXmmMem(ctx.a, opcode, t, spillOff(inst.b))
   elif defined(arm64):
     let base =
       case inst.op
@@ -7258,11 +7298,26 @@ proc doubleCmpResultOnlyBranched(fn: ptr IrFunction, v: int32): bool =
     return false
   if liveValueUseCount(fn[], v) != 1:
     return false
-  if fn.slotMap != nil and fn.frameSize > 0:
+  if fn.slotMap != nil and fn.frameSize > 0 and
+      int(v) < fn.liveVal.len and fn.liveVal.data[int(v)] != 0'u8:
+    # Snapshot rows are only built for snapshot-used pcs (guards,
+    # calls, extension/barrier ops); a slotMap appearance at any
+    # other pc never reaches a snapshot, so fusion stays safe.
+    var hit = false
     let total = (int(fn.instrCount) + 1) * int(fn.frameSize)
     for i in 0 ..< total:
       if fn.slotMap[i] == v:
-        return false
+        hit = true
+        break
+    if hit:
+      let used = snapUsedSet(fn)
+      let fs = int(fn.frameSize)
+      let npc = min(int(fn.instrCount) + 1, snapUsedLenTls)
+      for pc in 0 ..< npc:
+        if used[pc]:
+          for s in 0 ..< fs:
+            if fn.slotMap[pc * fs + s] == v:
+              return false
   true
 
 proc doubleCmpFusedAt(fn: ptr IrFunction, blkId: int32, pos: int,
@@ -7865,6 +7920,14 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
   let inst = fn.insts.data[int(idx)]
   let res = inst.result
   let resOff = spillOff(res)
+  # Ops that can run other code or store globals invalidate the
+  # same-block fast-entry chase cache (ioCall resets/refills its
+  # own cache inside its case below).
+  if inst.op in {ioHostCall, ioInlineGuard, ioStoreGlobal,
+      ioExtensionCall, ioPropSet, ioStoreCapture, ioNewFunction,
+      ioNewEnvScope, ioDefineAccessor, ioThrow}:
+    ctx.fastChaseReady = false
+    ctx.fastChaseSlot = -1
   case inst.op
   of ioNop:
     discard
@@ -8545,6 +8608,13 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
     ctx.a.localLabel(doneLbl)
     emitSyncSlot(ctx, inst.syncSlot, res, uint8(otTagged))
   of ioCall:
+    # Any call invalidates the chase cache; a qualifying self call
+    # below refills it for later sites in this block. Save first so
+    # this site can still consume the earlier fill.
+    let chaseReadySaved = ctx.fastChaseReady
+    let chaseSlotSaved = ctx.fastChaseSlot
+    ctx.fastChaseReady = false
+    ctx.fastChaseSlot = -1
     let argc = int(inst.aux2)
     let argOff = int(inst.aux)
     let infoBase = ctx.callInfoBase
@@ -8590,6 +8660,15 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
       fn.valType.data[int(res)] in {uint8(otDouble), uint8(otInt32)}
     let calleeVal = inst.a
     let hasGuard = calleeVal >= 0 and int(calleeVal) < fn.numValues
+    var chaseSlot: int32 = -1
+    if hasGuard:
+      let cdChase = defInstOf(fn, calleeVal)
+      if cdChase >= 0 and
+          fn.insts.data[int(cdChase)].op == ioLoadGlobal:
+        chaseSlot = int32(fn.insts.data[int(cdChase)].imm)
+    let chaseHit = ctx.hasFastEntry and isSelf and
+      not ctx.tailCall[int(idx)] and chaseReadySaved and
+      chaseSlot >= 0 and chaseSlot == chaseSlotSaved
     let hasThisEmit = inst.b >= 0 and int(inst.b) < int(fn.numValues)
     let thisOffEmit = if hasThisEmit: spillOff(inst.b) else: 0
     let calleeOff = if hasGuard: spillOff(calleeVal) else: 0
@@ -8604,22 +8683,45 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
     let identityGuard = true
     if hasGuard:
       if identityGuard:
+        let bitsHit = ctx.chaseBitsReady and
+          ctx.chaseBitsVal == cast[uint64](calleeBits)
         when defined(amd64):
-          dynasm ctx.a:
-            arch x64
-            mov rax, [rbp + calleeOff]
-            movabs rcx, calleeBits
-            cmp rax, rcx
-            jne fwd(dynLbl)
+          if bitsHit:
+            dynasm ctx.a:
+              arch x64
+              mov rax, [rbp + calleeOff]
+              cmp rax, [rbp + ctx.chaseBitsOff]
+              jne fwd(dynLbl)
+          else:
+            dynasm ctx.a:
+              arch x64
+              mov rax, [rbp + calleeOff]
+              movabs rcx, calleeBits
+              mov [rbp + ctx.chaseBitsOff], rcx
+              cmp rax, rcx
+              jne fwd(dynLbl)
+            ctx.chaseBitsReady = true
+            ctx.chaseBitsVal = cast[uint64](calleeBits)
         elif defined(arm64):
-          dynasm ctx.a:
-            arch aarch64
-            ldr x9, [x24, calleeOff]
-          armLoadImm64X10(ctx.a, target.calleeBits)
-          dynasm ctx.a:
-            arch aarch64
-            cmp x9, x10
-            b.ne fwd(dynLbl)
+          if bitsHit:
+            dynasm ctx.a:
+              arch aarch64
+              ldr x9, [x24, calleeOff]
+              ldr x10, [x24, ctx.chaseBitsOff]
+              cmp x9, x10
+              b.ne fwd(dynLbl)
+          else:
+            dynasm ctx.a:
+              arch aarch64
+              ldr x9, [x24, calleeOff]
+            armLoadImm64X10(ctx.a, target.calleeBits)
+            dynasm ctx.a:
+              arch aarch64
+              str x10, [x24, ctx.chaseBitsOff]
+              cmp x9, x10
+              b.ne fwd(dynLbl)
+            ctx.chaseBitsReady = true
+            ctx.chaseBitsVal = cast[uint64](calleeBits)
       else:
         let cid = int32(targetCb.id)
         when defined(amd64):
@@ -8708,6 +8810,19 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         # path: xmm0 stays live across the test into the result store.
         when defined(amd64):
           let expAbi = ctx.fastAbi
+          # Same-block chase cache: a verified entry pointer from
+          # an earlier site in this block (nonzero scratch) skips
+          # the optCode/ABI chase. The identity guard above still
+          # ran, and dynamic-call returns zero the scratch, so a
+          # stale pointer can only be used when this activation's
+          # own earlier fast call verified it for this caller.
+          var chaseCallLbl = ctx.newLabel("fcCC")
+          if chaseHit:
+            dynasm ctx.a:
+              arch x64
+              mov rax, [rbp + ctx.chaseEntryOff]
+              test rax, rax
+              jnz fwd(chaseCallLbl)
           dynasm ctx.a:
             arch x64
             mov rax, [r12 + offCodeOptCode]
@@ -8719,6 +8834,15 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
             mov rax, [rax + offJitCodeFastEntry]
             test rax, rax
             jz fwd(fastFailLbl)
+          if chaseSlot >= 0:
+            dynasm ctx.a:
+              arch x64
+              mov [rbp + ctx.chaseEntryOff], rax
+            ctx.fastChaseReady = true
+            ctx.fastChaseSlot = chaseSlot
+          ctx.a.localLabel(chaseCallLbl)
+          dynasm ctx.a:
+            arch x64
             call rax
             test eax, eax
             jz fwd(okLbl)
@@ -8766,6 +8890,15 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
               mov [rbp + resOff], rax
         elif defined(arm64):
           let expAbi = ctx.fastAbi
+          var chaseCallLblA = ctx.newLabel("fcCA")
+          var chaseFullLblA = ctx.newLabel("fcCF")
+          if chaseHit:
+            dynasm ctx.a:
+              arch aarch64
+              ldr x13, [x24, ctx.chaseEntryOff]
+              cbz x13, fwd(chaseFullLblA)
+              b fwd(chaseCallLblA)
+            ctx.a.localLabel(chaseFullLblA)
           dynasm ctx.a:
             arch aarch64
             ldr x13, [x20, offCodeOptCode]
@@ -8775,6 +8908,15 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
             b.ne fwd(fastFailLbl)
             ldr x13, [x13, offJitCodeFastEntry]
             cbz x13, fwd(fastFailLbl)
+          if chaseSlot >= 0:
+            dynasm ctx.a:
+              arch aarch64
+              str x13, [x24, ctx.chaseEntryOff]
+            ctx.fastChaseReady = true
+            ctx.fastChaseSlot = chaseSlot
+          ctx.a.localLabel(chaseCallLblA)
+          dynasm ctx.a:
+            arch aarch64
             blr x13
             cbz w0, fwd(okLbl)
           emitDeopt(ctx, inst.pc)
@@ -8840,7 +8982,22 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
               cbz x9, fwd(fastMissNormal)
           emitFastStatusReturn(ctx)
           ctx.a.localLabel(fastMissNormal)
-          emitDynamicCall(ctx, inst, finishLbl, idx)
+          if chaseSlot >= 0:
+            let dynDone1 = ctx.newLabel("cCD")
+            emitDynamicCall(ctx, inst, dynDone1, idx)
+            ctx.a.localLabel(dynDone1)
+            when defined(amd64):
+              dynasm ctx.a:
+                arch x64
+                mov qword [rbp + ctx.chaseEntryOff], 0
+                jmp fwd(finishLbl)
+            elif defined(arm64):
+              dynasm ctx.a:
+                arch aarch64
+                str xzr, [x24, ctx.chaseEntryOff]
+                b fwd(finishLbl)
+          else:
+            emitDynamicCall(ctx, inst, finishLbl, idx)
         if not hasGuard:
           ctx.a.localLabel(finishLbl)
       if hasGuard:
@@ -8861,7 +9018,22 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
               cbz x9, fwd(fastDynNormal)
           emitFastStatusReturn(ctx)
           ctx.a.localLabel(fastDynNormal)
-          emitDynamicCall(ctx, inst, finishLbl, idx)
+          if chaseSlot >= 0:
+            let dynDone2 = ctx.newLabel("cCD")
+            emitDynamicCall(ctx, inst, dynDone2, idx)
+            ctx.a.localLabel(dynDone2)
+            when defined(amd64):
+              dynasm ctx.a:
+                arch x64
+                mov qword [rbp + ctx.chaseEntryOff], 0
+                jmp fwd(finishLbl)
+            elif defined(arm64):
+              dynasm ctx.a:
+                arch aarch64
+                str xzr, [x24, ctx.chaseEntryOff]
+                b fwd(finishLbl)
+          else:
+            emitDynamicCall(ctx, inst, finishLbl, idx)
         ctx.a.localLabel(finishLbl)
       return
     if hasGuard and not isSelf:
@@ -10516,6 +10688,66 @@ proc markSnapshotUsedPcs(fn: ptr IrFunction, used: ptr UncheckedArray[bool],
       markSnapshotUsedPcs(fn, used, conv.result)
     c = conv.nextConv
 
+proc snapUsedSet(fn: ptr IrFunction): ptr UncheckedArray[bool] =
+  ## Snapshot-used pc set for `fn`, mirroring the marking in
+  ## emitOptimized's snapshot build (loop headers over-approximated
+  ## to any function with a call site). Cached per compile in
+  ## threadvar storage; cleared at emitOptimized entry/exit.
+  let npc = int(fn.instrCount) + 1
+  if snapUsedTls != nil and snapUsedFnTls == cast[pointer](fn) and
+      snapUsedLenTls == npc:
+    return snapUsedTls
+  if snapUsedTls != nil:
+    dealloc(cast[pointer](snapUsedTls))
+    snapUsedTls = nil
+    snapUsedFnTls = nil
+    snapUsedLenTls = 0
+  let used = cast[ptr UncheckedArray[bool]](alloc0(max(npc, 1) *
+    sizeof(bool)))
+  if used == nil:
+    return nil
+  var hasAnyCall = false
+  for i in 0 ..< fn.insts.len:
+    if fn.insts.data[i].op == ioCall:
+      hasAnyCall = true
+      break
+  let instrCountI = int(fn.instrCount)
+  for bi in 0 ..< fn.blocks.len:
+    let b = fn.blocks.data[bi]
+    if hasAnyCall and bi != 0 and b.isLoopHeader and
+        b.startPc >= 0 and int(b.startPc) <= instrCountI:
+      used[int(b.startPc)] = true
+    for ii in 0 ..< b.insts.len:
+      let inst = fn.insts.data[int(b.insts.data[ii])]
+      if inst.op == ioGuardValue and inst.resumePc >= 0 and
+          inst.resumePc <= instrCountI:
+        used[int(inst.resumePc)] = true
+      if inst.op == ioHostCall and inst.pc >= 0 and
+          inst.pc <= instrCountI:
+        used[int(inst.pc)] = true
+      if inst.op in {ioCall, ioInlineGuard} and inst.pc >= 0 and
+          inst.pc <= instrCountI:
+        used[int(inst.pc)] = true
+      if inst.op in {ioGetLength, ioStringConcat, ioStringIndex,
+          ioStringCharCodeAt, ioArrayGet, ioArraySet, ioPropGet, ioPropSet,
+          ioDefineAccessor, ioExtensionCall,
+          ioNewArray, ioNewObject, ioNewFunction, ioNewEnvScope,
+          ioLoadCapture, ioStoreCapture, ioThrow, ioBarrierDeopt,
+          ioBuilderNew, ioBuilderAppend, ioBuilderFreeze} and
+          inst.pc >= 0 and inst.pc <= instrCountI:
+        used[int(inst.pc)] = true
+      if inst.op in {ioBitAnd, ioBitOr, ioBitXor, ioShl, ioShr, ioUShr,
+          ioBitNot, ioAddI, ioSubI, ioMulI, ioDivI, ioModI, ioBitAndI,
+          ioBitOrI, ioBitXorI, ioShlI, ioShrI, ioBitNotI,
+          ioCompareGen} and inst.pc >= 0 and inst.pc <= instrCountI:
+        used[int(inst.pc)] = true
+      if inst.result >= 0:
+        markSnapshotUsedPcs(fn, used, inst.result)
+  snapUsedTls = used
+  snapUsedFnTls = cast[pointer](fn)
+  snapUsedLenTls = npc
+  result = used
+
 proc markConvDefs(fn: ptr IrFunction, bi: int32,
     emitBlock: ptr UncheckedArray[int32], value: int32) =
   if value < 0:
@@ -11476,6 +11708,11 @@ proc emitFastEntryConvChain(ctx: var EmitCtx, value: int32, slot: int,
 proc emitOptimized*(fn: var IrFunction): EmitResult =
   spillMapTls = nil
   spillMapSizeTls = 0
+  if snapUsedTls != nil:
+    dealloc(cast[pointer](snapUsedTls))
+    snapUsedTls = nil
+    snapUsedFnTls = nil
+    snapUsedLenTls = 0
   result.ok = false
   result.buf = ExecutableBuffer(mem: nil, mappedSize: 0, length: 0)
   result.osrOffsets = nil
@@ -11521,7 +11758,9 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
           let bytes = frameObjSize + int(cb.unlinked.frameSize) * valueSize
           if bytes > maxCalleeFrame:
             maxCalleeFrame = bytes
-  let fastModeOffInit = callOutOffInit + 8
+  let chaseEntryOffInit = callOutOffInit + 8
+  let chaseBitsOffInit = chaseEntryOffInit + 8
+  let fastModeOffInit = chaseBitsOffInit + 8
   var calleeFrameBaseInit = fastModeOffInit + 8
   calleeFrameBaseInit = (calleeFrameBaseInit + 15) and not 15
   let calleeFrameBytes = (max(maxCalleeFrame, 16) + 15) and not 15
@@ -11533,6 +11772,12 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
     hostOutBase: hostOutBaseInit,
     callInfoBase: callInfoBaseInit,
     callOutOff: callOutOffInit,
+    chaseEntryOff: chaseEntryOffInit,
+    chaseBitsOff: chaseBitsOffInit,
+    chaseBitsVal: 0,
+    chaseBitsReady: false,
+    fastChaseSlot: -1,
+    fastChaseReady: false,
     calleeFrameBase: calleeFrameBaseInit,
     fastModeOff: fastModeOffInit,
     fastBodyLbl: makeLabelName("fBody", 0),
@@ -11917,7 +12162,7 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
   ctx.snapBase = snapMem
   ctx.snapStride = stride
 
-  let scratchBytes = (maxPhi + maxScratchArgc + 1) * 8 + callInfoSize + 16 +
+  let scratchBytes = (maxPhi + maxScratchArgc + 1) * 8 + callInfoSize + 32 +
     (calleeFrameBaseInit - fastModeOffInit - 8) + calleeFrameBytes
   let baseBytes = ctx.spillBytes + scratchBytes
   var shadow = 0
@@ -12012,6 +12257,9 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
     let b = fn.blocks.data[bi]
     let blkId = int32(bi)
     prepareBlockRegs(ctx, blkId)
+    ctx.fastChaseReady = false
+    ctx.fastChaseSlot = -1
+    ctx.chaseBitsReady = false
     ctx.a.localLabel(blockLabel(blkId))
     emitPinReloads(ctx, blkId)
     for j in 0 ..< int(b.phiCount):
@@ -12474,6 +12722,11 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
     rootOffs = nil
   spillMapTls = nil
   spillMapSizeTls = 0
+  if snapUsedTls != nil:
+    dealloc(cast[pointer](snapUsedTls))
+    snapUsedTls = nil
+    snapUsedFnTls = nil
+    snapUsedLenTls = 0
   if spillMapArr != nil:
     dealloc(cast[pointer](spillMapArr))
   if ctx.failed:

@@ -778,7 +778,14 @@ so layout changes fail at compile time, never silently miscompile).
   is skipped and recomputed cold on the guard's fail path for the
   snapshot (`mulPow2SkipOk`). Int compares fused with a
   following branch skip the bool set/store on both architectures
-  (`intCmpFusedAt`, mirroring the double-compare fusion).
+  (`intCmpFusedAt`, mirroring the double-compare fusion). Compare
+  fusion's snapshot check rejects only when the result appears in a
+  snapshot row for a snapshot-used pc (guards, calls, barrier ops);
+  slotMap appearances at other pcs never reach a snapshot
+  (`snapUsedSet` mirrors the snapshot-build marking). Double binops on
+  amd64 fold a non-register-resident right operand (or, for
+  commutative ops, left operand) as a memory operand
+  (`x64AluXmmMem`) instead of loading it into a scratch register.
   `ioModI` by a constant divisor fused with a following
   `== 0`/`!= 0` compare and branch computes quotient, signed
   remainder, and bool in one sequence, leaving EQ flags for the
@@ -808,7 +815,10 @@ so layout changes fail at compile time, never silently miscompile).
   `eliminateBoundsChecks` ->
   `computeBlockLiveness`. Dominator-ordered CSE runs over pure
   arithmetic with alias rewriting (uses, call args, phi edges,
-  conversions, slot maps); LICM hoists pure invariant ops to the loop
+  conversions, slot maps), and also merges identical `ioConst`
+  values (same payload and type, no failing guard conversion) so a
+  literal used from several blocks materializes once; LICM hoists
+  pure invariant ops to the loop
   entry when operands are available there and uses are dominated by it;
   memory ops, guards, and calls are never hoisted or eliminated.
   `materializeTypes` prefers `otInt32` for phis with int uses when
@@ -915,7 +925,18 @@ Per-site record contents:
   recompilation with the direct guarded call), and also invokes
   host-function cells directly. Optimizing direct calls guard callee cell
   identity against the learned `calleeBits`; a code-id runtime guard was
-  tried and reverted because it misdispatched under load. Inlining
+  tried and reverted because it misdispatched under load. Within one
+  block, a repeated site with the same learned bits compares against a
+  scratch copy stored by the first site (`chaseBitsOff`): the bits are
+  immutable per compiled code object, and the store precedes the guard
+  branch, so the copy stays valid even when the first site falls back
+  to the dynamic call; the cache resets per block because a block can
+  be entered without executing the filling site. Fast-entry self-call
+  sites additionally cache the verified fast-entry pointer in a scratch
+  slot (`chaseEntryOff`): later same-block sites test it and skip the
+  optCode/ABI chase, falling back to the full chase when it is zero;
+  dynamic-call returns zero it, and the identity guard and global load
+  still run at every site. Inlining
   resolves by code block and accepts only a monomorphic IC whose root and
   code id validate. `OptCallInfo` carries the caller block (`targetCb`),
   site (`reserved`), and an optional receiver override
