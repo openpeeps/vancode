@@ -135,6 +135,14 @@ type
       ## Block-local instruction index of an ioBuilderAppend already
       ## emitted fused with its preceding ioStringIndex (skip when
       ## the emission loop reaches it); -1 outside that window.
+    skipMulResult: int32
+      ## Result of a pow2 mul/div whose emission was skipped because
+      ## its only use is a fused ioGuardInt32D (mulPow2SkipOk); the
+      ## guard's fail path recomputes it for the snapshot spill.
+      ## -1 when no skip is pending.
+    skipMulOp: IrOp
+    skipMulA: int32
+    skipMulB: int32
     labelSeq: int
     failed: bool
     epiDefined: bool
@@ -2147,6 +2155,36 @@ proc emitGuardInt32D(ctx: var EmitCtx, inst: IrInst, osrMode: bool,
           str x10, [x24, outOff2]
           b fwd(doneLbl)
       ctx.a.localLabel(failLbl2)
+      if ctx.skipMulResult == inst.a and ctx.skipMulA >= 0:
+        # Cold recompute of the skipped multiply so the deopt
+        # snapshot reads the correct double spill.
+        let mulOff = spillOff(ctx.skipMulResult)
+        loadDoubleToReg(ctx, ctx.skipMulA, 0)
+        loadDoubleToReg(ctx, ctx.skipMulB, 1)
+        when defined(amd64):
+          if ctx.skipMulOp == ioMulD:
+            dynasm ctx.a:
+              arch x64
+              mulsd xmm0, xmm1
+          else:
+            dynasm ctx.a:
+              arch x64
+              divsd xmm0, xmm1
+          x64StoreSpillXmm(ctx.a, 0, mulOff)
+        elif defined(arm64):
+          if ctx.skipMulOp == ioMulD:
+            dynasm ctx.a:
+              arch aarch64
+              fmul d0, d0, d1
+          else:
+            dynasm ctx.a:
+              arch aarch64
+              fdiv d0, d0, d1
+          armFmovXFromD(ctx.a, 9, 0)
+          dynasm ctx.a:
+            arch aarch64
+            str x9, [x24, mulOff]
+      ctx.skipMulResult = -1
       emitDeopt(ctx, inst.resumePc, exitBadType)
       ctx.a.localLabel(doneLbl)
       when defined(features.vancode.jitLog):
@@ -7082,6 +7120,59 @@ proc emitReturnBody(ctx: var EmitCtx, val: int32) =
       mov w0, runReturn
       b fwd("optEpi")
 
+proc mulPow2SkipOk(ctx: EmitCtx, blkId: int32, idx: int32,
+    inst: IrInst): bool =
+  ## Whether computing `inst` (mul/div by 2^-k of an otInt32-sourced
+  ## double) can be skipped entirely: its only use is a fused
+  ## ioGuardInt32D conversion (pow2MulIntSrc), no snapshot row
+  ## outside the guard's resume pc (or later rows in this block,
+  ## whose remaining instructions cannot deopt) reads its spill,
+  ## and the guard fail path recomputes it cold for the snapshot.
+  let fn = ctx.fn
+  if inst.result < 0 or int(inst.result) >= int(fn.numValues):
+    return false
+  let (fk, srcVal) = pow2MulIntSrc(fn, inst.result)
+  if fk <= 0 or srcVal < 0:
+    return false
+  var guardResume: int32 = -1
+  var c = fn.valConvHead.data[int(inst.result)]
+  var steps = 0
+  while c != optNoValue and steps < 64:
+    inc steps
+    let ci = fn.insts.data[int(c)]
+    if ci.op == ioGuardInt32D and ci.a == inst.result:
+      guardResume = ci.resumePc
+      break
+    c = ci.nextConv
+  if guardResume < 0:
+    return false
+  if liveValueUseCount(fn[], inst.result) != 1:
+    return false
+  let b = fn.blocks.data[int(blkId)]
+  var pos = -1
+  for ii in 0 ..< b.insts.len:
+    if b.insts.data[ii] == idx:
+      pos = ii
+      break
+  if pos < 0:
+    return false
+  for ii in pos + 1 ..< b.insts.len:
+    let o = fn.insts.data[int(b.insts.data[ii])].op
+    if o notin {ioJump, ioBranchFalse, ioBranchTrue, ioMove}:
+      return false
+  if fn.slotMap != nil and fn.frameSize > 0:
+    let fs = int(fn.frameSize)
+    let total = (int(fn.instrCount) + 1) * fs
+    for i in 0 ..< total:
+      if fn.slotMap[i] == inst.result:
+        let pc = i div fs
+        if int32(pc) == guardResume:
+          continue
+        if pc < int(b.startPc) or pc > int(b.endPc) or
+            int32(pc) < guardResume:
+          return false
+  true
+
 proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
   let fn = ctx.fn
   let inst = fn.insts.data[int(idx)]
@@ -7270,7 +7361,16 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         cmp x9, x10
         b.ne fwd(dynLbl)
   of ioAddD, ioSubD, ioMulD, ioDivD:
-    emitBinaryDoubleOp(ctx, inst)
+    if inst.op in {ioMulD, ioDivD} and
+        mulPow2SkipOk(ctx, blkId, idx, inst):
+      # Skipped: the fused ioGuardInt32D conversion recomputes this
+      # multiply cold on its fail path for the snapshot spill.
+      ctx.skipMulResult = inst.result
+      ctx.skipMulOp = inst.op
+      ctx.skipMulA = inst.a
+      ctx.skipMulB = inst.b
+    else:
+      emitBinaryDoubleOp(ctx, inst)
   of ioModD:
     emitModDouble(ctx, inst)
   of ioBitAnd, ioBitOr, ioBitXor, ioShl, ioShr, ioUShr, ioBitNot:
@@ -11042,6 +11142,7 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
         break
     var pendingEntryChains = initRawVec[int32]()
     ctx.fusedAppendIdx = -1
+    ctx.skipMulResult = -1
     for ii in int(b.phiCount) ..< b.insts.len:
       let curInst = fn.insts.data[int(b.insts.data[ii])]
       if curInst.op == ioEntrySlot and curInst.result >= 0:

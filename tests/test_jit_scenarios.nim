@@ -743,6 +743,75 @@ suite "jit scenarios (tier-up correctness)":
         xm6 += 0.5
     check asNumber(flipRes) == expected6
 
+  test "skipped pow2 multiply recomputes exact on guard fail":
+    # proc len2(n) { x:any = n; len = 0
+    #   while x > 1 { if force == 1 { x = x / 2 }
+    #                 else { if x - floor(x / 2) * 2 == 0 { x = x / 2 }
+    #                        else { x = x * 3 + 1 } }
+    #                 len = len + 1 }
+    #   return len }
+    # force:any = 0; total = 0; i = 0
+    # while i < 2000 { if i == 999 { force = 1 }
+    #                  total = total + len2(837799); i = i + 1 }
+    # total == 543496
+    # The loop tiers up on integral collatz steps (x phi demanded
+    # otInt32, even path is mul-by-0.5 feeding a fused guard whose
+    # multiply emission is skipped). From call 1000 the force
+    # branch feeds odd x through x / 2: the fused guard fails and
+    # its cold recompute must materialize the exact fractional
+    # double for the deopt snapshot (a floored snapshot would
+    # shorten every remaining trajectory by one step).
+    let parity8 = binOp("==",
+      binOp("-", newIdent("x"),
+        binOp("*",
+          newCall(newIdent("floor"),
+            binOp("/", newIdent("x"), newIntLit(2))),
+          newIntLit(2))),
+      newIntLit(0))
+    let len2Body8 = blk(
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("x")], newIdent("any"), newIdent("n")))),
+      declVar("len", newIntLit(0)),
+      newTree(nkWhile, binOp(">", newIdent("x"), newIntLit(1)), blk(
+        newTree(nkIf, binOp("==", newIdent("force"), newIntLit(1)),
+          blk(assign("x", binOp("/", newIdent("x"), newIntLit(2)))),
+          blk(newTree(nkIf, parity8,
+            blk(assign("x", binOp("/", newIdent("x"), newIntLit(2)))),
+            blk(assign("x", binOp("+",
+              binOp("*", newIdent("x"), newIntLit(3)),
+              newIntLit(1))))))),
+        assign("len", binOp("+", newIdent("len"), newIntLit(1))))),
+      newTree(nkReturn, newIdent("len")))
+    let skipRes = runProgWithFloor(@[
+      newTree(nkProc, newIdent("len2"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("n")], newEmpty())), len2Body8),
+      newTree(nkVar, newTree(nkBlock,
+        newIdentDefs([newIdent("force")], newIdent("any"),
+          newIntLit(0)))),
+      declVar("total", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(2000)), blk(
+        newTree(nkIf, binOp("==", newIdent("i"), newIntLit(999)),
+          blk(assign("force", newIntLit(1)))),
+        assign("total", binOp("+", newIdent("total"),
+          newCall(newIdent("len2"), newIntLit(837_799)))),
+        assign("i", binOp("+", newIdent("i"), newIntLit(1))))),
+      newIdent("total")])
+    var expected9 = 0
+    for call in 0 ..< 2000:
+      var xm9 = 837799.0
+      let force9 = call >= 999
+      while xm9 > 1.0:
+        if force9:
+          xm9 = xm9 / 2.0
+        elif xm9 - math.floor(xm9 / 2.0) * 2.0 == 0.0:
+          xm9 = xm9 / 2.0
+        else:
+          xm9 = xm9 * 3.0 + 1.0
+        inc expected9
+    check asNumber(skipRes) == float64(expected9)
+
   test "hoisted guard cell reloads on dynamic fallback rebind":
     # proc a(x) { return x }
     # proc b(x) { if x == 10000 { f = a } return x + 100 }

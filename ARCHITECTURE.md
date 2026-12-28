@@ -748,7 +748,12 @@ so layout changes fail at compile time, never silently miscompile).
   is a multiply/divide by `2^-k` of an `otInt32` value converted to
   double: integrality is `(s >> k) << k == s` checked with integer
   shifts (the range check is implied), avoiding the FP convert
-  round-trip on the loop-carried path. Int compares fused with a
+  round-trip on the loop-carried path; when the multiply's only
+  use is that guard and no snapshot row outside the guard's
+  resume pc (or later rows in the same block, whose remaining
+  instructions cannot deopt) reads its spill, the multiply itself
+  is skipped and recomputed cold on the guard's fail path for the
+  snapshot (`mulPow2SkipOk`). Int compares fused with a
   following branch skip the bool set/store on both architectures
   (`intCmpFusedAt`, mirroring the double-compare fusion).
 - **Optimizations today:** the `buildOptimizedIr` pipeline is
