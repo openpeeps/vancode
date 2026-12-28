@@ -2961,6 +2961,83 @@ proc specializeFloorScales(fn: var IrFunction) =
     fn.insts.data[idx].op = ioShlI
     fn.insts.data[idx].a = intSide
     fn.insts.data[idx].b = cv
+  # Sub/compare pair against zero over int32-origin operands:
+  # (a - b) == 0 (or != 0) becomes int subtract + int compare.
+  # The int subtract's overflow guard deopts to the exact double
+  # computation; operand guards come from the version machinery.
+  zeroMem(cast[pointer](state), max(nv0, 1) * sizeof(int8))
+  zeroMem(cast[pointer](gstate), max(nv0, 1) * sizeof(int8))
+  countAllUses()
+  for idx in 0 ..< fn.insts.len:
+    let inst = fn.insts.data[idx]
+    if inst.op notin {ioEqD, ioNeD}:
+      continue
+    var subVal: int32 = optNoValue
+    var zeroVal: int32 = optNoValue
+    for side in 0 ..< 2:
+      let cand = if side == 0: inst.a else: inst.b
+      let other = if side == 0: inst.b else: inst.a
+      if cand < 0 or cand >= nv0:
+        continue
+      var zbits: uint64
+      if constValueOf(fn, other, zbits):
+        let zv = fromBits(zbits)
+        if (isInt32(zv) and asInt32(zv) == 0) or
+            (isDouble(zv) and asDouble(zv) == 0.0):
+          zeroVal = other
+          subVal = cand
+          break
+    if subVal < 0:
+      continue
+    # Chase moves to the subtract.
+    var cur = subVal
+    var sdi = -1
+    for steps in 0 ..< 16:
+      sdi = findDefInst(fn, cur)
+      if sdi < 0:
+        break
+      let d = fn.insts.data[int(sdi)]
+      if d.op == ioMove and d.a >= 0:
+        cur = d.a
+        continue
+      break
+    if sdi < 0:
+      continue
+    let subInst = fn.insts.data[int(sdi)]
+    if subInst.op != ioSubD or subInst.result < 0 or
+        int(subInst.result) >= nv0 or counts[int(subInst.result)] != 1 or
+        counts[int(subVal)] != 1:
+      continue
+    if not int32Origin(fn, subInst.a, state, gstate, 0) or
+        not int32Origin(fn, subInst.b, state, gstate, 0):
+      continue
+    # Non-inlined compares carry a caller-cb site profile: require
+    # integral numeric evidence and no recorded int-spec poison, so
+    # shape-only flips cannot deopt-thrash on overflow-prone sites.
+    # Inlined compares have no caller profile; shape gates them.
+    var inlinedInst = false
+    for e in 0 ..< fn.inlineEnds.len:
+      let en = fn.inlineEnds.data[e]
+      if int32(idx) >= en.guardIdx and int32(idx) <= en.moveIdx:
+        inlinedInst = true
+        break
+    if not inlinedInst:
+      if fn.cb == nil or inst.site < 0 or
+          int(inst.site) >= fn.cb.feedbackCount or
+          intSpecPoisoned(fn.cb, inst.site):
+        continue
+      let p = feedbackAt(fn.cb, int(inst.site)).binaryArith
+      if p.samples < 8:
+        continue
+      let numMask = uint32(tmInt32 or tmDouble)
+      if (uint32(p.lhsTypes) and not numMask) != 0 or
+          (uint32(p.rhsTypes) and not numMask) != 0:
+        continue
+      if (p.flags and uint16(arithFlagNonIntegral or
+          arithFlagNonNumeric)) != 0:
+        continue
+    fn.insts.data[int(sdi)].op = ioSubI
+    fn.insts.data[idx].op = (if inst.op == ioEqD: ioEqI else: ioNeI)
   dealloc(cast[pointer](state))
   dealloc(cast[pointer](gstate))
   dealloc(cast[pointer](counts))

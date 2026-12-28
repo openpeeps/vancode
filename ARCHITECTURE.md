@@ -580,7 +580,10 @@ so layout changes fail at compile time, never silently miscompile).
   flipped ops demand `otInt32` from the version machinery, so
   non-int32 runtime values deopt to the exact double computation;
   int32-origin values cannot be negative zero, so `-0.0` semantics
-  are preserved. `ioGuardInt32` accepts integral double-tagged sources as well
+  are preserved. The same pass flips a sole-use `(a - b) == 0` /
+  `!= 0` pair over int32-origin operands to an int subtract plus
+  int compare (non-inlined compares additionally require an
+  integral, unpoisoned site profile). `ioGuardInt32` accepts integral double-tagged sources as well
   as int32-tagged ones, so tagged-source operands of int arith do not
   deopt-churn. Double modulo (`numberArith` in the interpreter,
   Baseline `opModNumber`, optimizing `ioModD`) preserves `-0.0`:
