@@ -776,7 +776,11 @@ so layout changes fail at compile time, never silently miscompile).
   branch (`modEqZeroFusedAt`); both spills are written so snapshot
   rows stay correct. Dividends proven nonnegative (`nonnegIntValue`:
   nonnegative constants and self-stepping phis) skip the magic-mod
-  absolute-value and sign-fixup sequences on amd64. Note int32/double constant `imm` payloads are
+  absolute-value and sign-fixup sequences on amd64. When a 32-bit
+  magic exists (`magic32For`: smallest shift with
+  `ceil(2^(32+s)/d) < 2^32` and error numerator `<= 2^s`, exact for
+  all dividends up to 2^31), quotient computation uses a 32-bit
+  `mul` mulhi instead of the 64-bit magic sequence. Note int32/double constant `imm` payloads are
   tagged at translate time but raw (sign-extended int / float64
   bits) by emission time; emit-side constant readers must use the
   raw interpretation. Add/subtract of constant 1 (`ioAddI`/`ioSubI`

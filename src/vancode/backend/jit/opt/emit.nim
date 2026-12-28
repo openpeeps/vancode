@@ -6641,6 +6641,24 @@ proc dividendNonneg(fn: ptr IrFunction, v: int32): bool =
   result = nonnegIntValue(fn, v, state, 0)
   dealloc(cast[pointer](state))
 
+proc magic32For(ad: uint64): tuple[ok: bool, m: uint32, s: int32] =
+  ## 32-bit magic for unsigned division by ad (ad >= 2): smallest
+  ## shift s with M = ceil(2^(32+s)/ad) < 2^32 and error numerator
+  ## e = M*ad - 2^(32+s) <= 2^s, which makes mulhi(u, M) >> s exact
+  ## for all u <= 2^31 (error < 1/(2ad), fraction < 1 - 1/(2ad)).
+  ## Returns ok=false when no such (M, s) exists below s=31.
+  result = (false, 0'u32, 0'i32)
+  if ad < 2:
+    return
+  for s in 0 ..< 31:
+    let msb = 1'u64 shl uint(32 + s)
+    let m = (msb + ad - 1) div ad
+    if m >= 0x100000000'u64:
+      continue
+    let e = m * ad - msb
+    if e <= (1'u64 shl uint(s)):
+      return (true, uint32(m), int32(s))
+
 proc emitIntOp(ctx: var EmitCtx, inst: IrInst) =
   ## Unboxed int32 arithmetic/bitwise on sign-extended int64 spills.
   ## Add/Sub/Mul range-check int32 after the 64-bit op (operands are
@@ -6805,7 +6823,28 @@ proc emitIntOp(ctx: var EmitCtx, inst: IrInst) =
         let mPos = ctx.newLabel("iMP")
         let mNeg = ctx.newLabel("iMN")
         let mRem = ctx.newLabel("iMR")
-        if inst.op == ioModI and dividendNonneg(ctx.fn, inst.a):
+        let nnMod = inst.op == ioModI and dividendNonneg(ctx.fn, inst.a)
+        let (m32ok, m32, s32) = magic32For(ad)
+        if m32ok and nnMod:
+          # 32-bit magic, nonnegative dividend.
+          dynasm ctx.a:
+            arch x64
+            mov eax, eax
+            mov r9d, eax
+            mov ecx, m32
+            mul ecx
+            mov eax, edx
+          if s32 > 0:
+            dynasm ctx.a:
+              arch x64
+              `shr` eax, s32
+          dynasm ctx.a:
+            arch x64
+            movabs rdx, ad
+            imul rax, rdx
+            sub r9, rax
+            mov rax, r9
+        elif nnMod:
           # Dividend provably >= 0: skip abs and sign fixup (and
           # the negative-zero remainder exit cannot trigger).
           dynasm ctx.a:
@@ -6821,21 +6860,41 @@ proc emitIntOp(ctx: var EmitCtx, inst: IrInst) =
             sub r9, rax
             mov rax, r9
         else:
-          dynasm ctx.a:
-            arch x64
-            mov r8, rax
-            test rax, rax
-            jns fwd(mPos)
-            neg rax
-          ctx.a.localLabel(mPos)
-          dynasm ctx.a:
-            arch x64
-            mov r9, rax
-            movabs rdx, magic
-            mul rdx
-            `shl` rdx, 1
-            `shr` rax, 63
-            `or` rax, rdx
+          if m32ok:
+            dynasm ctx.a:
+              arch x64
+              mov r8, rax
+              mov eax, eax
+              test eax, eax
+              jns fwd(mPos)
+              neg eax
+            ctx.a.localLabel(mPos)
+            dynasm ctx.a:
+              arch x64
+              mov r9d, eax
+              mov ecx, m32
+              mul ecx
+              mov eax, edx
+            if s32 > 0:
+              dynasm ctx.a:
+                arch x64
+                `shr` eax, s32
+          else:
+            dynasm ctx.a:
+              arch x64
+              mov r8, rax
+              test rax, rax
+              jns fwd(mPos)
+              neg rax
+            ctx.a.localLabel(mPos)
+            dynasm ctx.a:
+              arch x64
+              mov r9, rax
+              movabs rdx, magic
+              mul rdx
+              `shl` rdx, 1
+              `shr` rax, 63
+              `or` rax, rdx
           if inst.op == ioDivI:
             if constDiv < 0:
               dynasm ctx.a:
@@ -7540,30 +7599,72 @@ proc emitModEqZeroFused(ctx: var EmitCtx, inst: IrInst, dval: int32,
     let magic = (9223372036854775808'u64 + ad - 1) div ad
     let mPos = ctx.newLabel("mFZ")
     let nnFused = dividendNonneg(ctx.fn, inst.a)
-    dynasm ctx.a:
-      arch x64
-      mov rax, [rbp + aOff]
-    if not nnFused:
+    let (m32ok, m32, s32) = magic32For(ad)
+    if m32ok:
+      if nnFused:
+        dynasm ctx.a:
+          arch x64
+          mov eax, [rbp + aOff]
+          mov r9d, eax
+          mov ecx, m32
+          mul ecx
+          mov eax, edx
+        if s32 > 0:
+          dynasm ctx.a:
+            arch x64
+            `shr` eax, s32
+      else:
+        dynasm ctx.a:
+          arch x64
+          mov rax, [rbp + aOff]
+          mov r8, rax
+          mov eax, eax
+          test eax, eax
+          jns fwd(mPos)
+          neg eax
+        ctx.a.localLabel(mPos)
+        dynasm ctx.a:
+          arch x64
+          mov r9d, eax
+          mov ecx, m32
+          mul ecx
+          mov eax, edx
+        if s32 > 0:
+          dynasm ctx.a:
+            arch x64
+            `shr` eax, s32
       dynasm ctx.a:
         arch x64
-        mov r8, rax
-        test rax, rax
-        jns fwd(mPos)
-        neg rax
-      ctx.a.localLabel(mPos)
-    dynasm ctx.a:
-      arch x64
-      mov r9, rax
-      movabs rdx, magic
-      mul rdx
-      `shl` rdx, 1
-      `shr` rax, 63
-      `or` rax, rdx
-      movabs rdx, ad
-      imul rax, rdx
-      mov rcx, r9
-      `xor` edx, edx
-      sub rcx, rax
+        movabs rdx, ad
+        imul rax, rdx
+        mov rcx, r9
+        `xor` edx, edx
+        sub rcx, rax
+    else:
+      dynasm ctx.a:
+        arch x64
+        mov rax, [rbp + aOff]
+      if not nnFused:
+        dynasm ctx.a:
+          arch x64
+          mov r8, rax
+          test rax, rax
+          jns fwd(mPos)
+          neg rax
+        ctx.a.localLabel(mPos)
+      dynasm ctx.a:
+        arch x64
+        mov r9, rax
+        movabs rdx, magic
+        mul rdx
+        `shl` rdx, 1
+        `shr` rax, 63
+        `or` rax, rdx
+        movabs rdx, ad
+        imul rax, rdx
+        mov rcx, r9
+        `xor` edx, edx
+        sub rcx, rax
     if isEq:
       dynasm ctx.a:
         arch x64
