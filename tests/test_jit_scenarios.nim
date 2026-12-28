@@ -1009,6 +1009,8 @@ suite "jit scenarios (tier-up correctness)":
           newCall(newIdent("mid"), newIdent("fn"), newIdent("i")))),
         assign("i", binOp("+", newIdent("i"), newIntLit(1))))),
       newTree(nkReturn, newIdent("s")))
+    stderr.writeLine("FLIPSTART")
+    flushFile(stderr)
     let flip2Res = runProg(@[
       newTree(nkProc, newIdent("leaf"), newEmpty(),
         newTree(nkFormalParams, newEmpty(),
@@ -1027,7 +1029,7 @@ suite "jit scenarios (tier-up correctness)":
       binOp("+",
         newCall(newIdent("apply"), newIdent("leaf"), newIntLit(5000)),
         newCall(newIdent("apply"), newIdent("dbl"), newIntLit(5000)))])
-    echo "stage leaf5000=", asNumber(runProg(@[
+    stderr.writeLine("stage leaf5000=", asNumber(runProg(@[
       newTree(nkProc, newIdent("leaf"), newEmpty(),
         newTree(nkFormalParams, newEmpty(),
           newIdentDefs(@[newIdent("x")], newEmpty())), leafBody2),
@@ -1039,8 +1041,9 @@ suite "jit scenarios (tier-up correctness)":
         newTree(nkFormalParams, newEmpty(),
           newIdentDefs(@[newIdent("fn")], newEmpty()),
           newIdentDefs(@[newIdent("n")], newEmpty())), applyBody2),
-      newCall(newIdent("apply"), newIdent("leaf"), newIntLit(5000))]))
-    echo "stage small3=", asNumber(runProg(@[
+      newCall(newIdent("apply"), newIdent("leaf"), newIntLit(5000))])))
+    flushFile(stderr)
+    stderr.writeLine("stage small3=", asNumber(runProg(@[
       newTree(nkProc, newIdent("leaf"), newEmpty(),
         newTree(nkFormalParams, newEmpty(),
           newIdentDefs(@[newIdent("x")], newEmpty())), leafBody2),
@@ -1057,8 +1060,9 @@ suite "jit scenarios (tier-up correctness)":
           newIdentDefs(@[newIdent("n")], newEmpty())), applyBody2),
       binOp("+",
         newCall(newIdent("apply"), newIdent("leaf"), newIntLit(3)),
-        newCall(newIdent("apply"), newIdent("dbl"), newIntLit(3)))]))
-    echo "stage med100=", asNumber(runProg(@[
+        newCall(newIdent("apply"), newIdent("dbl"), newIntLit(3)))])))
+    flushFile(stderr)
+    stderr.writeLine("stage med100=", asNumber(runProg(@[
       newTree(nkProc, newIdent("leaf"), newEmpty(),
         newTree(nkFormalParams, newEmpty(),
           newIdentDefs(@[newIdent("x")], newEmpty())), leafBody2),
@@ -1075,8 +1079,9 @@ suite "jit scenarios (tier-up correctness)":
           newIdentDefs(@[newIdent("n")], newEmpty())), applyBody2),
       binOp("+",
         newCall(newIdent("apply"), newIdent("leaf"), newIntLit(100)),
-        newCall(newIdent("apply"), newIdent("dbl"), newIntLit(100)))]))
-    echo "stage dbl5000=", asNumber(runProg(@[
+        newCall(newIdent("apply"), newIdent("dbl"), newIntLit(100)))])))
+    flushFile(stderr)
+    stderr.writeLine("stage dbl5000=", asNumber(runProg(@[
       newTree(nkProc, newIdent("dbl"), newEmpty(),
         newTree(nkFormalParams, newEmpty(),
           newIdentDefs(@[newIdent("x")], newEmpty())), dblBody2),
@@ -1088,7 +1093,8 @@ suite "jit scenarios (tier-up correctness)":
         newTree(nkFormalParams, newEmpty(),
           newIdentDefs(@[newIdent("fn")], newEmpty()),
           newIdentDefs(@[newIdent("n")], newEmpty())), applyBody2),
-      newCall(newIdent("apply"), newIdent("dbl"), newIntLit(5000))]))
+      newCall(newIdent("apply"), newIdent("dbl"), newIntLit(5000))])))
+    flushFile(stderr)
     check asNumber(flip2Res) == 74995000.0
 
   # Raw-bytecode helpers for the typed int32 opcodes: no frontend
