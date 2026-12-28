@@ -11766,6 +11766,7 @@ proc emitFastEntryConvChain(ctx: var EmitCtx, value: int32, slot: int,
 
 ## Emit native code for a translated IR function (amd64/arm64; declines elsewhere).
 proc emitOptimized*(fn: var IrFunction): EmitResult =
+  stderr.writeLine("opt attempt cb=" & $fn.cb.id)
   spillMapTls = nil
   spillMapSizeTls = 0
   if snapUsedTls != nil:
@@ -12793,6 +12794,7 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
   if spillMapArr != nil:
     dealloc(cast[pointer](spillMapArr))
   if ctx.failed:
+    stderr.writeLine("opt FAIL cb=" & $fn.cb.id)
     ctx.a.destroy()
     dealloc(ctx.snapBase)
     if rootBase != nil:
