@@ -194,6 +194,12 @@ proc resolveQualifiedVar(gen: VanCodeCodeGen, node: Node): Sym
 proc resolveQualifiedProcSym(gen: VanCodeCodeGen, node: Node): Sym
 proc emitLoadConst(gen: VanCodeCodeGen, dst: int, v: Value)
 proc emitLoadStringConst(gen: VanCodeCodeGen, dst: int, s: string)
+proc compileBinaryInto(gen: VanCodeCodeGen, op: string, left: Node,
+  right: Node, dst: int32): int
+proc compileBinary(gen: VanCodeCodeGen, op: string, left: Node,
+  right: Node): int
+proc binaryParts(node: Node): tuple[ok: bool, op: string, left: Node,
+  right: Node]
 
 # Frontend injection points (Voodoo): language modules register
 # declarations at "VanCodeCodeGenForwardDecl" and helper procs/consts
@@ -829,10 +835,15 @@ proc declareVar(gen: VanCodeCodeGen, name: string, init: Node,
       gen.env[key] = slot
     var initTy: Sym = nil
     if init != nil:
-      let valueSlot = gen.compileExpr(init)
-      initTy = gen.exprType
-      gen.emit(opMove, int32(slot), int32(valueSlot), -1)
-      gen.freeSlot(valueSlot)
+      let bp = binaryParts(init)
+      if bp.ok:
+        discard gen.compileBinaryInto(bp.op, bp.left, bp.right, int32(slot))
+        initTy = gen.exprType
+      else:
+        let valueSlot = gen.compileExpr(init)
+        initTy = gen.exprType
+        gen.emit(opMove, int32(slot), int32(valueSlot), -1)
+        gen.freeSlot(valueSlot)
     else:
       gen.emit(opLoadEmpty, int32(slot), -1, -1)
     gen.checkAssignable(annTy, initTy, "variable " & name)
@@ -1139,6 +1150,43 @@ proc compileAssignment(gen: VanCodeCodeGen, target: Node, valueNode: Node): int 
     return valueSlot
   unsupported(target, "assignment target")
 
+proc assignParts(node: Node): tuple[ok: bool, target: Node, value: Node] =
+  ## Decomposition of an assignment node (`nkAssign` or infix `=`).
+  if node != nil and node.kind == nkAssign and node.len >= 2:
+    return (true, node[0], node[1])
+  if node != nil and node.kind == nkInfix and node.len >= 3 and
+      node[0].kind == nkIdent and node[0].ident == "=":
+    return (true, node[1], node[2])
+  (false, nil, nil)
+
+proc tryCompileAssignBinaryStmt(gen: VanCodeCodeGen, target: Node,
+    valueNode: Node): bool =
+  ## Statement-position `local = <pure binary>`: emit the binary op
+  ## directly into the local's env slot, skipping the temp and the
+  ## trailing move. Returns false when the shape does not apply (the
+  ## caller falls back to expression compilation).
+  let targetName = identOf(target)
+  if targetName.len == 0 or targetName in gen.capturedNames:
+    return false
+  let key = envKey(targetName)
+  if key notin gen.env:
+    return false
+  let bp = binaryParts(valueNode)
+  if not bp.ok:
+    return false
+  when vancodeStrict:
+    if gen.module != nil and key in gen.envMutable and
+        not gen.envMutable[key]:
+      raise newException(ValueError,
+        "immutable variable '" & targetName & "' cannot be reassigned")
+  discard gen.compileBinaryInto(bp.op, bp.left, bp.right, int32(gen.env[key]))
+  when vancodeStrict:
+    if gen.module != nil:
+      gen.checkAssignable(gen.envTypes.getOrDefault(key), gen.exprType,
+        "variable " & targetName)
+  gen.envSet[key] = true
+  true
+
 proc binaryResultType(gen: VanCodeCodeGen, op: string,
     aTy, bTy: Sym): Sym =
   ## Result type of a binary operation (strict checks inline).
@@ -1205,6 +1253,118 @@ proc binaryResultType(gen: VanCodeCodeGen, op: string,
   else:
     gen.anyType()
 
+proc coreBinaryOp(op: string): tuple[opcode: OpcodeId, ok: bool] =
+  ## Core opcode for a binary operator string, if one exists.
+  case op
+  of "+": (opAddNumber, true)
+  of "-": (opSubNumber, true)
+  of "*": (opMulNumber, true)
+  of "/": (opDivNumber, true)
+  of "%": (opModNumber, true)
+  of "<": (opLt, true)
+  of "<=": (opLe, true)
+  of ">": (opGt, true)
+  of ">=": (opGe, true)
+  of "==": (opEq, true)
+  of "!=": (opNe, true)
+  of "&": (opBitAnd, true)
+  of "|": (opBitOr, true)
+  of "^": (opBitXor, true)
+  of "<<": (opShl, true)
+  of ">>": (opShr, true)
+  of ">>>": (opUShr, true)
+  else: (OpcodeId(0), false)
+
+proc containsAssign(node: Node): bool =
+  ## True when the subtree contains an assignment expression. Used to
+  ## shield a direct env-slot operand from nested assignment during
+  ## right-operand evaluation (calls cannot write caller frame slots;
+  ## captures live in the env object, so only assignments can).
+  if node == nil:
+    return false
+  if node.kind == nkAssign:
+    return true
+  if node.kind == nkInfix and node.len >= 1 and node[0].kind == nkIdent and
+      node[0].ident == "=":
+    return true
+  if node.kind in {nkEmpty, nkNil, nkBool, nkInt, nkFloat, nkString, nkRegex,
+      nkIdent, nkVarTy, nkDocComment}:
+    return false # leaf kinds carry no `children` field
+  for child in node.children:
+    if containsAssign(child):
+      return true
+  false
+
+proc compileOperand(gen: VanCodeCodeGen, node: Node):
+    tuple[slot: int, owned: bool] =
+  ## Compile a binary operand. Local env leaves read slot-direct
+  ## (`owned = false`: the caller must not `freeSlot` the result);
+  ## everything else goes through `compileExpr` (owned temp).
+  if node.kind == nkIdent:
+    let nameKey = envKey(node.ident)
+    if node.ident notin gen.capturedNames and nameKey in gen.env:
+      when vancodeStrict:
+        if gen.module != nil and nameKey in gen.envSet and
+            not gen.envSet[nameKey]:
+          raise newException(ValueError, "variable '" & node.ident &
+            "' is used before being assigned")
+      gen.exprType = gen.envTypes.getOrDefault(nameKey)
+      return (gen.env[nameKey], false)
+  result = (gen.compileExpr(node), true)
+
+proc compileBinaryCore(gen: VanCodeCodeGen, op: string, left: Node,
+    right: Node, dst: int32) =
+  ## Emit a core binary op with `dst` as the destination slot, with
+  ## slot-direct leaf operands. No guard evaluation (see
+  ## `compileBinaryInto` for the guarded form).
+  let (core, ok) = coreBinaryOp(op)
+  if not ok:
+    unsupported(left, "binary operator " & op)
+  var (a, aOwned) = gen.compileOperand(left)
+  let aTy = gen.exprType
+  if not aOwned and containsAssign(right):
+    # Shield the direct operand: a nested assignment in `right` would
+    # otherwise change the env slot before the op reads it.
+    let shield = gen.allocSlot()
+    gen.emit(opMove, int32(shield), int32(a), -1)
+    a = shield
+    aOwned = true
+  let (b, bOwned) = gen.compileOperand(right)
+  let bTy = gen.exprType
+  gen.exprType = gen.binaryResultType(op, aTy, bTy)
+  gen.emit(core, dst, int32(a), int32(b))
+  if bOwned:
+    gen.freeSlot(b)
+  if aOwned:
+    gen.freeSlot(a)
+
+proc compileBinaryInto(gen: VanCodeCodeGen, op: string, left: Node,
+    right: Node, dst: int32): int =
+  ## Dst-directed binary emission into `dst` (callers discard the
+  ## result). Typed builds write `dst` directly with the core path.
+  ## Dynamic builds route through `compileBinary` instead: a frontend
+  ## binary guard (JS) owns operand semantics there, and bypassing it
+  ## would change meaning; the guard's temp is moved into `dst`,
+  ## matching the pre-Phase-2 cost for guarded frontends.
+  when vancodeDynamic:
+    let s = gen.compileBinary(op, left, right)
+    if s != int(dst):
+      gen.emit(opMove, dst, int32(s), -1)
+      gen.freeSlot(s)
+  else:
+    gen.compileBinaryCore(op, left, right, dst)
+  int(dst)
+
+proc binaryParts(node: Node): tuple[ok: bool, op: string, left: Node,
+    right: Node] =
+  ## Decomposition of a binary infix/dynop node with a core operator.
+  if node != nil and node.kind in {nkInfix, nkDynOp} and node.len >= 3 and
+      node[0].kind == nkIdent:
+    let (_, ok) = coreBinaryOp(node[0].ident)
+    if ok:
+      return (true, node[0].ident, node[1], node[2])
+  (false, "", nil, nil)
+
 proc compileBinary(gen: VanCodeCodeGen, op: string, left: Node, right: Node): int =
   var handled = false
   extendableCase "vancodeBinaryGuard":
@@ -1213,37 +1373,8 @@ proc compileBinary(gen: VanCodeCodeGen, op: string, left: Node, right: Node): in
     else: discard
   if handled:
     return result
-  let core = case op
-    of "+": opAddNumber
-    of "-": opSubNumber
-    of "*": opMulNumber
-    of "/": opDivNumber
-    of "%": opModNumber
-    of "<": opLt
-    of "<=": opLe
-    of ">": opGt
-    of ">=": opGe
-    of "==": opEq
-    of "!=": opNe
-    of "&": opBitAnd
-    of "|": opBitOr
-    of "^": opBitXor
-    of "<<": opShl
-    of ">>": opShr
-    of ">>>": opUShr
-    else:
-      unsupported(left, "binary operator " & op)
-      OpcodeId(0)
-  let a = gen.compileExpr(left)
-  let aTy = gen.exprType
-  let b = gen.compileExpr(right)
-  let bTy = gen.exprType
-  gen.exprType = gen.binaryResultType(op, aTy, bTy)
-  let dst = gen.allocSlot()
-  gen.emit(core, int32(dst), int32(a), int32(b))
-  gen.freeSlot(b)
-  gen.freeSlot(a)
-  dst
+  result = gen.allocSlot()
+  gen.compileBinaryCore(op, left, right, int32(result))
 
 proc compileUnary(gen: VanCodeCodeGen, op: string, operand: Node): int =
   var handled = false
@@ -2115,7 +2246,10 @@ proc compileStmt(gen: VanCodeCodeGen, node: Node, scriptLevel: bool = false) =
     let slot = gen.compileExpr(node)
     gen.freeSlot(slot)
   else:
-    if isExprStatement(node):
+    let ap = assignParts(node)
+    if ap.ok and gen.tryCompileAssignBinaryStmt(ap.target, ap.value):
+      discard
+    elif isExprStatement(node):
       let slot = gen.compileExpr(node)
       gen.freeSlot(slot)
     else:

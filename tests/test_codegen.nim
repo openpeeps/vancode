@@ -80,6 +80,20 @@ proc runRecorded(nodes: seq[Node]): seq[string] =
   seen
 
 suite "codegen semantics (ported)":
+  test "nested assignment shields the direct left operand":
+    # var s = 1; var r = 0; r = s + (s = 5); -> r == 6 (left read first), s == 5
+    let prog: seq[Node] = @[
+      declVar("s", newIntLit(1)),
+      declVar("r", newIntLit(0)),
+      assign("r", newTree(nkInfix, newIdent("+"), newIdent("s"),
+        assign("s", newIntLit(5)))),
+      newTree(nkInfix, newIdent("+"),
+        newTree(nkInfix, newIdent("*"), newIdent("r"), newIntLit(10)),
+        newIdent("s"))]
+    let (value, status) = runProgram(prog)
+    check status == runReturn
+    check asNumber(value) == 65.0
+
   test "if/elif/else chain":
     let prog: seq[Node] = @[
       declVar("x", newIntLit(2)),
@@ -169,6 +183,28 @@ suite "codegen semantics (ported)":
     let (value, status) = runProgram(prog)
     check status == runReturn
     check asNumber(value) == 3628800.0
+
+  test "proc-local nested assignment shields the direct left operand":
+    # proc f(): var s = 1; var r = 0; r = s + (s = 5); return r * 10 + s  -> 65
+    let fBody = newTree(nkBlock,
+      declVar("s", newIntLit(1)),
+      declVar("r", newIntLit(0)),
+      assign("r", newTree(nkInfix, newIdent("+"), newIdent("s"),
+        assign("s", newIntLit(5)))),
+      newTree(nkReturn,
+        newTree(nkInfix, newIdent("+"),
+          newTree(nkInfix, newIdent("*"), newIdent("r"), newIntLit(10)),
+          newIdent("s"))))
+    let prog: seq[Node] = @[
+      newTree(nkProc,
+        newIdent("f"),
+        newEmpty(),
+        newTree(nkFormalParams, newEmpty()),
+        fBody),
+      newCall(newIdent("f"))]
+    let (value, status) = runProgram(prog)
+    check status == runReturn
+    check asNumber(value) == 65.0
 
   test "mixed int/float arithmetic promotes":
     let prog: seq[Node] = @[

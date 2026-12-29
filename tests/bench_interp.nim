@@ -65,6 +65,28 @@ proc buildFrontend(n: int32): tuple[cb: CodeBlock, unlinked: ptr UnlinkedCode,
     cast[ptr UncheckedArray[Instr]](addr code[0]), code.len, 0, 5)
   (newCodeBlock(2, unlinked), unlinked, 5, 14)
 
+proc buildFrontendP2(n: int32): tuple[cb: CodeBlock, unlinked: ptr UnlinkedCode,
+    frameSize: int, perIter: int] =
+  # Post-Phase-2 generic frontend shape for proc locals: leaf operands
+  # slot-direct, assignments dst-directed, literals still loaded per
+  # iteration. slots: 0=s, 1=i, 2=cond/temp, 3=temp.
+  var code: seq[Instr] = @[
+    ins(opLoadInt32, 0, -1, -1, 0, 0),
+    ins(opLoadInt32, 1, -1, -1, 0, 1),
+    ins(opLoopHint, -1, -1, -1, 1, 2),
+    ins(opLoadInt32, 3, -1, -1, int64(n), 3),
+    ins(opLt, 2, 1, 3, 0, 4),
+    ins(opJumpIfFalse, -1, 2, -1, 10, 5),
+    ins(opAddNumber, 0, 0, 1, 0, 6),
+    ins(opLoadInt32, 3, -1, -1, 1, 7),
+    ins(opAddNumber, 1, 1, 3, 0, 8),
+    ins(opJump, -1, -1, -1, 2, 9),
+    ins(opReturn, -1, 0, -1, 0, 10),
+  ]
+  let unlinked = newUnlinkedCode(
+    cast[ptr UncheckedArray[Instr]](addr code[0]), code.len, 0, 5)
+  (newCodeBlock(3, unlinked), unlinked, 5, 8)
+
 proc runOnce(rt: Runtime, built: tuple[cb: CodeBlock,
     unlinked: ptr UnlinkedCode, frameSize: int, perIter: int],
     expect: float64): float64 =
@@ -82,8 +104,11 @@ proc runOnce(rt: Runtime, built: tuple[cb: CodeBlock,
   freeFrame(rt, frame)
   result = expect
 
-proc checkEdge(rt: Runtime, n: int32, hand: bool) =
-  let built = if hand: buildHand(n) else: buildFrontend(n)
+proc checkEdge(rt: Runtime, n: int32, which: int) =
+  let built = case which
+    of 0: buildHand(n)
+    of 1: buildFrontend(n)
+    else: buildFrontendP2(n)
   discard runOnce(rt, built, float64(n) * float64(n - 1) / 2.0)
   destroyCodeBlock(built.cb)
   destroyUnlinkedCode(built.unlinked)
@@ -98,32 +123,26 @@ proc main() =
   let runs = if paramCount() >= 2: parseInt(paramStr(2)) else: defaultRuns
   let rt = newRuntime()
   for e in [0'i32, 1, 2, 5]:
-    checkEdge(rt, e, true)
-    checkEdge(rt, e, false)
-  echo "edge cases n=0/1/2/5 exact for both shapes"
+    for which in 0 .. 2:
+      checkEdge(rt, e, which)
+  echo "edge cases n=0/1/2/5 exact for all shapes"
   let expect = float64(n) * float64(n - 1) / 2.0
-  let hand = buildHand(n)
-  let front = buildFrontend(n)
+  let built = [buildHand(n), buildFrontend(n), buildFrontendP2(n)]
+  let names = ["hand    ", "frontend", "front-p2"]
   echo "sum 0..<", n, " (expect ", expect, ") runs=", runs
-  var handTimes: seq[float64] = @[]
-  var frontTimes: seq[float64] = @[]
+  var times: seq[seq[float64]] = @[@[], @[], @[]]
   for r in 0 ..< runs:
-    let order = if r mod 2 == 0: 0 else: 1
-    for k in 0 .. 1:
-      let isHand = (k == order)
-      let built = if isHand: hand else: front
+    for k in 0 .. 2:
+      let idx = (r + k) mod 3
       let t0 = getMonoTime()
-      discard runOnce(rt, built, expect)
+      discard runOnce(rt, built[idx], expect)
       let ms = float64(inMilliseconds(getMonoTime() - t0))
-      if isHand: handTimes.add(ms) else: frontTimes.add(ms)
-  echo "  hand     (", hand.perIter, " disp/iter): median ",
-    median(handTimes), " ms"
-  echo "  frontend (", front.perIter, " disp/iter): median ",
-    median(frontTimes), " ms"
-  destroyCodeBlock(hand.cb)
-  destroyUnlinkedCode(hand.unlinked)
-  destroyCodeBlock(front.cb)
-  destroyUnlinkedCode(front.unlinked)
+      times[idx].add(ms)
+  for idx in 0 .. 2:
+    echo "  ", names[idx], " (", built[idx].perIter,
+      " disp/iter): median ", median(times[idx]), " ms"
+    destroyCodeBlock(built[idx].cb)
+    destroyUnlinkedCode(built[idx].unlinked)
   destroyRuntime(rt)
 
 when isMainModule:
