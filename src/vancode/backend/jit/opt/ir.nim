@@ -303,6 +303,14 @@ type
       ## Per-inline-guard completing ioMove index (global inst id).
       ## The emitter derives block-local end positions from these
       ## after compaction passes have run.
+    guardFoldFixups*: RawVec[tuple[guardIdx, target, convIdx: int32]]
+      ## Fallback fixups from folds through ioInlineGuard completing
+      ## moves: when the folded target is defined inside the inlined
+      ## body, the guard-mismatch dynamic call writes only the guard
+      ## result, so the emitter replays conversion `convIdx` from it
+      ## into `target` on that path (see `foldConversionRoundtrips`).
+      ## Keyed by guard instruction index: materializeTypes rewrites
+      ## the guard's result operand to a newer version id.
     numValues*: int32
       ## SSA value count (high-water id + 1).
 
@@ -323,6 +331,7 @@ proc freeIrFunction*(fn: var IrFunction) =
   freeRawVec(fn.callTargets)
   freeRawVec(fn.entrySlots)
   freeRawVec(fn.inlineEnds)
+  freeRawVec(fn.guardFoldFixups)
   if fn.slotMap != nil:
     dealloc(cast[pointer](fn.slotMap))
     fn.slotMap = nil
@@ -4941,23 +4950,31 @@ proc foldConversionRoundtrips(fn: var IrFunction) =
     if r >= 0 and int(r) < nv:
       defOf[int(r)] = int32(i)
   # Inline-guard results arrive tagged from the fallback dynamic
-  # call regardless of their typed move result, so a conversion
-  # chain rooted at a guard result must survive: folding through
-  # the guard's completing move would rewire typed uses to the
-  # inlined body value and leave the fallback writing a slot
-  # nothing reads. Never fold through a guard-result move.
+  # call regardless of their typed move result. Folding a roundtrip
+  # through the guard's completing move rewires typed uses to the
+  # inlined body value, which the fallback never writes: record a
+  # fixup (res, target, convIdx) whenever the fold target is defined
+  # inside the inlined body, and the emitter replays the folded
+  # conversion from `res` into `target` on the mismatch path.
   let guardB = cast[ptr UncheckedArray[bool]](
     alloc0(max(nv, 1) * sizeof(bool)))
-  if guardB == nil:
+  let guardIdxOf = cast[ptr UncheckedArray[int32]](
+    alloc0(max(nv, 1) * sizeof(int32)))
+  if guardB == nil or guardIdxOf == nil:
+    if guardB != nil: dealloc(cast[pointer](guardB))
+    if guardIdxOf != nil: dealloc(cast[pointer](guardIdxOf))
     dealloc(cast[pointer](defOf))
     dealloc(cast[pointer](alias))
     dealloc(cast[pointer](uses))
     dealloc(cast[pointer](fallback))
     return
+  for v in 0 ..< nv:
+    guardIdxOf[int(v)] = -1
   for i in 0 ..< fn.insts.len:
     let gi = fn.insts.data[i]
     if gi.op == ioInlineGuard and gi.b >= 0 and int(gi.b) < nv:
       guardB[int(gi.b)] = true
+      guardIdxOf[int(gi.b)] = int32(i)
   var folded = initRawVec[tuple[res, target: int32]]()
   for i in 0 ..< fn.insts.len:
     let inst = fn.insts.data[i]
@@ -4977,6 +4994,8 @@ proc foldConversionRoundtrips(fn: var IrFunction) =
     var cur = ov
     var target: int32 = optNoValue
     var steps = 0
+    var passedGuards: array[32, int32]
+    var passedCount = 0
     while steps < 32:
       let di = if cur >= 0 and cur < nv: defOf[int(cur)] else: optNoValue
       if di < 0:
@@ -4984,7 +5003,10 @@ proc foldConversionRoundtrips(fn: var IrFunction) =
       let dinst = fn.insts.data[int(di)]
       if dinst.op == ioMove:
         if guardB[int(cur)]:
-          break
+          passedGuards[passedCount] = cur
+          inc passedCount
+          if passedCount >= passedGuards.len:
+            break
         let msrc = foldResolve(alias, dinst.a, nv)
         if msrc < 0 or msrc >= nv or msrc == cur or
             fn.valType.data[int(cur)] != fn.valType.data[int(msrc)]:
@@ -5030,6 +5052,20 @@ proc foldConversionRoundtrips(fn: var IrFunction) =
     let tgt = foldResolve(alias, target, nv)
     if tgt < 0 or tgt >= nv or tgt == r:
       continue
+    for pg in 0 ..< passedCount:
+      let res = passedGuards[pg]
+      let gIdx = guardIdxOf[int(res)]
+      let mIdx = defOf[int(res)]
+      let tDef = defOf[int(tgt)]
+      if gIdx >= 0 and tDef > gIdx and tDef < mIdx:
+        var dup = false
+        for f in 0 ..< fn.guardFoldFixups.len:
+          let fx = fn.guardFoldFixups.data[f]
+          if fx.guardIdx == gIdx and fx.target == tgt:
+            dup = true
+            break
+        if not dup:
+          fn.guardFoldFixups.add((gIdx, tgt, int32(i)))
     alias[int(r)] = tgt
     folded.add((r, tgt))
     for k in 0 ..< midCount:
@@ -5043,6 +5079,7 @@ proc foldConversionRoundtrips(fn: var IrFunction) =
   if folded.len == 0:
     freeRawVec(folded)
     dealloc(cast[pointer](guardB))
+    dealloc(cast[pointer](guardIdxOf))
     dealloc(cast[pointer](defOf))
     dealloc(cast[pointer](alias))
     dealloc(cast[pointer](uses))
@@ -5098,6 +5135,7 @@ proc foldConversionRoundtrips(fn: var IrFunction) =
         fn.valConvTail.data[int(owner)] = int32(i)
   freeRawVec(folded)
   dealloc(cast[pointer](guardB))
+  dealloc(cast[pointer](guardIdxOf))
   dealloc(cast[pointer](defOf))
   dealloc(cast[pointer](alias))
   dealloc(cast[pointer](uses))

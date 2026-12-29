@@ -7361,6 +7361,19 @@ proc doubleCmpResultOnlyBranched(fn: ptr IrFunction, v: int32): bool =
               return false
   true
 
+proc inlineSkipsCmp(fn: ptr IrFunction, cmpIdx, branchIdx: int32): bool =
+  ## True when the compare at `cmpIdx` sits inside an inlined body
+  ## whose guard fallback jumps past the completing move to a
+  ## branch at `branchIdx`: the fallback never executes the
+  ## compare, so its flags are not live for a fused branch (the
+  ## folded target value arrives via the fixup replay instead).
+  for e in 0 ..< fn.inlineEnds.len:
+    let en = fn.inlineEnds.data[e]
+    if en.guardIdx < cmpIdx and cmpIdx < en.moveIdx and
+        branchIdx > en.moveIdx:
+      return true
+  false
+
 proc doubleCmpFusedAt(fn: ptr IrFunction, blkId: int32, pos: int,
     idx: int32): bool =
   ## Whether the double compare at block position `pos` can fuse with
@@ -7379,6 +7392,8 @@ proc doubleCmpFusedAt(fn: ptr IrFunction, blkId: int32, pos: int,
   if nxt.a != cmpInst.result:
     return false
   if not doubleCmpResultOnlyBranched(fn, cmpInst.result):
+    return false
+  if inlineSkipsCmp(fn, idx, b.insts.data[pos + 1]):
     return false
   for e in 0 ..< fn.inlineEnds.len:
     if fn.inlineEnds.data[e].moveIdx == idx:
@@ -7409,6 +7424,8 @@ proc intCmpFusedAt(fn: ptr IrFunction, blkId: int32, pos: int,
   if nxt.a != cmpInst.result:
     return false
   if not doubleCmpResultOnlyBranched(fn, cmpInst.result):
+    return false
+  if inlineSkipsCmp(fn, idx, b.insts.data[pos + 1]):
     return false
   for e in 0 ..< fn.inlineEnds.len:
     if fn.inlineEnds.data[e].moveIdx == idx:
@@ -9711,7 +9728,8 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         let prev = fn.insts.data[int(blk.insts.data[pos - 1])]
         if prev.op in {ioEqI, ioNeI, ioLtI, ioLeI, ioGtI, ioGeI} and
             prev.result == inst.a and
-            fn.valConvHead.data[int(prev.result)] == optNoValue:
+            fn.valConvHead.data[int(prev.result)] == optNoValue and
+            not inlineSkipsCmp(fn, blk.insts.data[pos - 1], idx):
           fusedOp = prev.op
     # Fusion: double compare immediately before this branch left its
     # flags live (see the compare emission); branch on them directly.
@@ -12469,6 +12487,31 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
         emitDynamicCall(ctx, fake, convLbl, top.guardIdx)
         ctx.a.localLabel(convLbl)
         emitConversionChain(ctx, guard.b, false, default(LabelName))
+        # Folds through this guard's completing move rewired typed
+        # uses to a body-defined target the dynamic call never
+        # wrote: replay the folded conversion from `res` (tagged)
+        # into the target's home. GuardInt32D/UInt32D folds read an
+        # otDouble source, so their fallback form guards the tagged
+        # result instead. Deopt exits resume at the call site,
+        # where the snapshot rows still reference `res`.
+        for fi in 0 ..< fn.guardFoldFixups.len:
+          let fx = fn.guardFoldFixups.data[fi]
+          if fx.guardIdx != top.guardIdx:
+            continue
+          var saved = fn.insts.data[int(fx.convIdx)]
+          var fakeConv = saved
+          fakeConv.a = guard.b
+          fakeConv.result = fx.target
+          fakeConv.pc = guard.pc
+          fakeConv.resumePc = guard.resumePc
+          fakeConv.site = guard.site
+          case fakeConv.op
+          of ioGuardInt32D: fakeConv.op = ioGuardInt32
+          of ioGuardUInt32D: fakeConv.op = ioGuardUInt32
+          else: discard
+          fn.insts.data[int(fx.convIdx)] = fakeConv
+          emitConversion(ctx, fx.convIdx, false, default(LabelName))
+          fn.insts.data[int(fx.convIdx)] = saved
         for i in 0 ..< int(top.preCount):
           let vr = int(top.preRegs[i])
           let off = spillOff(top.preVals[i])
