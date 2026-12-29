@@ -396,7 +396,7 @@ proc constantAt*(cb: CodeBlock, idx: int): Value {.inline.} =
 ## capture envs with distinct prototype cells) would otherwise retire
 ## optimizing code on every request, and every shape-sensitive
 ## optimized guard rechecks shape at runtime anyway.
-proc recordSiteValue*(cb: CodeBlock, pc: int, v: Value) =
+proc recordSiteValue*(cb: CodeBlock, pc: int, v: Value) {.inline.} =
   let fb = feedbackAt(cb, pc)
   let oldTypes = fb.value.types
   recordValue(fb.value, v)
@@ -434,12 +434,89 @@ proc recordCompareAt*(cb: CodeBlock, site: int, a, b: Value) =
   let oldLhs = fb.binaryArith.lhsTypes
   let oldRhs = fb.binaryArith.rhsTypes
   let oldFlags = fb.binaryArith.flags
-  inc fb.binaryArith.samples
+  if fb.binaryArith.samples < profileSampleCap:
+    inc fb.binaryArith.samples
   fb.binaryArith.lhsTypes =
     TypeMask(uint32(fb.binaryArith.lhsTypes) or uint32(typeMaskOf(a)))
   fb.binaryArith.rhsTypes =
     TypeMask(uint32(fb.binaryArith.rhsTypes) or uint32(typeMaskOf(b)))
-  if isNonIntegralNumber(a) or isNonIntegralNumber(b):
+  if (fb.binaryArith.flags and arithFlagNonIntegral) == 0 and
+      (isNonIntegralNumber(a) or isNonIntegralNumber(b)):
+    fb.binaryArith.flags = uint16(uint32(fb.binaryArith.flags) or
+      uint32(arithFlagNonIntegral))
+  if fb.binaryArith.lhsTypes != oldLhs or
+      fb.binaryArith.rhsTypes != oldRhs or
+      fb.binaryArith.flags != oldFlags:
+    inc cb.feedbackVersion
+
+## Type mask for a value already verified numeric (one tag test instead
+## of the full `typeMaskOf` walk).
+proc numericTypeMask(v: Value): TypeMask {.inline.} =
+  if isInt32(v): TypeMask(tmInt32) else: TypeMask(tmDouble)
+
+## Fast-path `recordSiteValue` for interpreter stores: saturating sample
+## count, one-test numeric mask, cell shape still tracked exactly.
+proc recordSiteValueFast*(cb: CodeBlock, pc: int, v: Value) {.inline.} =
+  let fb = feedbackAt(cb, pc)
+  if fb.value.samples < profileSampleCap:
+    inc fb.value.samples
+  let m = if isNumber(v): numericTypeMask(v) else: typeMaskOf(v)
+  let nt = TypeMask(uint32(fb.value.types) or uint32(m))
+  if nt != fb.value.types:
+    fb.value.types = nt
+    inc cb.feedbackVersion
+  if isCell(v):
+    fb.value.lastShapeId = cellHeader(v).shapeId
+
+## Fast-path `recordBinaryArithAt` for verified-numeric operands/results:
+## identical profile facts, numeric masks, and the non-integral test is
+## skipped once its poison flag is set (it can never clear).
+proc recordBinaryArithNumericAt*(cb: CodeBlock, site: int, a, b, result: Value,
+    overflow: bool = false) {.inline.} =
+  let fb = feedbackAt(cb, site)
+  let oldLhs = fb.binaryArith.lhsTypes
+  let oldRhs = fb.binaryArith.rhsTypes
+  let oldResult = fb.binaryArith.resultTypes
+  let oldFlags = fb.binaryArith.flags
+  if fb.binaryArith.samples < profileSampleCap:
+    inc fb.binaryArith.samples
+  fb.binaryArith.lhsTypes =
+    TypeMask(uint32(fb.binaryArith.lhsTypes) or uint32(numericTypeMask(a)))
+  fb.binaryArith.rhsTypes =
+    TypeMask(uint32(fb.binaryArith.rhsTypes) or uint32(numericTypeMask(b)))
+  fb.binaryArith.resultTypes =
+    TypeMask(uint32(fb.binaryArith.resultTypes) or uint32(numericTypeMask(result)))
+  if overflow:
+    fb.binaryArith.flags = uint16(uint32(fb.binaryArith.flags) or
+      uint32(arithFlagOverflow) or uint32(arithFlagInt32Overflow))
+  if isDouble(result):
+    if cast[uint64](asDouble(result)) == 0x8000_0000_0000_0000'u64:
+      fb.binaryArith.flags = uint16(uint32(fb.binaryArith.flags) or
+        uint32(arithFlagNegativeZero))
+    if (fb.binaryArith.flags and arithFlagNonIntegral) == 0 and
+        isNonIntegralNumber(result):
+      fb.binaryArith.flags = uint16(uint32(fb.binaryArith.flags) or
+        uint32(arithFlagNonIntegral))
+  if fb.binaryArith.lhsTypes != oldLhs or
+      fb.binaryArith.rhsTypes != oldRhs or
+      fb.binaryArith.resultTypes != oldResult or
+      fb.binaryArith.flags != oldFlags:
+    inc cb.feedbackVersion
+
+## Fast-path `recordCompareAt` for verified-numeric operands.
+proc recordCompareNumericAt*(cb: CodeBlock, site: int, a, b: Value) {.inline.} =
+  let fb = feedbackAt(cb, site)
+  let oldLhs = fb.binaryArith.lhsTypes
+  let oldRhs = fb.binaryArith.rhsTypes
+  let oldFlags = fb.binaryArith.flags
+  if fb.binaryArith.samples < profileSampleCap:
+    inc fb.binaryArith.samples
+  fb.binaryArith.lhsTypes =
+    TypeMask(uint32(fb.binaryArith.lhsTypes) or uint32(numericTypeMask(a)))
+  fb.binaryArith.rhsTypes =
+    TypeMask(uint32(fb.binaryArith.rhsTypes) or uint32(numericTypeMask(b)))
+  if (fb.binaryArith.flags and arithFlagNonIntegral) == 0 and
+      (isNonIntegralNumber(a) or isNonIntegralNumber(b)):
     fb.binaryArith.flags = uint16(uint32(fb.binaryArith.flags) or
       uint32(arithFlagNonIntegral))
   if fb.binaryArith.lhsTypes != oldLhs or

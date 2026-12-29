@@ -527,6 +527,16 @@ proc storeDest(ctx: ExecContext, instr: Instr, v: Value): bool =
   recordSiteValue(ctx.code, int(instr.site), v)
   true
 
+proc storeSlotFast(slots: ptr UncheckedArray[Value], slotCount: int,
+    code: CodeBlock, dst: int32, site: int32, v: Value): bool {.inline.} =
+  ## Hot-path `storeDest` against cached frame locals: one unsigned
+  ## bounds test plus the fast feedback record.
+  if uint32(dst) >= uint32(slotCount):
+    return false
+  slots[int(dst)] = v
+  recordSiteValueFast(code, int(site), v)
+  true
+
 proc dispatchExtension(ctx: ExecContext, instr: Instr,
     storeResult: bool): int32 =
   ## Dispatch one instruction to the extension hook.
@@ -786,6 +796,27 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
     if jitEnterIfCompiled(ctx, ctx.pc):
       return ctx.status
 
+  # Cached hot-loop locals (Phase 1): instruction array, frame slots,
+  # and the code block pointer. Hooks receive the ExecContext and may
+  # reenter, so `refreshLoopLocals` must run after any hook, host, or
+  # JIT call that could swap code/frame state on this context.
+  var code = ctx.code
+  var instrs = code.unlinked.instrs
+  var instrCount = code.unlinked.instrCount
+  var slotCount = ctx.frame.count
+  var slots: ptr UncheckedArray[Value] =
+    if slotCount > 0: cast[ptr UncheckedArray[Value]](addr ctx.frame.slots[0])
+    else: cast[ptr UncheckedArray[Value]](nil)
+  template refreshLoopLocals() =
+    code = ctx.code
+    instrs = code.unlinked.instrs
+    instrCount = code.unlinked.instrCount
+    slotCount = ctx.frame.count
+    slots = if slotCount > 0:
+      cast[ptr UncheckedArray[Value]](addr ctx.frame.slots[0])
+    else:
+      cast[ptr UncheckedArray[Value]](nil)
+
   var steps = 0
   while ctx.status == runRunning:
     if steps >= maxSteps:
@@ -880,56 +911,62 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
     if pc < 0 or pc >= ctx.code.unlinked.instrCount:
       ctx.status = runError
       break
-    let instr = instrAt(ctx.code.unlinked, pc)
+    let instrPtr = addr instrs[pc]
 
-    case instr.op
+    case instrPtr.op
     of opNop:
       inc ctx.pc
     of opLoadEmpty:
-      if not storeDest(ctx, instr, emptyValue()):
+      if not storeDest(ctx, instrPtr[], emptyValue()):
         ctx.status = runError
         break
       inc ctx.pc
     of opMove:
-      if not slotOk(ctx, instr.a) or not storeDest(ctx, instr, slotValue(ctx, instr.a)):
+      if uint32(instrPtr.a) >= uint32(slotCount) or
+          not storeSlotFast(slots, slotCount, code, instrPtr.dst,
+            instrPtr.site, slots[int(instrPtr.a)]):
         ctx.status = runError
         break
       inc ctx.pc
     of opLoadInt32:
-      if instr.imm < int64(low(int32)) or instr.imm > int64(high(int32)) or
-          not storeDest(ctx, instr, int32Value(cast[int32](instr.imm))):
+      if instrPtr.imm < int64(low(int32)) or instrPtr.imm > int64(high(int32)) or
+          not storeSlotFast(slots, slotCount, code, instrPtr.dst,
+            instrPtr.site, int32Value(cast[int32](instrPtr.imm))):
         ctx.status = runError
         break
       inc ctx.pc
     of opLoadConst:
-      if instr.imm < 0 or instr.imm >= int64(ctx.code.constantCount) or
-          not storeDest(ctx, instr, constantAt(ctx.code, int(instr.imm))):
+      if instrPtr.imm < 0 or instrPtr.imm >= int64(code.constantCount) or
+          not storeSlotFast(slots, slotCount, code, instrPtr.dst,
+            instrPtr.site, constantAt(code, int(instrPtr.imm))):
         ctx.status = runError
         break
       inc ctx.pc
     of opAddInt32, opSubInt32, opMulInt32, opDivInt32, opModInt32:
-      let a = slotValue(ctx, instr.a)
-      let b = slotValue(ctx, instr.b)
-      if not slotOk(ctx, instr.a) or not slotOk(ctx, instr.b):
+      if uint32(max(instrPtr.a, instrPtr.b)) >= uint32(slotCount):
         ctx.status = runError
         break
+      let a = slots[int(instrPtr.a)]
+      let b = slots[int(instrPtr.b)]
       if isInt32(a) and isInt32(b):
         var overflow = false
-        let kind = case instr.op
+        let kind = case instrPtr.op
           of opAddInt32: 0'i32
           of opSubInt32: 1'i32
           of opMulInt32: 2'i32
           of opDivInt32: 3'i32
           else: 4'i32
         let computed = intArith(kind, asInt32(a), asInt32(b), overflow)
-        recordBinaryArithAt(ctx.code, int(instr.site), a, b, computed,
+        recordBinaryArithNumericAt(code, int(instrPtr.site), a, b, computed,
           overflow)
-        if not storeDest(ctx, instr, computed):
+        if not storeSlotFast(slots, slotCount, code, instrPtr.dst,
+            instrPtr.site, computed):
           ctx.status = runError
           break
         inc ctx.pc
       else:
-        let extRes = dispatchExtension(ctx, instr, true)
+        let extRes = dispatchExtension(ctx, instrPtr[], true)
+        refreshLoopLocals()
         if extRes == 1:
           inc ctx.pc
         elif extRes == 2:
@@ -937,31 +974,33 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
             continue
           break
         else:
-          recordSiteExit(ctx.code, int(instr.site), exitBadType)
+          recordSiteExit(code, int(instrPtr.site), exitBadType)
           ctx.status = runUnhandledOp
           break
     of opAddNumber, opSubNumber, opMulNumber, opDivNumber, opModNumber:
-      let a = slotValue(ctx, instr.a)
-      let b = slotValue(ctx, instr.b)
-      if not slotOk(ctx, instr.a) or not slotOk(ctx, instr.b):
+      if uint32(max(instrPtr.a, instrPtr.b)) >= uint32(slotCount):
         ctx.status = runError
         break
+      let a = slots[int(instrPtr.a)]
+      let b = slots[int(instrPtr.b)]
       if isNumber(a) and isNumber(b):
-        let kind = case instr.op
+        let kind = case instrPtr.op
           of opAddNumber: 0'i32
           of opSubNumber: 1'i32
           of opMulNumber: 2'i32
           of opDivNumber: 3'i32
           else: 4'i32
         let computed = doubleValue(numberArith(kind, asNumber(a), asNumber(b)))
-        recordBinaryArithAt(ctx.code, int(instr.site), a, b, computed,
+        recordBinaryArithNumericAt(code, int(instrPtr.site), a, b, computed,
           false)
-        if not storeDest(ctx, instr, computed):
+        if not storeSlotFast(slots, slotCount, code, instrPtr.dst,
+            instrPtr.site, computed):
           ctx.status = runError
           break
         inc ctx.pc
       else:
-        let extRes = dispatchExtension(ctx, instr, true)
+        let extRes = dispatchExtension(ctx, instrPtr[], true)
+        refreshLoopLocals()
         if extRes == 1:
           inc ctx.pc
         elif extRes == 2:
@@ -969,68 +1008,70 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
             continue
           break
         else:
-          recordSiteExit(ctx.code, int(instr.site), exitBadType)
+          recordSiteExit(code, int(instrPtr.site), exitBadType)
           ctx.status = runUnhandledOp
           break
     of opBitAnd, opBitOr, opBitXor, opShl, opShr, opUShr:
-      let a = slotValue(ctx, instr.a)
-      let b = slotValue(ctx, instr.b)
-      if not slotOk(ctx, instr.a) or not slotOk(ctx, instr.b):
+      if uint32(max(instrPtr.a, instrPtr.b)) >= uint32(slotCount):
         ctx.status = runError
         break
+      let a = slots[int(instrPtr.a)]
+      let b = slots[int(instrPtr.b)]
       if isNumber(a) and isNumber(b):
         let ia = toInt32Value(a)
         let ib = toInt32Value(b)
         let sh = uint32(ib) and 31'u32
-        let computed = case instr.op
+        let computed = case instrPtr.op
           of opBitAnd: int32Value(ia and ib)
           of opBitOr: int32Value(ia or ib)
           of opBitXor: int32Value(ia xor ib)
           of opShl: int32Value(cast[int32](cast[uint32](ia) shl sh))
           of opShr: int32Value(ashr(ia, int(sh)))
           else: doubleValue(float64(cast[uint32](ia) shr sh))
-        recordBinaryArithAt(ctx.code, int(instr.site), a, b, computed,
+        recordBinaryArithNumericAt(code, int(instrPtr.site), a, b, computed,
           false)
-        if not storeDest(ctx, instr, computed):
+        if not storeSlotFast(slots, slotCount, code, instrPtr.dst,
+            instrPtr.site, computed):
           ctx.status = runError
           break
         inc ctx.pc
       else:
-        let extRes = dispatchExtension(ctx, instr, true)
+        let extRes = dispatchExtension(ctx, instrPtr[], true)
+        refreshLoopLocals()
         if extRes == 1:
           inc ctx.pc
         elif extRes == 2:
           if ctx.status == runRunning:
             continue
           break
-        elif instr.op == opBitAnd and isCell(a) and isCell(b) and
+        elif instrPtr.op == opBitAnd and isCell(a) and isCell(b) and
             kindOfCell(a) == cellString and kindOfCell(b) == cellString:
           # No extension handled it: bare-frontend `&` on strings
           # concatenates (the legacy surface). Host frontends with
           # an extension hook get JS bitwise-& with coercion from
           # the dispatch above instead.
-          if not storeDest(ctx, instr, stringConcat(ctx.rt, a, b)):
+          if not storeDest(ctx, instrPtr[], stringConcat(ctx.rt, a, b)):
             ctx.status = runError
             break
           inc ctx.pc
         else:
-          recordSiteExit(ctx.code, int(instr.site), exitBadType)
+          recordSiteExit(code, int(instrPtr.site), exitBadType)
           ctx.status = runUnhandledOp
           break
     of opIsNumber:
-      if not slotOk(ctx, instr.a):
+      if uint32(instrPtr.a) >= uint32(slotCount):
         ctx.status = runError
         break
-      if not storeDest(ctx, instr,
-          boolValue(isNumber(slotValue(ctx, instr.a)))):
+      if not storeSlotFast(slots, slotCount, code, instrPtr.dst,
+          instrPtr.site, boolValue(isNumber(slots[int(instrPtr.a)]))):
         ctx.status = runError
         break
       inc ctx.pc
     of opNegNumber:
-      if not slotOk(ctx, instr.a):
+      if uint32(instrPtr.a) >= uint32(slotCount):
         ctx.status = runError
         break
-      let a = slotValue(ctx, instr.a)
+      let a = slots[int(instrPtr.a)]
       if isNumber(a):
         let computed = if isInt32(a):
           let r = -int64(asInt32(a))
@@ -1044,12 +1085,14 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
             doubleValue(float64(r))
         else:
           doubleValue(-asDouble(a))
-        if not storeDest(ctx, instr, computed):
+        if not storeSlotFast(slots, slotCount, code, instrPtr.dst,
+            instrPtr.site, computed):
           ctx.status = runError
           break
         inc ctx.pc
       else:
-        let extRes = dispatchExtension(ctx, instr, true)
+        let extRes = dispatchExtension(ctx, instrPtr[], true)
+        refreshLoopLocals()
         if extRes == 1:
           inc ctx.pc
         elif extRes == 2:
@@ -1060,20 +1103,22 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           ctx.status = runUnhandledOp
           break
     of opNot:
-      if not slotOk(ctx, instr.a):
+      if uint32(instrPtr.a) >= uint32(slotCount):
         ctx.status = runError
         break
-      let computed = boolValue(not isTruthyValue(slotValue(ctx, instr.a)))
-      if not storeDest(ctx, instr, computed):
+      let computed = boolValue(not isTruthyValue(slots[int(instrPtr.a)]))
+      if not storeSlotFast(slots, slotCount, code, instrPtr.dst,
+          instrPtr.site, computed):
         ctx.status = runError
         break
       inc ctx.pc
     of opTypeof:
-      if not slotOk(ctx, instr.a):
+      if uint32(instrPtr.a) >= uint32(slotCount):
         ctx.status = runError
         break
-      let computed = typeofStringValue(ctx.rt, slotValue(ctx, instr.a))
-      if not storeDest(ctx, instr, computed):
+      let computed = typeofStringValue(ctx.rt, slots[int(instrPtr.a)])
+      if not storeSlotFast(slots, slotCount, code, instrPtr.dst,
+          instrPtr.site, computed):
         ctx.status = runError
         break
       inc ctx.pc
@@ -1082,22 +1127,25 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
       # kinds are core-implemented pure loads; anything else
       # falls through to the extension hook below (the else
       # branch re-dispatches there via dispatchExtension).
-      let (found, kind) = findCustomOp(ctx.rt, instr.key)
+      let (found, kind) = findCustomOp(ctx.rt, instrPtr.key)
       if found and kind == ckEntryThis:
-        if not storeDest(ctx, instr, ctx.thisValue):
+        if not storeSlotFast(slots, slotCount, code, instrPtr.dst,
+            instrPtr.site, ctx.thisValue):
           ctx.status = runError
           break
         inc ctx.pc
       elif found and kind == ckEntryCallee:
         # `new.target`: the activation callee only when invoked
         # via `new`, else undefined.
-        if not storeDest(ctx, instr,
+        if not storeSlotFast(slots, slotCount, code, instrPtr.dst,
+            instrPtr.site,
             if ctx.isNewTarget: ctx.callee else: undefinedValue()):
           ctx.status = runError
           break
         inc ctx.pc
       else:
-        let extRes = dispatchExtension(ctx, instr, false)
+        let extRes = dispatchExtension(ctx, instrPtr[], false)
+        refreshLoopLocals()
         if extRes == 1:
           inc ctx.pc
         elif extRes == 2:
@@ -1108,18 +1156,20 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           ctx.status = runUnhandledOp
           break
     of opBitNot:
-      if not slotOk(ctx, instr.a):
+      if uint32(instrPtr.a) >= uint32(slotCount):
         ctx.status = runError
         break
-      let a = slotValue(ctx, instr.a)
+      let a = slots[int(instrPtr.a)]
       if isNumber(a):
         let computed = int32Value(not toInt32Value(a))
-        if not storeDest(ctx, instr, computed):
+        if not storeSlotFast(slots, slotCount, code, instrPtr.dst,
+            instrPtr.site, computed):
           ctx.status = runError
           break
         inc ctx.pc
       else:
-        let extRes = dispatchExtension(ctx, instr, true)
+        let extRes = dispatchExtension(ctx, instrPtr[], true)
+        refreshLoopLocals()
         if extRes == 1:
           inc ctx.pc
         elif extRes == 2:
@@ -1127,26 +1177,29 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
             continue
           break
         else:
-          recordSiteExit(ctx.code, int(instr.site), exitBadType)
+          recordSiteExit(code, int(instrPtr.site), exitBadType)
           ctx.status = runUnhandledOp
           break
     of opEq, opNe, opLt, opLe, opGt, opGe:
-      let a = slotValue(ctx, instr.a)
-      let b = slotValue(ctx, instr.b)
-      if not slotOk(ctx, instr.a) or not slotOk(ctx, instr.b):
+      if uint32(max(instrPtr.a, instrPtr.b)) >= uint32(slotCount):
         ctx.status = runError
         break
+      let a = slots[int(instrPtr.a)]
+      let b = slots[int(instrPtr.b)]
       # Record every compare's operand types (not just numeric):
       # the optimizing tier's specialization gate needs the
       # string/object observations to avoid guard churn at
       # string-compare sites.
-      recordCompareAt(ctx.code, int(instr.site), a, b)
+      if isNumber(a) and isNumber(b):
+        recordCompareNumericAt(code, int(instrPtr.site), a, b)
+      else:
+        recordCompareAt(code, int(instrPtr.site), a, b)
       var handled = true
       var cmpResult = false
-      if instr.op == opEq or instr.op == opNe:
+      if instrPtr.op == opEq or instrPtr.op == opNe:
         if isNumber(a) and isNumber(b):
           let eq = asNumber(a) == asNumber(b)
-          cmpResult = if instr.op == opEq: eq else: not eq
+          cmpResult = if instrPtr.op == opEq: eq else: not eq
         elif isCell(a) and isCell(b) and kindOfCell(a) == cellString and
             kindOfCell(b) == cellString:
           # Extension hook decides first (JS strict/loose semantics
@@ -1160,11 +1213,11 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           handled = false
         else:
           let eq = valueEquals(a, b)
-          cmpResult = if instr.op == opEq: eq else: not eq
+          cmpResult = if instrPtr.op == opEq: eq else: not eq
       elif isNumber(a) and isNumber(b):
         let fa = asNumber(a)
         let fb = asNumber(b)
-        case instr.op
+        case instrPtr.op
         of opLt: cmpResult = fa < fb
         of opLe: cmpResult = fa <= fb
         of opGt: cmpResult = fa > fb
@@ -1172,19 +1225,21 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
       else:
         handled = false
       if handled:
-        if not storeDest(ctx, instr, boolValue(cmpResult)):
+        if not storeSlotFast(slots, slotCount, code, instrPtr.dst,
+            instrPtr.site, boolValue(cmpResult)):
           ctx.status = runError
           break
         inc ctx.pc
       else:
-        let extRes = dispatchExtension(ctx, instr, true)
+        let extRes = dispatchExtension(ctx, instrPtr[], true)
+        refreshLoopLocals()
         if extRes == 1:
           inc ctx.pc
         elif extRes == 2:
           if ctx.status == runRunning:
             continue
           break
-        elif (instr.op == opEq or instr.op == opNe) and
+        elif (instrPtr.op == opEq or instrPtr.op == opNe) and
             isCell(a) and isCell(b):
           # No extension handled it: bare-frontend equality (string
           # content for string pairs, bits otherwise).
@@ -1193,44 +1248,44 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
             stringEquals(a, b)
           else:
             valueEquals(a, b)
-          if not storeDest(ctx, instr,
-              boolValue(if instr.op == opEq: eq else: not eq)):
+          if not storeSlotFast(slots, slotCount, code, instrPtr.dst,
+              instrPtr.site, boolValue(if instrPtr.op == opEq: eq else: not eq)):
             ctx.status = runError
             break
           inc ctx.pc
         else:
-          recordSiteExit(ctx.code, int(instr.site), exitBadType)
+          recordSiteExit(code, int(instrPtr.site), exitBadType)
           ctx.status = runUnhandledOp
           break
     of opJump:
-      ctx.pc = int32(instr.imm)
+      ctx.pc = int32(instrPtr.imm)
     of opJumpIfFalse:
-      if not slotOk(ctx, instr.a):
+      if uint32(instrPtr.a) >= uint32(slotCount):
         ctx.status = runError
         break
-      if isTruthyValue(slotValue(ctx, instr.a)):
+      if isTruthyValue(slots[int(instrPtr.a)]):
         inc ctx.pc
       else:
-        ctx.pc = int32(instr.imm)
+        ctx.pc = int32(instrPtr.imm)
     of opJumpIfTrue:
-      if not slotOk(ctx, instr.a):
+      if uint32(instrPtr.a) >= uint32(slotCount):
         ctx.status = runError
         break
-      if isTruthyValue(slotValue(ctx, instr.a)):
-        ctx.pc = int32(instr.imm)
+      if isTruthyValue(slots[int(instrPtr.a)]):
+        ctx.pc = int32(instrPtr.imm)
       else:
         inc ctx.pc
     of opReturn:
-      ctx.result = if slotOk(ctx, instr.a): slotValue(ctx, instr.a) else: emptyValue()
+      ctx.result = if uint32(instrPtr.a) < uint32(slotCount): slots[int(instrPtr.a)] else: emptyValue()
       ctx.status = runReturn
       inc ctx.pc
     of opThrow:
-      if not slotOk(ctx, instr.a):
+      if uint32(instrPtr.a) >= uint32(slotCount):
         ctx.status = runError
         break
-      discard raiseThrown(ctx, slotValue(ctx, instr.a))
+      discard raiseThrown(ctx, slots[int(instrPtr.a)])
     of opLoopHint:
-      let amount = if instr.imm > 0: int32(instr.imm) else: 1'i32
+      let amount = if instrPtr.imm > 0: int32(instrPtr.imm) else: 1'i32
       let due = chargeTier(ctx, amount)
       inc ctx.pc
       if due:
@@ -1241,37 +1296,37 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
       ctx.status = runDone
       inc ctx.pc
     of opCall:
-      if not slotOk(ctx, instr.a) or instr.imm < 0:
+      if not slotOk(ctx, instrPtr.a) or instrPtr.imm < 0:
         ctx.status = runError
         break
-      let callee = slotValue(ctx, instr.a)
+      let callee = slotValue(ctx, instrPtr.a)
       if isCell(callee) and kindOfCell(callee) == cellFunction:
         # Host-function cell (native addon export): invoke its C
         # entry directly; JIT tiers fall back here for such callees.
         let fc = functionCell(callee)
         if fc.hostFn != nil:
-          let hargc = int(instr.imm)
+          let hargc = int(instrPtr.imm)
           var hargs: ptr UncheckedArray[Value] = nil
           if hargc > 0:
-            if not slotOk(ctx, instr.b) or
-                int(instr.b) + hargc > ctx.frame.count:
+            if not slotOk(ctx, instrPtr.b) or
+                int(instrPtr.b) + hargc > ctx.frame.count:
               ctx.status = runError
               break
             hargs = cast[ptr UncheckedArray[Value]](
-              addr ctx.frame.slots[int(instr.b)])
+              addr ctx.frame.slots[int(instrPtr.b)])
           var hout = emptyValue()
           let hok = cast[HostFunctionProc](fc.hostFn)(fc.hostCtx, ctx.rt,
-            callThisValue(ctx, instr), hargs, int32(hargc), addr hout)
+            callThisValue(ctx, instrPtr[]), hargs, int32(hargc), addr hout)
           if hok == hostCallThrow:
             if raiseThrown(ctx, hout):
               continue
             break
           if hok == hostCallUnhandled:
-            recordSiteExit(ctx.code, int(instr.site), exitOther)
+            recordSiteExit(code, int(instrPtr.site), exitOther)
             ctx.status = runError
             break
-          recordCallAt(ctx.code, int(instr.site), callTargetId(ctx.rt, callee))
-          if not storeDest(ctx, instr, hout):
+          recordCallAt(code, int(instrPtr.site), callTargetId(ctx.rt, callee))
+          if not storeDest(ctx, instrPtr[], hout):
             ctx.status = runError
             break
           inc ctx.pc
@@ -1279,11 +1334,11 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
             if tierUpAtBoundary(ctx):
               break
           continue
-      var cb = callIcLookup(ctx.code, int(instr.site), callee)
+      var cb = callIcLookup(code, int(instrPtr.site), callee)
       if cb == nil:
         cb = codeBlockOfFunction(ctx.rt, callee)
         if cb != nil:
-          discard learnCallIc(ctx.code, int(instr.site), callee, cb)
+          discard learnCallIc(code, int(instrPtr.site), callee, cb)
       if cb != nil and isAsyncCode(cb):
         # Async callee: interpreter only. Mint its promise up front;
         # the child runs its first segment inline and either settles
@@ -1298,7 +1353,7 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
             isEmpty(promise):
           ctx.status = runError
           break
-        if startNestedCallWithCode(ctx, instr, callee, cb):
+        if startNestedCallWithCode(ctx, instrPtr[], callee, cb):
           ctx.child.asyncPromise = promise
           inc ctx.pc
         else:
@@ -1308,26 +1363,26 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
       if cb != nil and ctx.hooks.jitEnsureCompiled != nil:
         discard ctx.hooks.jitEnsureCompiled(ctx.hooks.jitThread, ctx.rt, cb)
       if cb != nil and cb.jitCode != nil and ctx.hooks.jitCall != nil:
-        let argc = int(instr.imm)
+        let argc = int(instrPtr.imm)
         var args: ptr UncheckedArray[Value] = nil
         if argc > 0:
-          if not slotOk(ctx, instr.b) or
-              int(instr.b) + argc > ctx.frame.count:
+          if not slotOk(ctx, instrPtr.b) or
+              int(instrPtr.b) + argc > ctx.frame.count:
             ctx.status = runError
             break
           args = cast[ptr UncheckedArray[Value]](
-            addr ctx.frame.slots[int(instr.b)])
+            addr ctx.frame.slots[int(instrPtr.b)])
         var outValue = emptyValue()
         let callStatus = ctx.hooks.jitCall(ctx.hooks.jitThread, ctx.rt, cb,
-          callee, callThisValue(ctx, instr), args, int32(argc),
+          callee, callThisValue(ctx, instrPtr[]), args, int32(argc),
           addr outValue)
         if callStatus == runReturn:
-          if not slotOk(ctx, instr.dst):
+          if not slotOk(ctx, instrPtr.dst):
             ctx.status = runError
             break
-          ctx.frame.slots[int(instr.dst)] = outValue
-          recordSiteValue(ctx.code, int(instr.site), outValue)
-          recordCallAt(ctx.code, int(instr.site), callTargetId(ctx.rt, callee))
+          ctx.frame.slots[int(instrPtr.dst)] = outValue
+          recordSiteValue(code, int(instrPtr.site), outValue)
+          recordCallAt(code, int(instrPtr.site), callTargetId(ctx.rt, callee))
           inc ctx.pc
           if chargeTier(ctx, 15):
             if tierUpAtBoundary(ctx):
@@ -1340,10 +1395,11 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
         elif callStatus != runRunning:
           ctx.status = callStatus
           break
-      if cb != nil and startNestedCallWithCode(ctx, instr, callee, cb):
+      if cb != nil and startNestedCallWithCode(ctx, instrPtr[], callee, cb):
         inc ctx.pc
       else:
-        let extRes = dispatchExtension(ctx, instr, true)
+        let extRes = dispatchExtension(ctx, instrPtr[], true)
+        refreshLoopLocals()
         if extRes == 1:
           inc ctx.pc
         elif extRes == 2:
@@ -1351,33 +1407,33 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
             continue
           break
         else:
-          recordSiteExit(ctx.code, int(instr.site), exitBadType)
+          recordSiteExit(code, int(instrPtr.site), exitBadType)
           ctx.status = runUnhandledOp
           break
     of opCallHost:
-      if ctx.hooks.callHost == nil or not slotOk(ctx, instr.a) or instr.imm < 0:
+      if ctx.hooks.callHost == nil or not slotOk(ctx, instrPtr.a) or instrPtr.imm < 0:
         ctx.status = runError
         break
-      let argc = int32(instr.imm)
-      let callee = slotValue(ctx, instr.a)
+      let argc = int32(instrPtr.imm)
+      let callee = slotValue(ctx, instrPtr.a)
       var outValue = emptyValue()
       var args: ptr UncheckedArray[Value] = nil
       if argc > 0:
-        if not slotOk(ctx, instr.b) or int(instr.b) + int(argc) > ctx.frame.count:
+        if not slotOk(ctx, instrPtr.b) or int(instrPtr.b) + int(argc) > ctx.frame.count:
           ctx.status = runError
           break
-        args = cast[ptr UncheckedArray[Value]](addr ctx.frame.slots[int(instr.b)])
+        args = cast[ptr UncheckedArray[Value]](addr ctx.frame.slots[int(instrPtr.b)])
       let ok = ctx.hooks.callHost(ctx.hookCtx, ctx.rt, callee, args, argc, addr outValue)
       if ok == hostCallThrow:
         if raiseThrown(ctx, outValue):
           continue
         break
       if ok == hostCallUnhandled:
-        recordSiteExit(ctx.code, int(instr.site), exitOther)
+        recordSiteExit(code, int(instrPtr.site), exitOther)
         ctx.status = runError
         break
-      recordCallAt(ctx.code, int(instr.site), callTargetId(ctx.rt, callee))
-      if not storeDest(ctx, instr, outValue):
+      recordCallAt(code, int(instrPtr.site), callTargetId(ctx.rt, callee))
+      if not storeDest(ctx, instrPtr[], outValue):
         ctx.status = runError
         break
       inc ctx.pc
@@ -1385,27 +1441,28 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
         if tierUpAtBoundary(ctx):
           break
     of opGetLength:
-      if not slotOk(ctx, instr.a):
+      if not slotOk(ctx, instrPtr.a):
         ctx.status = runError
         break
-      let base = slotValue(ctx, instr.a)
+      let base = slotValue(ctx, instrPtr.a)
       if isCell(base) and kindOfCell(base) == cellString:
-        if not storeDest(ctx, instr, int32Value(cast[int32](stringLength(base)))):
+        if not storeDest(ctx, instrPtr[], int32Value(cast[int32](stringLength(base)))):
           ctx.status = runError
           break
         inc ctx.pc
       elif isCell(base) and kindOfCell(base) == cellArray:
-        if not storeDest(ctx, instr, int32Value(cast[int32](arrayLength(base)))):
+        if not storeDest(ctx, instrPtr[], int32Value(cast[int32](arrayLength(base)))):
           ctx.status = runError
           break
         inc ctx.pc
       elif isCell(base) and kindOfCell(base) == cellUint8Array:
-        if not storeDest(ctx, instr, int32Value(cast[int32](bytesLength(base)))):
+        if not storeDest(ctx, instrPtr[], int32Value(cast[int32](bytesLength(base)))):
           ctx.status = runError
           break
         inc ctx.pc
       else:
-        let extRes = dispatchExtension(ctx, instr, true)
+        let extRes = dispatchExtension(ctx, instrPtr[], true)
+        refreshLoopLocals()
         if extRes == 1:
           inc ctx.pc
         elif extRes == 2:
@@ -1416,11 +1473,11 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           ctx.status = runUnhandledOp
           break
     of opGetIndex:
-      if not slotOk(ctx, instr.a) or not slotOk(ctx, instr.b):
+      if not slotOk(ctx, instrPtr.a) or not slotOk(ctx, instrPtr.b):
         ctx.status = runError
         break
-      let base = slotValue(ctx, instr.a)
-      let index = slotValue(ctx, instr.b)
+      let base = slotValue(ctx, instrPtr.a)
+      let index = slotValue(ctx, instrPtr.b)
       let (idx32, idxOk) = asIndex(index)
       var handled = true
       var computed = undefinedValue()
@@ -1428,7 +1485,7 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
         let idx = int(idx32)
         let found = idx >= 0 and idx < arrayLength(base) and
           not isEmpty(arrayGet(base, idx))
-        recordArrayAccessAt(ctx.code, int(instr.site), base, idx, found)
+        recordArrayAccessAt(code, int(instrPtr.site), base, idx, found)
         if found:
           computed = arrayGet(base, idx)
         else:
@@ -1436,7 +1493,8 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           # it may supply a virtual element (e.g. an accessor
           # defined at a hole index). Declined means the core
           # fallback below (undefined).
-          let extRes = dispatchExtension(ctx, instr, true)
+          let extRes = dispatchExtension(ctx, instrPtr[], true)
+          refreshLoopLocals()
           if extRes == 1:
             inc ctx.pc
             continue
@@ -1446,7 +1504,7 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
             break
       elif isCell(base) and kindOfCell(base) == cellString and idxOk:
         let idx = int(idx32)
-        recordArrayAccessAt(ctx.code, int(instr.site), base, idx,
+        recordArrayAccessAt(code, int(instrPtr.site), base, idx,
           idx >= 0 and idx < stringLength(base))
         if idx >= 0 and idx < stringLength(base):
           let flat = flattenString(ctx.rt, base)
@@ -1454,12 +1512,13 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
       else:
         handled = false
       if handled:
-        if not storeDest(ctx, instr, computed):
+        if not storeDest(ctx, instrPtr[], computed):
           ctx.status = runError
           break
         inc ctx.pc
       else:
-        let extRes = dispatchExtension(ctx, instr, true)
+        let extRes = dispatchExtension(ctx, instrPtr[], true)
+        refreshLoopLocals()
         if extRes == 1:
           inc ctx.pc
         elif extRes == 2:
@@ -1470,17 +1529,17 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           ctx.status = runUnhandledOp
           break
     of opSetIndex:
-      if not slotOk(ctx, instr.a) or not slotOk(ctx, instr.b) or not slotOk(ctx, instr.dst):
+      if not slotOk(ctx, instrPtr.a) or not slotOk(ctx, instrPtr.b) or not slotOk(ctx, instrPtr.dst):
         ctx.status = runError
         break
-      let base = slotValue(ctx, instr.a)
-      let index = slotValue(ctx, instr.b)
-      let value = slotValue(ctx, instr.dst)
+      let base = slotValue(ctx, instrPtr.a)
+      let index = slotValue(ctx, instrPtr.b)
+      let value = slotValue(ctx, instrPtr.dst)
       let (idx32, idxOk) = asIndex(index)
       if isCell(base) and kindOfCell(base) == cellArray and idxOk:
         let idx = int(idx32)
         let found = idx >= 0 and idx < arrayLength(base)
-        recordArrayAccessAt(ctx.code, int(instr.site), base, idx, found)
+        recordArrayAccessAt(code, int(instrPtr.site), base, idx, found)
         if found and not isEmpty(arrayGet(base, idx)):
           arraySet(base, idx, value)
           inc ctx.pc
@@ -1488,7 +1547,8 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           # Hole slot: the extension may intercept the write (e.g.
           # an accessor setter defined at this index); declined
           # means the plain core store.
-          let extRes = dispatchExtension(ctx, instr, false)
+          let extRes = dispatchExtension(ctx, instrPtr[], false)
+          refreshLoopLocals()
           if extRes == 1:
             inc ctx.pc
           elif extRes == 2:
@@ -1499,7 +1559,8 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
             arraySet(base, idx, value)
             inc ctx.pc
         else:
-          let extRes = dispatchExtension(ctx, instr, false)
+          let extRes = dispatchExtension(ctx, instrPtr[], false)
+          refreshLoopLocals()
           if extRes == 1:
             inc ctx.pc
           elif extRes == 2:
@@ -1510,7 +1571,8 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
             ctx.status = runUnhandledOp
             break
       else:
-        let extRes = dispatchExtension(ctx, instr, false)
+        let extRes = dispatchExtension(ctx, instrPtr[], false)
+        refreshLoopLocals()
         if extRes == 1:
           inc ctx.pc
         elif extRes == 2:
@@ -1521,12 +1583,12 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           ctx.status = runUnhandledOp
           break
     of opGetProperty:
-      if not slotOk(ctx, instr.a):
+      if not slotOk(ctx, instrPtr.a):
         ctx.status = runError
         break
-      let base = slotValue(ctx, instr.a)
+      let base = slotValue(ctx, instrPtr.a)
       if isCell(base) and kindOfCell(base) == cellObject:
-        let siteFb = feedbackAt(ctx.code, int(instr.site))
+        let siteFb = feedbackAt(code, int(instrPtr.site))
         let shapeId = objectShapeId(base)
         var completed = false
         if shapeId != 0 and siteFb.propIcShape == shapeId:
@@ -1535,8 +1597,8 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
               not shapeSlotIsAccessor(ctx.rt, shapeId, icOffset) and
               not isAccessorValue(objectGet(base, icOffset)):
             inc siteFb.propIcHits
-            recordPropertyHitAt(ctx.code, int(instr.site), shapeId, icOffset)
-            if not storeDest(ctx, instr, objectGet(base, icOffset)):
+            recordPropertyHitAt(code, int(instrPtr.site), shapeId, icOffset)
+            if not storeDest(ctx, instrPtr[], objectGet(base, icOffset)):
               ctx.status = runError
               break
             completed = true
@@ -1545,14 +1607,14 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
         else:
           inc siteFb.propIcMisses
         if not completed:
-          let foundOwn = objectLookupOwn(ctx.rt, base, instr.key)
+          let foundOwn = objectLookupOwn(ctx.rt, base, instrPtr.key)
           if foundOwn.found and isAccessorValue(foundOwn.value):
             # Accessor read: invoke the getter with the receiver as
             # `this` (never the holder object). The IC is not learned
             # for accessor slots: fast paths must stay data-only.
             let getter = accessorGet(foundOwn.value)
             if isUndefined(getter) or isEmpty(getter):
-              if not storeDest(ctx, instr, undefinedValue()):
+              if not storeDest(ctx, instrPtr[], undefinedValue()):
                 ctx.status = runError
                 break
             else:
@@ -1566,25 +1628,25 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
               if not done:
                 ctx.status = runError
                 break
-              if not storeDest(ctx, instr, outV):
+              if not storeDest(ctx, instrPtr[], outV):
                 ctx.status = runError
                 break
           elif foundOwn.found:
-            let offset = objectOffsetOfKey(ctx.rt, base, instr.key)
+            let offset = objectOffsetOfKey(ctx.rt, base, instrPtr.key)
             if not shapeSlotIsAccessor(ctx.rt, shapeId, offset):
               siteFb.propIcShape = shapeId
               siteFb.propIcOffset = int32(offset)
-            recordPropertyHitAt(ctx.code, int(instr.site), shapeId, offset)
-            if not storeDest(ctx, instr, foundOwn.value):
+            recordPropertyHitAt(code, int(instrPtr.site), shapeId, offset)
+            if not storeDest(ctx, instrPtr[], foundOwn.value):
               ctx.status = runError
               break
           else:
-            let inherited = objectLookup(ctx.rt, base, instr.key)
+            let inherited = objectLookup(ctx.rt, base, instrPtr.key)
             if inherited.found and isAccessorValue(inherited.value):
               let getter = accessorGet(inherited.value)
-              recordPropertyHitAt(ctx.code, int(instr.site), shapeId, -1)
+              recordPropertyHitAt(code, int(instrPtr.site), shapeId, -1)
               if isUndefined(getter) or isEmpty(getter):
-                if not storeDest(ctx, instr, undefinedValue()):
+                if not storeDest(ctx, instrPtr[], undefinedValue()):
                   ctx.status = runError
                   break
               else:
@@ -1598,24 +1660,25 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
                 if not done:
                   ctx.status = runError
                   break
-                if not storeDest(ctx, instr, outV):
+                if not storeDest(ctx, instrPtr[], outV):
                   ctx.status = runError
                   break
             elif inherited.found:
-              recordPropertyHitAt(ctx.code, int(instr.site), shapeId, -1)
-              if not storeDest(ctx, instr, inherited.value):
+              recordPropertyHitAt(code, int(instrPtr.site), shapeId, -1)
+              if not storeDest(ctx, instrPtr[], inherited.value):
                 ctx.status = runError
                 break
             else:
-              recordPropertyMissAt(ctx.code, int(instr.site), shapeId)
-              if not storeDest(ctx, instr, undefinedValue()):
+              recordPropertyMissAt(code, int(instrPtr.site), shapeId)
+              if not storeDest(ctx, instrPtr[], undefinedValue()):
                 ctx.status = runError
                 break
           completed = true
         if completed:
           inc ctx.pc
       else:
-        let extRes = dispatchExtension(ctx, instr, true)
+        let extRes = dispatchExtension(ctx, instrPtr[], true)
+        refreshLoopLocals()
         if extRes == 1:
           inc ctx.pc
         elif extRes == 2:
@@ -1630,25 +1693,25 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
       # set, else the key value lives in slot `imm`. An undefined
       # getter/setter slot means "absent side": redefinition keeps
       # the previous side, a fresh key leaves it undefined.
-      if not slotOk(ctx, instr.a) or not slotOk(ctx, instr.b) or
-          not slotOk(ctx, instr.dst):
+      if not slotOk(ctx, instrPtr.a) or not slotOk(ctx, instrPtr.b) or
+          not slotOk(ctx, instrPtr.dst):
         ctx.status = runError
         break
-      let base = slotValue(ctx, instr.a)
+      let base = slotValue(ctx, instrPtr.a)
       if not (isCell(base) and kindOfCell(base) == cellObject):
         ctx.status = runError
         break
-      var key = instr.key
-      if (instr.flags and instrFlagHasKey) == 0:
-        if not slotOk(ctx, int32(instr.imm)):
+      var key = instrPtr.key
+      if (instrPtr.flags and instrFlagHasKey) == 0:
+        if not slotOk(ctx, int32(instrPtr.imm)):
           ctx.status = runError
           break
-        key = internKeyFromValue(ctx.rt, slotValue(ctx, int32(instr.imm)))
+        key = internKeyFromValue(ctx.rt, slotValue(ctx, int32(instrPtr.imm)))
         if uint32(key) == 0:
           ctx.status = runError
           break
-      var getter = slotValue(ctx, instr.b)
-      var setter = slotValue(ctx, instr.dst)
+      var getter = slotValue(ctx, instrPtr.b)
+      var setter = slotValue(ctx, instrPtr.dst)
       let existing = objectOwnAccessor(ctx.rt, base, key)
       if existing.found and existing.isAccessor:
         if isUndefined(getter) or isEmpty(getter):
@@ -1658,12 +1721,12 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
       discard objectDefineAccessor(ctx.rt, base, key, getter, setter)
       inc ctx.pc
     of opSetProperty:
-      if not slotOk(ctx, instr.a) or not slotOk(ctx, instr.dst):
+      if not slotOk(ctx, instrPtr.a) or not slotOk(ctx, instrPtr.dst):
         ctx.status = runError
         break
-      let base = slotValue(ctx, instr.a)
+      let base = slotValue(ctx, instrPtr.a)
       if isCell(base) and kindOfCell(base) == cellObject:
-        let acc = objectLookupAccessor(ctx.rt, base, instr.key)
+        let acc = objectLookupAccessor(ctx.rt, base, instrPtr.key)
         if acc.found and acc.isAccessor:
           # Accessor write: invoke the setter with the receiver as
           # `this`; a missing setter silently drops the write
@@ -1672,7 +1735,7 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
             inc ctx.pc
           else:
             var argArr: array[1, Value]
-            argArr[0] = slotValue(ctx, instr.dst)
+            argArr[0] = slotValue(ctx, instrPtr.dst)
             var outV = emptyValue()
             let (done, threw) = invokeCallableValue(ctx, acc.set,
               cast[ptr UncheckedArray[Value]](addr argArr), 1, base, outV)
@@ -1683,24 +1746,25 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
             if not done:
               ctx.status = runError
               break
-            recordPropertyHitAt(ctx.code, int(instr.site),
+            recordPropertyHitAt(code, int(instrPtr.site),
               objectShapeId(base),
-              objectOffsetOfKey(ctx.rt, base, instr.key))
+              objectOffsetOfKey(ctx.rt, base, instrPtr.key))
             inc ctx.pc
         else:
-          let lk = objectLookupSlotKind(ctx.rt, base, instr.key)
+          let lk = objectLookupSlotKind(ctx.rt, base, instrPtr.key)
           if lk.found and (lk.kind and 1'u8) == 0 and
               (lk.kind and 4'u8) != 0:
             # Non-writable data slot: the write is dropped (sloppy
             # guest semantics; strict frontends check beforehand).
             inc ctx.pc
           else:
-            discard objectAddProperty(ctx.rt, base, instr.key, slotValue(ctx, instr.dst))
-            recordPropertyHitAt(ctx.code, int(instr.site), objectShapeId(base),
-              objectOffsetOfKey(ctx.rt, base, instr.key))
+            discard objectAddProperty(ctx.rt, base, instrPtr.key, slotValue(ctx, instrPtr.dst))
+            recordPropertyHitAt(code, int(instrPtr.site), objectShapeId(base),
+              objectOffsetOfKey(ctx.rt, base, instrPtr.key))
             inc ctx.pc
       else:
-        let extRes = dispatchExtension(ctx, instr, false)
+        let extRes = dispatchExtension(ctx, instrPtr[], false)
+        refreshLoopLocals()
         if extRes == 1:
           inc ctx.pc
         elif extRes == 2:
@@ -1711,7 +1775,8 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           ctx.status = runUnhandledOp
           break
     else:
-      let extRes = dispatchExtension(ctx, instr, true)
+      let extRes = dispatchExtension(ctx, instrPtr[], true)
+      refreshLoopLocals()
       if extRes == 1:
         inc ctx.pc
       elif extRes == 2:

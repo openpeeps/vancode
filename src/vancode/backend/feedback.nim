@@ -243,9 +243,15 @@ proc isMonomorphicType*(mask: TypeMask): bool {.inline.} =
     tmCodeBlock or tmEmpty)
   bits != 0 and (bits and (bits - 1)) == 0
 
+## Saturating sample cap: specialization gates only test `samples < 8`
+## and `samples > 0` (see jit/opt/ir.nim), so counts above the cap carry
+## no information and stop costing a write per record.
+const profileSampleCap* = 1024'u32
+
 ## Fold a sampled value into a value profile (kinds union + last shape).
 proc recordValue*(profile: var ValueProfile, v: Value) {.inline.} =
-  inc profile.samples
+  if profile.samples < profileSampleCap:
+    inc profile.samples
   profile.types = TypeMask(uint32(profile.types) or uint32(typeMaskOf(v)))
   if isCell(v):
     profile.lastShapeId = cellHeader(v).shapeId
@@ -323,7 +329,8 @@ proc isNonIntegralNumber*(v: Value): bool {.inline.} =
 ## Fold binary-arithmetic operand/result kinds and overflow into a profile.
 proc recordBinaryArith*(profile: var BinaryArithProfile, a, b, result: Value,
     overflow: bool = false) =
-  inc profile.samples
+  if profile.samples < profileSampleCap:
+    inc profile.samples
   profile.lhsTypes = TypeMask(uint32(profile.lhsTypes) or uint32(typeMaskOf(a)))
   profile.rhsTypes = TypeMask(uint32(profile.rhsTypes) or uint32(typeMaskOf(b)))
   profile.resultTypes = TypeMask(uint32(profile.resultTypes) or uint32(typeMaskOf(result)))
@@ -334,7 +341,8 @@ proc recordBinaryArith*(profile: var BinaryArithProfile, a, b, result: Value,
     profile.flags = uint16(uint32(profile.flags) or uint32(arithFlagNegativeZero))
   if not isNumber(result):
     profile.flags = uint16(uint32(profile.flags) or uint32(arithFlagNonNumeric))
-  if isNumber(result) and isNonIntegralNumber(result):
+  if isNumber(result) and (profile.flags and arithFlagNonIntegral) == 0 and
+      isNonIntegralNumber(result):
     profile.flags = uint16(uint32(profile.flags) or uint32(arithFlagNonIntegral))
 
 ## Fold unary-arithmetic operand/result kinds into a profile.
