@@ -12,7 +12,7 @@ on:
       - examples
 jobs:
   test:
-    uses: nimbase/setup-nim-action/.github/workflows/test_clue.yml@main
+    uses: nimbase/setup-nim-action/.github/workflows/test.yml@main
     with:
       nim-version: 2.4.0
       # Windows runners removed pending a fix for a windows-latest
