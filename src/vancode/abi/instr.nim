@@ -19,6 +19,13 @@ const
     ## `opCall` only: the receiver (`this`) sits in the frame slot
     ## immediately before the argument block (`instr.b - 1`); the
     ## callee's `thisValue` comes from there instead of the caller's.
+  instrFlagDynFallback* = 1'u32 shl 4
+    ## Fused jumps (`opJumpIf*`) only: the instruction carries
+    ## dynamic-fallback scratch slots for the interpreter's
+    ## extension-first compare replication. Immediate form: result
+    ## scratch slot in `b`, bound-materialization scratch slot in
+    ## `key`. Slot form: result scratch slot in `imm`. Without the
+    ## flag, non-number operands are unhandled (static contract).
 
   opNop* = OpcodeId(0) ## No operation.
   opLoadEmpty* = OpcodeId(1) ## `dst := empty` (uninitialized slot fills).

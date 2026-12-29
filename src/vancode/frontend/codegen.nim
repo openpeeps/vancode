@@ -2005,11 +2005,15 @@ proc checkLeafAssigned(gen: VanCodeCodeGen, node: Node) =
 proc tryEmitFusedWhileCond(gen: VanCodeCodeGen, cond: Node,
     dstTarget: int32): int =
   ## Emit a fused compare-and-branch for a while condition of the form
-  ## `local <rel> (local | literal)` with statically numeric operands.
-  ## Returns the fused instruction's pc, or -1 when the shape does not
-  ## apply. Emits nothing on the -1 path. `dstTarget` is the pc the
-  ## fused jump targets when the relation holds (-1 when the caller
-  ## patches it afterwards).
+  ## `local <rel> (local | literal)`. Statically numeric operands take
+  ## the plain fused form. In dynamic builds, relational conditions
+  ## (`<`, `<=`, `>`, `>=`) with any-typed leaf operands take the
+  ## `instrFlagDynFallback` form (scratch slots allocated here;
+  ## Eq/Ne stay static-only because dynamic frontends disagree on
+  ## `==` semantics: core strict vs JS loose). Returns the fused
+  ## instruction's pc, or -1 when the shape does not apply (nothing
+  ## emitted). `dstTarget` is the pc the fused jump targets when the
+  ## relation holds (-1 when the caller patches it afterwards).
   let bp = binaryParts(cond)
   if not bp.ok:
     return -1
@@ -2023,23 +2027,43 @@ proc tryEmitFusedWhileCond(gen: VanCodeCodeGen, cond: Node,
     else: (OpcodeId(0), OpcodeId(0))
   if immOp == OpcodeId(0):
     return -1
-  if bp.left.kind != nkIdent or not gen.staticNumericTy(bp.left):
+  if bp.left.kind != nkIdent or bp.left.ident in gen.capturedNames:
     return -1
   let lKey = envKey(bp.left.ident)
   if lKey notin gen.env:
     return -1
+  let leftStatic = gen.staticNumericTy(bp.left)
+  var dynFallback = false
+  when vancodeDynamic:
+    if not leftStatic and bp.op in ["<", "<=", ">", ">="]:
+      dynFallback = true
+  if not leftStatic and not dynFallback:
+    return -1
   if bp.right.kind in {nkInt, nkFloat}:
     gen.checkLeafAssigned(bp.left)
     gen.exprType = gen.typeSym(ttyBool)
+    if dynFallback:
+      let sRes = gen.allocPermanentTemp()
+      let sBound = gen.allocPermanentTemp()
+      return gen.emit(immOp, dstTarget, int32(gen.env[lKey]), int32(sRes),
+        int64(cast[uint64](literalFloat(bp.right))), KeyId(uint32(sBound)),
+        instrFlagDynFallback)
     return gen.emit(immOp, dstTarget, int32(gen.env[lKey]), -1,
       int64(cast[uint64](literalFloat(bp.right))))
-  if bp.right.kind == nkIdent and gen.staticNumericTy(bp.right):
+  if bp.right.kind == nkIdent and bp.right.ident notin gen.capturedNames:
     let rKey = envKey(bp.right.ident)
     if rKey notin gen.env:
+      return -1
+    let rightStatic = gen.staticNumericTy(bp.right)
+    if not rightStatic and not dynFallback:
       return -1
     gen.checkLeafAssigned(bp.left)
     gen.checkLeafAssigned(bp.right)
     gen.exprType = gen.typeSym(ttyBool)
+    if dynFallback and not rightStatic:
+      let sRes = gen.allocPermanentTemp()
+      return gen.emit(slotOp, dstTarget, int32(gen.env[lKey]),
+        int32(gen.env[rKey]), int64(sRes), KeyId(0), instrFlagDynFallback)
     return gen.emit(slotOp, dstTarget, int32(gen.env[lKey]),
       int32(gen.env[rKey]), 0)
   -1

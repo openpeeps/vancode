@@ -131,6 +131,33 @@ proc buildInverted(n: int32): tuple[cb: CodeBlock, unlinked: ptr UnlinkedCode,
     cast[ptr UncheckedArray[Instr]](addr code[0]), code.len, 0, 5)
   (newCodeBlock(5, unlinked), unlinked, 5, 4)
 
+proc buildDynFused(n: int32): tuple[cb: CodeBlock, unlinked: ptr UnlinkedCode,
+    frameSize: int, perIter: int] =
+  # Dynamic-mode fused shape (Phase 3b): inverted guard/bottom fused
+  # jumps carry instrFlagDynFallback (scratch slots 4/5 unused on the
+  # numeric path); no immediate arith (dynamic gate is static-only).
+  # Per iteration: hint, add, load, add, fused.
+  let nBits = int64(cast[uint64](float64(n)))
+  var code: seq[Instr] = @[
+    ins(opLoadInt32, 0, -1, -1, 0, 0),
+    ins(opLoadInt32, 1, -1, -1, 0, 1),
+    ins(opJumpIfLtImm, 4, 1, 4, nBits, 2),
+    ins(opJump, -1, -1, -1, 9, 3),
+    ins(opLoopHint, -1, -1, -1, 1, 4),
+    ins(opAddNumber, 0, 0, 1, 0, 5),
+    ins(opLoadInt32, 2, -1, -1, 1, 6),
+    ins(opAddNumber, 1, 1, 2, 0, 7),
+    ins(opJumpIfLtImm, 4, 1, 4, nBits, 8),
+    ins(opReturn, -1, 0, -1, 0, 9),
+  ]
+  code[2].flags = instrFlagDynFallback
+  code[2].key = KeyId(5)
+  code[8].flags = instrFlagDynFallback
+  code[8].key = KeyId(5)
+  let unlinked = newUnlinkedCode(
+    cast[ptr UncheckedArray[Instr]](addr code[0]), code.len, 0, 6)
+  (newCodeBlock(6, unlinked), unlinked, 6, 5)
+
 proc runOnce(rt: Runtime, built: tuple[cb: CodeBlock,
     unlinked: ptr UnlinkedCode, frameSize: int, perIter: int],
     expect: float64): float64 =
@@ -154,7 +181,8 @@ proc checkEdge(rt: Runtime, n: int32, which: int) =
     of 1: buildFrontend(n)
     of 2: buildFrontendP2(n)
     of 3: buildFused(n)
-    else: buildInverted(n)
+    of 4: buildInverted(n)
+    else: buildDynFused(n)
   discard runOnce(rt, built, float64(n) * float64(n - 1) / 2.0)
   destroyCodeBlock(built.cb)
   destroyUnlinkedCode(built.unlinked)
@@ -169,23 +197,23 @@ proc main() =
   let runs = if paramCount() >= 2: parseInt(paramStr(2)) else: defaultRuns
   let rt = newRuntime()
   for e in [0'i32, 1, 2, 5]:
-    for which in 0 .. 4:
+    for which in 0 .. 5:
       checkEdge(rt, e, which)
   echo "edge cases n=0/1/2/5 exact for all shapes"
   let expect = float64(n) * float64(n - 1) / 2.0
   let built = [buildHand(n), buildFrontend(n), buildFrontendP2(n),
-    buildFused(n), buildInverted(n)]
-  let names = ["hand    ", "frontend", "front-p2", "fused   ", "inverted"]
+    buildFused(n), buildInverted(n), buildDynFused(n)]
+  let names = ["hand    ", "frontend", "front-p2", "fused   ", "inverted", "dynfused"]
   echo "sum 0..<", n, " (expect ", expect, ") runs=", runs
-  var times: seq[seq[float64]] = @[@[], @[], @[], @[], @[]]
+  var times: seq[seq[float64]] = @[@[], @[], @[], @[], @[], @[]]
   for r in 0 ..< runs:
-    for k in 0 .. 4:
-      let idx = (r + k) mod 5
+    for k in 0 .. 5:
+      let idx = (r + k) mod 6
       let t0 = getMonoTime()
       discard runOnce(rt, built[idx], expect)
       let ms = float64(inMilliseconds(getMonoTime() - t0))
       times[idx].add(ms)
-  for idx in 0 .. 4:
+  for idx in 0 .. 5:
     echo "  ", names[idx], " (", built[idx].perIter,
       " disp/iter): median ", median(times[idx]), " ms"
     destroyCodeBlock(built[idx].cb)

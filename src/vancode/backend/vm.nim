@@ -558,6 +558,49 @@ proc dispatchExtension(ctx: ExecContext, instr: Instr,
     discard storeDest(ctx, instr, outValue)
   1
 
+proc fusedDynamicFallback(ctx: ExecContext, instr: Instr, a: Value,
+    b: Value, scratchRes: int32, scratchBound: int32):
+    tuple[code: int32, taken: bool] =
+  ## Dynamic fused-jump fallback (`instrFlagDynFallback`): replicate
+  ## the corresponding value-compare arm's extension-first semantics
+  ## for non-number operands. `b` is the right operand value (for the
+  ## immediate form the caller passes the reconstructed bound value
+  ## and `scratchBound` >= 0 materializes it into a slot for the
+  ## synthetic instruction; slot form passes -1). Returns code 1 =
+  ## handled (`taken` = relation held), 2 = hook threw (routed
+  ## through raiseThrown by dispatchExtension), 0 = declined.
+  let rel = fusedJumpRelation(instr.op)
+  let synthOp = case rel
+    of 0: opEq
+    of 1: opNe
+    of 2: opLt
+    of 3: opLe
+    of 4: opGt
+    else: opGe
+  var synth = instr
+  synth.op = synthOp
+  synth.dst = scratchRes
+  if scratchBound >= 0:
+    ctx.frame.slots[int(scratchBound)] = b
+    synth.b = scratchBound
+  let stringPair = isCell(a) and isCell(b) and
+    kindOfCell(a) == cellString and kindOfCell(b) == cellString
+  if rel <= 1 and not stringPair:
+    let objectPair = isCell(a) and isCell(b) and
+      kindOfCell(a) == cellObject and kindOfCell(b) == cellObject
+    if not objectPair:
+      let eq = valueEquals(a, b)
+      return (1'i32, if rel == 0: eq else: not eq)
+  let extRes = dispatchExtension(ctx, synth, true)
+  if extRes == 1:
+    return (1'i32, isTruthyValue(ctx.frame.slots[int(scratchRes)]))
+  if extRes == 2:
+    return (2'i32, false)
+  if rel <= 1 and isCell(a) and isCell(b):
+    let eq = if stringPair: stringEquals(a, b) else: valueEquals(a, b)
+    return (1'i32, if rel == 0: eq else: not eq)
+  (0'i32, false)
+
 proc intArith(kind: int32, a, b: int32, overflow: var bool): Value =
   let ia = int64(a)
   let ib = int64(b)
@@ -1313,8 +1356,11 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
     of opJumpIfLtImm, opJumpIfLeImm, opJumpIfGtImm, opJumpIfGeImm,
         opJumpIfEqImm, opJumpIfNeImm:
       # Fused compare-and-branch (immediate bound in `imm`, target pc
-      # in `dst`): statically-numeric contract, non-numbers are
-      # unhandled (the comparison feedback is still recorded).
+      # in `dst`). Without `instrFlagDynFallback` the contract is
+      # statically numeric: non-numbers record an exit and return
+      # runUnhandledOp. With the flag, non-numbers take the dynamic
+      # fallback (extension-first compare replication into the
+      # scratch slots in `b`/`key`).
       if uint32(instrPtr.a) >= uint32(slotCount):
         ctx.status = runError
         break
@@ -1329,9 +1375,31 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           inc ctx.pc
       else:
         recordCompareAt(code, int(instrPtr.site), a, doubleValue(immD))
-        recordSiteExit(code, int(instrPtr.site), exitBadType)
-        ctx.status = runUnhandledOp
-        break
+        if (instrPtr.flags and instrFlagDynFallback) == 0 or
+            uint32(instrPtr.b) >= uint32(slotCount) or
+            uint32(instrPtr.key) >= uint32(slotCount):
+          if (instrPtr.flags and instrFlagDynFallback) != 0:
+            ctx.status = runError
+          else:
+            recordSiteExit(code, int(instrPtr.site), exitBadType)
+            ctx.status = runUnhandledOp
+          break
+        let fb = fusedDynamicFallback(ctx, instrPtr[], a,
+          immNumberValue(instrPtr.imm), instrPtr.b, int32(instrPtr.key))
+        refreshLoopLocals()
+        if fb.code == 1:
+          if fb.taken:
+            ctx.pc = instrPtr.dst
+          else:
+            inc ctx.pc
+        elif fb.code == 2:
+          if ctx.status == runRunning:
+            continue
+          break
+        else:
+          recordSiteExit(code, int(instrPtr.site), exitBadType)
+          ctx.status = runUnhandledOp
+          break
     of opJumpIfLt, opJumpIfLe, opJumpIfGt, opJumpIfGe, opJumpIfEq,
         opJumpIfNe:
       if uint32(max(instrPtr.a, instrPtr.b)) >= uint32(slotCount):
@@ -1348,9 +1416,30 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           inc ctx.pc
       else:
         recordCompareAt(code, int(instrPtr.site), a, b)
-        recordSiteExit(code, int(instrPtr.site), exitBadType)
-        ctx.status = runUnhandledOp
-        break
+        if (instrPtr.flags and instrFlagDynFallback) == 0 or
+            instrPtr.imm < 0 or instrPtr.imm >= int64(slotCount):
+          if (instrPtr.flags and instrFlagDynFallback) != 0:
+            ctx.status = runError
+          else:
+            recordSiteExit(code, int(instrPtr.site), exitBadType)
+            ctx.status = runUnhandledOp
+          break
+        let fb = fusedDynamicFallback(ctx, instrPtr[], a, b,
+          int32(instrPtr.imm), -1)
+        refreshLoopLocals()
+        if fb.code == 1:
+          if fb.taken:
+            ctx.pc = instrPtr.dst
+          else:
+            inc ctx.pc
+        elif fb.code == 2:
+          if ctx.status == runRunning:
+            continue
+          break
+        else:
+          recordSiteExit(code, int(instrPtr.site), exitBadType)
+          ctx.status = runUnhandledOp
+          break
     of opJump:
       ctx.pc = int32(instrPtr.imm)
     of opJumpIfFalse:

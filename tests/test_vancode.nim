@@ -22,6 +22,24 @@ proc testExtension(ctx: pointer, rt: Runtime, execCtx: pointer,
   outValue[] = int32Value(8)
   1
 
+proc testExtensionDecline(ctx: pointer, rt: Runtime, execCtx: pointer,
+    instr: ptr Instr, outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard rt
+  discard execCtx
+  discard instr
+  discard outValue
+  0
+
+proc testExtensionBoolTrue(ctx: pointer, rt: Runtime, execCtx: pointer,
+    instr: ptr Instr, outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard rt
+  discard execCtx
+  discard instr
+  outValue[] = boolValue(true)
+  1
+
 suite "Value encoding":
   test "immediates round trip":
     check isInt32(int32Value(-12345))
@@ -526,6 +544,110 @@ suite "owned heap and GC":
     check asInt32(ctx.result) == 50
     check feedbackAt(cb, 0).call.samples == 1
     check feedbackAt(cb, 1).value.samples == 1
+    destroyExecContext(ctx)
+    destroyCodeBlock(cb)
+    destroyUnlinkedCode(unlinked)
+    freeFrame(rt, frame)
+    destroyRuntime(rt)
+
+  test "dynamic fused jump: numeric fast path and hook fallback":
+    # imm-form, flag set: numeric operand takes the relation branch
+    # without consulting the hook.
+    block:
+      let rt = newRuntime()
+      let frame = allocFrame(rt, 6)
+      setFrameSlot(frame, 1, int32Value(9))
+      var ins: array[5, Instr]
+      ins[0].op = opLoadInt32; ins[0].dst = 0; ins[0].imm = 3; ins[0].site = 0
+      ins[1].op = opJumpIfLtImm; ins[1].dst = 3; ins[1].a = 0; ins[1].b = 4
+      ins[1].key = KeyId(5); ins[1].flags = instrFlagDynFallback
+      ins[1].imm = int64(cast[uint64](5.0)); ins[1].site = 1
+      ins[2].op = opJump; ins[2].imm = 4; ins[2].site = 2
+      ins[3].op = opLoadInt32; ins[3].dst = 1; ins[3].imm = 7; ins[3].site = 3
+      ins[4].op = opReturn; ins[4].a = 1; ins[4].site = 4
+      let unlinked = newUnlinkedCode(
+        cast[ptr UncheckedArray[Instr]](addr ins[0]), 5, 0, 6)
+      let cb = newCodeBlock(15, unlinked)
+      let ctx = newExecContext(rt, cb, frame, 0, emptyValue(), emptyValue(), 0, -1)
+      ctx.hooks.execExtension = testExtensionDecline
+      check runInterpreter(ctx) == runReturn
+      check asInt32(ctx.result) == 7
+      destroyExecContext(ctx)
+      destroyCodeBlock(cb)
+      destroyUnlinkedCode(unlinked)
+      freeFrame(rt, frame)
+      destroyRuntime(rt)
+    # imm-form, non-number operand: hook bool decides the branch.
+    block:
+      let rt = newRuntime()
+      let frame = allocFrame(rt, 6)
+      setFrameSlot(frame, 0, boolValue(true))
+      setFrameSlot(frame, 1, int32Value(9))
+      var ins: array[5, Instr]
+      ins[0].op = opNop; ins[0].site = 0
+      ins[1].op = opJumpIfLtImm; ins[1].dst = 3; ins[1].a = 0; ins[1].b = 4
+      ins[1].key = KeyId(5); ins[1].flags = instrFlagDynFallback
+      ins[1].imm = int64(cast[uint64](5.0)); ins[1].site = 1
+      ins[2].op = opJump; ins[2].imm = 4; ins[2].site = 2
+      ins[3].op = opLoadInt32; ins[3].dst = 1; ins[3].imm = 7; ins[3].site = 3
+      ins[4].op = opReturn; ins[4].a = 1; ins[4].site = 4
+      let unlinked = newUnlinkedCode(
+        cast[ptr UncheckedArray[Instr]](addr ins[0]), 5, 0, 6)
+      let cb = newCodeBlock(16, unlinked)
+      let ctx = newExecContext(rt, cb, frame, 0, emptyValue(), emptyValue(), 0, -1)
+      ctx.hooks.execExtension = testExtensionBoolTrue
+      check runInterpreter(ctx) == runReturn
+      check asInt32(ctx.result) == 7
+      check isInt32(frameSlot(frame, 5)) # bound materialized in scratch
+      destroyExecContext(ctx)
+      destroyCodeBlock(cb)
+      destroyUnlinkedCode(unlinked)
+      freeFrame(rt, frame)
+      destroyRuntime(rt)
+
+  test "dynamic fused jump: declined Eq falls back to string content":
+    let rt = newRuntime()
+    let frame = allocFrame(rt, 6)
+    setFrameSlot(frame, 0, newStringValueZ(rt, "ab"))
+    setFrameSlot(frame, 1, newStringValueZ(rt, "ab"))
+    setFrameSlot(frame, 3, int32Value(9))
+    var ins: array[5, Instr]
+    ins[0].op = opNop; ins[0].site = 0
+    ins[1].op = opJumpIfEq; ins[1].dst = 3; ins[1].a = 0; ins[1].b = 1
+    ins[1].imm = 2 # scratch result slot (slot-form dynamic encoding)
+    ins[1].flags = instrFlagDynFallback; ins[1].site = 1
+    ins[2].op = opJump; ins[2].imm = 4; ins[2].site = 2
+    ins[3].op = opLoadInt32; ins[3].dst = 3; ins[3].imm = 7; ins[3].site = 3
+    ins[4].op = opReturn; ins[4].a = 3; ins[4].site = 4
+    let unlinked = newUnlinkedCode(
+      cast[ptr UncheckedArray[Instr]](addr ins[0]), 5, 0, 6)
+    let cb = newCodeBlock(17, unlinked)
+    let ctx = newExecContext(rt, cb, frame, 0, emptyValue(), emptyValue(), 0, -1)
+    ctx.hooks.execExtension = testExtensionDecline
+    check runInterpreter(ctx) == runReturn
+    check asInt32(ctx.result) == 7
+    destroyExecContext(ctx)
+    destroyCodeBlock(cb)
+    destroyUnlinkedCode(unlinked)
+    freeFrame(rt, frame)
+    destroyRuntime(rt)
+
+  test "dynamic fused jump: declined relation is unhandled":
+    let rt = newRuntime()
+    let frame = allocFrame(rt, 6)
+    setFrameSlot(frame, 0, boolValue(true))
+    setFrameSlot(frame, 1, boolValue(false))
+    var ins: array[3, Instr]
+    ins[0].op = opNop; ins[0].site = 0
+    ins[1].op = opJumpIfLt; ins[1].dst = 2; ins[1].a = 0; ins[1].b = 1
+    ins[1].imm = 2; ins[1].flags = instrFlagDynFallback; ins[1].site = 1
+    ins[2].op = opReturn; ins[2].a = 0; ins[2].site = 2
+    let unlinked = newUnlinkedCode(
+      cast[ptr UncheckedArray[Instr]](addr ins[0]), 3, 0, 6)
+    let cb = newCodeBlock(18, unlinked)
+    let ctx = newExecContext(rt, cb, frame, 0, emptyValue(), emptyValue(), 0, -1)
+    ctx.hooks.execExtension = testExtensionDecline
+    check runInterpreter(ctx) == runUnhandledOp
     destroyExecContext(ctx)
     destroyCodeBlock(cb)
     destroyUnlinkedCode(unlinked)
