@@ -19,13 +19,3 @@ jobs:
       # crash in test_jit_scenarios (throwing callee through mid and
       # try-return); re-add windows-latest/windows-11-arm then.
       os: '[{"os":"ubuntu-latest"},{"os":"ubuntu-24.04-arm"},{"os":"macos-15-intel"}]'
-      # The FFI tests dynload the shared library (ffi/client resolves
-      # dist/libvancode.{so,dylib,dll} relative to its source), so build
-      # it fresh from the checked-out sources before running the suite.
-      pre-test-command: |
-        case "$RUNNER_OS" in
-          Windows) ext=dll ;;
-          macOS)   ext=dylib ;;
-          *)       ext=so ;;
-        esac
-        clue build src/vancode_embed.nim --app:lib --mm:none --release --nimMainPrefix:vancode --out:dist/libvancode.$ext

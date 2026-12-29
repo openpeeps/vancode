@@ -1,6 +1,6 @@
 # Package
 
-version       = "0.5.4"
+version       = "0.5.5"
 author        = "George Lemon"
 description   = "Language-agnostic dynamic VM/JIT core: owned heap, values, roots, GC, and C embed ABI"
 license       = "MIT"
@@ -44,3 +44,12 @@ task nimHostSpike, "Build the shared library and run the Nim-host spike":
 
 task testNone, "Run the standalone --mm:none core guard":
   exec "nim c -r --path:src --mm:none tests/test_core_none.nim"
+
+after install:
+  var ext = "dylib"
+  when defined(windows):
+    ext = "dll"
+  elif not defined(macosx):
+    ext = "so"
+  exec "nim c --path:src --app:staticlib --mm:none -d:release --nimMainPrefix:vancode --out:dist/libvancode.a src/vancode_embed.nim"
+  exec "nim c --path:src --app:lib --mm:none -d:release --nimMainPrefix:vancode --out:dist/libvancode." & ext & " src/vancode_embed.nim"
