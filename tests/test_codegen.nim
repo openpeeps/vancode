@@ -240,6 +240,33 @@ suite "codegen semantics (ported)":
     check status == runReturn
     check asNumber(value) == 0.0
 
+  test "inverted fused loop with continue and break":
+    # proc f(): var s=0; var i=0;
+    #   while i < 10 { i = i + 1; if i == 3 continue; if i == 6 break; s = s + i }
+    #   return s -> 1+2+4+5 = 12 (continue hits the bottom test)
+    let body = newTree(nkBlock,
+      assign("i", newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))),
+      newTree(nkIf,
+        newTree(nkInfix, newIdent("=="), newIdent("i"), newIntLit(3)),
+        newTree(nkBlock, newTree(nkContinue))),
+      newTree(nkIf,
+        newTree(nkInfix, newIdent("=="), newIdent("i"), newIntLit(6)),
+        newTree(nkBlock, newTree(nkBreak))),
+      assign("s", newTree(nkInfix, newIdent("+"), newIdent("s"), newIdent("i"))))
+    let fBody = newTree(nkBlock,
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(10)), body),
+      newTree(nkReturn, newIdent("s")))
+    let prog: seq[Node] = @[
+      newTree(nkProc, newIdent("f"), newEmpty(),
+        newTree(nkFormalParams, newEmpty()), fBody),
+      newCall(newIdent("f"))]
+    let (value, status) = runProgram(prog)
+    check status == runReturn
+    check asNumber(value) == 12.0
+
   test "proc-local nested assignment shields the direct left operand":
     # proc f(): var s = 1; var r = 0; r = s + (s = 5); return r * 10 + s  -> 65
     let fBody = newTree(nkBlock,

@@ -32,6 +32,10 @@ type
   LoopFrame = object
     continuePc: int
     breaks: seq[int]
+    continues: seq[int]
+      ## `opJump` pcs emitted for `continue` (imm patched at loop end;
+      ## needed by inverted loops whose bottom-test pc is only known
+      ## after the body is compiled).
 
   VanCodeCodeGen* = ref object
     ## Per-function code generator state: slot allocator, constant pool,
@@ -1998,12 +2002,14 @@ proc checkLeafAssigned(gen: VanCodeCodeGen, node: Node) =
       raise newException(ValueError, "variable '" & node.ident &
         "' is used before being assigned")
 
-proc tryEmitFusedWhileCond(gen: VanCodeCodeGen, cond: Node): int =
+proc tryEmitFusedWhileCond(gen: VanCodeCodeGen, cond: Node,
+    dstTarget: int32): int =
   ## Emit a fused compare-and-branch for a while condition of the form
   ## `local <rel> (local | literal)` with statically numeric operands.
-  ## Returns the fused instruction's pc (its `dst` target is patched
-  ## by the caller), or -1 when the shape does not apply. Emits
-  ## nothing on the -1 path.
+  ## Returns the fused instruction's pc, or -1 when the shape does not
+  ## apply. Emits nothing on the -1 path. `dstTarget` is the pc the
+  ## fused jump targets when the relation holds (-1 when the caller
+  ## patches it afterwards).
   let bp = binaryParts(cond)
   if not bp.ok:
     return -1
@@ -2025,7 +2031,7 @@ proc tryEmitFusedWhileCond(gen: VanCodeCodeGen, cond: Node): int =
   if bp.right.kind in {nkInt, nkFloat}:
     gen.checkLeafAssigned(bp.left)
     gen.exprType = gen.typeSym(ttyBool)
-    return gen.emit(immOp, -1, int32(gen.env[lKey]), -1,
+    return gen.emit(immOp, dstTarget, int32(gen.env[lKey]), -1,
       int64(cast[uint64](literalFloat(bp.right))))
   if bp.right.kind == nkIdent and gen.staticNumericTy(bp.right):
     let rKey = envKey(bp.right.ident)
@@ -2034,37 +2040,65 @@ proc tryEmitFusedWhileCond(gen: VanCodeCodeGen, cond: Node): int =
     gen.checkLeafAssigned(bp.left)
     gen.checkLeafAssigned(bp.right)
     gen.exprType = gen.typeSym(ttyBool)
-    return gen.emit(slotOp, -1, int32(gen.env[lKey]),
+    return gen.emit(slotOp, dstTarget, int32(gen.env[lKey]),
       int32(gen.env[rKey]), 0)
   -1
 
 proc compileWhile(gen: VanCodeCodeGen, node: Node) =
   if node.len < 2:
     unsupported(node, "while")
+  # Inverted form for fused-shape conditions (pure leaf/literal
+  # compares, safe to emit twice):
+  #   guard:  fused -> bodyStart     (relation holds)
+  #           opJump -> exit         (fallthrough)
+  #   bodyStart: LoopHint; body...
+  #   bottom: fused -> bodyStart     (relation holds)
+  #   exit:
+  # Per iteration this drops the backedge opJump versus the classic
+  # fused form (hint, fused -> body, body, jump -> hint). The hint
+  # sits at body start, which is also the loop-header block start, so
+  # OSR stub keying on the hint pc is unchanged. Zero-trip loops
+  # charge 0 (tier-timing shift, accepted). `continue` targets the
+  # bottom test. Non-pure conditions keep the classic form below:
+  # re-emitting an effectful condition at the bottom would evaluate
+  # it twice per iteration.
+  let fusedPc = gen.tryEmitFusedWhileCond(node[0], -1)
+  if fusedPc >= 0:
+    let exitPatch = gen.emit(opJump, -1, -1, -1, -1)
+    let bodyStartPc = gen.instrs.len
+    gen.instrs[fusedPc].dst = int32(bodyStartPc)
+    gen.emit(opLoopHint, -1, -1, -1, 1)
+    gen.loops.add(LoopFrame(continuePc: -1, breaks: @[], continues: @[]))
+    gen.compileStmt(node[1], false)
+    let frame = gen.loops.pop()
+    let bottomPc = gen.instrs.len
+    let bottomFusedPc = gen.tryEmitFusedWhileCond(node[0],
+      int32(bodyStartPc))
+    if bottomFusedPc < 0:
+      unsupported(node[0], "while condition (inverted re-emission)")
+    let exitPc = gen.instrs.len
+    gen.patchJump(exitPatch, exitPc)
+    for pc in frame.breaks:
+      gen.patchJump(pc, exitPc)
+    for pc in frame.continues:
+      gen.patchJump(pc, bottomPc)
+    return
   let startPc = gen.instrs.len
   gen.emit(opLoopHint, -1, -1, -1, 1)
-  let fusedPc = gen.tryEmitFusedWhileCond(node[0])
-  var exitPatch = -1
-  if fusedPc < 0:
-    let cond = gen.compileExpr(node[0])
-    gen.checkBoolType(gen.exprType, "while condition")
-    exitPatch = gen.emit(opJumpIfFalse, -1, int32(cond), -1, -1)
-    gen.freeSlot(cond)
-  else:
-    # Fused jumps branch on true, so the fallthrough is the exit edge:
-    # hint, fused -> body, opJump -> exit, body. (The inverted-relation
-    # form would mis-handle NaN loop variables: every relation is
-    # false on NaN, so only the true-jump form exits correctly.)
-    exitPatch = gen.emit(opJump, -1, -1, -1, -1)
-    gen.instrs[fusedPc].dst = int32(gen.instrs.len)
-  gen.loops.add(LoopFrame(continuePc: startPc, breaks: @[]))
+  let cond = gen.compileExpr(node[0])
+  gen.checkBoolType(gen.exprType, "while condition")
+  let exitPatch = gen.emit(opJumpIfFalse, -1, int32(cond), -1, -1)
+  gen.freeSlot(cond)
+  gen.loops.add(LoopFrame(continuePc: startPc, breaks: @[], continues: @[]))
   gen.compileStmt(node[1], false)
-  let breaks = gen.loops.pop().breaks
+  let frame = gen.loops.pop()
   gen.emit(opJump, -1, -1, -1, int64(startPc))
   let exitPc = gen.instrs.len
   gen.patchJump(exitPatch, exitPc)
-  for pc in breaks:
+  for pc in frame.breaks:
     gen.patchJump(pc, exitPc)
+  for pc in frame.continues:
+    gen.patchJump(pc, startPc)
 
 proc isExprStatement(node: Node): bool =
   node.kind in {nkEmpty, nkNil, nkBool, nkInt, nkFloat, nkString, nkIdent,
@@ -2316,7 +2350,8 @@ proc compileStmt(gen: VanCodeCodeGen, node: Node, scriptLevel: bool = false) =
   of nkContinue:
     if gen.loops.len == 0:
       unsupported(node, "continue outside loop")
-    gen.emit(opJump, -1, -1, -1, int64(gen.loops[^1].continuePc))
+    let pc = gen.emit(opJump, -1, -1, -1, -1)
+    gen.loops[^1].continues.add(pc)
   of nkThrow:
     if node.len < 1:
       unsupported(node, "throw")
