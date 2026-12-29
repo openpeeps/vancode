@@ -291,6 +291,36 @@ proc computeSpillCoalesce(fn: ptr IrFunction): ptr UncheckedArray[int32] =
             bad = true
         if bad:
           continue
+        # Intra-block ordering the block-granular check cannot see.
+        # (R1) A class member live into the phi block (through-live:
+        # e.g. an entry-edge invariant reused on every loop entry
+        # from outside the phi's loop) must not share its slot:
+        # classmates defined in the phi block overwrite the slot
+        # between its definition and its next use. (R2) A member
+        # defined in the phi block must not clobber a classmate
+        # (or the phi itself) that is still live out of the block.
+        let rootV0 = classOf[int(v)]
+        let rootP0 = classOf[int(pres)]
+        for u in 0 ..< nv:
+          if bad:
+            break
+          let cu = classOf[int(u)]
+          if cu != rootV0 and cu != rootP0:
+            continue
+          if int32(u) == pres:
+            continue
+          if liveInHas(fn[], int32(bi), int32(u)):
+            bad = true
+          if not bad and fn.valDefBlock.data[int(u)] == int32(bi):
+            for w in 0 ..< nv:
+              let cw = classOf[int(w)]
+              if (cw == rootV0 or cw == rootP0) and
+                  int32(w) != int32(u) and
+                  liveOutHas(fn[], int32(bi), int32(w)):
+                bad = true
+                break
+        if bad:
+          continue
         let rootV = classOf[int(v)]
         let rootP = classOf[int(pres)]
         when defined(features.vancode.jitLog):
