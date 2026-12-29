@@ -246,6 +246,30 @@ enum {
   VANCODE_OP_NOT = 45,
   VANCODE_OP_TYPEOF = 46,
 
+  /* fused compare-and-branch: jump to pc in `dst` when the relation
+   * holds; immediate forms carry float64 bits of the bound in `imm`.
+   * Statically-numeric operands only by construction. */
+  VANCODE_OP_JUMP_IF_LT_IMM = 47,
+  VANCODE_OP_JUMP_IF_LE_IMM = 48,
+  VANCODE_OP_JUMP_IF_GT_IMM = 49,
+  VANCODE_OP_JUMP_IF_GE_IMM = 50,
+  VANCODE_OP_JUMP_IF_EQ_IMM = 51,
+  VANCODE_OP_JUMP_IF_NE_IMM = 52,
+  VANCODE_OP_JUMP_IF_LT = 53,
+  VANCODE_OP_JUMP_IF_LE = 54,
+  VANCODE_OP_JUMP_IF_GT = 55,
+  VANCODE_OP_JUMP_IF_GE = 56,
+  VANCODE_OP_JUMP_IF_EQ = 57,
+  VANCODE_OP_JUMP_IF_NE = 58,
+
+  /* number arithmetic with immediate right operand (float64 bits
+   * in `imm`); semantics mirror the register-register forms */
+  VANCODE_OP_ADD_NUMBER_IMM = 59,
+  VANCODE_OP_SUB_NUMBER_IMM = 60,
+  VANCODE_OP_MUL_NUMBER_IMM = 61,
+  VANCODE_OP_DIV_NUMBER_IMM = 62,
+  VANCODE_OP_MOD_NUMBER_IMM = 63,
+
   /* marker: first host-extension opcode id */
   VANCODE_OP_EXTENSION = 1000
 };

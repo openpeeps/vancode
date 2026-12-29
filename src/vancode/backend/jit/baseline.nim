@@ -753,7 +753,7 @@ proc emitLoadNumberArm(a: var Assembler, slot: int32, dreg: int,
       a.localLabel(doneLbl)
 
 proc emitNumberArith(a: var Assembler, instr: Instr, pc: int,
-    stringAdd: bool = false) =
+    stringAdd: bool = false, useImm: bool = false) =
   let pc32 = int32(pc)
   let slowLbl = makeLabelName("nSlow", pc)
   let slowExtLbl = makeLabelName("nExt", pc)
@@ -769,25 +769,32 @@ proc emitNumberArith(a: var Assembler, instr: Instr, pc: int,
   let dDst = int(instr.dst) * 8
   when defined(amd64):
     emitLoadNumberX64(a, instr.a, 0, slowLbl, intA, doneA)
-    emitLoadNumberX64(a, instr.b, 1, slowLbl, intB, doneB)
+    if useImm:
+      let immBits = uint64(instr.imm)
+      dynasm a:
+        arch x64
+        movabs rax, immBits
+        movq xmm1, rax
+    else:
+      emitLoadNumberX64(a, instr.b, 1, slowLbl, intB, doneB)
     case instr.op
-    of opAddNumber:
+    of opAddNumber, opAddNumberImm:
       dynasm a:
         arch x64
         addsd xmm0, xmm1
-    of opSubNumber:
+    of opSubNumber, opSubNumberImm:
       dynasm a:
         arch x64
         subsd xmm0, xmm1
-    of opMulNumber:
+    of opMulNumber, opMulNumberImm:
       dynasm a:
         arch x64
         mulsd xmm0, xmm1
-    of opDivNumber:
+    of opDivNumber, opDivNumberImm:
       dynasm a:
         arch x64
         divsd xmm0, xmm1
-    of opModNumber:
+    of opModNumber, opModNumberImm:
       # The trunc formula yields +0.0 for exact divisions; restore
       # the dividend's sign when the result is zero (JS -0.0, e.g.
       # -4 % 2). rax holds a's sign bit across the computation.
@@ -856,25 +863,31 @@ proc emitNumberArith(a: var Assembler, instr: Instr, pc: int,
     a.localLabel(doneLbl)
   elif defined(arm64):
     emitLoadNumberArm(a, instr.a, 0, slowLbl, intA, doneA)
-    emitLoadNumberArm(a, instr.b, 1, slowLbl, intB, doneB)
+    if useImm:
+      armLoadImm64X10(a, uint64(instr.imm))
+      dynasm a:
+        arch aarch64
+        fmov d1, x10
+    else:
+      emitLoadNumberArm(a, instr.b, 1, slowLbl, intB, doneB)
     case instr.op
-    of opAddNumber:
+    of opAddNumber, opAddNumberImm:
       dynasm a:
         arch aarch64
         fadd d0, d0, d1
-    of opSubNumber:
+    of opSubNumber, opSubNumberImm:
       dynasm a:
         arch aarch64
         fsub d0, d0, d1
-    of opMulNumber:
+    of opMulNumber, opMulNumberImm:
       dynasm a:
         arch aarch64
         fmul d0, d0, d1
-    of opDivNumber:
+    of opDivNumber, opDivNumberImm:
       dynasm a:
         arch aarch64
         fdiv d0, d0, d1
-    of opModNumber:
+    of opModNumber, opModNumberImm:
       # Same -0.0 sign restore as the x64 path: x11 holds a's sign
       # bit across the computation; applied when the result is zero.
       dynasm a:
@@ -1614,6 +1627,123 @@ proc emitIsNumber(a: var Assembler, instr: Instr, pc: int) =
       arch aarch64
       str x11, [x19, dDst]
     a.localLabel(doneLbl)
+
+proc emitFusedCmpBranch(a: var Assembler, instr: Instr, pc: int) =
+  ## Baseline fused compare-and-branch: load both operands as doubles
+  ## (immediate form loads float64 bits from `imm`), compare, and
+  ## branch straight to the target pc in `dst` when the relation
+  ## holds. NaN compares follow IEEE relation semantics (all false
+  ## except Ne). Non-number operands take the interpreter fallback
+  ## (statically-numeric contract; the interpreter records and
+  ## returns runUnhandledOp there).
+  let pc32 = int32(pc)
+  let slowLbl = makeLabelName("fSlow", pc)
+  let nanLbl = makeLabelName("fNan", pc)
+  let hitLbl = makeLabelName("fHit", pc)
+  let doneLbl = makeLabelName("fDone", pc)
+  let intA = makeLabelName("fIntA", pc)
+  let intB = makeLabelName("fIntB", pc)
+  let doneA = makeLabelName("fDoneA", pc)
+  let doneB = makeLabelName("fDoneB", pc)
+  let useImm = isFusedJumpImmOp(instr.op)
+  let rel = fusedJumpRelation(instr.op)
+  when defined(amd64):
+    emitLoadNumberX64(a, instr.a, 0, slowLbl, intA, doneA)
+    if useImm:
+      let immBits = uint64(instr.imm)
+      dynasm a:
+        arch x64
+        movabs rax, immBits
+        movq xmm1, rax
+    else:
+      emitLoadNumberX64(a, instr.b, 1, slowLbl, intB, doneB)
+    dynasm a:
+      arch x64
+      ucomisd xmm0, xmm1
+      jp fwd(nanLbl)
+    case rel
+    of 0:
+      dynasm a:
+        arch x64
+        je fwd(hitLbl)
+    of 1:
+      dynasm a:
+        arch x64
+        jne fwd(hitLbl)
+    of 2:
+      dynasm a:
+        arch x64
+        jb fwd(hitLbl)
+    of 3:
+      dynasm a:
+        arch x64
+        jbe fwd(hitLbl)
+    of 4:
+      dynasm a:
+        arch x64
+        ja fwd(hitLbl)
+    else:
+      dynasm a:
+        arch x64
+        jae fwd(hitLbl)
+    dynasm a:
+      arch x64
+      jmp fwd(doneLbl)
+    a.localLabel(nanLbl)
+    if rel == 1:
+      emitJmpToPc(a, int(instr.dst), pc)
+    a.localLabel(hitLbl)
+    emitJmpToPc(a, int(instr.dst), pc)
+    a.localLabel(doneLbl)
+  elif defined(arm64):
+    emitLoadNumberArm(a, instr.a, 0, slowLbl, intA, doneA)
+    if useImm:
+      armLoadImm64X10(a, uint64(instr.imm))
+      dynasm a:
+        arch aarch64
+        fmov d1, x10
+    else:
+      emitLoadNumberArm(a, instr.b, 1, slowLbl, intB, doneB)
+    dynasm a:
+      arch aarch64
+      fcmp d0, d1
+      b.vs fwd(nanLbl)
+    case rel
+    of 0:
+      dynasm a:
+        arch aarch64
+        b.eq fwd(hitLbl)
+    of 1:
+      dynasm a:
+        arch aarch64
+        b.ne fwd(hitLbl)
+    of 2:
+      dynasm a:
+        arch aarch64
+        b.lt fwd(hitLbl)
+    of 3:
+      dynasm a:
+        arch aarch64
+        b.le fwd(hitLbl)
+    of 4:
+      dynasm a:
+        arch aarch64
+        b.gt fwd(hitLbl)
+    else:
+      dynasm a:
+        arch aarch64
+        b.ge fwd(hitLbl)
+    dynasm a:
+      arch aarch64
+      b fwd(doneLbl)
+    a.localLabel(nanLbl)
+    if rel == 1:
+      emitJmpToPc(a, int(instr.dst), pc)
+    a.localLabel(hitLbl)
+    emitJmpToPc(a, int(instr.dst), pc)
+    a.localLabel(doneLbl)
+  a.localLabel(slowLbl)
+  emitFallback(a, pc32)
 
 proc emitNumberCmp(a: var Assembler, instr: Instr, pc: int) =
   let pc32 = int32(pc)
@@ -3101,6 +3231,24 @@ proc emitInstr(a: var Assembler, cb: CodeBlock, pc: int, instr: Instr,
       emitFallback(a, pc32)
     else:
       emitNumberArith(a, instr, pc, stringAdd)
+  of opAddNumberImm, opSubNumberImm, opMulNumberImm, opDivNumberImm,
+      opModNumberImm:
+    if instr.dst < 0 or instr.a < 0:
+      emitFallback(a, pc32)
+    else:
+      emitNumberArith(a, instr, pc, false, true)
+  of opJumpIfLtImm, opJumpIfLeImm, opJumpIfGtImm, opJumpIfGeImm,
+      opJumpIfEqImm, opJumpIfNeImm:
+    if instr.a < 0 or instr.dst < 0:
+      emitFallback(a, pc32)
+    else:
+      emitFusedCmpBranch(a, instr, pc)
+  of opJumpIfLt, opJumpIfLe, opJumpIfGt, opJumpIfGe, opJumpIfEq,
+      opJumpIfNe:
+    if instr.a < 0 or instr.b < 0 or instr.dst < 0:
+      emitFallback(a, pc32)
+    else:
+      emitFusedCmpBranch(a, instr, pc)
   of opBitAnd, opBitOr, opBitXor, opShl, opShr, opUShr:
     if instr.dst < 0 or instr.a < 0 or instr.b < 0:
       emitFallback(a, pc32)

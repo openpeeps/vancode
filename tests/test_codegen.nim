@@ -184,6 +184,62 @@ suite "codegen semantics (ported)":
     check status == runReturn
     check asNumber(value) == 3628800.0
 
+  test "proc-local typed while loop (fused cond + imm arith)":
+    # proc f(): var s = 0; var i = 0; while i < 10 { s = s + i; i = i + 1 } return s
+    let body = newTree(nkBlock,
+      assign("s", newTree(nkInfix, newIdent("+"), newIdent("s"), newIdent("i"))),
+      assign("i", newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))
+    let fBody = newTree(nkBlock,
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("i"), newIntLit(10)), body),
+      newTree(nkReturn, newIdent("s")))
+    let prog: seq[Node] = @[
+      newTree(nkProc, newIdent("f"), newEmpty(),
+        newTree(nkFormalParams, newEmpty()), fBody),
+      newCall(newIdent("f"))]
+    let (value, status) = runProgram(prog)
+    check status == runReturn
+    check asNumber(value) == 45.0
+
+  test "proc-local typed while loop with local bound (slot-slot fused)":
+    let body = newTree(nkBlock,
+      assign("s", newTree(nkInfix, newIdent("+"), newIdent("s"), newIdent("i"))),
+      assign("i", newTree(nkInfix, newIdent("+"), newIdent("i"), newIntLit(1))))
+    let fBody = newTree(nkBlock,
+      declVar("n", newIntLit(7)),
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("i"), newIdent("n")), body),
+      newTree(nkReturn, newIdent("s")))
+    let prog: seq[Node] = @[
+      newTree(nkProc, newIdent("g"), newEmpty(),
+        newTree(nkFormalParams, newEmpty()), fBody),
+      newCall(newIdent("g"))]
+    let (value, status) = runProgram(prog)
+    check status == runReturn
+    check asNumber(value) == 21.0
+
+  test "NaN loop variable exits a fused while immediately":
+    # proc h(): var x = NaN; var c = 0; while x < 5.0 { c = c + 1 } return c
+    let body = newTree(nkBlock,
+      assign("c", newTree(nkInfix, newIdent("+"), newIdent("c"), newIntLit(1))))
+    let fBody = newTree(nkBlock,
+      declVar("x", newFloatLit(0.0 / 0.0)),
+      declVar("c", newIntLit(0)),
+      newTree(nkWhile,
+        newTree(nkInfix, newIdent("<"), newIdent("x"), newFloatLit(5.0)), body),
+      newTree(nkReturn, newIdent("c")))
+    let prog: seq[Node] = @[
+      newTree(nkProc, newIdent("h"), newEmpty(),
+        newTree(nkFormalParams, newEmpty()), fBody),
+      newCall(newIdent("h"))]
+    let (value, status) = runProgram(prog)
+    check status == runReturn
+    check asNumber(value) == 0.0
+
   test "proc-local nested assignment shields the direct left operand":
     # proc f(): var s = 1; var r = 0; r = s + (s = 5); return r * 10 + s  -> 65
     let fBody = newTree(nkBlock,

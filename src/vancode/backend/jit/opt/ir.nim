@@ -360,7 +360,8 @@ proc attachConv(fn: var IrFunction, value: int32, convIdx: int32) =
 
 proc writesDstSlot(op: OpcodeId): bool {.inline.} =
   if op == opStoreGlobal or op == opStoreModuleGlobal or op == opJump or
-      op == opJumpIfFalse or op == opJumpIfTrue or op == opReturn or
+      op == opJumpIfFalse or op == opJumpIfTrue or isFusedJumpOp(op) or
+      op == opReturn or
       op == opThrow or op == opHalt or op == opLoopHint or
       op == opPushHandler or op == opPopHandler or op == opSetIndex or
       op == opSetProperty or op == opStoreCapture or op == opNop:
@@ -479,7 +480,10 @@ proc findInlineReturn(callee: CodeBlock, endPc: var int32,
   while pc < n:
     let ins = callee.unlinked.instrs[pc]
     case ins.op
-    of opJump, opJumpIfFalse, opJumpIfTrue, opPushHandler, opPopHandler,
+    of opJump, opJumpIfFalse, opJumpIfTrue, opJumpIfLtImm, opJumpIfLeImm,
+       opJumpIfGtImm, opJumpIfGeImm, opJumpIfEqImm, opJumpIfNeImm,
+       opJumpIfLt, opJumpIfLe, opJumpIfGt, opJumpIfGe, opJumpIfEq,
+       opJumpIfNe, opPushHandler, opPopHandler,
        opThrow, opHalt, opLoadCapture, opStoreCapture, opNewEnvScope:
       # Control flow cannot inline straight-line; capture-env ops
       # need the callee env threaded into the inlined frame
@@ -1092,6 +1096,62 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     discard makeInst(op, res, va, vb, 0, syncDst, snapPc, optNoValue, 0)
     slots[int(ins.dst)] = res
     return trOk
+  of opAddNumberImm, opSubNumberImm, opMulNumberImm, opDivNumberImm,
+      opModNumberImm:
+    # Immediate-operand number arithmetic: materialize the bound as
+    # an ioConst operand, then mirror the register-register lowering
+    # (string-concat profile check, int specialization except div,
+    # double fallthrough). Semantics match the interpreter arm.
+    if ins.dst < 0 or ins.a < 0:
+      return trUnsupported
+    let va = slots[int(ins.a)]
+    let vbVal = doubleValue(cast[float64](uint64(ins.imm)))
+    let vb = newValue(fn, otTagged, blk, snapPc)
+    discard makeInst(ioConst, vb, optNoValue, optNoValue, bitsOf(vbVal),
+      -1, snapPc, optNoValue, 0)
+    let kind = numberImmKind(ins.op)
+    var useStringConcat = false
+    if ins.op == opAddNumberImm and ctx.exec != nil and
+        ctx.exec.hooks.stringAddConcat and
+        int(ins.site) >= 0 and int(ins.site) < ctx.srcCb.feedbackCount:
+      let prof = feedbackAt(ctx.srcCb, int(ins.site)).binaryArith
+      let numMask = uint32(tmInt32 or tmDouble)
+      let numericOnly = prof.samples > 0 and
+        (uint32(prof.lhsTypes) and not numMask) == 0 and
+        (uint32(prof.rhsTypes) and not numMask) == 0 and
+        (uint32(prof.resultTypes) and not numMask) == 0
+      if (prof.samples > 0 and not numericOnly) or isStringConst(fn, va):
+        useStringConcat = true
+    if useStringConcat:
+      let res = newValue(fn, otTagged, blk, snapPc)
+      let idx = makeInst(ioStringConcat, res, va, vb, 0, syncDst, snapPc,
+        optNoValue, 0)
+      if ctx.inlined: fn.insts.data[int(idx)].flags = irFlagInlined
+      slots[int(ins.dst)] = res
+      return trOk
+    if kind != 3 and
+        (pureIntArithAt(ctx, ins.site) or
+          (ctx.allowIntSpec and isIntOrigin(fn, va, 0) and
+            isIntOrigin(fn, vb, 0))):
+      let iop = case kind
+        of 0: ioAddI
+        of 1: ioSubI
+        of 2: ioMulI
+        else: ioModI
+      let res = newValue(fn, otInt32, blk, snapPc)
+      discard makeInst(iop, res, va, vb, 0, syncDst, snapPc, optNoValue, 0)
+      slots[int(ins.dst)] = res
+      return trOk
+    let dop = case kind
+      of 0: ioAddD
+      of 1: ioSubD
+      of 2: ioMulD
+      of 3: ioDivD
+      else: ioModD
+    let res = newValue(fn, otDouble, blk, snapPc)
+    discard makeInst(dop, res, va, vb, 0, syncDst, snapPc, optNoValue, 0)
+    slots[int(ins.dst)] = res
+    return trOk
   of opGetLength:
     if ins.dst < 0 or ins.a < 0:
       return trUnsupported
@@ -1482,6 +1542,81 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
     discard makeInst(op, optNoValue, cond, optNoValue, 0, -1, snapPc,
       targetBlk, 0)
     return trOk
+  of opJumpIfLtImm, opJumpIfLeImm, opJumpIfGtImm, opJumpIfGeImm,
+      opJumpIfEqImm, opJumpIfNeImm, opJumpIfLt, opJumpIfLe, opJumpIfGt,
+      opJumpIfGe, opJumpIfEq, opJumpIfNe:
+    # Fused compare-and-branch: emit the same compare selection as
+    # the value compares (int-spec / double-spec / generic) with no
+    # slot sync, then branch-true to the target block in `dst`.
+    if ctx.inlined or ins.a < 0 or ins.dst < 0:
+      return trUnsupported
+    let targetPc = ins.dst
+    if targetPc >= fn.instrCount:
+      return trUnsupported
+    let targetBlk = ctx.blockAtPc[int(targetPc)]
+    if targetBlk < 0:
+      return trUnsupported
+    let va = slots[int(ins.a)]
+    var vb: int32
+    if isFusedJumpImmOp(ins.op):
+      let vbVal = doubleValue(cast[float64](uint64(ins.imm)))
+      vb = newValue(fn, otTagged, blk, snapPc)
+      discard makeInst(ioConst, vb, optNoValue, optNoValue, bitsOf(vbVal),
+        -1, snapPc, optNoValue, 0)
+    else:
+      if ins.b < 0:
+        return trUnsupported
+      vb = slots[int(ins.b)]
+    let rel = fusedJumpRelation(ins.op)
+    var cmpRes: int32
+    if ctx.allowIntSpec and
+        (liveIntCompareAt(ctx, ins.site, fn, va, vb) or
+          (isIntOrigin(fn, va, 0) and isIntOrigin(fn, vb, 0))):
+      let iop = case rel
+        of 0: ioEqI
+        of 1: ioNeI
+        of 2: ioLtI
+        of 3: ioLeI
+        of 4: ioGtI
+        else: ioGeI
+      cmpRes = newValue(fn, otBool, blk, snapPc)
+      discard makeInst(iop, cmpRes, va, vb, 0, -1, snapPc, optNoValue, 0)
+    else:
+      var constBad = false
+      block:
+        var bitsA: uint64 = 0
+        var bitsB: uint64 = 0
+        if constValueOf(fn, va, bitsA) and not isNumber(fromBits(bitsA)):
+          constBad = true
+        elif constValueOf(fn, vb, bitsB) and
+            not isNumber(fromBits(bitsB)):
+          constBad = true
+      var specializeDouble = not constBad
+      if int(ins.site) >= 0 and int(ins.site) < ctx.srcCb.feedbackCount:
+        let prof = feedbackAt(ctx.srcCb, int(ins.site)).binaryArith
+        if prof.samples > 0:
+          let numMask = uint32(tmInt32 or tmDouble)
+          let numericOnly =
+            (uint32(prof.lhsTypes) and not numMask) == 0 and
+            (uint32(prof.rhsTypes) and not numMask) == 0
+          specializeDouble = numericOnly and not constBad
+      cmpRes = newValue(fn, otBool, blk, snapPc)
+      if specializeDouble:
+        let dop = case rel
+          of 0: ioEqD
+          of 1: ioNeD
+          of 2: ioLtD
+          of 3: ioLeD
+          of 4: ioGtD
+          else: ioGeD
+        discard makeInst(dop, cmpRes, va, vb, 0, -1, snapPc,
+          optNoValue, 0)
+      else:
+        discard makeInst(ioCompareGen, cmpRes, va, vb, uint64(rel), -1,
+          snapPc, optNoValue, 0)
+    discard makeInst(ioBranchTrue, optNoValue, cmpRes, optNoValue, 0, -1,
+      snapPc, targetBlk, 0)
+    return trOk
   of opReturn:
     if ctx.inlined:
       ctx.returnValue = if ins.a >= 0: slots[int(ins.a)] else: optNoValue
@@ -1734,6 +1869,16 @@ proc buildCfg(fn: var IrFunction, blockAtPc: ptr UncheckedArray[int32],
       isLeader[t] = true
       if pc + 1 < instrCount:
         isLeader[pc + 1] = true
+    of opJumpIfLtImm, opJumpIfLeImm, opJumpIfGtImm, opJumpIfGeImm,
+        opJumpIfEqImm, opJumpIfNeImm, opJumpIfLt, opJumpIfLe, opJumpIfGt,
+        opJumpIfGe, opJumpIfEq, opJumpIfNe:
+      let t = int(ins.dst)
+      if t < 0 or t >= instrCount:
+        dealloc(cast[pointer](isLeader))
+        return false
+      isLeader[t] = true
+      if pc + 1 < instrCount:
+        isLeader[pc + 1] = true
     of opReturn, opHalt, opThrow:
       if pc + 1 < instrCount:
         isLeader[pc + 1] = true
@@ -1773,6 +1918,15 @@ proc buildCfg(fn: var IrFunction, blockAtPc: ptr UncheckedArray[int32],
       b.succCount = 1
     of opJumpIfFalse, opJumpIfTrue:
       b.succ[0] = blockAtPc[int(ins.imm)]
+      if lastPc + 1 < instrCount and blockAtPc[lastPc + 1] >= 0:
+        b.succ[1] = blockAtPc[lastPc + 1]
+        b.succCount = 2
+      else:
+        b.succCount = 1
+    of opJumpIfLtImm, opJumpIfLeImm, opJumpIfGtImm, opJumpIfGeImm,
+        opJumpIfEqImm, opJumpIfNeImm, opJumpIfLt, opJumpIfLe, opJumpIfGt,
+        opJumpIfGe, opJumpIfEq, opJumpIfNe:
+      b.succ[0] = blockAtPc[int(ins.dst)]
       if lastPc + 1 < instrCount and blockAtPc[lastPc + 1] >= 0:
         b.succ[1] = blockAtPc[lastPc + 1]
         b.succCount = 2

@@ -1312,6 +1312,23 @@ proc compileOperand(gen: VanCodeCodeGen, node: Node):
       return (gen.env[nameKey], false)
   result = (gen.compileExpr(node), true)
 
+proc staticNumericTy(gen: VanCodeCodeGen, node: Node): bool =
+  ## True when `node` is statically numeric: an int/float literal, or a
+  ## local whose declared/inferred env type is int or float. Dynamic
+  ## (`any`) operands never qualify, which keeps fused/immediate
+  ## emission out of dynamic frontends.
+  if node.kind in {nkInt, nkFloat}:
+    return true
+  if node.kind == nkIdent:
+    let key = envKey(node.ident)
+    if node.ident in gen.capturedNames or key notin gen.env:
+      return false
+    return typeKindOf(gen.envTypes.getOrDefault(key)) in {ttyInt, ttyFloat}
+  false
+
+proc literalFloat(node: Node): float64 {.inline.} =
+  if node.kind == nkInt: float64(node.intVal) else: node.floatVal
+
 proc compileBinaryCore(gen: VanCodeCodeGen, op: string, left: Node,
     right: Node, dst: int32) =
   ## Emit a core binary op with `dst` as the destination slot, with
@@ -1320,6 +1337,28 @@ proc compileBinaryCore(gen: VanCodeCodeGen, op: string, left: Node,
   let (core, ok) = coreBinaryOp(op)
   if not ok:
     unsupported(left, "binary operator " & op)
+  # Immediate form: statically numeric left operand and a literal
+  # right operand fold the load into the arithmetic op (Phase 3).
+  # The interpreter arm mirrors op*Number exactly, including the
+  # extension dispatch for runtime non-numbers.
+  if right.kind in {nkInt, nkFloat} and gen.staticNumericTy(left):
+    let immOp = case op
+      of "+": opAddNumberImm
+      of "-": opSubNumberImm
+      of "*": opMulNumberImm
+      of "/": opDivNumberImm
+      of "%": opModNumberImm
+      else: OpcodeId(0)
+    if immOp != OpcodeId(0):
+      let (a, aOwned) = gen.compileOperand(left)
+      let aTy = gen.exprType
+      let litTy = gen.typeSym(if right.kind == nkInt: ttyInt else: ttyFloat)
+      gen.exprType = gen.binaryResultType(op, aTy, litTy)
+      gen.emit(immOp, dst, int32(a), -1,
+        int64(cast[uint64](literalFloat(right))))
+      if aOwned:
+        gen.freeSlot(a)
+      return
   var (a, aOwned) = gen.compileOperand(left)
   let aTy = gen.exprType
   if not aOwned and containsAssign(right):
@@ -1950,15 +1989,74 @@ proc compileTry(gen: VanCodeCodeGen, node: Node) =
     gen.patchJump(endJump, gen.instrs.len)
   dec gen.tryDepth
 
+proc checkLeafAssigned(gen: VanCodeCodeGen, node: Node) =
+  ## Strict-mode read check for a direct env-leaf operand (mirrors the
+  ## nkIdent arm of `compileExpr`).
+  when vancodeStrict:
+    let key = envKey(node.ident)
+    if gen.module != nil and key in gen.envSet and not gen.envSet[key]:
+      raise newException(ValueError, "variable '" & node.ident &
+        "' is used before being assigned")
+
+proc tryEmitFusedWhileCond(gen: VanCodeCodeGen, cond: Node): int =
+  ## Emit a fused compare-and-branch for a while condition of the form
+  ## `local <rel> (local | literal)` with statically numeric operands.
+  ## Returns the fused instruction's pc (its `dst` target is patched
+  ## by the caller), or -1 when the shape does not apply. Emits
+  ## nothing on the -1 path.
+  let bp = binaryParts(cond)
+  if not bp.ok:
+    return -1
+  let (immOp, slotOp) = case bp.op
+    of "<": (opJumpIfLtImm, opJumpIfLt)
+    of "<=": (opJumpIfLeImm, opJumpIfLe)
+    of ">": (opJumpIfGtImm, opJumpIfGt)
+    of ">=": (opJumpIfGeImm, opJumpIfGe)
+    of "==": (opJumpIfEqImm, opJumpIfEq)
+    of "!=": (opJumpIfNeImm, opJumpIfNe)
+    else: (OpcodeId(0), OpcodeId(0))
+  if immOp == OpcodeId(0):
+    return -1
+  if bp.left.kind != nkIdent or not gen.staticNumericTy(bp.left):
+    return -1
+  let lKey = envKey(bp.left.ident)
+  if lKey notin gen.env:
+    return -1
+  if bp.right.kind in {nkInt, nkFloat}:
+    gen.checkLeafAssigned(bp.left)
+    gen.exprType = gen.typeSym(ttyBool)
+    return gen.emit(immOp, -1, int32(gen.env[lKey]), -1,
+      int64(cast[uint64](literalFloat(bp.right))))
+  if bp.right.kind == nkIdent and gen.staticNumericTy(bp.right):
+    let rKey = envKey(bp.right.ident)
+    if rKey notin gen.env:
+      return -1
+    gen.checkLeafAssigned(bp.left)
+    gen.checkLeafAssigned(bp.right)
+    gen.exprType = gen.typeSym(ttyBool)
+    return gen.emit(slotOp, -1, int32(gen.env[lKey]),
+      int32(gen.env[rKey]), 0)
+  -1
+
 proc compileWhile(gen: VanCodeCodeGen, node: Node) =
   if node.len < 2:
     unsupported(node, "while")
   let startPc = gen.instrs.len
   gen.emit(opLoopHint, -1, -1, -1, 1)
-  let cond = gen.compileExpr(node[0])
-  gen.checkBoolType(gen.exprType, "while condition")
-  let exitPatch = gen.emit(opJumpIfFalse, -1, int32(cond), -1, -1)
-  gen.freeSlot(cond)
+  let fusedPc = gen.tryEmitFusedWhileCond(node[0])
+  var exitPatch = -1
+  if fusedPc < 0:
+    let cond = gen.compileExpr(node[0])
+    gen.checkBoolType(gen.exprType, "while condition")
+    exitPatch = gen.emit(opJumpIfFalse, -1, int32(cond), -1, -1)
+    gen.freeSlot(cond)
+  else:
+    # Fused jumps branch on true, so the fallthrough is the exit edge:
+    # hint, fused -> body, opJump -> exit, body. (The inverted-relation
+    # form would mis-handle NaN loop variables: every relation is
+    # false on NaN, so only the true-jump form exits correctly.)
+    exitPatch = gen.emit(opJump, -1, -1, -1, -1)
+    gen.instrs[fusedPc].dst = int32(gen.instrs.len)
   gen.loops.add(LoopFrame(continuePc: startPc, breaks: @[]))
   gen.compileStmt(node[1], false)
   let breaks = gen.loops.pop().breaks

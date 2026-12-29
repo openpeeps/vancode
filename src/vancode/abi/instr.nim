@@ -81,6 +81,37 @@ const
   opTypeof* = OpcodeId(46)
     ## `dst := typeof(a)`: JS typeof result string for every value
     ## kind (core-defined; no hook involved).
+  opJumpIfLtImm* = OpcodeId(47)
+  opJumpIfLeImm* = OpcodeId(48)
+  opJumpIfGtImm* = OpcodeId(49)
+  opJumpIfGeImm* = OpcodeId(50)
+  opJumpIfEqImm* = OpcodeId(51)
+  opJumpIfNeImm* = OpcodeId(52)
+    ## Fused compare-and-branch against an immediate bound:
+    ## `if number(a) <rel> imm then pc := dst`. `imm` holds the
+    ## float64 bits of the bound; `dst` holds the target pc (NOT a
+    ## slot; a deviation from the usual imm=target convention, chosen
+    ## so the bound needs no constant-pool load). Statically-numeric
+    ## operands only by construction: non-number `a` records an
+    ## exitBadType and returns runUnhandledOp in the interpreter.
+  opJumpIfLt* = OpcodeId(53)
+  opJumpIfLe* = OpcodeId(54)
+  opJumpIfGt* = OpcodeId(55)
+  opJumpIfGe* = OpcodeId(56)
+  opJumpIfEq* = OpcodeId(57)
+  opJumpIfNe* = OpcodeId(58)
+    ## Fused compare-and-branch, slot-slot form: `if number(a) <rel>
+    ## number(b) then pc := dst` (`dst` = target pc). Same
+    ## statically-numeric contract as the immediate forms.
+  opAddNumberImm* = OpcodeId(59)
+  opSubNumberImm* = OpcodeId(60)
+  opMulNumberImm* = OpcodeId(61)
+  opDivNumberImm* = OpcodeId(62)
+  opModNumberImm* = OpcodeId(63)
+    ## `dst := number(a) <op> imm` where `imm` holds float64 bits.
+    ## Semantics mirror the corresponding `op*Number` exactly
+    ## (double-tagged result, extension dispatch for non-numbers in
+    ## the interpreter), with the right operand immediate.
   opExtension* = OpcodeId(1000) ## First host-extension opcode id; extension opcodes dispatch to the extension hook.
   opCustom* = OpcodeId(1001)
     ## `dst := custom(key, a, b, imm)`: frontend-defined operation
@@ -172,3 +203,35 @@ type
 ## `==` for opcode ids (raw comparison).
 proc `==`*(a, b: OpcodeId): bool {.inline.} =
   uint16(a) == uint16(b)
+
+proc isFusedJumpImmOp*(op: OpcodeId): bool {.inline.} =
+  ## True for the immediate-bound fused compare-and-branch opcodes.
+  uint16(op) >= 47'u16 and uint16(op) <= 52'u16
+
+proc isFusedJumpOp*(op: OpcodeId): bool {.inline.} =
+  ## True for the slot-slot fused compare-and-branch opcodes
+  ## (immediate forms included).
+  uint16(op) >= 47'u16 and uint16(op) <= 58'u16
+
+proc isNumberImmOp*(op: OpcodeId): bool {.inline.} =
+  ## True for the immediate-operand number arithmetic opcodes.
+  uint16(op) >= 59'u16 and uint16(op) <= 63'u16
+
+proc fusedJumpRelation*(op: OpcodeId): int32 {.inline.} =
+  ## Relation kind for a fused jump opcode, matching the generic
+  ## compare numbering: 0=eq, 1=ne, 2=lt, 3=le, 4=gt, 5=ge.
+  ## Undefined for non-fused opcodes.
+  let base = if isFusedJumpImmOp(op): 47'u16 else: 53'u16
+  case uint16(op) - base
+  of 4'u16: 0'i32 # EqImm/Eq
+  of 5'u16: 1'i32 # NeImm/Ne
+  of 0'u16: 2'i32 # LtImm/Lt
+  of 1'u16: 3'i32 # LeImm/Le
+  of 2'u16: 4'i32 # GtImm/Gt
+  else: 5'i32 # GeImm/Ge
+
+proc numberImmKind*(op: OpcodeId): int32 {.inline.} =
+  ## Arithmetic kind for a number-immediate opcode: 0=add, 1=sub,
+  ## 2=mul, 3=div, 4=mod (matching `numberArith`). Undefined for
+  ## non-immediate opcodes.
+  int32(uint16(op) - 59'u16)

@@ -611,6 +611,29 @@ proc toInt32Number(d: float64): int32 {.inline.} =
   let r = int64(t) and 0xffffffff'i64
   cast[int32](uint32(r))
 
+proc immNumberValue(imm: int64): Value {.inline.} =
+  ## Reconstruct the literal value a number-immediate operand stands
+  ## for (float64 bits in `imm`): int32-tagged when the double is an
+  ## in-range integer (matching literal loads), else double-tagged.
+  ## Used for feedback masks; the arithmetic itself uses the double.
+  let d = cast[float64](uint64(imm))
+  if d == trunc(d) and d >= -2147483648.0 and d <= 2147483647.0 and
+      uint64(imm) != 0x8000_0000_0000_0000'u64:
+    int32Value(cast[int32](int64(d)))
+  else:
+    doubleValue(d)
+
+proc fusedRelHolds(rel: int32, fa, fb: float64): bool {.inline.} =
+  ## Numeric relation test for fused jumps (NaN makes every relation
+  ## false except Ne, via ordinary IEEE comparisons).
+  case rel
+  of 0: fa == fb
+  of 1: fa != fb
+  of 2: fa < fb
+  of 3: fa <= fb
+  of 4: fa > fb
+  else: fa >= fb
+
 proc toInt32Value(v: Value): int32 {.inline.} =
   if isInt32(v):
     asInt32(v)
@@ -1011,6 +1034,36 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           recordSiteExit(code, int(instrPtr.site), exitBadType)
           ctx.status = runUnhandledOp
           break
+    of opAddNumberImm, opSubNumberImm, opMulNumberImm, opDivNumberImm,
+        opModNumberImm:
+      if uint32(instrPtr.a) >= uint32(slotCount):
+        ctx.status = runError
+        break
+      let a = slots[int(instrPtr.a)]
+      if isNumber(a):
+        let immD = cast[float64](uint64(instrPtr.imm))
+        let computed = doubleValue(numberArith(numberImmKind(instrPtr.op),
+          asNumber(a), immD))
+        recordBinaryArithNumericAt(code, int(instrPtr.site), a,
+          immNumberValue(instrPtr.imm), computed, false)
+        if not storeSlotFast(slots, slotCount, code, instrPtr.dst,
+            instrPtr.site, computed):
+          ctx.status = runError
+          break
+        inc ctx.pc
+      else:
+        let extRes = dispatchExtension(ctx, instrPtr[], true)
+        refreshLoopLocals()
+        if extRes == 1:
+          inc ctx.pc
+        elif extRes == 2:
+          if ctx.status == runRunning:
+            continue
+          break
+        else:
+          recordSiteExit(code, int(instrPtr.site), exitBadType)
+          ctx.status = runUnhandledOp
+          break
     of opBitAnd, opBitOr, opBitXor, opShl, opShr, opUShr:
       if uint32(max(instrPtr.a, instrPtr.b)) >= uint32(slotCount):
         ctx.status = runError
@@ -1257,6 +1310,47 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
           recordSiteExit(code, int(instrPtr.site), exitBadType)
           ctx.status = runUnhandledOp
           break
+    of opJumpIfLtImm, opJumpIfLeImm, opJumpIfGtImm, opJumpIfGeImm,
+        opJumpIfEqImm, opJumpIfNeImm:
+      # Fused compare-and-branch (immediate bound in `imm`, target pc
+      # in `dst`): statically-numeric contract, non-numbers are
+      # unhandled (the comparison feedback is still recorded).
+      if uint32(instrPtr.a) >= uint32(slotCount):
+        ctx.status = runError
+        break
+      let a = slots[int(instrPtr.a)]
+      let immD = cast[float64](uint64(instrPtr.imm))
+      if isNumber(a):
+        recordCompareNumericAt(code, int(instrPtr.site), a,
+          immNumberValue(instrPtr.imm))
+        if fusedRelHolds(fusedJumpRelation(instrPtr.op), asNumber(a), immD):
+          ctx.pc = instrPtr.dst
+        else:
+          inc ctx.pc
+      else:
+        recordCompareAt(code, int(instrPtr.site), a, doubleValue(immD))
+        recordSiteExit(code, int(instrPtr.site), exitBadType)
+        ctx.status = runUnhandledOp
+        break
+    of opJumpIfLt, opJumpIfLe, opJumpIfGt, opJumpIfGe, opJumpIfEq,
+        opJumpIfNe:
+      if uint32(max(instrPtr.a, instrPtr.b)) >= uint32(slotCount):
+        ctx.status = runError
+        break
+      let a = slots[int(instrPtr.a)]
+      let b = slots[int(instrPtr.b)]
+      if isNumber(a) and isNumber(b):
+        recordCompareNumericAt(code, int(instrPtr.site), a, b)
+        if fusedRelHolds(fusedJumpRelation(instrPtr.op),
+            asNumber(a), asNumber(b)):
+          ctx.pc = instrPtr.dst
+        else:
+          inc ctx.pc
+      else:
+        recordCompareAt(code, int(instrPtr.site), a, b)
+        recordSiteExit(code, int(instrPtr.site), exitBadType)
+        ctx.status = runUnhandledOp
+        break
     of opJump:
       ctx.pc = int32(instrPtr.imm)
     of opJumpIfFalse:
