@@ -1694,7 +1694,6 @@ proc emitFusedCmpBranch(a: var Assembler, instr: Instr, pc: int) =
       emitJmpToPc(a, int(instr.dst), pc)
     a.localLabel(hitLbl)
     emitJmpToPc(a, int(instr.dst), pc)
-    a.localLabel(doneLbl)
   elif defined(arm64):
     emitLoadNumberArm(a, instr.a, 0, slowLbl, intA, doneA)
     if useImm:
@@ -1741,9 +1740,9 @@ proc emitFusedCmpBranch(a: var Assembler, instr: Instr, pc: int) =
       emitJmpToPc(a, int(instr.dst), pc)
     a.localLabel(hitLbl)
     emitJmpToPc(a, int(instr.dst), pc)
-    a.localLabel(doneLbl)
   a.localLabel(slowLbl)
   emitFallback(a, pc32)
+  a.localLabel(doneLbl)
 
 proc emitNumberCmp(a: var Assembler, instr: Instr, pc: int) =
   let pc32 = int32(pc)
