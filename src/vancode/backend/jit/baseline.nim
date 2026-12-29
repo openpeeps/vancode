@@ -14,6 +14,7 @@ import ./opt/tier
 const
   trueBitsU = uint64(trueBits)
   falseBitsU = uint64(falseBits)
+  undefinedBitsU = uint64(undefinedBits)
   numberTagU = uint64(numberTag)
   notCellMaskU = uint64(notCellMask)
   doubleOffsetU = uint64(doubleEncodeOffset)
@@ -1494,6 +1495,43 @@ proc emitEntryThisLoad(a: var Assembler, instr: Instr, pc: int) =
       arch aarch64
       ldr x9, [x23, offEntryThis]
       str x9, [x19, dDst]
+
+proc emitEntryCalleeLoad(a: var Assembler, instr: Instr, pc: int) =
+  ## `new.target` load for a registered `ckEntryCallee` custom op:
+  ## the entry callee when the activation was invoked via `new`
+  ## (`isNew` on the entry args), else undefined.
+  let dDst = int(instr.dst) * 8
+  let notNewLbl = makeLabelName("ntN", pc)
+  let doneLbl = makeLabelName("ntD", pc)
+  when defined(amd64):
+    dynasm a:
+      arch x64
+      movzx eax, byte [r15 + offEntryIsNew]
+      test eax, eax
+      je fwd(notNewLbl)
+      mov rax, [r15 + offEntryCallee]
+      mov [rbx + dDst], rax
+      jmp fwd(doneLbl)
+    a.localLabel(notNewLbl)
+    dynasm a:
+      arch x64
+      mov eax, undefinedBitsU
+      mov [rbx + dDst], rax
+    a.localLabel(doneLbl)
+  elif defined(arm64):
+    dynasm a:
+      arch aarch64
+      ldrb w9, [x23, offEntryIsNew]
+      cbz w9, fwd(notNewLbl)
+      ldr x9, [x23, offEntryCallee]
+      str x9, [x19, dDst]
+      b fwd(doneLbl)
+    a.localLabel(notNewLbl)
+    armLoadImm64X11(a, undefinedBitsU)
+    dynasm a:
+      arch aarch64
+      str x11, [x19, dDst]
+    a.localLabel(doneLbl)
 
 proc emitLogicalNot(a: var Assembler, instr: Instr, pc: int) =
   ## Baseline `opNot`: truthiness (1/0 in eax/w0 from
@@ -3102,6 +3140,8 @@ proc emitInstr(a: var Assembler, cb: CodeBlock, pc: int, instr: Instr,
         customKind = co.kind
       if customFound and customKind == ckEntryThis:
         emitEntryThisLoad(a, instr, pc)
+      elif customFound and customKind == ckEntryCallee:
+        emitEntryCalleeLoad(a, instr, pc)
       else:
         emitExtensionSlow(a, pc32)
   of opEq, opNe, opLt, opLe, opGt, opGe:

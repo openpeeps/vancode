@@ -80,7 +80,7 @@ type
 
   JitEnterProc* = proc (jitThread: pointer, rt: Runtime, cb: CodeBlock,
       frame: Frame, pc: int32, callee: Value, thisValue: Value,
-      argc: int32, outResult: ptr Value): cint {.cdecl.}
+      argc: int32, isNewTarget: bool, outResult: ptr Value): cint {.cdecl.}
     ## Enter compiled code on an existing canonical frame at `pc`.
 
   JitCompileProc* = proc (jitThread: pointer, rt: Runtime,
@@ -183,6 +183,9 @@ type
       ## Function value being executed (empty for top-level code).
     thisValue*: Value
       ## Receiver (`this`) for this activation.
+    isNewTarget*: bool
+      ## Whether this activation was invoked via `new`
+      ## (`callee` is then the `new.target` value).
     result*: Value
       ## Return/thrown value once the context finishes.
     asyncPromise*: Value
@@ -271,7 +274,7 @@ proc checkAlloc(p: pointer) {.inline.} =
 ## Initialize an existing context allocation in place (does not allocate).
 proc initExecContext*(ctx: ExecContext, rt: Runtime, code: CodeBlock,
     frame: Frame, pc: int32, callee: Value, thisValue: Value, argc: int32,
-    returnPc: int32) =
+    returnPc: int32, isNewTarget: bool = false) =
   assert rt != nil
   assert frame != nil
   ctx.rt = rt
@@ -286,6 +289,7 @@ proc initExecContext*(ctx: ExecContext, rt: Runtime, code: CodeBlock,
   ctx.pc = pc
   ctx.callee = callee
   ctx.thisValue = thisValue
+  ctx.isNewTarget = isNewTarget
   ctx.result = emptyValue()
   ctx.asyncPromise = emptyValue()
   ctx.awaitDst = -1
@@ -296,12 +300,12 @@ proc initExecContext*(ctx: ExecContext, rt: Runtime, code: CodeBlock,
 ## Allocate and initialize a fresh execution context.
 proc newExecContext*(rt: Runtime, code: CodeBlock, frame: Frame,
     pc: int32, callee: Value, thisValue: Value, argc: int32,
-    returnPc: int32): ExecContext =
+    returnPc: int32, isNewTarget: bool = false): ExecContext =
   let mem = alloc0(sizeof(ExecContextObj))
   checkAlloc(mem)
   result = cast[ExecContext](mem)
   initExecContext(result, rt, code, frame, pc, callee, thisValue,
-    argc, returnPc)
+    argc, returnPc, isNewTarget)
 
 ## Free one context object (not its frame or children).
 proc destroyExecContext*(ctx: ExecContext) =
@@ -485,7 +489,8 @@ proc jitEnterIfCompiled(ctx: ExecContext, pc: int32): bool =
     return false
   var outValue = emptyValue()
   let status = ctx.hooks.jitEnter(ctx.hooks.jitThread, ctx.rt, ctx.code,
-    ctx.frame, pc, ctx.callee, ctx.thisValue, ctx.argc, addr outValue)
+    ctx.frame, pc, ctx.callee, ctx.thisValue, ctx.argc, ctx.isNewTarget,
+    addr outValue)
   ctx.result = outValue
   ctx.status = status
   ctx.pc = pc
@@ -1080,6 +1085,14 @@ proc runInterpreterInner(ctx: ExecContext, maxSteps: int): int32 =
       let (found, kind) = findCustomOp(ctx.rt, instr.key)
       if found and kind == ckEntryThis:
         if not storeDest(ctx, instr, ctx.thisValue):
+          ctx.status = runError
+          break
+        inc ctx.pc
+      elif found and kind == ckEntryCallee:
+        # `new.target`: the activation callee only when invoked
+        # via `new`, else undefined.
+        if not storeDest(ctx, instr,
+            if ctx.isNewTarget: ctx.callee else: undefinedValue()):
           ctx.status = runError
           break
         inc ctx.pc
@@ -1740,7 +1753,8 @@ proc runInterpreter*(ctx: ExecContext, maxSteps: int = 1000000): int32 =
 
 proc callFunctionValue*(parent: ExecContext, fn: Value,
     args: openArray[Value], thisValue: Value = emptyValue(),
-    maxSteps: int = 1000000): tuple[result: Value, status: int32] =
+    maxSteps: int = 1000000,
+    isNewTarget: bool = false): tuple[result: Value, status: int32] =
   ## Invoke a function value reentrantly from a host hook running on
   ## `parent` (the context `currentExecContext` reports there).
   ##
@@ -1797,7 +1811,7 @@ proc callFunctionValue*(parent: ExecContext, fn: Value,
       cast[ptr UncheckedArray[Value]](nil),
     int32(argc))
   let child = newExecContext(parent.rt, cb, frame, 0, fn, thisValue,
-    int32(argc), -1)
+    int32(argc), -1, isNewTarget)
   child.hooks = parent.hooks
   child.hookCtx = parent.hookCtx
   let isAsync = isAsyncCode(cb)

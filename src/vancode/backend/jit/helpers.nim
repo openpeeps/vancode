@@ -186,7 +186,7 @@ proc jitCallHook*(jitThread: pointer, rt: Runtime, cb: CodeBlock,
 ## VmHooks.jitEnter adapter: enter compiled code for the current context at `pc`.
 proc jitEnterHook*(jitThread: pointer, rt: Runtime, cb: CodeBlock,
     frame: Frame, pc: int32, callee: Value, thisValue: Value,
-    argc: int32, outResult: ptr Value): cint {.cdecl.} =
+    argc: int32, isNewTarget: bool, outResult: ptr Value): cint {.cdecl.} =
   if jitThread == nil or cb == nil or cb.unlinked == nil or
       cb.jitCode == nil or frame == nil:
     return runRunning
@@ -222,6 +222,7 @@ proc jitEnterHook*(jitThread: pointer, rt: Runtime, cb: CodeBlock,
     frame: frame,
     pc: pc,
     callee: callee,
+    isNew: isNewTarget,
     thisValue: thisValue,
     outResult: outResult,
     frameLinked: true,
@@ -242,7 +243,7 @@ proc jitFallbackHelper*(execPtr: pointer, cb: CodeBlock, frame: Frame,
     if profFallback <= 16:
       stderr.writeLine("jit fallback cb=" & $cb.id & " pc=" & $pc)
   let ctx = newExecContext(exec.rt, cb, frame, pc, args.callee,
-    args.thisValue, args.argc, -1)
+    args.thisValue, args.argc, -1, args.isNew)
   ctx.hooks = exec.hooks
   ctx.hooks.clearJitHooks()
   ctx.hookCtx = exec.hookCtx

@@ -876,6 +876,10 @@ proc translateBytecode(fn: var IrFunction, ctx: var TranslateCtx, pc: int32,
   # the case below (opCustom >= opExtension).
   if ins.op == opCustom and ctx.exec != nil and ctx.exec.rt != nil:
     let co = findCustomOp(ctx.exec.rt, ins.key)
+    if co.found and co.kind == ckEntryCallee:
+      # `new.target` is per-activation entry state the optimizing
+      # tier does not model; decline (Baseline/interpreter run it).
+      return trUnsupported
     if co.found and co.kind == ckEntryThis:
       if ins.dst < 0:
         return trUnsupported

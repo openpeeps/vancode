@@ -21,6 +21,9 @@ type
       ## Entry pc (0 = function start; resume pc for OSR entries).
     callee*: Value
       ## Function value being called.
+    isNew*: bool
+      ## Whether this activation was invoked via `new` (the
+      ## `ckEntryCallee` load yields `callee` only then).
     thisValue*: Value
       ## Receiver for this activation.
     outResult*: ptr Value
@@ -169,6 +172,7 @@ const
   offEntryFrame* = offsetof(JitEntryArgs, frame)
   offEntryPc* = offsetof(JitEntryArgs, pc)
   offEntryCallee* = offsetof(JitEntryArgs, callee)
+  offEntryIsNew* = offsetof(JitEntryArgs, isNew)
   offEntryThis* = offsetof(JitEntryArgs, thisValue)
   offEntryOut* = offsetof(JitEntryArgs, outResult)
   offEntryFrameLinked* = offsetof(JitEntryArgs, frameLinked)

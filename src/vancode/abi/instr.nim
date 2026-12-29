@@ -130,6 +130,10 @@ type
     ckEntryThis
       ## `dst :=` the current call's receiver (`thisValue` from
       ## the entry args, threaded through every tier).
+    ckEntryCallee
+      ## `dst :=` the current call's callee (`callee` from the
+      ## entry args) when the activation was invoked via `new`
+      ## (`isNew`), else `undefined` (`new.target`).
 
 proc isRunOk*(s: int32): bool {.inline.} =
   ## True for the ordinary run-completion statuses (done/return).

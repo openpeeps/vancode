@@ -26,7 +26,7 @@ proc activeOptimizingCode*(cb: CodeBlock): JitCode =
 ## Invoke compiled code for `cb` (optimizing code when active and version-current, else Baseline) on a stack-allocated frame; returns the run status.
 proc invokeCompiled*(exec: JitExec, cb: CodeBlock, callee: Value,
     thisValue: Value, args: ptr UncheckedArray[Value], argc: int32,
-    outResult: ptr Value): cint =
+    outResult: ptr Value, isNew: bool = false): cint =
   when defined(features.vancode.jitLog):
     discard
   if exec == nil or exec.rt == nil or cb == nil or cb.unlinked == nil or
@@ -65,6 +65,7 @@ proc invokeCompiled*(exec: JitExec, cb: CodeBlock, callee: Value,
     frame: frame,
     pc: 0,
     callee: callee,
+    isNew: isNew,
     thisValue: thisValue,
     outResult: outResult,
     frameLinked: true,

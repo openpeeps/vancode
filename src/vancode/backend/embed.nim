@@ -1400,7 +1400,7 @@ proc vancodeCurrentContext*(rt: pointer): pointer {.cdecl, exportc: "vancode_cur
 
 proc vancodeCallFunction*(ctxPtr: pointer, fnBits: uint64,
     argsBits: pointer, argc: int64, thisBits: uint64,
-    maxSteps: int64, outResult: ptr uint64): int32 {.cdecl, exportc: "vancode_call_function", dynlib.} =
+    maxSteps: int64, isNew: int32, outResult: ptr uint64): int32 {.cdecl, exportc: "vancode_call_function", dynlib.} =
   ## Invoke a function value reentrantly from a host hook running on
   ## `ctxPtr` (see `vancode_current_context`). Returns the run status;
   ## on `runUncaughtThrow` (3) `outResult` holds the thrown value.
@@ -1415,7 +1415,8 @@ proc vancodeCallFunction*(ctxPtr: pointer, fnBits: uint64,
         args.add(fromBits(arr[i]))
     let (result, status) = callFunctionValue(ctx, fromBits(fnBits),
       args, fromBits(thisBits),
-      if maxSteps > 0: int(maxSteps) else: 100_000_000)
+      if maxSteps > 0: int(maxSteps) else: 100_000_000,
+      isNewTarget = isNew != 0)
     if outResult != nil:
       outResult[] = bitsOf(result)
     status

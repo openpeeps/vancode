@@ -127,7 +127,7 @@ proc vancodeCurrentContext(rt: pointer): pointer {.importc: "vancode_current_con
   cdecl, vcLib, raises: [].}
 proc vancodeCallFunction(ctxPtr: pointer, fnBits: uint64,
   argsBits: pointer, argc: int64, thisBits: uint64,
-  maxSteps: int64, outResult: ptr uint64): int32 {.importc: "vancode_call_function",
+  maxSteps: int64, isNew: int32, outResult: ptr uint64): int32 {.importc: "vancode_call_function",
   cdecl, vcLib, raises: [].}
 proc vancodeExecuteFunction(state: pointer, fnBits: uint64,
   argsBits: pointer, argc: int64, thisBits: uint64,
@@ -1043,7 +1043,8 @@ proc currentExecContext*(rt: Runtime): pointer =
     vancodeCurrentContext(rt)
 
 proc callFunction*(rt: Runtime, fn: Value, args: openArray[Value],
-    thisValue: Value = emptyValue(), maxSteps: int64 = 0):
+    thisValue: Value = emptyValue(), maxSteps: int64 = 0,
+    isNewTarget: bool = false):
     tuple[result: Value, status: int32] =
   ## Invoke a function value from a host hook running on `rt`'s
   ## active context (see `currentExecContext`). Returns the run
@@ -1058,7 +1059,8 @@ proc callFunction*(rt: Runtime, fn: Value, args: openArray[Value],
   var outBits: uint64 = 0
   let status = vancodeCallFunction(ctx, bitsOf(fn),
     if argBits.len > 0: addr argBits[0] else: nil,
-    int64(argBits.len), bitsOf(thisValue), maxSteps, addr outBits)
+    int64(argBits.len), bitsOf(thisValue), maxSteps,
+    if isNewTarget: 1'i32 else: 0'i32, addr outBits)
   (fromBits(outBits), status)
 
 proc executeFunction*(state: pointer, fn: Value, args: openArray[Value],
