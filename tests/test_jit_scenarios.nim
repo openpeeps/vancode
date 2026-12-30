@@ -399,6 +399,12 @@ suite "jit scenarios (tier-up correctness)":
   test "diag gf two activations same callee":
     check asNumber(gfProg(2000, 2000, false)) == 4002000.0
 
+  test "diag gf tiered flip small second":
+    check asNumber(gfProg(2000, 5, true)) == 2001005.0
+
+  test "diag gf tiered flip single second":
+    check asNumber(gfProg(2000, 1, true)) == 2000999.0
+
   test "diag gf tiered flip":
     check asNumber(gfProg(2000, 2000, true)) == 3998000.0
 
