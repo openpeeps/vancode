@@ -1216,6 +1216,35 @@ suite "jit scenarios (tier-up correctness)":
       newIdent("n")])
     check asNumber(res) == 20000.0
 
+  test "try/finally before tiered loops stays exact":
+    # Regression (ARM64): the finally-only handler encodes its save
+    # slot in the catch-slot sign bit; Baseline emission used a
+    # single-slice `mov w3, catchSlot` immediate that Dynasm
+    # rejects, surfacing as a hard runError at tier-up.
+    # sum = 0
+    # try { while true { break } } finally { sum = sum + 1 }
+    # k = 0; while k < 5 { i = 0; while i < 260 { sum = sum + i; i = i + 1 } k = k + 1 }
+    # sum == 168351
+    let tryFin = newTree(nkTry,
+      blk(newTree(nkWhile, newBoolLit(true), blk(newTree(nkBreak)))),
+      newEmpty(), newEmpty(),
+      blk(assign("sum", binOp("+", newIdent("sum"), newIntLit(1)))))
+    let innerBody = blk(
+      assign("sum", binOp("+", newIdent("sum"), newIdent("i"))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let outerBody = blk(
+      assign("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(260)), innerBody),
+      assign("k", binOp("+", newIdent("k"), newIntLit(1))))
+    let res = runProg(@[
+      declVar("sum", newIntLit(0)),
+      tryFin,
+      declVar("k", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("k"), newIntLit(5)), outerBody),
+      newIdent("sum")])
+    check asNumber(res) == 168351.0
+
   test "host throw inside try in a function loop stays exact":
     # proc f() { n = 0; i = 0
     #   while i < 20000 { try { boom() } catch e { n = n + 1 } i = i + 1 }

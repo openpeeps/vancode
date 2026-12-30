@@ -1,6 +1,7 @@
 ## JIT runtime ownership and hook wiring. No Nim managed types.
 
 import dynasm/exec
+from dynasm/types import DynasmError
 import ../heap, ../code, ../feedback, ../vm
 import ./layout, ./helpers, ./baseline, ./state
 
@@ -40,7 +41,15 @@ proc compileCode(exec: JitExec, cb: CodeBlock): cint =
     return 1
   if cb.tier.failed:
     return 0
-  let jitCode = compileBaseline(cb, exec)
+  var jitCode: JitCode
+  try:
+    jitCode = compileBaseline(cb, exec)
+  except DynasmError:
+    # Emission failures (e.g. an immediate Dynasm cannot encode on
+    # this target) degrade to the interpreter, never a hard error.
+    cb.tier.failed = true
+    inc cb.tier.compileFailures
+    return 0
   if jitCode == nil:
     cb.tier.failed = true
     inc cb.tier.compileFailures

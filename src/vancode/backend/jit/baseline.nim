@@ -290,6 +290,9 @@ proc emitCall4(a: var Assembler, fn: pointer, pc: int32) =
         movabs rax, fnAddr
         call rax
   elif defined(arm64):
+    let pcU = uint32(pc)
+    let pcLo = int(pcU and 0xFFFF'u32)
+    let pcHi = int((pcU shr 16) and 0xFFFF'u32)
     let u = cast[uint64](fnAddr)
     let p0 = int(u and 0xFFFF'u64)
     let p1 = int((u shr 16) and 0xFFFF'u64)
@@ -300,7 +303,8 @@ proc emitCall4(a: var Assembler, fn: pointer, pc: int32) =
       mov x0, x21
       mov x1, x20
       mov x2, x22
-      mov x3, pc
+      movz x3, pcLo
+      movk x3, pcHi, lsl, 16
       movz x16, p0
       movk x16, p1, lsl, 16
       movk x16, p2, lsl, 32
@@ -331,6 +335,9 @@ proc emitCall5(a: var Assembler, fn: pointer, pc: int32) =
         movabs rax, fnAddr
         call rax
   elif defined(arm64):
+    let pcU = uint32(pc)
+    let pcLo = int(pcU and 0xFFFF'u32)
+    let pcHi = int((pcU shr 16) and 0xFFFF'u32)
     let u = cast[uint64](fnAddr)
     let p0 = int(u and 0xFFFF'u64)
     let p1 = int((u shr 16) and 0xFFFF'u64)
@@ -341,7 +348,8 @@ proc emitCall5(a: var Assembler, fn: pointer, pc: int32) =
       mov x0, x21
       mov x1, x20
       mov x2, x22
-      mov x3, pc
+      movz x3, pcLo
+      movk x3, pcHi, lsl, 16
       mov x4, x23
       movz x16, p0
       movk x16, p1, lsl, 16
@@ -620,6 +628,12 @@ proc emitCallHostFast(a: var Assembler, instr: Instr, pc: int) =
     emitCallHostOp(a, pc32)
     a.localLabel(doneLbl)
   elif defined(arm64):
+    let daU = uint64(dArgs)
+    let daLo = int(daU and 0xFFFF'u64)
+    let daHi = int((daU shr 16) and 0xFFFF'u64)
+    let ddU = uint64(dDst)
+    let ddLo = int(ddU and 0xFFFF'u64)
+    let ddHi = int((ddU shr 16) and 0xFFFF'u64)
     armLoadImm64X11(a, uint64(siteOff))
     dynasm a:
       arch aarch64
@@ -636,7 +650,8 @@ proc emitCallHostFast(a: var Assembler, instr: Instr, pc: int) =
     if hasArgs:
       dynasm a:
         arch aarch64
-        mov x12, dArgs
+        movz x12, daLo
+        movk x12, daHi, lsl, 16
         add x2, x19, x12
     else:
       dynasm a:
@@ -645,7 +660,8 @@ proc emitCallHostFast(a: var Assembler, instr: Instr, pc: int) =
     dynasm a:
       arch aarch64
       mov w3, argc
-      mov x12, dDst
+      movz x12, ddLo
+      movk x12, ddHi, lsl, 16
       add x4, x19, x12
       blr x16
       cbz w0, fwd(slowLbl)
@@ -2823,6 +2839,15 @@ proc emitPushHandler(a: var Assembler, instr: Instr) =
         movabs rax, fnAddr
         call rax
   elif defined(arm64):
+    # Dynasm AArch64 `mov` immediates must fit one 16-bit slice;
+    # the finally catchSlot carries a sign-bit encoding, so load
+    # both 32-bit args as movz/movk pairs instead.
+    let csU = uint32(catchSlot)
+    let csLo = int(csU and 0xFFFF'u32)
+    let csHi = int((csU shr 16) and 0xFFFF'u32)
+    let cpU = uint32(catchPc)
+    let cpLo = int(cpU and 0xFFFF'u32)
+    let cpHi = int((cpU shr 16) and 0xFFFF'u32)
     let u = cast[uint64](fnAddr)
     let p0 = int(u and 0xFFFF'u64)
     let p1 = int((u shr 16) and 0xFFFF'u64)
@@ -2833,8 +2858,11 @@ proc emitPushHandler(a: var Assembler, instr: Instr) =
       mov x0, x21
       mov x1, x20
       mov x2, x22
-      mov w3, catchSlot
-      mov w4, catchPc
+      movz w9, csLo
+      movk w9, csHi, lsl, 16
+      mov w3, w9
+      movz w4, cpLo
+      movk w4, cpHi, lsl, 16
       movz x16, p0
       movk x16, p1, lsl, 16
       movk x16, p2, lsl, 32

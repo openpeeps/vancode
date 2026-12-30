@@ -3,6 +3,7 @@
 ## Kept separate from runtime helpers so tier checks and call helpers can
 ## share the same compile/backoff decisions without a module cycle.
 
+from dynasm/types import DynasmError
 import ../../code
 import ../../feedback
 import ../layout
@@ -16,7 +17,13 @@ proc installOptimizing*(exec: JitExec, cb: CodeBlock): bool =
     return false
   if activeOptimizingCode(cb) != nil:
     return true
-  let jc = compileOptimizing(exec, cb)
+  var jc: JitCode
+  try:
+    jc = compileOptimizing(exec, cb)
+  except DynasmError:
+    # As in Baseline: emission failures back off to the lower tier
+    # instead of surfacing as a hard runtime error.
+    jc = nil
   if jc == nil:
     inc cb.tier.compileFailures
     enterOptBackoff(cb.tier)

@@ -1091,12 +1091,23 @@ proc emitCatchDeopt(ctx: var EmitCtx, inst: IrInst) =
         movabs rax, fnAddr
         call rax
   elif defined(arm64):
+    # Two-slice immediate loads: dynasm AArch64 `mov` requires a
+    # single 16-bit slice, and catchSlot may be sign-bit encoded.
+    let csU = uint32(catchSlot)
+    let csLo = int(csU and 0xFFFF'u32)
+    let csHi = int((csU shr 16) and 0xFFFF'u32)
+    let cpU = uint32(catchPc)
+    let cpLo = int(cpU and 0xFFFF'u32)
+    let cpHi = int((cpU shr 16) and 0xFFFF'u32)
     dynasm ctx.a:
       arch aarch64
       mov x0, x23
       mov w3, int32(exitThrowToHandler)
-      mov w4, catchSlot
-      mov w5, catchPc
+      movz w9, csLo
+      movk w9, csHi, lsl, 16
+      mov w4, w9
+      movz w5, cpLo
+      movk w5, cpHi, lsl, 16
     armLoadImm64X10(ctx.a, cast[uint64](snapAddr))
     dynasm ctx.a:
       arch aarch64
@@ -4855,13 +4866,22 @@ proc emitPushHandlerOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
         movabs rax, fnAddr
         call rax
   elif defined(arm64):
+    let csU = uint32(catchSlot)
+    let csLo = int(csU and 0xFFFF'u32)
+    let csHi = int((csU shr 16) and 0xFFFF'u32)
+    let cpU = uint32(catchPc)
+    let cpLo = int(cpU and 0xFFFF'u32)
+    let cpHi = int((cpU shr 16) and 0xFFFF'u32)
     dynasm ctx.a:
       arch aarch64
       mov x0, x21
       mov x1, x20
       mov x2, x22
-      mov w3, catchSlot
-      mov w4, catchPc
+      movz w9, csLo
+      movk w9, csHi, lsl, 16
+      mov w3, w9
+      movz w4, cpLo
+      movk w4, cpHi, lsl, 16
     armLoadImm64X16(ctx.a, cast[uint64](fnAddr))
     dynasm ctx.a:
       arch aarch64
