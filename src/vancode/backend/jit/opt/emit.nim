@@ -3507,8 +3507,6 @@ proc emitDynamicCall(ctx: var EmitCtx, inst: IrInst, finishLbl: LabelName,
       mov w9, 0
       str w9, [x24, offHasThis]
       str x9, [x24, offThis]
-      mov x0, x23
-      add x1, x24, infoBase
     if hasThisVal:
       dynasm ctx.a:
         arch aarch64
@@ -3521,6 +3519,15 @@ proc emitDynamicCall(ctx: var EmitCtx, inst: IrInst, finishLbl: LabelName,
       arch aarch64
       str x9, [x24, offTarget]
     emitPushRoots(ctx, idx)
+    # Argument registers must be set after emitPushRoots: its slow
+    # path calls jitOptPushRoots with x0/x1 loaded, clobbering them
+    # (the amd64 emitter sets rdi/rsi after the push for the same
+    # reason). Setting them first fed the helper a stale exec/spill
+    # base pair on ARM64 whenever unmapped roots existed.
+    dynasm ctx.a:
+      arch aarch64
+      mov x0, x23
+      add x1, x24, infoBase
     armLoadImm64X16(ctx.a, cast[uint64](fnAddr))
     dynasm ctx.a:
       arch aarch64
