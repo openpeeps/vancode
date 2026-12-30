@@ -50,6 +50,8 @@ task testNone, "Run the standalone --mm:none core guard":
 # (srcDir hoisted to the root). Detect the layout and build
 # accordingly; getPathsClause() supplies the dependency paths
 # (dynasm) that a bare `nim c` would not otherwise find.
+import std/os
+
 after install:
   var ext = "dylib"
   when defined(windows):
