@@ -1083,6 +1083,10 @@ proc runtimeKindOf(v: Value): TypeKind =
     ttyFloat
   elif isCell(v) and kindOfCell(v) == cellString:
     ttyString
+  elif isCell(v) and kindOfCell(v) == cellArray:
+    ttyArray
+  elif isCell(v) and kindOfCell(v) == cellObject:
+    ttyObject
   else:
     ttyAny
 

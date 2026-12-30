@@ -227,6 +227,11 @@ proc `[]`*(node: Node, slice: HSlice): seq[Node] =
 proc `[]=`*(node: Node, index: int | BackwardsIndex, child: Node) =
   node.children[index] = child
 
+# Frontend-injected declarations (voodoo extendModule): placed
+# before the traversal procs below so injected accessors are
+# visible to `items`/`hash` and other early walkers.
+injectExtendedModule()
+
 ## Iterate the node's children (HTML element nodes yield their child elements when that extension is compiled in).
 iterator items*(node: Node): Node =
   when compiles(NodeKind.nkHtmlElement):
@@ -528,5 +533,3 @@ proc newFunction*(ident, body: Node, genericParams,
 
 let defaultNil* = newIdent("nil")
   # Used to represent `nil` in the AST
-
-injectExtendedModule()
