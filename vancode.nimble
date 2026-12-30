@@ -1,6 +1,6 @@
 # Package
 
-version       = "0.5.5"
+version       = "0.5.6"
 author        = "George Lemon"
 description   = "Language-agnostic dynamic VM/JIT core: owned heap, values, roots, GC, and C embed ABI"
 license       = "MIT"
@@ -45,14 +45,27 @@ task nimHostSpike, "Build the shared library and run the Nim-host spike":
 task testNone, "Run the standalone --mm:none core guard":
   exec "nim c -r --path:src --mm:none tests/test_core_none.nim"
 
-# Runs in the installed package directory, where nimble hoists the
-# srcDir contents to the root, so the entry point is relative to `.`
-# here (unlike the source-checkout tasks above, which use src/).
+# Runs with the .nimble file's directory as cwd, which is either a
+# source checkout (src/ layout) or the installed package directory
+# (srcDir hoisted to the root). Detect the layout and build
+# accordingly; getPathsClause() supplies the dependency paths
+# (dynasm) that a bare `nim c` would not otherwise find.
 after install:
   var ext = "dylib"
   when defined(windows):
     ext = "dll"
   elif not defined(macosx):
     ext = "so"
-  exec "nim c --path:. --app:staticlib --mm:none -d:release --nimMainPrefix:vancode --out:dist/libvancode.a vancode/vancode_embed.nim"
-  exec "nim c --path:. --app:lib --mm:none -d:release --nimMainPrefix:vancode --out:dist/libvancode." & ext & " vancode/vancode_embed.nim"
+  let pkgDir = thisDir()
+  var entry = "vancode/vancode_embed.nim"
+  var pathRoot = pkgDir
+  if fileExists(pkgDir / "src/vancode/vancode_embed.nim"):
+    entry = "src/vancode/vancode_embed.nim"
+    pathRoot = pkgDir / "src"
+  echo "after install dep paths: " & getPathsClause()
+  exec "nim c " & getPathsClause() & " --path:" & pathRoot &
+    " --app:staticlib --mm:none -d:release --nimMainPrefix:vancode --out:" &
+    (pkgDir / "dist/libvancode.a") & " " & (pkgDir / entry)
+  exec "nim c " & getPathsClause() & " --path:" & pathRoot &
+    " --app:lib --mm:none -d:release --nimMainPrefix:vancode --out:" &
+    (pkgDir / "dist/libvancode." & ext) & " " & (pkgDir / entry)
