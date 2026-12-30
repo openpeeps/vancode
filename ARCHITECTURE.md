@@ -65,7 +65,7 @@ Two hard boundaries organize everything:
 1. **The `--mm:none` boundary.** Backend code (`abi/`, `backend/`) never
    touches Nim managed types. Heap cells, frames, and code are raw
    pointers into runtime-owned memory. The same sources build standalone
-   as a static/shared library (`src/vancode_embed.nim`) and inside a host
+   as a static/shared library (`src/vancode/vancode_embed.nim`) and inside a host
    process. Guarded by `tests/test_core_none.nim` (`--mm:none` build).
 2. **The C ABI boundary.** Only opaque runtime pointers, `uint64` value
    words, C strings, and `int32` statuses cross from host to backend
@@ -82,9 +82,9 @@ against a `Script`/`Module` pair, register host procs, run a session. See
 
 ## 2. Repository map
 
-All runtime sources live under `src/vancode/` (34 files). The package
+All runtime sources live under `src/vancode/` (35 files). The package
 entry points are `src/vancode.nim` (backend facade) and
-`src/vancode_embed.nim` (library build entry; see section 12 for build
+`src/vancode/vancode_embed.nim` (library build entry; see section 12 for build
 commands). Tests live in `tests/`, examples in `examples/`, the C header
 in `include/vancode.h`.
 
@@ -1126,7 +1126,7 @@ host hook.
 
 ## 10. C embedding
 
-`src/vancode_embed.nim` is the library entry point; it exports the C ABI
+`src/vancode/vancode_embed.nim` is the library entry point; it exports the C ABI
 implemented in `backend/embed.nim` and declared in `include/vancode.h`
 (134 unique `vancode_*` symbols). The header is organized in sections:
 library initialization, opaque handles, runtime/GC/roots, primitive
@@ -1156,11 +1156,11 @@ Builds (also nimble tasks `buildShared`/`buildStatic`):
 ```sh
 # Shared library (macOS example; .so/.dll on Linux/Windows)
 nim c --path:src --app:lib --mm:none -d:release \
-  --nimMainPrefix:vancode --out:dist/libvancode.dylib src/vancode_embed.nim
+  --nimMainPrefix:vancode --out:dist/libvancode.dylib src/vancode/vancode_embed.nim
 
 # Static library
 nim c --path:src --app:staticlib --mm:none -d:release \
-  --nimMainPrefix:vancode --out:dist/libvancode.a src/vancode_embed.nim
+  --nimMainPrefix:vancode --out:dist/libvancode.a src/vancode/vancode_embed.nim
 ```
 
 The `--nimMainPrefix:vancode` flag matters: it namespaces the Nim
@@ -1204,12 +1204,12 @@ Everything builds with plain `nim c` (the nimble tasks `buildShared` /
 # testing anything that loads it through ffi/client, e.g. downstream
 # hosts: a stale dylib silently tests old backend code)
 nim c --path:src --app:lib --mm:none -d:release \
-  --nimMainPrefix:vancode --out:dist/libvancode.dylib src/vancode_embed.nim
+  --nimMainPrefix:vancode --out:dist/libvancode.dylib src/vancode/vancode_embed.nim
 
 # ARM64 cross-check of the same library
 nim c --path:src --app:lib --mm:none -d:release \
   --nimMainPrefix:vancode --cpu:arm64 --os:macosx \
-  --out:/tmp/libvancode_arm64.dylib src/vancode_embed.nim
+  --out:/tmp/libvancode_arm64.dylib src/vancode/vancode_embed.nim
 
 # Tests: one suite per invocation
 nim c -r --path:src tests/test_vancode.nim         # facade + basic execution

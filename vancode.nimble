@@ -19,26 +19,26 @@ requires "dynasm >= 0.1.0"
 # Tasks
 
 task build_lib, "Build the vancode library":
-  exec "nim c --path:src --app:staticlib --mm:none -d:release --nimMainPrefix:vancode --out:dist/libvancode.a src/vancode_embed.nim"
-  exec "nim c --path:src --app:lib --mm:none -d:release --nimMainPrefix:vancode --out:dist/libvancode.dylib src/vancode_embed.nim"
+  exec "nim c --path:src --app:staticlib --mm:none -d:release --nimMainPrefix:vancode --out:dist/libvancode.a src/vancode/vancode_embed.nim"
+  exec "nim c --path:src --app:lib --mm:none -d:release --nimMainPrefix:vancode --out:dist/libvancode.dylib src/vancode/vancode_embed.nim"
 
 task embedSpike, "Build the static library and run the C embed spike":
-  exec "nim c --path:src --app:staticlib --mm:none --nimMainPrefix:vancode --out:dist/libvancode.a src/vancode_embed.nim"
+  exec "nim c --path:src --app:staticlib --mm:none --nimMainPrefix:vancode --out:dist/libvancode.a src/vancode/vancode_embed.nim"
   exec "cc -Iinclude -o dist/embed_c examples/embed_c/main.c dist/libvancode.a"
   exec "./dist/embed_c"
 
 task embedInterpSpike, "Build the static library and run the C interpreter spike":
-  exec "nim c --path:src --app:staticlib --mm:none --nimMainPrefix:vancode --out:dist/libvancode.a src/vancode_embed.nim"
+  exec "nim c --path:src --app:staticlib --mm:none --nimMainPrefix:vancode --out:dist/libvancode.a src/vancode/vancode_embed.nim"
   exec "cc -Iinclude -o dist/embed_interp examples/embed_c/interp.c dist/libvancode.a"
   exec "./dist/embed_interp"
 
 task embedHooksSpike, "Build the static library and run the C hooks spike":
-  exec "nim c --path:src --app:staticlib --mm:none --nimMainPrefix:vancode --out:dist/libvancode.a src/vancode_embed.nim"
+  exec "nim c --path:src --app:staticlib --mm:none --nimMainPrefix:vancode --out:dist/libvancode.a src/vancode/vancode_embed.nim"
   exec "cc -Iinclude -o dist/embed_hooks examples/embed_c/hooks.c dist/libvancode.a"
   exec "./dist/embed_hooks"
 
 task nimHostSpike, "Build the shared library and run the Nim-host spike":
-  exec "nim c --path:src --app:lib --mm:none --nimMainPrefix:vancode --out:dist/libvancode.dylib src/vancode_embed.nim"
+  exec "nim c --path:src --app:lib --mm:none --nimMainPrefix:vancode --out:dist/libvancode.dylib src/vancode/vancode_embed.nim"
   exec "nim c --path:src --out:dist/embed_nim examples/embed_nim/main.nim"
   exec "./dist/embed_nim"
 
@@ -51,5 +51,5 @@ after install:
     ext = "dll"
   elif not defined(macosx):
     ext = "so"
-  exec "nim c --path:src --app:staticlib --mm:none -d:release --nimMainPrefix:vancode --out:dist/libvancode.a src/vancode_embed.nim"
-  exec "nim c --path:src --app:lib --mm:none -d:release --nimMainPrefix:vancode --out:dist/libvancode." & ext & " src/vancode_embed.nim"
+  exec "nim c --path:src --app:staticlib --mm:none -d:release --nimMainPrefix:vancode --out:dist/libvancode.a src/vancode/vancode_embed.nim"
+  exec "nim c --path:src --app:lib --mm:none -d:release --nimMainPrefix:vancode --out:dist/libvancode." & ext & " src/vancode/vancode_embed.nim"

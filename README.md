@@ -247,7 +247,7 @@ Two ways to drive the runtime from a host:
 
   ```sh
   nim c --path:src --app:lib --mm:none -d:release \
-    --nimMainPrefix:vancode --out:dist/libvancode.dylib src/vancode_embed.nim
+    --nimMainPrefix:vancode --out:dist/libvancode.dylib src/vancode/vancode_embed.nim
   ```
 
   C hosts call `vancodeNimMain()` once, then create runtimes, load compiled
