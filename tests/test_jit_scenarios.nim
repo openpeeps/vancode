@@ -358,6 +358,42 @@ suite "jit scenarios (tier-up correctness)":
         newCall(newIdent("apply"), newIdent("dbl"), newIntLit(5000)))])
     check asNumber(flipRes) == 35000.0
 
+  test "global callee flip after tier-up stays exact":
+    # Regression (ARM64): add1 inlines into loop() on the first
+    # activation; after the module-global callee flips to sub1 the
+    # inline guard misses and the dynamic-call fallback runs. The
+    # ARM emitter loaded the helper args (x0/x1) before
+    # emitPushRoots, whose slow path clobbers them, so the helper
+    # read through garbage pointers and segfaulted.
+    #   loop(2000) with add1 == 2001000; add1 = sub1; loop(2000) == 1997000
+    let gfAdd1 = blk(newTree(nkReturn,
+      binOp("+", newIdent("x"), newIntLit(1))))
+    let gfSub1 = blk(newTree(nkReturn,
+      binOp("-", newIdent("x"), newIntLit(1))))
+    let gfLoopBody = blk(
+      declVar("s", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIdent("n")), blk(
+        assign("s", binOp("+", newIdent("s"),
+          newCall(newIdent("add1"), newIdent("i")))),
+        assign("i", binOp("+", newIdent("i"), newIntLit(1))))),
+      newTree(nkReturn, newIdent("s")))
+    let gfRes = runProg(@[
+      newTree(nkProc, newIdent("add1"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())), gfAdd1),
+      newTree(nkProc, newIdent("sub1"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("x")], newEmpty())), gfSub1),
+      newTree(nkProc, newIdent("loop"), newEmpty(),
+        newTree(nkFormalParams, newEmpty(),
+          newIdentDefs(@[newIdent("n")], newEmpty())), gfLoopBody),
+      declVar("a", newCall(newIdent("loop"), newIntLit(2000))),
+      assign("add1", newIdent("sub1")),
+      declVar("b", newCall(newIdent("loop"), newIntLit(2000))),
+      binOp("+", newIdent("a"), newIdent("b"))])
+    check asNumber(gfRes) == 3998000.0
+
   test "int32 overflow to double stays exact across tiers":
     # big:int = 2000000000; s:float = 0; i:int = 0;
     # while i < 10000 { s = s + (big + big); i = i + 1 } s == 4e13
