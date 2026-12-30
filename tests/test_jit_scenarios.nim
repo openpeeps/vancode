@@ -358,12 +358,9 @@ suite "jit scenarios (tier-up correctness)":
         newCall(newIdent("apply"), newIdent("dbl"), newIntLit(5000)))])
     check asNumber(flipRes) == 35000.0
 
-  test "diag global callee flip in loop stays exact":
-    # TEMP DIAGNOSTIC (carne ARM SIGSEGV): mirror of the JS shape
-    #   function add1(x){return x+1} function sub1(x){return x-1}
-    #   function loop(n){let s=0; for(let i=0;i<n;i++) s=s+add1(i); return s}
-    #   a=loop(2000); add1=sub1; b=loop(2000); a+b == 3998000
-    # Callee is a reassigned module global (not a parameter).
+  # TEMP DIAGNOSTIC (carne ARM SIGSEGV): global callee flip shape
+  # split by ingredient. Callee is a reassigned module global.
+  proc gfProg(n1, n2: int; flip: bool): Value =
     let add1Body = blk(newTree(nkReturn,
       binOp("+", newIdent("x"), newIntLit(1))))
     let sub1Body = blk(newTree(nkReturn,
@@ -376,7 +373,7 @@ suite "jit scenarios (tier-up correctness)":
           newCall(newIdent("add1"), newIdent("i")))),
         assign("i", binOp("+", newIdent("i"), newIntLit(1))))),
       newTree(nkReturn, newIdent("s")))
-    let gfRes = runProg(@[
+    var nodes: seq[Node] = @[
       newTree(nkProc, newIdent("add1"), newEmpty(),
         newTree(nkFormalParams, newEmpty(),
           newIdentDefs(@[newIdent("x")], newEmpty())), add1Body),
@@ -386,11 +383,24 @@ suite "jit scenarios (tier-up correctness)":
       newTree(nkProc, newIdent("loop"), newEmpty(),
         newTree(nkFormalParams, newEmpty(),
           newIdentDefs(@[newIdent("n")], newEmpty())), loopBody),
-      declVar("a", newCall(newIdent("loop"), newIntLit(2000))),
-      assign("add1", newIdent("sub1")),
-      declVar("b", newCall(newIdent("loop"), newIntLit(2000))),
-      binOp("+", newIdent("a"), newIdent("b"))])
-    check asNumber(gfRes) == 3998000.0
+      declVar("a", newCall(newIdent("loop"), newIntLit(n1)))]
+    if flip:
+      nodes.add(assign("add1", newIdent("sub1")))
+    nodes.add(declVar("b", newCall(newIdent("loop"), newIntLit(n2))))
+    nodes.add(binOp("+", newIdent("a"), newIdent("b")))
+    runProg(nodes)
+
+  test "diag gf small flip":
+    check asNumber(gfProg(5, 5, true)) == 20.0
+
+  test "diag gf tiered loop no flip":
+    check asNumber(gfProg(2000, 0, false)) == 2001000.0
+
+  test "diag gf two activations same callee":
+    check asNumber(gfProg(2000, 2000, false)) == 4002000.0
+
+  test "diag gf tiered flip":
+    check asNumber(gfProg(2000, 2000, true)) == 3998000.0
 
   test "int32 overflow to double stays exact across tiers":
     # big:int = 2000000000; s:float = 0; i:int = 0;
