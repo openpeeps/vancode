@@ -45,11 +45,14 @@ task nimHostSpike, "Build the shared library and run the Nim-host spike":
 task testNone, "Run the standalone --mm:none core guard":
   exec "nim c -r --path:src --mm:none tests/test_core_none.nim"
 
+# Runs in the installed package directory, where nimble hoists the
+# srcDir contents to the root, so the entry point is relative to `.`
+# here (unlike the source-checkout tasks above, which use src/).
 after install:
   var ext = "dylib"
   when defined(windows):
     ext = "dll"
   elif not defined(macosx):
     ext = "so"
-  exec "nim c --path:src --app:staticlib --mm:none -d:release --nimMainPrefix:vancode --out:dist/libvancode.a src/vancode/vancode_embed.nim"
-  exec "nim c --path:src --app:lib --mm:none -d:release --nimMainPrefix:vancode --out:dist/libvancode." & ext & " src/vancode/vancode_embed.nim"
+  exec "nim c --path:. --app:staticlib --mm:none -d:release --nimMainPrefix:vancode --out:dist/libvancode.a vancode/vancode_embed.nim"
+  exec "nim c --path:. --app:lib --mm:none -d:release --nimMainPrefix:vancode --out:dist/libvancode." & ext & " vancode/vancode_embed.nim"

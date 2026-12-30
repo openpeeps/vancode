@@ -7,17 +7,38 @@
 import std/[macros, os, unicode]
 import ../abi/value, ../abi/types, ../abi/instr
 
+macro vcLibPath(rel: untyped): untyped =
+  ## Resolve the shared library path at compile time: walk up from
+  ## this file's directory to the first ancestor containing
+  ## `dist/<rel>`. The checkout layout (`src/vancode/ffi/`) and the
+  ## installed layout (`vancode/ffi/`, srcDir hoisted to the package
+  ## root) put `dist/` at different depths, so a fixed parent count
+  ## misses one of them. Falls back to the historical
+  ## four-parents-up location when nothing is built yet.
+  let relStr = rel.strVal
+  var dir = currentSourcePath().parentDir
+  var fallback = dir
+  for i in 0 ..< 3:
+    fallback = fallback.parentDir
+  result = newLit(fallback / relStr)
+  for i in 0 ..< 8:
+    let cand = dir / relStr
+    if fileExists(cand):
+      result = newLit(cand)
+      break
+    let up = dir.parentDir
+    if up == dir:
+      break
+    dir = up
+
 const
   vancodeLibPath {.strdefine.} =
     when defined(macosx):
-      currentSourcePath().parentDir.parentDir.parentDir.parentDir /
-        "dist/libvancode.dylib"
+      vcLibPath("dist/libvancode.dylib")
     elif defined(windows):
-      currentSourcePath().parentDir.parentDir.parentDir.parentDir /
-        "dist/libvancode.dll"
+      vcLibPath("dist/libvancode.dll")
     else:
-      currentSourcePath().parentDir.parentDir.parentDir.parentDir /
-        "dist/libvancode.so"
+      vcLibPath("dist/libvancode.so")
 
 ## Link-mode pragma for the C ABI imports below. Default: each import
 ## carries `vcLib` (shared backend library loaded at
