@@ -394,8 +394,8 @@ suite "jit scenarios (tier-up correctness)":
       binOp("+", newIdent("a"), newIdent("b"))])
     check asNumber(gfRes) == 3998000.0
 
-  test "diag negative zero sign survives opt loop":
-    # TEMP DIAGNOSTIC (carne ARM Object.is(0,-0)): z = 0.0 * -1.0
+  test "negative zero sign survives opt loop":
+    # z = 0.0 * -1.0 (negative via var m)
     # must stay -0.0 across tier-up; count 1/z < 0 hits over 20000
     # iterations (expect all 20000).
     let body = blk(
@@ -413,8 +413,8 @@ suite "jit scenarios (tier-up correctness)":
       newIdent("c")])
     check asNumber(res) == 20000.0
 
-  test "diag negative zero accumulated sign":
-    # TEMP DIAGNOSTIC: s += (0.0 * -1.0) x20000 keeps -0.0;
+  test "negative zero accumulated sign":
+    # s += (0.0 * -1.0) x20000 keeps -0.0;
     # final 1/s < 0 must hold (result 1.0), and s == 0.0.
     let body = blk(
       assign("s", binOp("+", newIdent("s"),
