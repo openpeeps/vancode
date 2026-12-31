@@ -1967,18 +1967,25 @@ proc compileTry(gen: VanCodeCodeGen, node: Node) =
     gen.emit(opThrow, -1, int32(saveSlot), -1)
     gen.patchJump(endJump, gen.instrs.len)
   elif hasFinally and hasCatch:
+    # One outer sign-bit finally handler guards both bodies:
+    # a generator return completion in the try body skips the
+    # catch handler but must still enter the finally (previously
+    # the finally handler was only pushed around the catch body,
+    # so return completions through try/catch/finally skipped
+    # the finally block entirely).
     let saveSlot = gen.allocPermanentTemp()
+    let pushF = gen.emit(opPushHandler, -1,
+      cast[int32](uint32(saveSlot) or 0x8000_0000'u32), -1, -1)
     let push1 = gen.emit(opPushHandler, -1, catchSlot, -1, -1)
     gen.compileStmt(tryBody, false)
     gen.emit(opPopHandler, -1, -1, -1)
+    gen.emit(opPopHandler, -1, -1, -1)
     let j1 = gen.emit(opJump, -1, -1, -1, -1)
     gen.patchJump(push1, gen.instrs.len)
-    let push2 = gen.emit(opPushHandler, -1,
-      cast[int32](uint32(saveSlot) or 0x8000_0000'u32), -1, -1)
     gen.compileStmt(catchBody, false)
     gen.emit(opPopHandler, -1, -1, -1)
     let j2 = gen.emit(opJump, -1, -1, -1, -1)
-    gen.patchJump(push2, gen.instrs.len)
+    gen.patchJump(pushF, gen.instrs.len)
     gen.compileStmt(finBody, false)
     gen.emit(opThrow, -1, int32(saveSlot), -1)
     let finPc = gen.instrs.len
