@@ -636,11 +636,18 @@ proc jitOptCompareGen*(rt: Runtime, a, b: Value, kind: int32,
     return 1
   0
 
+var diagToBoolShown {.global.}: int
+var diagNotShown {.global.}: int
+
 proc jitOptToBool*(bits: uint64): cint {.cdecl.} =
   ## Tagged truthiness for `ioToBool` on otTagged sources: JS
   ## branch semantics (false/null/undefined/empty/0/NaN/"" are
   ## falsy, everything else truthy) via the core predicate.
-  if isTruthyValue(fromBits(bits)): 1'i32 else: 0'i32
+  result = if isTruthyValue(fromBits(bits)): 1'i32 else: 0'i32
+  when defined(features.vancode.jitLog):
+    inc diagToBoolShown
+    if diagToBoolShown <= 3 or (result == 1 and bits == 6'u64):
+      stderr.writeLine("DIAGTOBOOL bits=" & $bits & " res=" & $result)
 
 proc jitOptNot*(v: Value, outValue: ptr Value): cint {.cdecl.} =
   ## `ioNotGen` helper: JS logical not over a tagged value (pure
@@ -648,6 +655,13 @@ proc jitOptNot*(v: Value, outValue: ptr Value): cint {.cdecl.} =
   if outValue == nil:
     return 0
   outValue[] = boolValue(not isTruthyValue(v))
+  when defined(features.vancode.jitLog):
+    inc diagNotShown
+    let bad = isNumber(v) and asNumber(v) != 0.0 and
+      asNumber(v) == asNumber(v) and not isTruthyValue(v)
+    if diagNotShown <= 3 or bad:
+      stderr.writeLine("DIAGNOT v=" & $uint64(v) & " out=" &
+        $uint64(outValue[]) & " bad=" & $bad)
   1
 
 proc jitOptTypeof*(rt: Runtime, v: Value, outValue: ptr Value): cint {.cdecl.} =
