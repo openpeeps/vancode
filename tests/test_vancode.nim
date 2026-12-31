@@ -1131,3 +1131,141 @@ suite "owned heap and GC":
     discard popRoot(rt)
     discard collectGarbage(rt)
     destroyRuntime(rt)
+
+suite "arena gc policy":
+  test "committed bytes track pages, peaks, and large-cell churn":
+    let rt = newRuntime()
+    check heapStats(rt).committedBytes == 0
+    check heapStats(rt).heapBytes == 0
+    check heapStats(rt).gcKind == gcMarkSweep
+    discard newStringValueZ(rt, "page opener")
+    let s1 = heapStats(rt)
+    check s1.committedBytes == pageSize
+    check s1.heapBytes > 0
+    check s1.peakCommittedBytes == pageSize
+    check s1.peakHeapBytes >= s1.heapBytes
+    # Unrooted garbage collects: heapBytes drops, the page is retained.
+    discard collectGarbage(rt)
+    let s2 = heapStats(rt)
+    check s2.committedBytes == pageSize
+    check s2.heapBytes == 0
+    check s2.peakHeapBytes == s1.peakHeapBytes
+    check s2.peakCommittedBytes == pageSize
+    # A large cell grows both counters by its rounded size and
+    # releases committed bytes when swept.
+    var data: array[5000, char]
+    for i in 0 ..< data.len:
+      data[i] = 'A'
+    discard newStringValue(rt, cast[ptr UncheckedArray[char]](addr data[0]),
+      data.len)
+    let s3 = heapStats(rt)
+    check s3.committedBytes > pageSize
+    check s3.committedBytes - s2.committedBytes ==
+      s3.heapBytes - s2.heapBytes
+    check s3.peakCommittedBytes == s3.committedBytes
+    discard collectGarbage(rt)
+    let s4 = heapStats(rt)
+    check s4.committedBytes == pageSize
+    check s4.heapBytes == 0
+    check s4.peakCommittedBytes == s3.peakCommittedBytes
+    destroyRuntime(rt)
+
+  test "setGcMode selects arena only on a fresh runtime":
+    let rt = newRuntime()
+    check setGcMode(rt, gcArena, 0)
+    check rt.gcKind == gcArena
+    check rt.arenaThresholdBytes == defaultArenaThresholdBytes
+    check rt.nextGcBytes == defaultArenaThresholdBytes
+    destroyRuntime(rt)
+
+    let rt2 = newRuntime()
+    discard newStringValueZ(rt2, "too late")
+    check not setGcMode(rt2, gcArena, 4096)
+    check rt2.gcKind == gcMarkSweep
+    check rt2.nextGcBytes == initialGcThreshold
+    destroyRuntime(rt2)
+
+  test "arena defers collection, flips one-way, live data survives":
+    let rt = newRuntime()
+    check setGcMode(rt, gcArena, 512 * 1024)
+    let rootIdx = pushRoot(rt, newStringValueZ(rt, "alive"))
+    var buf: array[512, char]
+    for i in 0 ..< buf.len:
+      buf[i] = 'x'
+    let bufPtr = cast[ptr UncheckedArray[char]](addr buf[0])
+    # ~192 KiB of unrooted churn stays under both projections
+    # (heapBytes and committedBytes): no collection runs.
+    for i in 0 ..< 192:
+      discard newStringValue(rt, bufPtr, buf.len)
+    var stats = heapStats(rt)
+    check stats.gcKind == gcArena
+    check stats.collections == 0
+    check stats.heapBytes > 190 * 1024
+    check stats.committedBytes == 5 * pageSize
+    check stats.peakCommittedBytes == stats.committedBytes
+    # Churn past the threshold: one-way flip plus exactly one collect.
+    for i in 0 ..< 400:
+      discard newStringValue(rt, bufPtr, buf.len)
+    stats = heapStats(rt)
+    check stats.gcKind == gcMarkSweep
+    check stats.collections == 1
+    check stringEquals(rootAt(rt, rootIdx), newStringValueZ(rt, "alive"))
+    # Soft cutoff, not a hard cap: the heap grows past the former
+    # arena threshold again under mark-sweep without flipping back.
+    for i in 0 ..< 600:
+      discard newStringValue(rt, bufPtr, buf.len)
+    stats = heapStats(rt)
+    check stats.gcKind == gcMarkSweep
+    check stats.collections == 1
+    check stats.heapBytes > 512 * 1024
+    check stringEquals(rootAt(rt, rootIdx), newStringValueZ(rt, "alive"))
+    discard popRoot(rt)
+    destroyRuntime(rt)
+
+  test "arena rope refill projection flips at the page-opening refill":
+    let rt = newRuntime()
+    check setGcMode(rt, gcArena, pageSize)
+    # 960 pops: refills carve inside the first rope page (capacity
+    # 1023 blocks), so neither projection crosses the threshold.
+    for i in 0 ..< 960:
+      discard allocRopeCell(rt)
+    var stats = heapStats(rt)
+    check stats.gcKind == gcArena
+    check stats.collections == 0
+    check stats.committedBytes == pageSize
+    check stats.heapBytes == 960 * ropeCellSize
+    # The next refill would open a second page: projection crosses,
+    # the runtime flips and collects before any page is opened, and
+    # the pending allocation pops a just-swept block instead.
+    discard allocRopeCell(rt)
+    stats = heapStats(rt)
+    check stats.gcKind == gcMarkSweep
+    check stats.collections == 1
+    check stats.committedBytes == pageSize
+    check stats.heapBytes == ropeCellSize
+    destroyRuntime(rt)
+
+  test "arena large allocation crossing flips, live large cell intact":
+    let rt = newRuntime()
+    check setGcMode(rt, gcArena, 64 * 1024)
+    var data: array[8192, char]
+    for i in 0 ..< data.len:
+      data[i] = 'B'
+    let rootIdx = pushRoot(rt, emptyValue())
+    let big = newStringValue(rt, cast[ptr UncheckedArray[char]](addr data[0]),
+      data.len)
+    setRoot(rt, rootIdx, big)
+    var buf: array[512, char]
+    for i in 0 ..< buf.len:
+      buf[i] = 'y'
+    let bufPtr = cast[ptr UncheckedArray[char]](addr buf[0])
+    for i in 0 ..< 100:
+      discard newStringValue(rt, bufPtr, buf.len)
+    let stats = heapStats(rt)
+    check stats.gcKind == gcMarkSweep
+    check stats.collections >= 1
+    check stringLength(rootAt(rt, rootIdx)) == 8192
+    check stringByteAt(rootAt(rt, rootIdx), 0) == 'B'
+    check stringByteAt(rootAt(rt, rootIdx), 8191) == 'B'
+    discard popRoot(rt)
+    destroyRuntime(rt)

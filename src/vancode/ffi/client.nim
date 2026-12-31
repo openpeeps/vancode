@@ -131,6 +131,9 @@ proc vancodeCreateRuntime(): pointer {.importc: "vancode_create_runtime",
   cdecl, vcLib, raises: [].}
 proc vancodeDestroyRuntime(rt: pointer) {.importc: "vancode_destroy_runtime",
   cdecl, vcLib, raises: [].}
+proc vancodeSetGcMode(rt: pointer, kind: int64,
+    arenaThresholdBytes: int64): cint {.importc: "vancode_set_gc_mode",
+  cdecl, vcLib, raises: [].}
 proc vancodeCreateRunState(rt: pointer): pointer {.importc: "vancode_create_run_state",
   cdecl, vcLib, raises: [].}
 proc vancodeSetHostIntrinsic(state: pointer, fn: pointer) {.importc: "vancode_set_host_intrinsic",
@@ -402,6 +405,15 @@ proc newRuntime*(): Runtime =
 proc destroyRuntime*(rt: Runtime) =
   if rt != nil:
     vancodeDestroyRuntime(rt)
+
+## Select the lifetime policy right after `newRuntime`, before any
+## allocation (`arenaThresholdBytes` 0 = default finite cutoff in
+## arena mode). Returns false when the runtime is stale for selection.
+proc setGcMode*(rt: Runtime, kind: GcKind,
+    arenaThresholdBytes: int = 0): bool =
+  if rt == nil:
+    return false
+  vancodeSetGcMode(rt, int64(kind), int64(arenaThresholdBytes)) != 0
 
 ## Create a byte string from `len` chars at `data` (result not rooted).
 proc newStringValue*(rt: Runtime, data: ptr UncheckedArray[char],

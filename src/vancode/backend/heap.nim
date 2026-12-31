@@ -313,6 +313,18 @@ type
     ## Point-in-time runtime counters (`heapStats`).
     heapBytes*: int
       ## Currently allocated heap bytes.
+    committedBytes*: int
+      ## Bytes obtained from the allocator: retained pages plus live
+      ## large cells. Includes page headers and unused page tails;
+      ## pages are never released mid-session, so this is monotonic
+      ## apart from large-cell churn.
+    peakHeapBytes*: int
+      ## High-water mark of `heapBytes`.
+    peakCommittedBytes*: int
+      ## High-water mark of `committedBytes`.
+    gcKind*: GcKind
+      ## Current lifetime policy; `gcArena` flips one-way to
+      ## `gcMarkSweep` at the arena threshold.
     liveBytes*: int
       ## Bytes in live blocks (approx. tracked at allocation).
     collections*: int
@@ -349,7 +361,27 @@ type
     liveBytes*: int
       ## Bytes in allocated (non-free) blocks.
     nextGcBytes*: int
-      ## Heap-bytes threshold for the next automatic collection.
+      ## Heap-bytes threshold for the next automatic collection. In
+      ## arena mode this is aligned with `arenaThresholdBytes` so the
+      ## generated-code rope fast path diverts to the slow allocator
+      ## exactly at the arena cutoff.
+    gcKind*: GcKind
+      ## Lifetime policy selected at creation (see `setGcMode`).
+      ## Transitions one-way `gcArena -> gcMarkSweep` at the threshold.
+    arenaThresholdBytes*: int
+      ## Soft cutoff bounding arena mode (resolved at `setGcMode`;
+      ## 0 in mark-sweep mode). Not a memory limit.
+    committedBytes*: int
+      ## Bytes obtained from the allocator: `pageSize` per page opened
+      ## in `newPage`, plus each live large allocation. Decremented
+      ## only when a large allocation is swept; pages are retained
+      ## until teardown.
+    peakHeapBytes*: int
+      ## High-water mark of `heapBytes`. Updated on the Nim allocation
+      ## paths and caught up in `heapStats` (generated-code rope pops
+      ## raise `heapBytes` without a Nim-path update).
+    peakCommittedBytes*: int
+      ## High-water mark of `committedBytes` (Nim paths only, exact).
     collections*: int
       ## Lifetime collections.
     sweptCells*: int
@@ -488,6 +520,13 @@ proc roundedAllocSize(size: int): int =
   else:
     alignUpInt(size, 16)
 
+proc bumpPeaks(rt: Runtime) {.inline.} =
+  ## Raise the peak watermarks to the current counter values.
+  if rt.heapBytes > rt.peakHeapBytes:
+    rt.peakHeapBytes = rt.heapBytes
+  if rt.committedBytes > rt.peakCommittedBytes:
+    rt.peakCommittedBytes = rt.committedBytes
+
 ## Shape record for `shapeId`, or nil for id 0/out-of-range.
 proc shapeOf*(rt: Runtime, shapeId: uint32): ptr Shape {.inline.} =
   if rt == nil or shapeId == 0 or rt.shapes == nil:
@@ -516,6 +555,8 @@ proc newPage(rt: Runtime, idx: int): ptr PageHeader =
   result.capacity = int32((pageSize - pageHeaderSize) div int(result.blockSize))
   result.used = 0
   result.sizeClass = uint8(idx)
+  rt.committedBytes += pageSize
+  bumpPeaks(rt)
 
 proc carveBlock(rt: Runtime, idx: int): ptr CellHeader =
   var page = rt.currentPages[idx]
@@ -556,7 +597,9 @@ proc allocRawBlock(rt: Runtime, size: int): ptr CellHeader =
     let mem = alloc0(rounded)
     checkAlloc(mem)
     result = cast[ptr CellHeader](mem)
+    rt.committedBytes += rounded
   rt.heapBytes += rounded
+  bumpPeaks(rt)
   result.size = uint32(rounded)
   result.next = rt.allocated
   rt.allocated = result
@@ -739,6 +782,7 @@ proc collectGarbage*(rt: Runtime): GcStats =
         rt.freeLists[idx] = cur
       else:
         dealloc(cast[pointer](cur))
+        rt.committedBytes -= size
     cur = next
 
   rt.liveBytes = result.liveBytes
@@ -751,14 +795,93 @@ proc collectGarbage*(rt: Runtime): GcStats =
   rt.nextGcBytes = max(initialGcThreshold, rt.heapBytes * 2)
   result
 
-## Allocate a cell of `kind` with at least `size` bytes (auto-collects past the GC threshold when needed).
+proc setGcMode*(rt: Runtime, kind: GcKind,
+    arenaThresholdBytes: int = 0): bool =
+  ## Select the runtime lifetime policy. Must be called before the
+  ## first heap cell is allocated (fresh runtime); returns false for
+  ## a nil runtime or when called too late. `gcArena` defers
+  ## reclamation (bump allocation, no collections for size reasons)
+  ## until an allocation's threshold projection crosses
+  ## `arenaThresholdBytes` (0 = `defaultArenaThresholdBytes`), then
+  ## flips one-way to `gcMarkSweep` and collects once. The threshold
+  ## is a soft cutoff for arena mode, not a memory limit: pages are
+  ## retained and the heap may keep growing past it afterwards.
+  if rt == nil:
+    return false
+  if rt.pages != nil or rt.collections > 0:
+    return false
+  rt.gcKind = kind
+  if kind == gcArena:
+    rt.arenaThresholdBytes =
+      if arenaThresholdBytes > 0: arenaThresholdBytes
+      else: defaultArenaThresholdBytes
+    # Align the generated-code rope fast path (which compares
+    # heapBytes against nextGcBytes) with the arena cutoff: it
+    # diverts to the slow allocator exactly where the transition
+    # runs. `collectGarbage` resets nextGcBytes at the flip.
+    rt.nextGcBytes = rt.arenaThresholdBytes
+  else:
+    rt.arenaThresholdBytes = 0
+  true
+
+proc cellCommittedProj(rt: Runtime, rounded: int): int =
+  ## `committedBytes` after handing out a `rounded` block on the path
+  ## `allocRawBlock` would actually take: free stock and a non-full
+  ## current page commit nothing new; a new page commits `pageSize`;
+  ## a large block commits its rounded size. Arena pre-check only.
+  ## (In arena mode free lists hold only rope-refill stock, never
+  ## swept blocks, so the ordinary pop path needs no arena branch.)
+  if rounded > maxSmallSize:
+    return rt.committedBytes + rounded
+  let idx = sizeClassFor(rounded)
+  if rt.freeLists[idx] != nil:
+    return rt.committedBytes
+  let page = rt.currentPages[idx]
+  if page == nil or page.used >= page.capacity:
+    rt.committedBytes + pageSize
+  else:
+    rt.committedBytes
+
+proc ropeCommittedProj(rt: Runtime): int =
+  ## `committedBytes` after the next `allocRopeCell`. The 64-block
+  ## refill opens at most one page (the rope class holds 1023 blocks
+  ## per page), and only when the free list is empty and the current
+  ## rope page cannot hold the whole batch. Generated-code pops
+  ## never open pages, so they need no committed check.
+  if rt.freeLists[ropeCellClass] != nil:
+    return rt.committedBytes
+  let page = rt.currentPages[ropeCellClass]
+  if page == nil or int(page.capacity) - int(page.used) < 64:
+    rt.committedBytes + pageSize
+  else:
+    rt.committedBytes
+
+proc arenaTransition(rt: Runtime, heapProj, committedProj: int): bool =
+  ## One-way arena exhaustion: when either projection crosses the
+  ## soft threshold, flip permanently to mark-sweep and collect once
+  ## (which also resets `nextGcBytes`); the pending allocation then
+  ## proceeds under mark-sweep rules. Returns true when it ran.
+  if rt.gcKind != gcArena:
+    return false
+  if heapProj <= rt.arenaThresholdBytes and
+      committedProj <= rt.arenaThresholdBytes:
+    return false
+  rt.gcKind = gcMarkSweep
+  discard collectGarbage(rt)
+  true
+
+## Allocate a cell of `kind` with at least `size` bytes (auto-collects past the GC threshold when needed; in arena mode a crossing projection flips one-way to mark-sweep instead, see `setGcMode`).
 proc allocCell*(rt: Runtime, kind: CellKind, size: int,
     shapeId: uint32 = 0): ptr CellHeader =
   if int(uint8(kind)) < gcAllocByKind.len:
     inc gcAllocByKind[int(uint8(kind))]
   assert rt != nil
   assert size >= sizeof(CellHeader)
-  if rt.heapBytes + roundedAllocSize(size) > rt.nextGcBytes:
+  let rounded = roundedAllocSize(size)
+  if rt.gcKind == gcArena:
+    discard arenaTransition(rt, rt.heapBytes + rounded,
+      cellCommittedProj(rt, rounded))
+  elif rt.heapBytes + rounded > rt.nextGcBytes:
     discard collectGarbage(rt)
   result = allocRawBlock(rt, size)
   assert pointerEncodable(cast[pointer](result))
@@ -775,7 +898,10 @@ proc allocRopeCell*(rt: Runtime): ptr CellHeader =
   assert rt != nil
   static:
     assert sizeof(StringCell) + 2 * sizeof(Value) <= ropeCellSize
-  if rt.heapBytes + ropeCellSize > rt.nextGcBytes:
+  if rt.gcKind == gcArena:
+    discard arenaTransition(rt, rt.heapBytes + ropeCellSize,
+      ropeCommittedProj(rt))
+  elif rt.heapBytes + ropeCellSize > rt.nextGcBytes:
     discard collectGarbage(rt)
   if rt.freeLists[ropeCellClass] == nil:
     # Refill in a batch so JIT fast paths can pop the free list directly
@@ -788,6 +914,7 @@ proc allocRopeCell*(rt: Runtime): ptr CellHeader =
   rt.freeLists[ropeCellClass] = freeBlock.next
   result = freeBlock
   rt.heapBytes += ropeCellSize
+  bumpPeaks(rt)
   result.size = uint32(ropeCellSize)
   result.next = rt.allocated
   rt.allocated = result
@@ -1681,6 +1808,14 @@ proc heapStats*(rt: Runtime): HeapStats =
   assert rt != nil
   result.heapBytes = rt.heapBytes
   result.liveBytes = rt.liveBytes
+  # Generated-code rope pops raise heapBytes without a Nim-path peak
+  # update; catch the watermark up so peaks never lag the snapshot.
+  if rt.heapBytes > rt.peakHeapBytes:
+    rt.peakHeapBytes = rt.heapBytes
+  result.committedBytes = rt.committedBytes
+  result.peakHeapBytes = rt.peakHeapBytes
+  result.peakCommittedBytes = rt.peakCommittedBytes
+  result.gcKind = rt.gcKind
   result.collections = rt.collections
   result.sweptCells = rt.sweptCells
   result.rootCount = rt.rootLen

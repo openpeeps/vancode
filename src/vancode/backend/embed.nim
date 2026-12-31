@@ -57,6 +57,19 @@ proc vancodeHeapBytes*(rt: pointer): int64 {.cdecl, exportc: "vancode_heap_bytes
   except CatchableError:
     result = -1
 
+proc vancodeSetGcMode*(rt: pointer, kind: int64,
+    arenaThresholdBytes: int64): cint {.cdecl, exportc: "vancode_set_gc_mode", dynlib, raises: [].} =
+  ## Select the lifetime policy (0 = mark-sweep, 1 = arena) before the
+  ## first heap allocation; `arenaThresholdBytes` 0 selects the
+  ## default finite cutoff in arena mode. Returns 1 when applied.
+  if rt == nil or kind < 0 or kind > 1:
+    return 0
+  try:
+    result = if setGcMode(toRuntime(rt), GcKind(kind),
+      int(arenaThresholdBytes)): 1 else: 0
+  except CatchableError:
+    result = 0
+
 proc vancodeStringFromCstr*(rt: pointer, s: cstring): uint64 {.cdecl, exportc: "vancode_string_from_cstr", dynlib, raises: [].} =
   ## Create a Latin-1 byte string cell. Returns 0 on failure. The returned
   ## value is not rooted unless the caller pushes it as a root.

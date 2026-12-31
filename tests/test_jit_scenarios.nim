@@ -112,6 +112,54 @@ proc runProgWithFloor(nodes: seq[Node]): Value =
   check status == runReturn or status == runDone
   outVal
 
+proc runProgWithGc(nodes: seq[Node], kind: GcKind,
+    arenaThresholdBytes: int): tuple[val: Value,
+    session: RuntimeSession] =
+  ## Like runProg, but runs in a live session with the given lifetime
+  ## policy so tests can inspect heap stats and mode after execution.
+  ## The caller owns (and must close) the returned session.
+  let script = newScript()
+  let module = newModule("test", some("test"))
+  module.initSystemTypes()
+  let session = newRuntimeSession(script, gcKind = kind,
+    arenaThresholdBytes = arenaThresholdBytes)
+  check session != nil
+  let loaded = session.compileAndLoadModule(module,
+    Ast(sourcePath: "test", nodes: nodes))
+  let res = session.executeModule(loaded)
+  check res.status == runReturn or res.status == runDone
+  (res.result, session)
+
+proc runProgWithGcRecord(nodes: seq[Node], kind: GcKind,
+    arenaThresholdBytes: int): tuple[seen: seq[string],
+    session: RuntimeSession] =
+  ## Like runProgWithGc, plus a `record(s)` host proc capturing the
+  ## string argument byte-exact. The caller closes the session.
+  var seen: seq[string] = @[]
+  let script = newScript()
+  let module = newModule("test", some("test"))
+  module.initSystemTypes()
+  discard script.addProc(module, "record",
+    @[paramDef("s", ttyString)], ttyVoid,
+    proc (rt: client.Runtime, args: StackView, argc: int): Value =
+      seen.add(args[0].stringVal)
+      emptyValue())
+  let session = newRuntimeSession(script, gcKind = kind,
+    arenaThresholdBytes = arenaThresholdBytes)
+  check session != nil
+  let loaded = session.compileAndLoadModule(module,
+    Ast(sourcePath: "test", nodes: nodes))
+  let res = session.executeModule(loaded)
+  check res.status == runReturn or res.status == runDone
+  (seen, session)
+
+proc sessionStats(session: RuntimeSession): bheap.HeapStats =
+  ## Heap counters for a session runtime. The session runtime lives
+  ## in the dynloaded backend; the in-process backend types share
+  ## the layout (same sources), so reading stats through a cast is
+  ## exact after a `build_lib` rebuild.
+  bheap.heapStats(cast[bheap.Runtime](session.rt))
+
 proc declVar(name: string, init: Node): Node =
   newTree(nkVar, newTree(nkBlock,
     newIdentDefs([newIdent(name)], newEmpty(), init)))
@@ -1936,3 +1984,77 @@ suite "jit scenarios (tier-up correctness)":
       newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(10_000)), body),
       binOp("/", newIntLit(1), newIdent("x"))])
     check asNumber(res) == NegInf
+
+suite "arena gc scenarios":
+  test "arena churn completes with zero collections":
+    # t = ""; i = 0; while i < 30000 { t = <28> & <28>; i = i + 1 } i
+    # Each iteration allocates fresh rope garbage and discards the
+    # previous value; under mark-sweep this crosses the 1 MiB first
+    # threshold, under arena nothing collects.
+    let body = blk(
+      assign("t", binOp("&",
+        newStringLit("abcdefghijabcdefghijabcdefghij"),
+        newStringLit("klmnopqrstklmnopqrstklmnopqrst"))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let (val, session) = runProgWithGc(@[
+      declVar("t", newStringLit("")),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(30_000)), body),
+      newIdent("i")], gcArena, 8 * 1024 * 1024)
+    check asNumber(val) == 30_000.0
+    let stats = sessionStats(session)
+    check stats.gcKind == gcArena
+    check stats.collections == 0
+    # Teardown with the live global string still rooted: no crash.
+    closeRuntimeSession(session)
+
+  test "arena rope building stays exact with zero collections":
+    # s = ""; i = 0; while i < 5000 { s = s & "ab"; i = i + 1 }
+    # record(s): the kept rope tree must flatten byte-exact.
+    let body = blk(
+      assign("s", binOp("&", newIdent("s"), newStringLit("ab"))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let (seen, session) = runProgWithGcRecord(@[
+      declVar("s", newStringLit("")),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(5000)), body),
+      newCall(newIdent("record"), newIdent("s"))],
+      gcArena, 8 * 1024 * 1024)
+    var expect = ""
+    for i in 0 ..< 5000:
+      expect.add("ab")
+    check seen == @[expect]
+    let stats = sessionStats(session)
+    check stats.gcKind == gcArena
+    check stats.collections == 0
+    closeRuntimeSession(session)
+
+  test "arena threshold crossing flips one-way, live rope exact":
+    # Build a kept rope, churn discarded ropes past the 256 KiB
+    # threshold (flip + collect mid-run), then record the kept
+    # string: it must survive the triggered collection byte-exact.
+    let keepBody = blk(
+      assign("s", binOp("&", newIdent("s"), newStringLit("ab"))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let churnBody = blk(
+      assign("t", binOp("&",
+        newStringLit("abcdefghijabcdefghijabcdefghij"),
+        newStringLit("klmnopqrstklmnopqrstklmnopqrst"))),
+      assign("j", binOp("+", newIdent("j"), newIntLit(1))))
+    let (seen, session) = runProgWithGcRecord(@[
+      declVar("s", newStringLit("")),
+      declVar("i", newIntLit(0)),
+      declVar("t", newStringLit("")),
+      declVar("j", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(2000)), keepBody),
+      newTree(nkWhile, binOp("<", newIdent("j"), newIntLit(60_000)), churnBody),
+      newCall(newIdent("record"), newIdent("s"))],
+      gcArena, 256 * 1024)
+    var expect = ""
+    for i in 0 ..< 2000:
+      expect.add("ab")
+    check seen == @[expect]
+    let stats = sessionStats(session)
+    check stats.gcKind == gcMarkSweep
+    check stats.collections >= 1
+    closeRuntimeSession(session)

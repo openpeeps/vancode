@@ -288,10 +288,14 @@ proc newRuntimeSession*(script: Script, ext: ExtensionProc = nil,
     externalHookCtx: pointer = nil,
     asyncMint: AsyncMintProc = nil,
     asyncSettle: AsyncSettleProc = nil,
-    asyncSuspended: SuspendedProc = nil): RuntimeSession =
+    asyncSuspended: SuspendedProc = nil,
+    gcKind: GcKind = gcMarkSweep,
+    arenaThresholdBytes: int = 0): RuntimeSession =
   ## Create a persistent runtime session for `script`. Modules may be
   ## compiled and loaded later with `compileAndLoadModule`; execution can
-  ## reenter the session from a host proc.
+  ## reenter the session from a host proc. `gcKind = gcArena` selects
+  ## deferred reclamation until the arena threshold projection crosses
+  ## (0 = default finite cutoff), then flips one-way to mark-sweep.
   result = RuntimeSession(
     script: script,
     ext: sessionExtCall,
@@ -307,6 +311,11 @@ proc newRuntimeSession*(script: Script, ext: ExtensionProc = nil,
     status: runError)
   result.rt = newRuntime()
   if result.rt == nil:
+    return nil
+  if gcKind != gcMarkSweep and
+      not setGcMode(result.rt, gcKind, arenaThresholdBytes):
+    destroyRuntime(result.rt)
+    result.rt = nil
     return nil
   result.state = createRunState(result.rt)
   if result.state == nil:
@@ -470,7 +479,9 @@ proc runCompiledScript*(module: CompiledScript,
     intrinsic: pointer = nil,
     stringAddConcat: bool = false,
     script: Script = nil,
-    resolve2: HostResolveProc2 = nil): LoadedModule =
+    resolve2: HostResolveProc2 = nil,
+    gcKind: GcKind = gcMarkSweep,
+    arenaThresholdBytes: int = 0): LoadedModule =
   result = LoadedModule(
     rt: newRuntime(),
     state: nil,
@@ -481,6 +492,10 @@ proc runCompiledScript*(module: CompiledScript,
     status: runError,
     script: script)
   if result.rt == nil:
+    return nil
+  if gcKind != gcMarkSweep and
+      not setGcMode(result.rt, gcKind, arenaThresholdBytes):
+    closeLoadedModule(result)
     return nil
   result.state = createRunState(result.rt)
   if result.state == nil:
@@ -610,21 +625,26 @@ proc runCompiledScript*(module: CompiledScript,
 proc runScript*(script: Script, ext: ExtensionProc = nil,
     host: HostCallProc = nil, resolve: HostResolveProc = nil,
     intrinsic: pointer = nil,
-    stringAddConcat: bool = false): LoadedModule =
+    stringAddConcat: bool = false,
+    gcKind: GcKind = gcMarkSweep,
+    arenaThresholdBytes: int = 0): LoadedModule =
   if script == nil or not script.hasCompiled:
     return nil
   var hostHook = host
   if hostHook == nil and script.hostProcs.len > 0:
     hostHook = scriptHostCall
   result = runCompiledScript(script.compiled, ext, hostHook, resolve,
-    intrinsic, stringAddConcat, script)
+    intrinsic, stringAddConcat, script,
+    gcKind = gcKind, arenaThresholdBytes = arenaThresholdBytes)
 
 ## Load a single bare-frontend `CompiledModule` as a one-module script.
 proc runCompiledModule*(module: CompiledModule,
     ext: ExtensionProc = nil, host: HostCallProc = nil,
     resolve: HostResolveProc = nil,
     intrinsic: pointer = nil,
-    stringAddConcat: bool = false): LoadedModule =
+    stringAddConcat: bool = false,
+    gcKind: GcKind = gcMarkSweep,
+    arenaThresholdBytes: int = 0): LoadedModule =
   var cs = CompiledScript(
     functions: module.functions,
     entryModuleId: 0'u32,
@@ -638,17 +658,21 @@ proc runCompiledModule*(module: CompiledModule,
       initId: module.topId,
       initFrameSize: module.topFrameSize)])
   result = runCompiledScript(cs, ext, host, resolve, intrinsic,
-    stringAddConcat)
+    stringAddConcat, gcKind = gcKind,
+    arenaThresholdBytes = arenaThresholdBytes)
 
-proc interpret*(script: Script): Value =
+proc interpret*(script: Script, gcKind: GcKind = gcMarkSweep,
+    arenaThresholdBytes: int = 0): Value =
   ## Friendly one-shot run (legacy `interpret` shape): execute the
   ## script's compiled program in a fresh runtime and return the
   ## completion value. Raises CatchableError on load failure, on
   ## an uncaught throw (message from the thrown string value when
-  ## available), or on a non-completion run status.
+  ## available), or on a non-completion run status. `gcKind` selects
+  ## the lifetime policy for the one-shot runtime.
   if script == nil:
     raise newException(CatchableError, "interpret: nil script")
-  let loaded = runScript(script)
+  let loaded = runScript(script, gcKind = gcKind,
+    arenaThresholdBytes = arenaThresholdBytes)
   if loaded == nil:
     raise newException(CatchableError, "interpret: failed to load script")
   let status = loaded.status
