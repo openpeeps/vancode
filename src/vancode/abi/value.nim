@@ -340,6 +340,19 @@ const
   stringRopeFlagAbi*: uint8 = 2'u8
     ## Mirror of backend `stringRopeFlag`.
 
+type
+  FunctionCellPrefix* = object
+    ## Mirror of the backend function-cell prefix (backend/heap.nim
+    ## `FunctionCell`) for validation by hosts that cannot import
+    ## the backend. The backend static-asserts layout equality.
+    cell*: CellHeader
+    code*: pointer
+    codeId*: uint32
+    reserved*: uint32
+    env*: Value
+    hostFn*: pointer
+    hostCtx*: pointer
+
 proc isEmptyStringValue*(v: Value): bool {.inline.} =
   ## True when `v` is a string cell holding zero code units.
   ## Flat cells read the header length; ropes (length = depth)

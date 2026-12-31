@@ -496,6 +496,11 @@ static:
   doAssert offsetof(StringCell, length) == offsetof(StringCellPrefix, length)
   doAssert offsetof(StringCell, flags) == offsetof(StringCellPrefix, flags)
   doAssert stringRopeFlag == stringRopeFlagAbi
+  doAssert sizeof(FunctionCell) == sizeof(FunctionCellPrefix)
+  doAssert offsetof(FunctionCell, hostFn) ==
+    offsetof(FunctionCellPrefix, hostFn)
+  doAssert offsetof(FunctionCell, hostCtx) ==
+    offsetof(FunctionCellPrefix, hostCtx)
 
 proc fatalOutOfMemory(): void {.noreturn.} =
   assert false
