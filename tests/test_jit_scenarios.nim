@@ -394,6 +394,41 @@ suite "jit scenarios (tier-up correctness)":
       binOp("+", newIdent("a"), newIdent("b"))])
     check asNumber(gfRes) == 3998000.0
 
+  test "diag negative zero sign survives opt loop":
+    # TEMP DIAGNOSTIC (carne ARM Object.is(0,-0)): z = 0.0 * -1.0
+    # must stay -0.0 across tier-up; count 1/z < 0 hits over 20000
+    # iterations (expect all 20000).
+    let body = blk(
+      declVar("z", binOp("*", newFloatLit(0.0), newIdent("m"))),
+      newTree(nkIf,
+        binOp("<", binOp("/", newFloatLit(1.0), newIdent("z")),
+          newFloatLit(0.0)),
+        blk(assign("c", binOp("+", newIdent("c"), newIntLit(1))))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let res = runProg(@[
+      declVar("m", newFloatLit(-1.0)),
+      declVar("c", newIntLit(0)),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(20_000)), body),
+      newIdent("c")])
+    check asNumber(res) == 20000.0
+
+  test "diag negative zero accumulated sign":
+    # TEMP DIAGNOSTIC: s += (0.0 * -1.0) x20000 keeps -0.0;
+    # final 1/s < 0 must hold (result 1.0), and s == 0.0.
+    let body = blk(
+      assign("s", binOp("+", newIdent("s"),
+        binOp("*", newFloatLit(0.0), newIdent("m")))),
+      assign("i", binOp("+", newIdent("i"), newIntLit(1))))
+    let res = runProg(@[
+      declVar("m", newFloatLit(-1.0)),
+      declVar("s", binOp("*", newIdent("m"), newFloatLit(0.0))),
+      declVar("i", newIntLit(0)),
+      newTree(nkWhile, binOp("<", newIdent("i"), newIntLit(20_000)), body),
+      binOp("<", binOp("/", newFloatLit(1.0), newIdent("s")),
+        newFloatLit(0.0))])
+    check asBool(res)
+
   test "int32 overflow to double stays exact across tiers":
     # big:int = 2000000000; s:float = 0; i:int = 0;
     # while i < 10000 { s = s + (big + big); i = i + 1 } s == 4e13
