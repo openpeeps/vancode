@@ -489,6 +489,14 @@ static:
   assert minBlockSize == 32
   assert (32 shl (sizeClassCount - 1)) == maxSmallSize
 
+static:
+  # abi/value.nim mirrors the StringCell prefix for runtime-free
+  # readers (empty-string truthiness); keep the layouts identical.
+  doAssert sizeof(StringCell) == sizeof(StringCellPrefix)
+  doAssert offsetof(StringCell, length) == offsetof(StringCellPrefix, length)
+  doAssert offsetof(StringCell, flags) == offsetof(StringCellPrefix, flags)
+  doAssert stringRopeFlag == stringRopeFlagAbi
+
 proc fatalOutOfMemory(): void {.noreturn.} =
   assert false
   quit(1)

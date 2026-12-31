@@ -322,7 +322,51 @@ proc tryBoolVal*(v: Value): tuple[ok: bool, b: bool] {.inline.} =
   else:
     (false, false)
 
-## Host truthiness projection: false for empty/null/undefined/`false`/numeric zero/NaN, true otherwise. No coercion of cells.
+type
+  StringCellPrefix* = object
+    ## Mirror of the backend string-cell prefix (backend/heap.nim
+    ## `StringCell`): common header, payload length, flags. The
+    ## backend static-asserts layout equality, so abi-level readers
+    ## (truthiness) can inspect string cells without a runtime.
+    cell*: CellHeader
+    length*: uint32
+      ## Byte/code-unit length (flat), or rope depth count (ropes).
+    hash*: uint32
+    flags*: uint8
+    encoding*: uint8
+    reserved*: uint16
+
+const
+  stringRopeFlagAbi*: uint8 = 2'u8
+    ## Mirror of backend `stringRopeFlag`.
+
+proc isEmptyStringValue*(v: Value): bool {.inline.} =
+  ## True when `v` is a string cell holding zero code units.
+  ## Flat cells read the header length; ropes (length = depth)
+  ## walk payload children (bounded stack; gigantic all-empty
+  ## ropes fall back to `false`/truthy rather than overflowing).
+  var stack: array[64, Value]
+  var sp = 0
+  stack[0] = v
+  sp = 1
+  while sp > 0:
+    dec sp
+    let cur = stack[sp]
+    let prec = cast[ptr StringCellPrefix](asCell(cur))
+    if (prec.flags and stringRopeFlagAbi) == 0:
+      if prec.length != 0:
+        return false
+    else:
+      if sp + 2 > stack.len:
+        return false
+      let payload = cast[ptr UncheckedArray[Value]](
+        cast[pointer](cast[int](asCell(cur)) + sizeof(StringCellPrefix)))
+      stack[sp] = payload[0]
+      stack[sp + 1] = payload[1]
+      sp += 2
+  true
+
+## Host truthiness projection: false for empty/null/undefined/`false`/numeric zero/NaN/`""`, true otherwise. No coercion of cells.
 proc isTruthyValue*(v: Value): bool {.inline.} =
   if isEmpty(v) or isNull(v) or isUndefined(v):
     return false
@@ -333,4 +377,6 @@ proc isTruthyValue*(v: Value): bool {.inline.} =
   if isDouble(v):
     let d = asDouble(v)
     return d != 0.0 and d == d
+  if isCell(v) and kindOfCell(v) == cellString:
+    return not isEmptyStringValue(v)
   true

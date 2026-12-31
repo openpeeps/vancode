@@ -980,6 +980,17 @@ suite "owned heap and GC":
     freeFrame(rt, frame)
     destroyRuntime(rt)
 
+  test "empty strings are falsy (flat and rope)":
+    let rt = newRuntime()
+    check not isTruthyValue(newStringValueZ(rt, ""))
+    check isTruthyValue(newStringValueZ(rt, "x"))
+    check not isTruthyValue(stringConcat(rt, newStringValueZ(rt, ""),
+      newStringValueZ(rt, "")))
+    check isTruthyValue(stringConcat(rt, newStringValueZ(rt, ""),
+      newStringValueZ(rt, "y")))
+    check not isTruthyValue(newStringUtf16(rt, nil, 0))
+    destroyRuntime(rt)
+
   test "rope strings concatenate lazily and survive collection":
     let rt = newRuntime()
     let frame = allocFrame(rt, 4)
