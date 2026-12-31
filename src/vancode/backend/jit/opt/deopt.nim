@@ -638,6 +638,7 @@ proc jitOptCompareGen*(rt: Runtime, a, b: Value, kind: int32,
 
 var diagToBoolShown {.global.}: int
 var diagNotShown {.global.}: int
+var diagNotPrinted {.global.}: int
 
 proc jitOptToBool*(bits: uint64): cint {.cdecl.} =
   ## Tagged truthiness for `ioToBool` on otTagged sources: JS
@@ -659,9 +660,12 @@ proc jitOptNot*(v: Value, outValue: ptr Value): cint {.cdecl.} =
     inc diagNotShown
     let bad = isNumber(v) and asNumber(v) != 0.0 and
       asNumber(v) == asNumber(v) and not isTruthyValue(v)
-    if diagNotShown <= 3 or bad:
-      stderr.writeLine("DIAGNOT v=" & $uint64(v) & " out=" &
-        $uint64(outValue[]) & " bad=" & $bad)
+    let zeroish = uint64(v) == 0'u64 or
+      uint64(v) == 0xFFFE000000000000'u64 or uint64(v) == 6'u64
+    if diagNotPrinted < 25 and (diagNotShown <= 3 or bad or zeroish):
+      inc diagNotPrinted
+      stderr.writeLine("DIAGNOT n=" & $diagNotShown & " v=" & $uint64(v) &
+        " out=" & $uint64(outValue[]) & " bad=" & $bad)
   1
 
 proc jitOptTypeof*(rt: Runtime, v: Value, outValue: ptr Value): cint {.cdecl.} =
