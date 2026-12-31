@@ -533,8 +533,15 @@ proc classGeneratedNames(n: Node): seq[string] =
   addName(result, baseP & "_new")
   for i in 4 ..< n.len:
     let m = n[i]
+    # Private members carry a `priv_` name prefix in the wires
+    # lowering (else `#x` and `x` collide); mirror it here (flag
+    # position differs by kind, as in the lowering).
+    let isPriv = if m.kind == nkClassMethod: m.len > 4 and m[4].boolVal
+      elif m.kind == nkClassAccessor: m.len > 2 and m[2].boolVal
+      else: false
     let mn = if m.kind in {nkClassMethod, nkClassAccessor}:
-      (if m[0].kind == nkBracket: "computed" & $i else: m[0].ident)
+      (if m[0].kind == nkBracket: "computed" & $i
+       else: (if isPriv: "priv_" else: "") & m[0].ident)
     else: ""
     case m.kind
     of nkClassMethod:

@@ -2968,6 +2968,15 @@ proc internKeyFromValue*(rt: Runtime, v: Value): KeyId =
     result = internKey(rt, buf, bi)
     dealloc(cast[pointer](buf))
     return
+  # Primitive immediates key by their JS ToString form (computed
+  # names like `[undefined]` are common in test262 drivers);
+  # anything else stays KeyId(0) for callers to reject/deopt.
+  if isUndefined(v):
+    return internKeyZ(rt, "undefined".cstring)
+  if isNull(v):
+    return internKeyZ(rt, "null".cstring)
+  if isBool(v):
+    return internKeyZ(rt, (if asBool(v): "true" else: "false").cstring)
   var num = 0'i64
   var isNum = false
   if isInt32(v):
