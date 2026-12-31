@@ -18,7 +18,7 @@ proc compileOptimizing*(exec: JitExec, cb: CodeBlock): JitCode =
       stderr.writeLine("opt ir build failed cb=" & $cb.id)
     return nil
   var fn = built.fn
-  when defined(features.vancode.jitLog):
+  when defined(features.vancode.jitLogVerbose):
     dumpIr(fn)
   var em = emitOptimized(fn)
   if not em.ok:

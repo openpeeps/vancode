@@ -3983,7 +3983,7 @@ proc hoistLoopGuardLoads(fn: var IrFunction) =
             ioPropGet, ioPropSet, ioDefineAccessor, ioThrow,
             ioReturn, ioReturnEmpty, ioNewFunction, ioNewEnvScope,
             ioLoadCapture, ioStoreCapture:
-          when defined(features.vancode.jitLog):
+          when defined(features.vancode.jitLogVerbose):
             stderr.writeLine("hoistguard badop blk=" & $bi & " op=" & $inst.op &
               " imm=" & $inst.imm & " pc=" & $inst.pc &
               " predCount=" & $fn.blocks.data[bi].preds.len)
@@ -4031,7 +4031,7 @@ proc hoistLoopGuardLoads(fn: var IrFunction) =
                   cntExt(ins2.a)
                   cntExt(ins2.b)
             if extUses > 0:
-              when defined(features.vancode.jitLog):
+              when defined(features.vancode.jitLogVerbose):
                 stderr.writeLine("hoistguard badop blk=" & $bi &
                   " op=" & $inst.op & " imm=" & $inst.imm &
                   " pc=" & $inst.pc &
@@ -4044,7 +4044,7 @@ proc hoistLoopGuardLoads(fn: var IrFunction) =
           discard
       if badLoop:
         break
-    when defined(features.vancode.jitLog):
+    when defined(features.vancode.jitLogVerbose):
       stderr.writeLine("hoistguard hi=" & $hi & " bad=" & $badLoop &
         " guards=" & $guardCount)
     if badLoop or guardCount != 1 or guardIdx < 0:
@@ -4117,7 +4117,7 @@ proc hoistLoopGuardLoads(fn: var IrFunction) =
           checkUse(inst.b, false)
         if badUse:
           break
-    when defined(features.vancode.jitLog):
+    when defined(features.vancode.jitLogVerbose):
       stderr.writeLine("hoistguard hi=" & $hi & " badUse=" & $badUse &
         " uses=" & $useCount & " slot=" & $slot)
     if badUse or useCount != 1:
@@ -4135,7 +4135,7 @@ proc hoistLoopGuardLoads(fn: var IrFunction) =
           break
       if slotStored:
         break
-    when defined(features.vancode.jitLog):
+    when defined(features.vancode.jitLogVerbose):
       stderr.writeLine("hoistguard hi=" & $hi & " stored=" & $slotStored)
     if slotStored:
       continue
@@ -4164,7 +4164,7 @@ proc hoistLoopGuardLoads(fn: var IrFunction) =
     mv.b = optNoValue
     mv.imm = 0
     fn.insts.data[int(md)] = mv
-    when defined(features.vancode.jitLog):
+    when defined(features.vancode.jitLogVerbose):
       stderr.writeLine("hoistguard fired hi=" & $hi & " slot=" & $slot &
         " entry=" & $entryPred)
   dealloc(cast[pointer](inLoop))
@@ -7712,7 +7712,7 @@ proc buildOptimizedIr*(cb: CodeBlock, exec: JitExec = nil):
   result.ok = true
   result.fn = fn
 
-when defined(features.vancode.jitLog):
+when defined(features.vancode.jitLogVerbose):
   proc dumpIr*(fn: var IrFunction) =
     stderr.writeLine("opt ir: blocks=" & $fn.blocks.len &
       " insts=" & $fn.insts.len & " values=" & $fn.numValues &

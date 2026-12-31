@@ -323,7 +323,7 @@ proc computeSpillCoalesce(fn: ptr IrFunction): ptr UncheckedArray[int32] =
           continue
         let rootV = classOf[int(v)]
         let rootP = classOf[int(pres)]
-        when defined(features.vancode.jitLog):
+        when defined(features.vancode.jitLogVerbose):
           stderr.writeLine("opt coalesce merge phi=" & $pres &
             " in=" & $v & " root=" & $rootP)
         for u in 0 ..< nv:

@@ -3545,7 +3545,7 @@ proc compileBaseline*(cb: CodeBlock, exec: JitExec = nil): JitCode =
   emitPrologue(a)
   for pc in 0 ..< instrCount:
     offsets[pc] = int(a.offset())
-    when defined(features.vancode.jitLog):
+    when defined(features.vancode.jitLogVerbose):
       let ins = cb.unlinked.instrs[pc]
       stderr.writeLine("jit compile cb=" & $cb.id & " pc=" & $pc &
         " off=" & $offsets[pc] & " op=" & $uint16(ins.op) &
