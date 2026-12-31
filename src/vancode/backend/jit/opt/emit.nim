@@ -1941,6 +1941,8 @@ proc emitToBool(ctx: var EmitCtx, inst: IrInst) =
         arch x64
         mov [rbp + outOffT], rax
     elif defined(arm64):
+      when defined(features.vancode.jitLog):
+        stderr.writeLine("DIAG tobool helper=" & $uint64(fnAddr))
       dynasm ctx.a:
         arch aarch64
         ldr x0, [x24, inOffT]
@@ -5575,6 +5577,8 @@ proc emitNotGenOp(ctx: var EmitCtx, idx: int32, inst: IrInst) =
   let resOff = spillOff(inst.result)
   let outScratch = ctx.hostOutBase
   let fnAddr = cast[int64](cast[pointer](jitOptNot))
+  when defined(features.vancode.jitLog):
+    stderr.writeLine("DIAG notgen helper=" & $uint64(fnAddr))
   when defined(amd64):
     when defined(windows):
       dynasm ctx.a:
