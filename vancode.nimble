@@ -66,8 +66,8 @@ after install:
     pathRoot = pkgDir / "src"
   echo "after install dep paths: " & getPathsClause()
   exec "nim c " & getPathsClause() & " --path:" & pathRoot &
-    " --app:staticlib --mm:none -d:release -d:features.vancode.jitLog --nimMainPrefix:vancode --out:" &
+    " --app:staticlib --mm:none -d:release --nimMainPrefix:vancode --out:" &
     (pkgDir / "dist/libvancode.a") & " " & (pkgDir / entry)
   exec "nim c " & getPathsClause() & " --path:" & pathRoot &
-    " --app:lib --mm:none -d:release -d:features.vancode.jitLog --nimMainPrefix:vancode --out:" &
+    " --app:lib --mm:none -d:release --nimMainPrefix:vancode --out:" &
     (pkgDir / "dist/libvancode." & ext) & " " & (pkgDir / entry)
