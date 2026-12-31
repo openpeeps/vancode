@@ -575,6 +575,9 @@ proc vancodeContextArgc(ctx: pointer): int64 {.importc: "vancode_context_argc",
   cdecl, vcLib, raises: [].}
 proc vancodeFunctionParamCount(rt: pointer, fn: uint64): int64 {.importc: "vancode_function_param_count",
   cdecl, vcLib, raises: [].}
+proc vancodeFunctionName(rt: pointer, fn: uint64, buf: pointer,
+  cap: int64): int64 {.importc: "vancode_function_name",
+  cdecl, vcLib, raises: [].}
 proc vancodeContextParamCount(ctx: pointer): int64 {.importc: "vancode_context_param_count",
   cdecl, vcLib, raises: [].}
 proc vancodeContextFrameSize(ctx: pointer): int64 {.importc: "vancode_context_frame_size",
@@ -594,6 +597,17 @@ proc functionParamCount*(rt: Runtime, fn: Value): int =
   ## Declared parameter count of a script function value
   ## (-1 when not a script function cell).
   if rt == nil: -1 else: int(vancodeFunctionParamCount(rt, bitsOf(fn)))
+
+proc functionName*(rt: Runtime, fn: Value): string =
+  ## Declared name of a script function value ("" when anonymous
+  ## or not a script function cell).
+  if rt == nil:
+    return ""
+  let total = vancodeFunctionName(rt, bitsOf(fn), nil, 0)
+  if total <= 0:
+    return ""
+  result = newString(int(total))
+  discard vancodeFunctionName(rt, bitsOf(fn), addr result[0], total)
 
 proc contextFrameSize*(ctx: pointer): int =
   ## Canonical frame size of the context's code (-1 without).

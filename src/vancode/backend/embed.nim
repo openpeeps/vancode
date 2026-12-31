@@ -565,6 +565,29 @@ proc vancodeFunctionParamCount*(rt: pointer, fnBits: uint64): int64 {.cdecl, exp
   except CatchableError:
     -1
 
+proc vancodeFunctionName*(rt: pointer, fnBits: uint64, buf: pointer,
+    cap: int64): int64 {.cdecl, exportc: "vancode_function_name", dynlib, raises: [].} =
+  ## C ABI: declared name of a script function value (from its code
+  ## block's interned name key). Copies up to `cap` bytes into `buf`
+  ## (either may be null/0 to query) and returns the full byte
+  ## length, or 0 when the function is anonymous/not a script cell.
+  if rt == nil:
+    return 0
+  try:
+    let runtime = toRuntime(rt)
+    let cb = codeBlockOfFunction(runtime, fromBits(fnBits))
+    if cb == nil or cb.unlinked == nil or cb.unlinked.nameKey == KeyId(0):
+      return 0
+    let total = int64(keyLength(runtime, cb.unlinked.nameKey))
+    if buf != nil and cap > 0:
+      let n = min(cap, total)
+      let dst = cast[ptr UncheckedArray[char]](buf)
+      for i in 0 ..< int(n):
+        dst[i] = keyByteAt(runtime, cb.unlinked.nameKey, i)
+    total
+  except CatchableError:
+    0
+
 proc vancodeContextParamCount*(ctxPtr: pointer): int64 {.cdecl, exportc: "vancode_context_param_count", dynlib, raises: [].} =
   ## Declared parameter count of the context's code (-1 without).
   if ctxPtr == nil:
