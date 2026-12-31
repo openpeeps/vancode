@@ -45,6 +45,9 @@ type
       ## Constant pool referenced by `opLoadConst` indices.
     isAsync*: bool
       ## Async/coroutine function (compiled from `nkCoroutine`).
+    name*: string
+      ## Declared proc name ("" for anonymous/top-level). The
+      ## loader interns it as the code block's name key.
 
   CompiledModule* = object
     ## A compiled module: its functions plus the top-level program and

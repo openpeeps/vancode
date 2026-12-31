@@ -240,8 +240,17 @@ proc loadFunction(session: RuntimeSession, fn: CompiledFunction): pointer =
     if instrs.len > 0: cast[pointer](addr instrs[0]) else: nil
   let constPtr =
     if constVals.len > 0: cast[pointer](addr constVals[0]) else: nil
+  # Declared function name for `.name` reads; parser gensyms
+  # (double-underscore temps) stay anonymous.
+  let nameKey = if fn.name.len > 2 and fn.name[0] == '_' and
+      fn.name[1] == '_':
+    0'u64
+  elif fn.name.len > 0:
+    uint64(uint32(internKeyZ(session.rt, fn.name.cstring)))
+  else:
+    0'u64
   let unlinked = createUnlinked(instrPtr, int64(instrs.len),
-    int64(fn.paramCount), int64(fn.frameSize), 0, fn.isAsync)
+    int64(fn.paramCount), int64(fn.frameSize), nameKey, fn.isAsync)
   var cb: pointer = nil
   if unlinked != nil:
     if not session.ensureSessionRuntimeModule(fn.moduleId, 0):
@@ -545,8 +554,15 @@ proc runCompiledScript*(module: CompiledScript,
       if instrs.len > 0: cast[pointer](addr instrs[0]) else: nil
     let constPtr =
       if constVals.len > 0: cast[pointer](addr constVals[0]) else: nil
+    let nameKey = if fn.name.len > 2 and fn.name[0] == '_' and
+        fn.name[1] == '_':
+      0'u64
+    elif fn.name.len > 0:
+      uint64(uint32(internKeyZ(result.rt, fn.name.cstring)))
+    else:
+      0'u64
     let unlinked = createUnlinked(instrPtr, int64(instrs.len),
-      int64(fn.paramCount), int64(fn.frameSize), 0)
+      int64(fn.paramCount), int64(fn.frameSize), nameKey)
     var cb: pointer = nil
     if unlinked != nil:
       let moduleId = fn.moduleId

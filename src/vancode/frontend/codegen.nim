@@ -171,7 +171,7 @@ proc newVanCodeCodeGen(ctx: CompilerContext, params: seq[string] = @[],
     result.envSlot = result.allocSlot()
 
 proc finishCompiler(gen: VanCodeCodeGen, paramCount: int,
-    isAsync: bool = false): uint32 =
+    isAsync: bool = false, name: string = ""): uint32 =
   let id = allocateCodeId(gen.ctx)
   let moduleId = if gen.module != nil: gen.module.id else: 0'u32
   let fn = CompiledFunction(
@@ -181,7 +181,8 @@ proc finishCompiler(gen: VanCodeCodeGen, paramCount: int,
     frameSize: gen.maxSlot,
     instrs: gen.instrs,
     constants: gen.consts,
-    isAsync: isAsync)
+    isAsync: isAsync,
+    name: name)
   addFunction(gen.ctx, fn)
   result = id
 
@@ -753,7 +754,8 @@ proc compileFunctionCode(gen: VanCodeCodeGen, node: Node): uint32 =
     cc.compileStmt(body, false)
   cc.emit(opLoadEmpty, int32(cc.resultSlot), -1, -1)
   cc.emit(opReturn, -1, int32(cc.resultSlot), -1)
-  result = cc.finishCompiler(params.len, node.kind == nkCoroutine)
+  result = cc.finishCompiler(params.len, node.kind == nkCoroutine,
+    procNameOf(node))
 
 proc emitNewFunction(gen: VanCodeCodeGen, node: Node,
     fnIdOut: ptr uint32 = nil): int =
