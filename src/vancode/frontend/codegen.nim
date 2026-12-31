@@ -2068,9 +2068,54 @@ proc tryEmitFusedWhileCond(gen: VanCodeCodeGen, cond: Node,
       int32(gen.env[rKey]), 0)
   -1
 
+proc collectVarNames(n: Node, into: var seq[string]) =
+  ## Collect `var` declarator names under `n` (not crossing
+  ## proc/class boundaries) for loop-header hoisting prescans.
+  if n == nil:
+    return
+  case n.kind
+  of nkProc, nkCoroutine, nkClassDef, nkClassMethod,
+      nkClassAccessor, nkClassStaticBlock:
+    return
+  of nkVar:
+    if n.len > 0 and n[0].kind == nkBlock:
+      for c in n[0]:
+        if c.kind == nkIdentDefs and c.len > 0:
+          let nm = identOf(c[0])
+          if nm.len > 0 and nm notin into:
+            into.add(nm)
+    elif n.len > 0 and n[0].kind == nkIdentDefs and n[0].len > 0:
+      let nm = identOf(n[0][0])
+      if nm.len > 0 and nm notin into:
+        into.add(nm)
+    return
+  else:
+    try:
+      for c in n:
+        collectVarNames(c, into)
+    except Defect:
+      discard
+
+proc prescanLoopVars(gen: VanCodeCodeGen, body: Node) =
+  ## Hoist `var` names declared in a loop body before compiling
+  ## the loop condition: JS var scope is the enclosing function,
+  ## so `while (x != 1) { var x = 1; }` must read the body's `x`
+  ## slot (undefined initially) in the condition. Without this
+  ## the condition reads an unrelated undeclared slot forever.
+  var names: seq[string] = @[]
+  collectVarNames(body, names)
+  for nm in names:
+    let key = envKey(nm)
+    if key notin gen.env and key notin gen.varNames:
+      gen.varNames.add(key)
+      # Initialize to undefined (JS hoisting semantics; also marks
+      # the slot assigned for the strict frontend's checks).
+      gen.declareVar(nm, ast.newEmpty(), false)
+
 proc compileWhile(gen: VanCodeCodeGen, node: Node) =
   if node.len < 2:
     unsupported(node, "while")
+  gen.prescanLoopVars(node[1])
   # Inverted form for fused-shape conditions (pure leaf/literal
   # compares, safe to emit twice):
   #   guard:  fused -> bodyStart     (relation holds)

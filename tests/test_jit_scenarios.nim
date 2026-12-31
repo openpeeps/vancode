@@ -2058,3 +2058,13 @@ suite "arena gc scenarios":
     check stats.gcKind == gcMarkSweep
     check stats.collections >= 1
     closeRuntimeSession(session)
+
+suite "var hoisting scenarios":
+  test "while condition reads body var (hoisted)":
+    # while (x != 1) { var x = 1; } x  -- the condition must read
+    # the body's var slot (undefined first), not an undeclared name.
+    let res = runProg(@[
+      newTree(nkWhile, binOp("!=", newIdent("x"), newIntLit(1)),
+        newTree(nkBlock, declVar("x", newIntLit(1)))),
+      newIdent("x")])
+    check asNumber(res) == 1.0
