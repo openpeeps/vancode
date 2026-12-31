@@ -1939,6 +1939,7 @@ proc emitToBool(ctx: var EmitCtx, inst: IrInst) =
           call rax
       dynasm ctx.a:
         arch x64
+        mov eax, eax
         mov [rbp + outOffT], rax
     elif defined(arm64):
       when defined(features.vancode.jitLog):
@@ -1947,10 +1948,14 @@ proc emitToBool(ctx: var EmitCtx, inst: IrInst) =
         arch aarch64
         ldr x0, [x24, inOffT]
       armLoadImm64X16(ctx.a, cast[uint64](fnAddr))
+      # Full-width store of the zero-extended cint result: branch
+      # consumers load the spill as x9 and cbz the whole register,
+      # so a 32-bit store would leak stale high bits into the test.
       dynasm ctx.a:
         arch aarch64
         blr x16
-        str w0, [x24, outOffT]
+        mov w0, w0
+        str x0, [x24, outOffT]
     return
   let inOff = spillOff(inst.a)
   let outOff = spillOff(inst.result)
