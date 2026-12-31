@@ -661,8 +661,10 @@ proc jitOptNot*(v: Value, outValue: ptr Value): cint {.cdecl.} =
     let bad = isNumber(v) and asNumber(v) != 0.0 and
       asNumber(v) == asNumber(v) and not isTruthyValue(v)
     let zeroish = uint64(v) == 0'u64 or
-      uint64(v) == 0xFFFE000000000000'u64 or uint64(v) == 6'u64
-    if diagNotPrinted < 25 and (diagNotShown <= 3 or bad or zeroish):
+      uint64(v) == 0xFFFE000000000000'u64 or uint64(v) == 6'u64 or
+      not isNumber(v)
+    if diagNotPrinted < 25 and (diagNotShown <= 3 or bad or zeroish or
+        diagNotShown mod 1000 == 0):
       inc diagNotPrinted
       stderr.writeLine("DIAGNOT n=" & $diagNotShown & " v=" & $uint64(v) &
         " out=" & $uint64(outValue[]) & " bad=" & $bad)
