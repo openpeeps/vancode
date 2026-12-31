@@ -1,5 +1,6 @@
 # Optimizing-tier compilation entry: IR build, code emission, JitCode setup.
 
+import std/strutils
 import dynasm/exec
 import ../../code
 import ../layout
@@ -26,6 +27,13 @@ proc compileOptimizing*(exec: JitExec, cb: CodeBlock): JitCode =
       stderr.writeLine("opt emit failed cb=" & $cb.id)
     freeIrFunction(fn)
     return nil
+  when defined(features.vancode.jitLog):
+    if cb.id == 103:
+      var hexs = "OPNOTHEX "
+      let bp = cast[ptr UncheckedArray[byte]](em.buf.mem)
+      for qi in 0 ..< em.buf.size:
+        hexs.add(toHex(int(bp[qi]), 2))
+      stderr.writeLine(hexs)
   let instrCount = int(fn.instrCount)
   let tableMem = alloc0(max(instrCount, 1) * sizeof(pointer))
   if tableMem == nil:
