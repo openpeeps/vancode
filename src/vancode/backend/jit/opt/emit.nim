@@ -8880,6 +8880,25 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
             arch aarch64
             cmp w9, w10
             b.ne fwd(dynLbl)
+    # Stack-depth guard: past the runtime floor, learned direct
+    # calls (fast-entry self-calls included) take the dynamic
+    # helper path below, whose invokeCompiled declines to
+    # interpreted execution so the depth guard can unwind as a
+    # catchable throw instead of overflowing the OS stack.
+    when defined(amd64):
+      dynasm ctx.a:
+        arch x64
+        mov r11, [r13 + offExecRt]
+        mov r11, [r11 + offRtStackLimit]
+        cmp rsp, r11
+        jb fwd(dynLbl)
+    elif defined(arm64):
+      dynasm ctx.a:
+        arch aarch64
+        ldr x10, [x21, offExecRt]
+        ldr x10, [x10, offRtStackLimit]
+        cmp sp, x10
+        b.lo fwd(dynLbl)
     if ctx.hasFastEntry and isSelf:
       # Fast-entry bodies are allocation-free by analysis (no host,
       # storage, string, array, property, capture, or handler ops), so
@@ -11939,17 +11958,6 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
   ctx.hasFastEntry = analyzeFastEntry(addr fn, boxSrcArr, tailCallArr,
     fastAbiV)
   ctx.fastAbi = fastAbiV
-  if ctx.hasFastEntry:
-    # Stack-depth guard: fast-entry self-calls bypass every
-    # stack floor (invokeCompiled and the normal-entry prologue
-    # check alike), so deep self-recursion would exhaust the OS
-    # stack unchecked. Self-recursive functions lose fast entry
-    # and call through the guarded normal entry instead.
-    for ti in 0 ..< fn.callTargets.len:
-      if cast[pointer](fn.callTargets.data[ti].cb) ==
-          cast[pointer](fn.cb):
-        ctx.hasFastEntry = false
-        break
   if ctx.hasFastEntry and fn.promotedGlobals.len > 0:
     # Fast-mode deopt returns status without snapshot writeback, so a
     # promoted global would go stale; decline optimization instead.
