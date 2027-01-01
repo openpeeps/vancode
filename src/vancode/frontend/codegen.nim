@@ -46,6 +46,8 @@ type
     module: Module # owning module, nil for the bare frontend
     script: Script # owning script, nil for the bare frontend
     instrs: seq[Instr] # instructions emitted for this function
+    locs: seq[uint64] # per-instruction packed (ln, col), parallel to instrs
+    curLoc: uint64 # packed location of the node currently compiling
     consts: seq[ConstDesc] # constant pool for this function
     env: Table[string, int]
       ## local name (canonical `envKey` form) -> frame slot
@@ -101,12 +103,18 @@ proc freeBlock(gen: VanCodeCodeGen, base: int, n: int) =
   for i in 0 ..< n:
     gen.freeSlots.add(base + i)
 
+proc packLoc(ln, col: int): uint64 {.inline.} =
+  ## Pack a source position for the per-instruction loc table
+  ## (mirrored by the backend/error-report consumers).
+  (uint64(uint32(ln)) shl 32) or uint64(uint32(col))
+
 proc emit(gen: VanCodeCodeGen, op: OpcodeId, dst: int32, a: int32, b: int32,
     imm: int64 = 0, key: KeyId = KeyId(0),
     flags: uint32 = 0): int {.discardable.} =
   result = gen.instrs.len
   gen.instrs.add(Instr(op: op, dst: dst, a: a, b: b, imm: imm, key: key,
     site: int32(result), flags: flags))
+  gen.locs.add(gen.curLoc)
 
 proc patchJump(gen: VanCodeCodeGen, pc: int, target: int) =
   gen.instrs[pc].imm = int64(target)
@@ -180,6 +188,8 @@ proc finishCompiler(gen: VanCodeCodeGen, paramCount: int,
     paramCount: paramCount,
     frameSize: gen.maxSlot,
     instrs: gen.instrs,
+    locs: gen.locs,
+    sourcePath: gen.ctx.sourcePath,
     constants: gen.consts,
     isAsync: isAsync,
     name: name)
@@ -1617,6 +1627,8 @@ proc compileLogical(gen: VanCodeCodeGen, left: Node, right: Node, isAnd: bool): 
   gen.patchJump(patch, gen.instrs.len)
 
 proc compileExpr(gen: VanCodeCodeGen, node: Node): int =
+  if node.ln > 0:
+    gen.curLoc = packLoc(node.ln, node.col)
   var handled = false
   extendableCase "vancodeExprGuard":
     case true
@@ -2346,6 +2358,8 @@ proc tryCompileSelfTailCall(gen: VanCodeCodeGen, node: Node): bool =
   true
 
 proc compileStmt(gen: VanCodeCodeGen, node: Node, scriptLevel: bool = false) =
+  if node.ln > 0:
+    gen.curLoc = packLoc(node.ln, node.col)
   var handled = false
   extendableCase "vancodeStmtGuard":
     case true
@@ -2507,6 +2521,7 @@ proc scriptCapturesOf(program: Ast, topNames: seq[string]): seq[string] =
 ## Compile a whole program (module-less bare frontend) into `ctx`'s
 ## module accumulator, returning the `CompiledModule`.
 proc compileVanCodeScript*(ctx: CompilerContext, program: Ast): CompiledModule =
+  ctx.sourcePath = program.sourcePath
   let topNames = collectTopNames(program)
   let scriptCaptures = scriptCapturesOf(program, topNames)
   let gen = newVanCodeCodeGen(ctx, @[], scriptCaptures)
@@ -2526,6 +2541,7 @@ proc compileModuleProgram*(script: Script, module: Module,
   ## globals. Function ids and keys remain script-wide in `script.ctx`.
   if script == nil or module == nil or script.ctx == nil:
     raise newException(ValueError, "vancode codegen: missing script/module")
+  script.ctx.sourcePath = program.sourcePath
   let topNames = collectTopNames(program)
   let scriptCaptures = scriptCapturesOf(program, topNames)
   let gen = newVanCodeCodeGen(script.ctx, @[], scriptCaptures, module,

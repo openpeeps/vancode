@@ -249,8 +249,9 @@ proc loadFunction(session: RuntimeSession, fn: CompiledFunction): pointer =
     uint64(uint32(internKeyZ(session.rt, fn.name.cstring)))
   else:
     0'u64
-  let unlinked = createUnlinked(instrPtr, int64(instrs.len),
-    int64(fn.paramCount), int64(fn.frameSize), nameKey, fn.isAsync)
+  let unlinked = createUnlinkedLoc(instrPtr, int64(instrs.len),
+    int64(fn.paramCount), int64(fn.frameSize), nameKey, fn.isAsync,
+    fn.locs, fn.sourcePath)
   var cb: pointer = nil
   if unlinked != nil:
     if not session.ensureSessionRuntimeModule(fn.moduleId, 0):
@@ -561,8 +562,9 @@ proc runCompiledScript*(module: CompiledScript,
       uint64(uint32(internKeyZ(result.rt, fn.name.cstring)))
     else:
       0'u64
-    let unlinked = createUnlinked(instrPtr, int64(instrs.len),
-      int64(fn.paramCount), int64(fn.frameSize), nameKey)
+    let unlinked = createUnlinkedLoc(instrPtr, int64(instrs.len),
+      int64(fn.paramCount), int64(fn.frameSize), nameKey, false,
+      fn.locs, fn.sourcePath)
     var cb: pointer = nil
     if unlinked != nil:
       let moduleId = fn.moduleId

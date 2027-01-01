@@ -235,13 +235,18 @@ proc vancodeRegisterCustomOp*(rt: pointer, name: cstring,
   except CatchableError:
     result = 0
 
-proc vancodeCreateUnlinked*(instrs: ptr UncheckedArray[VanCodeInstr],
+proc createUnlinkedImpl(instrs: ptr UncheckedArray[VanCodeInstr],
     count: int64, paramCount: int64, frameSize: int64,
-    nameKey: uint64, isAsync: int64 = 0): pointer {.cdecl, exportc: "vancode_create_unlinked", dynlib, raises: [].} =
-  ## Copy a C instruction array into owned unlinked code metadata.
-  if count < 0 or paramCount < 0 or frameSize < 0:
+    nameKey: uint64, isAsync: int64,
+    locs: ptr UncheckedArray[uint64], locCount: int64,
+    sourcePath: cstring): pointer =
+  ## Shared body for the unlinked-code C entries (with/without the
+  ## per-instruction loc table and source path).
+  if count < 0 or paramCount < 0 or frameSize < 0 or locCount < 0:
     return nil
   if count > 0 and instrs == nil:
+    return nil
+  if locCount > 0 and locs == nil:
     return nil
   try:
     var tmp: ptr UncheckedArray[Instr] = nil
@@ -259,11 +264,30 @@ proc vancodeCreateUnlinked*(instrs: ptr UncheckedArray[VanCodeInstr],
         tmp[i].site = instrs[i].site
         tmp[i].flags = instrs[i].flags
     result = cast[pointer](newUnlinkedCode(tmp, int(count), int(paramCount),
-      int(frameSize), KeyId(uint32(nameKey)), isAsync != 0))
+      int(frameSize), KeyId(uint32(nameKey)), isAsync != 0, locs,
+      int(locCount), if sourcePath == nil: "" else: $sourcePath))
     if tmp != nil:
       dealloc(cast[pointer](tmp))
   except CatchableError:
     result = nil
+
+proc vancodeCreateUnlinked*(instrs: ptr UncheckedArray[VanCodeInstr],
+    count: int64, paramCount: int64, frameSize: int64,
+    nameKey: uint64, isAsync: int64 = 0): pointer {.cdecl, exportc: "vancode_create_unlinked", dynlib, raises: [].} =
+  ## Copy a C instruction array into owned unlinked code metadata.
+  createUnlinkedImpl(instrs, count, paramCount, frameSize, nameKey,
+    isAsync, nil, 0, nil)
+
+proc vancodeCreateUnlinkedLoc*(instrs: ptr UncheckedArray[VanCodeInstr],
+    count: int64, paramCount: int64, frameSize: int64,
+    nameKey: uint64, isAsync: int64,
+    locs: ptr UncheckedArray[uint64], locCount: int64,
+    sourcePath: cstring): pointer {.cdecl, exportc: "vancode_create_unlinked_loc", dynlib, raises: [].} =
+  ## Like `vancode_create_unlinked`, plus a per-instruction packed
+  ## `(ln shl 32) or col` loc table (parallel to `instrs`) and the
+  ## originating source path, for runtime error context.
+  createUnlinkedImpl(instrs, count, paramCount, frameSize, nameKey,
+    isAsync, locs, locCount, sourcePath)
 
 ## C ABI: destroy unlinked code (nil-safe).
 proc vancodeDestroyUnlinked*(code: pointer) {.cdecl, exportc: "vancode_destroy_unlinked", dynlib, raises: [].} =
@@ -627,6 +651,42 @@ proc vancodeContextPc*(ctxPtr: pointer): int64 {.cdecl, exportc: "vancode_contex
   if ctxPtr == nil:
     return -1
   int64(toContext(ctxPtr).pc)
+
+## C ABI: packed source location `(ln shl 32) or col` for instruction
+## `pc` of a context's code (0 when the frontend recorded none or the
+## pc is out of range; a pc past the loc table clamps to its last
+## entry).
+proc vancodeContextLoc*(ctxPtr: pointer, pc: int64): uint64 {.cdecl, exportc: "vancode_context_loc", dynlib, raises: [].} =
+  if ctxPtr == nil or pc < 0:
+    return 0
+  let ctx = toContext(ctxPtr)
+  if ctx.code == nil or ctx.code.unlinked == nil:
+    return 0
+  let locs = ctx.code.unlinked.locs
+  let n = ctx.code.unlinked.locCount
+  if locs == nil or n <= 0:
+    return 0
+  locs[min(int(pc), n - 1)]
+
+## C ABI: source path of a context's code. Copies up to `cap` bytes
+## into `buf` (either may be null/0 to query) and returns the full
+## byte length (0 when unknown).
+proc vancodeContextSource*(ctxPtr: pointer, buf: pointer,
+    cap: int64): int64 {.cdecl, exportc: "vancode_context_source", dynlib, raises: [].} =
+  if ctxPtr == nil:
+    return 0
+  let ctx = toContext(ctxPtr)
+  if ctx.code == nil or ctx.code.unlinked == nil:
+    return 0
+  let path = ctx.code.unlinked.sourcePath
+  if path.len == 0:
+    return 0
+  if buf != nil and cap > 0:
+    let n = min(cap, int64(path.len))
+    let dst = cast[ptr UncheckedArray[char]](buf)
+    for i in 0 ..< int(n):
+      dst[i] = path[i]
+  int64(path.len)
 
 ## C ABI: current result value of a context.
 proc vancodeContextResult*(ctxPtr: pointer): uint64 {.cdecl, exportc: "vancode_context_result", dynlib, raises: [].} =

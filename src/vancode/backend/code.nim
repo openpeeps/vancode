@@ -115,6 +115,15 @@ type
       ## the async hooks, the body may suspend at await points, and
       ## the code never enters a JIT tier. Appended last so existing
       ## field offsets (read by the JIT emitters) stay stable.
+    locs*: ptr UncheckedArray[uint64]
+      ## Per-instruction packed source location `(ln shl 32) or col`,
+      ## parallel to `instrs` (nil when the frontend supplied none).
+      ## Read only by error-context reporting, never by execution.
+    locCount*: int
+      ## Number of packed loc entries (<= instrCount).
+    sourcePath*: string
+      ## Source path the frontend compiled this body from ("" when
+      ## unknown); paired with `locs` by error reporting.
 
   CodeBlockObj* = object
     ## Mutable per-executable state for one unlinked program: feedback,
@@ -175,7 +184,8 @@ proc checkAlloc(p: pointer) {.inline.} =
 
 proc newUnlinkedCode*(instrs: ptr UncheckedArray[Instr], instrCount: int,
     paramCount: int, frameSize: int, nameKey: KeyId = KeyId(0),
-    isAsync: bool = false): ptr UnlinkedCode =
+    isAsync: bool = false, locs: ptr UncheckedArray[uint64] = nil,
+    locCount: int = 0, sourcePath: string = ""): ptr UnlinkedCode =
   ## Copy an instruction array into owned unlinked metadata.
   assert instrCount >= 0
   assert paramCount >= 0
@@ -195,6 +205,14 @@ proc newUnlinkedCode*(instrs: ptr UncheckedArray[Instr], instrCount: int,
     result.instrs = cast[ptr UncheckedArray[Instr]](copyMemPtr)
     copyMem(cast[pointer](result.instrs), cast[pointer](instrs),
       instrCount * sizeof(Instr))
+  if locs != nil and locCount > 0:
+    let locMemPtr = alloc0(locCount * sizeof(uint64))
+    checkAlloc(locMemPtr)
+    result.locs = cast[ptr UncheckedArray[uint64]](locMemPtr)
+    result.locCount = locCount
+    copyMem(cast[pointer](result.locs), cast[pointer](locs),
+      locCount * sizeof(uint64))
+  result.sourcePath = sourcePath
 
 proc isAsyncCode*(cb: CodeBlock): bool {.inline.} =
   ## True when `cb` is an async/coroutine function body. Async code
@@ -208,6 +226,8 @@ proc destroyUnlinkedCode*(code: ptr UnlinkedCode) =
     return
   if code.instrs != nil:
     dealloc(cast[pointer](code.instrs))
+  if code.locs != nil:
+    dealloc(cast[pointer](code.locs))
   dealloc(cast[pointer](code))
 
 proc newCodeBlock*(id: uint32, unlinked: ptr UnlinkedCode,

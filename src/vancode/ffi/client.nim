@@ -179,6 +179,17 @@ proc vancodeSetAsyncHooks(state: pointer, hookCtx: pointer,
 proc vancodeCreateUnlinked(instrs: pointer, count, paramCount, frameSize: int64,
   nameKey: uint64, isAsync: int64): pointer {.importc: "vancode_create_unlinked", cdecl,
   vcLib, raises: [].}
+proc vancodeCreateUnlinkedLoc(instrs: pointer, count, paramCount, frameSize: int64,
+  nameKey: uint64, isAsync: int64, locs: pointer, locCount: int64,
+  sourcePath: cstring): pointer {.importc: "vancode_create_unlinked_loc", cdecl,
+  vcLib, raises: [].}
+proc vancodeContextPc(ctx: pointer): int64 {.importc: "vancode_context_pc",
+  cdecl, vcLib, raises: [].}
+proc vancodeContextLoc(ctx: pointer, pc: int64): uint64 {.importc: "vancode_context_loc",
+  cdecl, vcLib, raises: [].}
+proc vancodeContextSource(ctx: pointer, buf: pointer,
+  cap: int64): int64 {.importc: "vancode_context_source", cdecl, vcLib,
+  raises: [].}
 proc vancodeDestroyUnlinked(code: pointer) {.importc: "vancode_destroy_unlinked",
   cdecl, vcLib, raises: [].}
 proc vancodeCreateCodeBlock(rt: pointer, id: uint64, unlinked: pointer,
@@ -1001,6 +1012,50 @@ proc createUnlinked*(instrs: pointer, count, paramCount, frameSize: int64,
     nameKey: uint64 = 0, isAsync: bool = false): pointer =
   vancodeCreateUnlinked(instrs, count, paramCount, frameSize, nameKey,
     if isAsync: 1'i64 else: 0'i64)
+
+## Create unlinked code with a per-instruction packed `(ln shl 32) or
+## col` loc table and source path (copied); callers without locs use
+## `createUnlinked`.
+proc createUnlinkedLoc*(instrs: pointer, count, paramCount, frameSize: int64,
+    nameKey: uint64, isAsync: bool, locs: seq[uint64],
+    sourcePath: string): pointer =
+  let locPtr = if locs.len > 0: cast[pointer](addr locs[0]) else: nil
+  vancodeCreateUnlinkedLoc(instrs, count, paramCount, frameSize, nameKey,
+    if isAsync: 1'i64 else: 0'i64, locPtr, int64(locs.len),
+    if sourcePath.len > 0: sourcePath.cstring else: nil.cstring)
+
+## Current instruction pc of a context (-1 without).
+proc contextPc*(ctx: pointer): int =
+  if ctx == nil: -1 else: int(vancodeContextPc(ctx))
+
+## Packed `(ln shl 32) or col` source location recorded for
+## instruction `pc` of a context's code (0 = none recorded).
+proc contextLocPacked*(ctx: pointer, pc: int): uint64 =
+  if ctx == nil: 0'u64 else: vancodeContextLoc(ctx, int64(pc))
+
+## Unpacked `(ln, col)` for instruction `pc` of a context's code
+## (`(0, 0)` when no location was recorded).
+proc contextLocAt*(ctx: pointer, pc: int): tuple[ln, col: int] =
+  let packed = contextLocPacked(ctx, pc)
+  (int(uint32(packed shr 32)), int(uint32(packed and 0xFFFF_FFFF'u64)))
+
+## Source path of a context's code ("" when unknown).
+proc contextSourcePath*(ctx: pointer): string =
+  if ctx == nil:
+    return ""
+  let total = vancodeContextSource(ctx, nil, 0)
+  if total <= 0:
+    return ""
+  result = newString(int(total))
+  discard vancodeContextSource(ctx, addr result[0], total)
+
+## Source location of a context's current instruction: its code's
+## source path plus the `(ln, col)` recorded for the context pc.
+proc contextLoc*(ctx: pointer): tuple[path: string, ln, col: int] =
+  if ctx == nil:
+    return ("", 0, 0)
+  let (ln, col) = contextLocAt(ctx, contextPc(ctx))
+  (contextSourcePath(ctx), ln, col)
 
 ## Destroy an unlinked code object.
 proc destroyUnlinked*(code: pointer) =

@@ -41,6 +41,13 @@ type
       ## Total frame slots the function needs.
     instrs*: seq[Instr]
       ## The instruction stream.
+    locs*: seq[uint64]
+      ## Per-instruction source location, packed `(ln.uint64 shl 32) or
+      ## col.uint64`; parallel to `instrs` (0 = unknown). Filled from
+      ## AST node positions during codegen for runtime error context.
+    sourcePath*: string
+      ## Source path of the module this function was compiled from
+      ## (`Ast.sourcePath`); paired with `locs` for error reports.
     constants*: seq[ConstDesc]
       ## Constant pool referenced by `opLoadConst` indices.
     isAsync*: bool
@@ -116,6 +123,9 @@ type
       ## Bare-frontend global slots allocated so far.
     nextCodeId*: uint32
       ## Next script-wide code id to allocate.
+    sourcePath*: string
+      ## Source path of the module currently being compiled; stamped
+      ## onto each `CompiledFunction` by codegen finish.
 
 ## Create a fresh compiler context with an empty module accumulator; code ids start at 1.
 proc newCompilerContext*(): CompilerContext =
