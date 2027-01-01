@@ -54,6 +54,7 @@ type
     envTypes: Table[string, Sym] # local name -> declared/inferred static type (strict mode)
     envSet: Table[string, bool] # local name -> assigned at least once (strict read checks)
     envMutable: Table[string, bool] # local name -> reassignable (`var` vs `let`/`const`)
+    envConst: Table[string, bool] # local name -> declared `const` (frontends may enforce)
     exprType: Sym # static type of the most recently compiled expression
       ## (nil = unknown). Guard branches must set this when they
       ## lower an expression with a known type; otherwise strict
@@ -160,7 +161,7 @@ proc newVanCodeCodeGen(ctx: CompilerContext, params: seq[string] = @[],
   result = VanCodeCodeGen(ctx: ctx, module: module, script: script,
     instrs: @[], consts: @[], env: initTable[string, int](),
     envTypes: initTable[string, Sym](), envSet: initTable[string, bool](),
-    envMutable: initTable[string, bool](),
+    envMutable: initTable[string, bool](), envConst: initTable[string, bool](),
     nextSlot: 0, maxSlot: 0, freeSlots: @[], resultSlot: -1,
     capturedNames: capturedNames, envSlot: -1,
     loops: @[], exprTargets: @[], varNames: @[])
@@ -833,6 +834,7 @@ proc declareVar(gen: VanCodeCodeGen, name: string, init: Node,
       gen.envTypes.del(key)
       gen.envSet.del(key)
       gen.envMutable.del(key)
+      gen.envConst.del(key)
   elif name in gen.capturedNames:
     var valueSlot: int
     var initTy: Sym = nil
@@ -873,6 +875,7 @@ proc declareVar(gen: VanCodeCodeGen, name: string, init: Node,
     gen.envTypes[key] = if annTy != nil: annTy else: initTy
     gen.envSet[key] = init != nil
     gen.envMutable[key] = declKind == skVar
+    gen.envConst[key] = declKind == skConst
 
 proc compileIdentDefs(gen: VanCodeCodeGen, node: Node, scriptLevel: bool,
     isVar = false, declKind: SymKind = skVar) =
@@ -1193,6 +1196,10 @@ proc tryCompileAssignBinaryStmt(gen: VanCodeCodeGen, target: Node,
     return false
   let key = envKey(targetName)
   if key notin gen.env:
+    return false
+  if key in gen.envConst and gen.envConst[key]:
+    # Const target: frontends intercept assignments to it in the
+    # expression path (their semantics throw); never store directly.
     return false
   let bp = binaryParts(valueNode)
   if not bp.ok:
@@ -2385,6 +2392,7 @@ proc compileStmt(gen: VanCodeCodeGen, node: Node, scriptLevel: bool = false) =
       gen.envTypes.del(name)
       gen.envSet.del(name)
       gen.envMutable.del(name)
+      gen.envConst.del(name)
   of nkVar, nkLet, nkConst:
     if node.len < 1:
       unsupported(node, "declaration")
