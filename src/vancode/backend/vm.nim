@@ -414,6 +414,12 @@ var interpreterDepthThread {.threadvar.}: int32
   ## Live `runInterpreter` nesting depth on this thread (includes
   ## host-hook reentrancy via `callFunctionValue`).
 
+proc interpreterDepth*(): int32 {.inline.} =
+  ## Current `runInterpreter` nesting depth on this thread (see
+  ## `maxInterpreterDepth`; compiled-entry stack guards read it to
+  ## cap interpreted fallback nesting).
+  interpreterDepthThread
+
 proc currentExecContext*(rt: Runtime): ExecContext =
   ## The exec context currently executing on this thread for `rt`,
   ## or nil when no run is active on this thread. Host hooks called
@@ -1991,6 +1997,25 @@ proc runInterpreter*(ctx: ExecContext, maxSteps: int = 1000000): int32 =
     ctx.status = runUncaughtThrow
     return runUncaughtThrow
   inc interpreterDepthThread
+  # Record the shallowest interpreter stack address seen on this
+  # runtime (root entries are shallower than nested activations):
+  # compiled-entry stack guards compare against stackLimit derived
+  # from it (R2: hot recursion tiers to native calls that never
+  # re-enter the interpreter, so the depth guard above never trips
+  # and the OS stack overflows instead). The probe's address sits
+  # just below the live SP; the budget leaves headroom for the
+  # interpreter guard's own unwinding.
+  if ctx.rt != nil:
+    var spProbe = 0
+    let sp = cast[uint64](addr(spProbe))
+    if sp > ctx.rt.stackBase:
+      ctx.rt.stackBase = sp
+      when defined(windows):
+        const stackBudget = 512_000'u64
+      else:
+        const stackBudget = 6_000_000'u64
+      ctx.rt.stackLimit =
+        if sp > stackBudget: sp - stackBudget else: 1'u64
   let prev = currentCtxThread
   currentCtxThread = ctx
   try:

@@ -13,6 +13,7 @@ import ../../heap
 import ../../code
 import ../../feedback
 import ../layout
+import ../entry
 import ./deopt
 import ./ir
 import ./rawvec
@@ -11938,6 +11939,17 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
   ctx.hasFastEntry = analyzeFastEntry(addr fn, boxSrcArr, tailCallArr,
     fastAbiV)
   ctx.fastAbi = fastAbiV
+  if ctx.hasFastEntry:
+    # Stack-depth guard: fast-entry self-calls bypass every
+    # stack floor (invokeCompiled and the normal-entry prologue
+    # check alike), so deep self-recursion would exhaust the OS
+    # stack unchecked. Self-recursive functions lose fast entry
+    # and call through the guarded normal entry instead.
+    for ti in 0 ..< fn.callTargets.len:
+      if cast[pointer](fn.callTargets.data[ti].cb) ==
+          cast[pointer](fn.cb):
+        ctx.hasFastEntry = false
+        break
   if ctx.hasFastEntry and fn.promotedGlobals.len > 0:
     # Fast-mode deopt returns status without snapshot writeback, so a
     # promoted global would go stale; decline optimization instead.
@@ -12360,12 +12372,44 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
       mov qword [rbp + fmOff], 0
       mov eax, [r15 + offEntryPc]
       test eax, eax
-      jz fwd(entryLbl)
+      jnz fwd("stkOsr")
+      mov r11, [r13 + offExecRt]
+      mov r11, [r11 + offRtStackLimit]
+      cmp rsp, r11
+      jae fwd("stkOk")
+    let guardAddr = cast[int64](cast[pointer](jitStackDeclineEntry))
+    when defined(windows):
+      dynasm ctx.a:
+        arch x64
+        mov rcx, r15
+        movabs rax, guardAddr
+        call rax
+    else:
+      dynasm ctx.a:
+        arch x64
+        mov rdi, r15
+        movabs rax, guardAddr
+        call rax
+    dynasm ctx.a:
+      arch x64
+      jmp fwd("optEpi")
+    ctx.a.localLabel("stkOk")
+    dynasm ctx.a:
+      arch x64
+      jmp fwd(entryLbl)
+    ctx.a.localLabel("stkOsr")
+    dynasm ctx.a:
+      arch x64
       mov rcx, [r12 + offCodeOptCode]
       mov rcx, [rcx + offJitCodePcTable]
       mov rax, [rcx + rax*8]
       jmp rax
   elif defined(arm64):
+    let guardAddr = cast[uint64](cast[pointer](jitStackDeclineEntry))
+    let gp0 = int(guardAddr and 0xFFFF'u64)
+    let gp1 = int((guardAddr shr 16) and 0xFFFF'u64)
+    let gp2 = int((guardAddr shr 32) and 0xFFFF'u64)
+    let gp3 = int((guardAddr shr 48) and 0xFFFF'u64)
     dynasm ctx.a:
       arch aarch64
       stp x29, x30, [sp, -80], pre
@@ -12383,7 +12427,25 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
       mov x9, 0
       str x9, [x24, fmOff]
       ldr w9, [x23, offEntryPc]
-      cbz w9, fwd(entryLbl)
+      cbnz w9, fwd("stkOsr")
+      ldr x9, [x21, offExecRt]
+      ldr x9, [x9, offRtStackLimit]
+      cmp sp, x9
+      b.hs fwd("stkOk")
+      mov x0, x23
+      movz x16, gp0
+      movk x16, gp1, lsl, 16
+      movk x16, gp2, lsl, 32
+      movk x16, gp3, lsl, 48
+      blr x16
+      b fwd("optEpi")
+    ctx.a.localLabel("stkOk")
+    dynasm ctx.a:
+      arch aarch64
+      b fwd(entryLbl)
+    ctx.a.localLabel("stkOsr")
+    dynasm ctx.a:
+      arch aarch64
       ldr x10, [x20, offCodeOptCode]
       ldr x10, [x10, offJitCodePcTable]
       ldr x10, [x10, x9, lsl, 3]

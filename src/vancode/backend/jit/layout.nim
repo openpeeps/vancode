@@ -206,6 +206,7 @@ const
   offFrameSlots* = offsetof(FrameObj, slots)
   offFrameCount* = offsetof(FrameObj, count)
 
+  offRtStackLimit* = offsetof(RuntimeObj, stackLimit)
   offRuntimeGlobals* = offsetof(RuntimeObj, globals)
   offRuntimeModules* = offsetof(RuntimeObj, modules)
   offRuntimeModuleLen* = offsetof(RuntimeObj, moduleLen)

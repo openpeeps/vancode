@@ -7,7 +7,7 @@
 
 import dynasm
 import ../../abi/value, ../../abi/types, ../heap, ../code, ../vm
-import ./layout, ./helpers
+import ./layout, ./helpers, ./entry
 import ./opt/deopt
 import ./opt/tier
 
@@ -132,12 +132,44 @@ proc emitPrologue(a: var Assembler) =
       mov rbx, [r14 + offFrameSlots]
       mov eax, [r15 + offEntryPc]
       test eax, eax
-      jz fwd("pc0")
+      jnz fwd("stkOsr")
+      mov r11, [r13 + offExecRt]
+      mov r11, [r11 + offRtStackLimit]
+      cmp rsp, r11
+      jae fwd("stkOk")
+    let guardAddr = cast[int64](cast[pointer](jitStackDeclineEntry))
+    when defined(windows):
+      dynasm a:
+        arch x64
+        mov rcx, r15
+        movabs rax, guardAddr
+        call rax
+    else:
+      dynasm a:
+        arch x64
+        mov rdi, r15
+        movabs rax, guardAddr
+        call rax
+    dynasm a:
+      arch x64
+      jmp fwd("jitEpi")
+    a.localLabel("stkOk")
+    dynasm a:
+      arch x64
+      jmp fwd("pc0")
+    a.localLabel("stkOsr")
+    dynasm a:
+      arch x64
       mov rcx, [r12 + offCodeJitCode]
       mov rcx, [rcx + offJitCodePcTable]
       mov rax, [rcx + rax*8]
       jmp rax
   elif defined(arm64):
+    let guardAddr = cast[uint64](cast[pointer](jitStackDeclineEntry))
+    let gp0 = int(guardAddr and 0xFFFF'u64)
+    let gp1 = int((guardAddr shr 16) and 0xFFFF'u64)
+    let gp2 = int((guardAddr shr 32) and 0xFFFF'u64)
+    let gp3 = int((guardAddr shr 48) and 0xFFFF'u64)
     dynasm a:
       arch aarch64
       stp x29, x30, [sp, -64], pre
@@ -151,7 +183,25 @@ proc emitPrologue(a: var Assembler) =
       ldr x22, [x23, offEntryFrame]
       ldr x19, [x22, offFrameSlots]
       ldr w9, [x23, offEntryPc]
-      cbz w9, fwd("pc0")
+      cbnz w9, fwd("stkOsr")
+      ldr x9, [x21, offExecRt]
+      ldr x9, [x9, offRtStackLimit]
+      cmp sp, x9
+      b.hs fwd("stkOk")
+      mov x0, x23
+      movz x16, gp0
+      movk x16, gp1, lsl, 16
+      movk x16, gp2, lsl, 32
+      movk x16, gp3, lsl, 48
+      blr x16
+      b fwd("jitEpi")
+    a.localLabel("stkOk")
+    dynasm a:
+      arch aarch64
+      b fwd("pc0")
+    a.localLabel("stkOsr")
+    dynasm a:
+      arch aarch64
       ldr x10, [x20, offCodeJitCode]
       ldr x10, [x10, offJitCodePcTable]
       ldr x10, [x10, x9, lsl, 3]

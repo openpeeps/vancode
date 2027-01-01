@@ -480,6 +480,11 @@ type
     # Internal accounting kept explicit because this module intentionally
     # contains no managed containers.
     frameCount*: int
+    stackBase*: uint64
+      ## Shallowest observed `runInterpreter` stack address (0 =
+      ## unset); `stackLimit` is the compiled-entry guard floor
+      ## derived from it (see vm.runInterpreter / jit invokeCompiled).
+    stackLimit*: uint64
 
   Runtime* = ptr RuntimeObj
     ## Handle to a runtime object (raw pointer; owned by the creator).
