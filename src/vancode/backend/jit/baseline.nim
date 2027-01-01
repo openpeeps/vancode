@@ -186,8 +186,9 @@ proc emitPrologue(a: var Assembler) =
       cbnz w9, fwd("stkOsr")
       ldr x9, [x21, offExecRt]
       ldr x9, [x9, offRtStackLimit]
-      cmp sp, x9
-      b.hs fwd("stkOk")
+      mov x10, sp
+      cmp x10, x9
+      b.cs fwd("stkOk")
       mov x0, x23
       movz x16, gp0
       movk x16, gp1, lsl, 16

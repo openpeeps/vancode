@@ -8893,12 +8893,16 @@ proc emitSingleInst(ctx: var EmitCtx, blkId: int32, idx: int32) =
         cmp rsp, r11
         jb fwd(dynLbl)
     elif defined(arm64):
+      let stkDirectLbl = ctx.newLabel("stkDirect")
       dynasm ctx.a:
         arch aarch64
         ldr x10, [x21, offExecRt]
         ldr x10, [x10, offRtStackLimit]
-        cmp sp, x10
-        b.lo fwd(dynLbl)
+        mov x9, sp
+        cmp x9, x10
+        b.cs fwd(stkDirectLbl)
+        b fwd(dynLbl)
+      ctx.a.localLabel(stkDirectLbl)
     if ctx.hasFastEntry and isSelf:
       # Fast-entry bodies are allocation-free by analysis (no host,
       # storage, string, array, property, capture, or handler ops), so
@@ -12438,8 +12442,9 @@ proc emitOptimized*(fn: var IrFunction): EmitResult =
       cbnz w9, fwd("stkOsr")
       ldr x9, [x21, offExecRt]
       ldr x9, [x9, offRtStackLimit]
-      cmp sp, x9
-      b.hs fwd("stkOk")
+      mov x10, sp
+      cmp x10, x9
+      b.cs fwd("stkOk")
       mov x0, x23
       movz x16, gp0
       movk x16, gp1, lsl, 16
